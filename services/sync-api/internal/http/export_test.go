@@ -19,3 +19,8 @@ func SetTeamDataFloorMinimumVersionsForTest(levels map[int]map[string]string) fu
 	teamDataFloorMinimumVersions = levels
 	return func() { teamDataFloorMinimumVersions = previous }
 }
+
+// NotifyTeamForTest 는 그 팀의 대기를 리비전 변화 없이 깨운다 — 다른 기기 몫의 신호(이 기기는 이미 그 값)를 흉내 낸다.
+func (h *SyncWatchHub) NotifyTeamForTest(teamID string) {
+	h.notifyTeam(teamID)
+}

@@ -8,6 +8,8 @@ import {
   type TeamSummary,
   type TeamSyncPayload,
   type TeamWatchResult,
+  type WatchAllResult,
+  type WatchAllTeamState,
   VAULT_EPOCH_HEADER,
 } from '@dolssh/shared-core';
 import {
@@ -177,6 +179,92 @@ export async function appendTeamEvents(
   );
   if (!response.ok) {
     throw await toApiError(response);
+  }
+}
+
+/**
+ * 합친 감시(POST /sync/watch/all) — 개인 동기화와 내 팀들을 한 요청으로 기다린다. 폰이 개인 감시 하나와
+ * 팀마다 감시 하나를 붙잡으면 서버당 연결 한도(iOS 4·6, 안드로이드 5)가 차 다른 요청이 줄을 섰다.
+ *
+ * known 은 아는 값이다 — 개인 동기화의 마지막 리비전(ETag), 팀마다 마지막 감시 값(팀 감시 ETag, 모르면 null). 하나라도
+ * 지금과 다르면 서버가 바로 답하고, 같으면 바뀌는 순간 답한다. 대기 시간 동안 그대로면 changed: false(304).
+ */
+export async function watchAllChanges(
+  serverUrl: string,
+  accessToken: string,
+  known: { personal: string | null; teams: Record<string, string | null> },
+  signal: AbortSignal,
+): Promise<WatchAllResult> {
+  const headers = {
+    ...(await authorizedHeaders(accessToken)),
+    'content-type': 'application/json',
+  };
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal.aborted) {
+    abort();
+  } else {
+    signal.addEventListener('abort', abort);
+  }
+  const timer = setTimeout(abort, SYNC_WATCH_CLIENT_TIMEOUT_MS);
+  try {
+    const teams: Record<string, string> = {};
+    for (const [teamId, etag] of Object.entries(known.teams)) {
+      teams[teamId] = etag ?? '';
+    }
+    const response = await fetch(teamUrl(serverUrl, '/sync/watch/all'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ personal: known.personal ?? '', teams }),
+      signal: controller.signal,
+    });
+    if (response.status === 304) {
+      return { changed: false };
+    }
+    if (!response.ok) {
+      throw await toApiError(response);
+    }
+    const body = ((await response.json()) ?? {}) as {
+      personal?: { etag?: unknown };
+      teams?: Record<
+        string,
+        {
+          etag?: unknown;
+          revision?: unknown;
+          infoRevision?: unknown;
+          privateRevision?: unknown;
+          gone?: unknown;
+          outdated?: unknown;
+        }
+      >;
+    };
+    const states: Record<string, WatchAllTeamState> = {};
+    for (const [teamId, state] of Object.entries(body.teams ?? {})) {
+      states[teamId] = {
+        etag:
+          typeof state?.etag === 'string' && state.etag
+            ? normalizeSyncRevisionEtag(state.etag)
+            : null,
+        revisions: {
+          revision: Number(state?.revision ?? 0),
+          infoRevision: Number(state?.infoRevision ?? 0),
+          privateRevision: Number(state?.privateRevision ?? 0),
+        },
+        gone: state?.gone === true,
+        outdated: state?.outdated === true,
+      };
+    }
+    return {
+      changed: true,
+      personalEtag:
+        typeof body.personal?.etag === 'string' && body.personal.etag
+          ? normalizeSyncRevisionEtag(body.personal.etag)
+          : null,
+      teams: states,
+    };
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
   }
 }
 

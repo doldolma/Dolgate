@@ -19,6 +19,10 @@ import {
   putVaultRewrap,
   watchSyncChanges,
   ApiError,
+  isSessionServer,
+  logoutRemoteSession,
+  sessionIssuerServerUrl,
+  type IssuedAuthSession,
 } from '../src/lib/mobile';
 
 jest.mock('@react-native-async-storage/async-storage', () => ({
@@ -167,6 +171,45 @@ describe('mobile auth client headers', () => {
       'existing-installation-id',
     );
     expect(keychainMock.setGenericPassword).not.toHaveBeenCalled();
+  });
+
+  // 갱신 토큰은 그 세션을 준 서버에만 보낸다 — 저장된 앱 상태를 못 읽어 설정의 서버가 기본값으로
+  // 돌아갔을 때 앱이 다른 서버로 갱신 토큰을 보냈다.
+  it('stamps the server that issued a session on login and on refresh', async () => {
+    const fetchMock = jest
+      .fn()
+      .mockImplementation(async () => createFetchResponse(createAuthSession()));
+    globalThis.fetch = fetchMock as typeof fetch;
+
+    const exchanged = await fetchExchangeSession('https://self.example.com/', 'code');
+    expect(sessionIssuerServerUrl(exchanged)).toBe('https://self.example.com');
+    const refreshed = await refreshAuthSession('https://self.example.com', exchanged);
+    expect(sessionIssuerServerUrl(refreshed)).toBe('https://self.example.com');
+  });
+
+  it('never sends a refresh token to a server other than the one that issued it', async () => {
+    const fetchMock = jest
+      .fn()
+      .mockImplementation(async () => createFetchResponse(createAuthSession()));
+    globalThis.fetch = fetchMock as typeof fetch;
+    const session: IssuedAuthSession = {
+      ...createAuthSession(),
+      issuerServerUrl: 'https://self.example.com',
+    };
+
+    await expect(
+      refreshAuthSession('https://ssh.doldolma.com', session),
+    ).rejects.toThrow('이 세션은 다른 서버의 것입니다.');
+    await logoutRemoteSession('https://ssh.doldolma.com', session);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await logoutRemoteSession('https://self.example.com', session);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      'https://self.example.com/auth/logout',
+    );
+    // 어느 서버 것인지 모르는 옛 세션은 막지 않는다 — 앱을 켤 때 먼저 묶는다(스토어 시험).
+    expect(isSessionServer(createAuthSession(), 'https://any.example.com')).toBe(true);
   });
 
   it('rejects when Keychain reports that the auth session was not saved', async () => {

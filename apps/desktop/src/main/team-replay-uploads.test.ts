@@ -1,9 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deriveTeamReplayKey, openTeamReplayBytes, openTeamReplayJson } from "@shared";
+import { createInProcessScanHost, type ReplayScanHost } from "./replay-scan-host";
 import { decodeReplaySegment, ReplayEventsWriter } from "./session-replay-events";
 import { TeamApiError } from "./team-api";
 import {
@@ -332,5 +334,64 @@ describe("TeamReplayUploads", () => {
     // 스냅샷은 앞 구간까지 다 그린 화면이다(재생 창이 뜨는 스냅샷과 같다) — 재생기는 그 구간의 첫 항목부터 잇는다.
     expect(snapshot.atMs).toBe(segments[snapshot.segment - 1]!.endAtMs);
     expect(snapshot.data).toContain("xxxx");
+  });
+
+  // 넓은 화면에 칸마다 색이 다른 출력이 스크롤백을 채우면 스냅샷이 수 MB 가 된다 — 서버·앞단의 본문 한도(1MB)를 넘어
+  // 예전에는 앞단의 413 에 같은 스냅샷을 끝없이 다시 보내 녹화가 끝나지 않았다. 그 스냅샷만 건너뛴다.
+  it("skips a snapshot too big to upload and still sends the later ones and the end", async () => {
+    const server = createServer();
+    const replayDir = tempDir("team-replay-local-");
+    const real = createInProcessScanHost();
+    const made: number[] = [];
+    // 실제 훑기가 뜬 첫 스냅샷을 압축이 안 되는 몇 MB 로 바꾼다(그런 화면의 스냅샷).
+    const scanHost: ReplayScanHost = {
+      open: (input) => {
+        const session = real.open(input);
+        return {
+          feed: async (index, segment) => {
+            const result = await session.feed(index, segment);
+            const snapshot = result.step.snapshot;
+            if (!snapshot) {
+              return result;
+            }
+            made.push(snapshot.segment);
+            if (made.length > 1) {
+              return result;
+            }
+            return { ...result, step: { ...result.step, snapshot: { ...snapshot, data: randomBytes(1536 * 1024).toString("base64") } } };
+          },
+          close: () => session.close(),
+        };
+      },
+      dispose: () => real.dispose(),
+    };
+    const truncated = vi.fn();
+    const { uploads, settle, waiting } = createUploads({
+      server,
+      stateDir: tempDir("team-replay-state-"),
+      scanHost,
+      onTruncated: truncated,
+    });
+    uploads.onRecordingStarted({ recordingId: "rec-10", teamId: TEAM, replayDirectoryPath: replayDir, startMeta: START });
+    // 스냅샷 간격(8MB)을 두 번 넘길 만큼 출력한다.
+    const block = "x".repeat(64 * 1024) + "\r\n";
+    const lines: Array<[number, string]> = Array.from({ length: 280 }, (_value, index) => [index * 10, block]);
+    const { handed, segments } = await recordTeamSession(replayDir, "rec-10", lines);
+    for (const segment of handed) {
+      uploads.onSegment("rec-10", segment.index, segment.record, segment.data);
+    }
+    uploads.onRecordingEnded("rec-10", { disconnectedAt: "x", durationMs: 2790, lastSegment: segments.length - 1 });
+    await settle();
+
+    expect(made.length).toBeGreaterThanOrEqual(2);
+    const replay = server.replays.get("rec-10")!;
+    const opened = openServerReplay(replay, "rec-10");
+    // 큰 첫 스냅샷만 빠지고 뒤의 것은 갔다 — 훑기를 멈추지 않았다.
+    expect(opened.snapshots.map((piece) => piece.snapshot.segment)).toEqual(made.slice(1));
+    expect(replay.extras.has(`snapshot:${made[0]}`)).toBe(false);
+    expect(replay.state).toBe("ended");
+    expect(opened.end).not.toBeNull();
+    expect(truncated).not.toHaveBeenCalled();
+    expect(waiting()).toEqual([]);
   });
 });

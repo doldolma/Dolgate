@@ -7,6 +7,7 @@ import {
   deriveTeamInviteJoinToken,
   hashTeamInviteJoinToken,
   normalizeTeamHostCredentials,
+  normalizeSyncRevisionEtag,
   normalizeTeamHostPrefsRecord,
   openTeamEventBody,
   openTeamInviteBox,
@@ -17,6 +18,7 @@ import {
 import { fromByteArray } from 'base64-js';
 import { Buffer } from 'buffer';
 import { decodeSyncRecords } from '../src/lib/mobile';
+import { watchAllChanges } from '../src/lib/team-api';
 import {
   createTeamSync,
   type TeamSyncStoreState,
@@ -221,6 +223,19 @@ async function watchOnce(loop: SyncWatchLoopOptions): Promise<string> {
     let accountB: Account;
     let teamId = '';
     let teamDek: Uint8Array;
+    /** 앞단이 멈춘 것처럼 — 참이면 서버로 가는 요청이 닿지 않는다(fetch 가 RN 처럼 던진다). */
+    let unreachable = false;
+    const realFetch = globalThis.fetch;
+
+    async function waitUntil(check: () => boolean, timeoutMs = 10_000) {
+      const deadline = Date.now() + timeoutMs;
+      while (!check()) {
+        if (Date.now() > deadline) {
+          throw new Error('timed out');
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    }
 
     async function api(
       token: string | null,
@@ -284,8 +299,11 @@ async function watchOnce(loop: SyncWatchLoopOptions): Promise<string> {
       };
     }
 
-    /** B 의 폰 — 모바일의 실제 받기 코드. 감시 루프는 시험이 한 바퀴씩 돌린다. */
-    function phoneOf(account: Account) {
+    /**
+     * B 의 폰 — 모바일의 실제 받기 코드. 감시 루프는 시험이 한 바퀴씩 돌린다. combined 면 스토어가 합친 감시를 쓰는
+     * 것처럼 팀마다 감시 루프를 켜지 않는다.
+     */
+    function phoneOf(account: Account, options?: { combined?: boolean }) {
       const state: TeamSyncStoreState = {
         hosts: [],
         groups: [],
@@ -298,6 +316,14 @@ async function watchOnce(loop: SyncWatchLoopOptions): Promise<string> {
         teamSecrets: {},
       };
       const loops: SyncWatchLoopOptions[] = [];
+      /** 못 올린 내 개인 칸을 다시 올릴 예약 — 시험이 깨운다(fireRetries). */
+      const retries: Array<{
+        callback: () => void;
+        cancelled: boolean;
+        fired: boolean;
+      }> = [];
+      const pendingRetries = () =>
+        retries.filter(entry => !entry.cancelled && !entry.fired);
       const sync = createTeamSync({
         readAccess: () => ({
           serverUrl: baseUrl,
@@ -310,15 +336,41 @@ async function watchOnce(loop: SyncWatchLoopOptions): Promise<string> {
         getState: () => state,
         setState: patch => Object.assign(state, patch),
         isForeground: () => true,
-        startLoop: options => {
-          loops.push(options);
+        usesCombinedWatch: () => options?.combined === true,
+        startLoop: loopOptions => {
+          loops.push(loopOptions);
           return { stop: () => undefined, retryNow: () => undefined };
         },
+        setTimer: callback => {
+          const entry = { callback, cancelled: false, fired: false };
+          retries.push(entry);
+          return {
+            cancel: () => {
+              entry.cancelled = true;
+            },
+          };
+        },
       });
-      return { state, sync, loops };
+      return {
+        state,
+        sync,
+        loops,
+        pendingRetries,
+        /** 걸려 있는 예약을 깨운다 — 그것이 연 올리기는 기다리지 않는다. */
+        fireRetries() {
+          for (const entry of pendingRetries()) {
+            entry.fired = true;
+            entry.callback();
+          }
+        },
+      };
     }
 
     beforeAll(async () => {
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+        unreachable
+          ? Promise.reject(new TypeError('Network request failed'))
+          : realFetch(input, init)) as typeof globalThis.fetch;
       const syncApiDir = path.resolve(
         path.dirname(expect.getState().testPath ?? ''),
         '../../../services/sync-api',
@@ -364,6 +416,7 @@ async function watchOnce(loop: SyncWatchLoopOptions): Promise<string> {
     }, 300_000);
 
     afterAll(() => {
+      globalThis.fetch = realFetch;
       server?.kill('SIGTERM');
       if (workDir) {
         fs.rmSync(workDir, { recursive: true, force: true });
@@ -605,6 +658,50 @@ async function watchOnce(loop: SyncWatchLoopOptions): Promise<string> {
       });
     }, 60_000);
 
+    // 오프라인에서 누른 별표가 네트워크가 돌아와도 안 올라갔다 — 앱을 앞으로 가져와야 올라갔다.
+    it('B 의 폰이 서버에 닿지 않는 동안 고친 별표는, 다시 닿으면 다른 부름 없이 폰의 예약이 올린다', async () => {
+      const phone = phoneOf(accountB);
+      await phone.sync.refresh();
+      const slotFavorite = async () => {
+        const slot = await api(
+          accountB.accessToken,
+          'GET',
+          `/teams/${teamId}/me`,
+        );
+        return (
+          decodeSyncRecords<unknown>(
+            (slot.body.hostPrefs ?? []) as SyncRecord[],
+            fromByteArray(accountB.dek),
+          )
+            .map(normalizeTeamHostPrefsRecord)
+            .find(record => record?.id === 'e2e-bastion')?.favorite ?? null
+        );
+      };
+      expect(await slotFavorite()).toBe(true);
+      const outbox = () =>
+        phone.state.teamVaults.find(vault => vault.id === teamId)
+          ?.privateOutbox ?? [];
+
+      unreachable = true;
+      try {
+        phone.sync.updateHostPrefs(teamId, 'e2e-bastion', prefs => ({
+          ...prefs,
+          favorite: null,
+        }));
+        await waitUntil(() => phone.pendingRetries().length === 1);
+      } finally {
+        unreachable = false;
+      }
+      expect(outbox()).toHaveLength(1);
+      expect(await slotFavorite()).toBe(true);
+
+      // 다시 닿는다 — 다른 부름 없이 폰의 예약이 올린다.
+      phone.fireRetries();
+      await waitUntil(() => outbox().length === 0);
+      expect(await slotFavorite()).toBeNull();
+      expect(phone.pendingRetries()).toEqual([]);
+    }, 60_000);
+
     it('B 의 폰이 팀 호스트에 붙었다 끊으면 그 줄이 팀 기록에 오르고, A 가 같은 팀 키로 풀면 모바일 줄이다', async () => {
       const phone = phoneOf(accountB);
       await phone.sync.refresh();
@@ -718,6 +815,118 @@ async function watchOnce(loop: SyncWatchLoopOptions): Promise<string> {
         },
       });
       expect(storage.size).toBe(0);
+    }, 60_000);
+
+    it('합친 감시 하나로 개인과 팀을 함께 기다린다 — A 가 올리면 그 순간 깨어 그 팀만 받고, B 의 개인 변경에도 깬다', async () => {
+      const info = await api(null, 'GET', '/api/info');
+      expect(info.body).toMatchObject({
+        capabilities: { sync: { watch: true, watchAll: true } },
+      });
+
+      const phone = phoneOf(accountB, { combined: true });
+      await phone.sync.refresh();
+      expect(phone.loops).toHaveLength(0);
+
+      // 폰이 마지막으로 받은 개인 리비전 — 개인 당기기의 ETag.
+      const personalOf = async () => {
+        const response = await fetch(new URL('/sync', baseUrl).toString(), {
+          headers: {
+            ...DESKTOP_HEADERS,
+            authorization: `Bearer ${accountB.accessToken}`,
+          },
+        });
+        expect(response.status).toBe(200);
+        return normalizeSyncRevisionEtag(response.headers.get('etag'));
+      };
+      let personal = await personalOf();
+      expect(personal).not.toBeNull();
+      const watchAll = () =>
+        watchAllChanges(
+          baseUrl,
+          accountB.accessToken,
+          { personal, teams: phone.sync.combinedWatchKnown() },
+          new AbortController().signal,
+        );
+
+      // 첫 대기는 바로 답한다(그 팀의 감시 값을 모른다).
+      const first = await watchAll();
+      expect(first.changed).toBe(true);
+      expect(
+        phone.sync.noteCombinedWatch(first.changed ? first.teams : {}),
+      ).toBe(true);
+      expect(await phone.sync.applyCombinedWatchChanges()).toBe(true);
+      expect(phone.sync.combinedWatchKnown()[teamId]).toEqual(
+        expect.stringMatching(/^".+"$/),
+      );
+
+      // 기다리는 사이 A 가 올리면 그 순간 깬다(서버의 대기는 20~30초) — 개인은 그대로다.
+      let startedAt = Date.now();
+      let waiting = watchAll();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const pushed = await api(
+        accountA.accessToken,
+        'POST',
+        `/teams/${teamId}/sync`,
+        {
+          hosts: [sealed('e2e-cache', sshHost('e2e-cache', 'cache'), teamDek)],
+        },
+        { 'X-Dolgate-Sync-Data-Floor': '1' },
+      );
+      expect(pushed.status).toBeLessThan(300);
+      const woke = await waiting;
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      expect(woke.changed).toBe(true);
+      if (!woke.changed) {
+        return;
+      }
+      expect(woke.personalEtag).toBe(personal);
+      expect(woke.teams[teamId]).toMatchObject({
+        gone: false,
+        outdated: false,
+      });
+      expect(phone.sync.noteCombinedWatch(woke.teams)).toBe(true);
+      expect(await phone.sync.applyCombinedWatchChanges()).toBe(true);
+      expect(phone.state.teamVaults[0].hosts.map(host => host.id)).toContain(
+        'e2e-cache',
+      );
+
+      // B 가 다른 기기에서 개인 볼트를 고쳐도 깬다 — 팀은 그대로다.
+      const teamEtag = phone.sync.combinedWatchKnown()[teamId];
+      startedAt = Date.now();
+      waiting = watchAll();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const own = await api(
+        accountB.accessToken,
+        'POST',
+        '/sync',
+        {
+          snippets: [
+            sealed(
+              'b-snippet',
+              {
+                id: 'b-snippet',
+                label: 'uptime',
+                command: 'uptime',
+                createdAt: UPDATED_AT,
+                updatedAt: UPDATED_AT,
+              },
+              accountB.dek,
+            ),
+          ],
+        },
+        { 'X-Dolgate-Vault-Epoch': String(accountB.epoch) },
+      );
+      expect(own.status).toBeLessThan(300);
+      const personalWoke = await waiting;
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      expect(personalWoke.changed).toBe(true);
+      if (!personalWoke.changed) {
+        return;
+      }
+      personal = await personalOf();
+      expect(personalWoke.personalEtag).toBe(personal);
+      expect(personalWoke.teams[teamId]?.etag).toBe(teamEtag);
+      expect(phone.sync.noteCombinedWatch(personalWoke.teams)).toBe(false);
     }, 60_000);
 
     it('감시로 A 가 올린 것을 받고, A 가 B 를 빼면 B 의 폰에서 그 팀이 지워진다', async () => {

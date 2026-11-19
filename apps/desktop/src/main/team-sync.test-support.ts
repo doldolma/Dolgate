@@ -206,6 +206,12 @@ export class FakeTeamServer {
   /** 앞단(nginx) 본문 한도. 넘으면 서버에 닿기 전에 413(HTML) — 그런 요청은 tooLarge 에 적는다(④). */
   bodyLimit = Number.POSITIVE_INFINITY;
   readonly tooLarge: Array<{ method: string; path: string; bytes: number }> = [];
+  /**
+   * 서버에 닿지 않는 요청(네트워크 끊김·앞단이 멈춤) — 참이면 fetch 가 던진다(undici 의 "fetch failed"). 그런 요청은
+   * requests 에 적지 않고 unreachable 에 적는다.
+   */
+  failWhen: ((method: string, path: string) => boolean) | null = null;
+  readonly unreachable: Array<{ method: string; path: string }> = [];
   private lastChangedAtMs = 0;
 
   addTeam(id: string, name: string, wrapped: string | null): FakeTeam {
@@ -315,6 +321,10 @@ export class FakeTeamServer {
   async handle(input: URL | string, init?: RequestInit): Promise<Response> {
     const url = new URL(String(input));
     const method = (init?.method ?? "GET").toUpperCase();
+    if (this.failWhen?.(method, url.pathname)) {
+      this.unreachable.push({ method, path: url.pathname });
+      throw new TypeError("fetch failed");
+    }
     if (typeof init?.body === "string" && Buffer.byteLength(init.body) > this.bodyLimit) {
       this.tooLarge.push({ method, path: url.pathname, bytes: Buffer.byteLength(init.body) });
       return new Response("<html><body><h1>413 Request Entity Too Large</h1></body></html>", {
@@ -722,6 +732,8 @@ export async function createTeamHarness(dataDir: string) {
     getClientIdentificationHeaders: () => ({ "X-Dolgate-Client": "desktop" }),
   };
   const loops: Array<{ options: SyncWatchLoopOptions; stopped: boolean }> = [];
+  /** 실패한 맞추기를 다시 할 예약 — 시험이 fireTimers 로 깨운다. */
+  const timers: Array<{ callback: () => void; delayMs: number; cancelled: boolean; fired: boolean }> = [];
   const onChanged = vi.fn();
   /** 팀을 잊을 때마다 — 받은 그 팀 호스트의 id 와, 그때 팀 볼트가 아직 있었는지(지우기 직전이어야 한다). */
   const forgotten: Array<{ teamId: string; hostIds: string[]; stillStored: boolean }> = [];
@@ -747,8 +759,33 @@ export async function createTeamHarness(dataDir: string) {
         retryNow: () => undefined,
       };
     },
+    setTimer: (callback, delayMs) => {
+      const entry = { callback, delayMs, cancelled: false, fired: false };
+      timers.push(entry);
+      return {
+        cancel: () => {
+          entry.cancelled = true;
+        },
+      };
+    },
   });
   const teams = new TeamService({ auth, teamSync: service });
+  /** 걸려 있는(아직 안 깨웠고 지우지 않은) 예약. */
+  const pendingTimers = () => timers.filter((entry) => !entry.cancelled && !entry.fired);
+  /** 걸려 있는 예약을 깨우고, 그것이 연 차례가 끝날 때까지 기다린다. */
+  const fireTimers = async () => {
+    for (const entry of pendingTimers()) {
+      entry.fired = true;
+      entry.callback();
+    }
+    await settle();
+  };
+  /** 기다리지 않고 연 차례(예약·감시가 연 올리기)가 끝나기를 기다린다 — 가짜 서버는 바로 답한다. */
+  const settle = async () => {
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  };
   /** 살아 있는 감시 루프를 한 바퀴씩 돌린다. */
   const tickLoops = async () => {
     for (const entry of loops.filter((candidate) => !candidate.stopped)) {
@@ -793,6 +830,10 @@ export async function createTeamHarness(dataDir: string) {
     loops,
     tickLoops,
     activeLoops,
+    timers,
+    pendingTimers,
+    fireTimers,
+    settle,
     onChanged,
     forgotten,
     secretStore,

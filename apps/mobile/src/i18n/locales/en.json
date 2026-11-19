@@ -669,6 +669,7 @@
     "hoursAgo": "{{hours}}h ago",
     "daysAgo": "{{days}}d ago",
     "sessionStoreFailed": "Could not save the auth session to secure storage.",
+    "sessionServerMismatch": "This session belongs to a different server. Please sign in again.",
     "vaultKeyStoreFailed": "Could not save the sync key to secure storage.",
     "requestTimeout": "The request timed out.",
     "requestFailed": "The request failed. ({{status}})"

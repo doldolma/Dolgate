@@ -254,6 +254,218 @@ describe("TeamSyncService", () => {
     expect(open(rows.get("team-a")!.encrypted_payload, harness.teamKey)).toMatchObject({ label: "renamed" });
   });
 
+  // 앞단이 멈춘 동안 고친 팀 호스트가, 앞단이 돌아온 뒤 150초가 지나도 서버에 없었다. 실패한
+  // 올리기를 다시 할 예약이 없었고, 다시 붙은 감시는 서버가 그대로라 '그대로'만 받았다.
+  it("tries a failed push again on its own, backing off like the watch, and lands it once the server is back", async () => {
+    const harness = await createSyncedTeam();
+    harness.server.failWhen = () => true;
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(TEAM_ID)).update("team-a", sshDraft("offline edit"));
+    harness.catalog().setHostFavorite("team-b", true);
+
+    await harness.service.pushDirty();
+    expect(harness.service.listStatuses()[TEAM_ID]).toMatchObject({ state: "error" });
+
+    // 끊긴 동안은 예약 하나에 요청 하나다. 물러서는 간격은 감시와 같다(2·5·15·30초, ±20%).
+    const delays: number[] = [];
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      expect(harness.pendingTimers()).toHaveLength(1);
+      delays.push(harness.pendingTimers()[0].delayMs);
+      const before = harness.server.unreachable.length;
+      await harness.fireTimers();
+      expect(harness.server.unreachable.length).toBe(before + 1);
+    }
+    [2_000, 5_000, 15_000, 30_000, 30_000].forEach((base, index) => {
+      expect(delays[index]).toBeGreaterThanOrEqual(base * 0.8);
+      expect(delays[index]).toBeLessThanOrEqual(base * 1.2);
+    });
+
+    // 다시 닿는다 — 다른 부름 없이 다음 예약이 팀 레코드와 내 칸을 올리고, 예약은 끝난다.
+    harness.server.failWhen = null;
+    await harness.fireTimers();
+    const rows = harness.server.teams.get(TEAM_ID)!.records.get("hosts")!;
+    expect(open(rows.get("team-a")!.encrypted_payload, harness.teamKey)).toMatchObject({ label: "offline edit" });
+    const favorite = harness.server.teams.get(TEAM_ID)!.members.get("user-1")!.private.get("hostPrefs")!.get("team-b")!;
+    expect(open(favorite.encrypted_payload, PERSONAL_KEY)).toMatchObject({ id: "team-b", favorite: true });
+    expect(harness.service.listStatuses()).toEqual({ [TEAM_ID]: { state: "ready", errorMessage: null } });
+    expect(harness.pendingTimers()).toEqual([]);
+
+    // 맞춘 뒤로는 감시가 닿아도 다시 올리지 않는다.
+    harness.server.requests.length = 0;
+    await harness.tickLoops();
+    await harness.settle();
+    expect(harness.server.requests.filter((request) => request.method !== "GET")).toEqual([]);
+    expect(harness.pendingTimers()).toEqual([]);
+  });
+
+  it("lands an edit made while offline as soon as its watch reaches the server again, not waiting for the retry", async () => {
+    const harness = await createSyncedTeam();
+    harness.server.failWhen = () => true;
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(TEAM_ID)).update("team-a", sshDraft("offline edit"));
+    await harness.service.pushDirty();
+    expect(harness.pendingTimers()).toHaveLength(1);
+
+    // 서버는 그대로라 감시는 '그대로'(304)다.
+    harness.server.failWhen = null;
+    await harness.tickLoops();
+    await harness.settle();
+
+    expect(harness.server.requests.find((request) => request.path.endsWith("/sync/watch"))).toBeDefined();
+    const rows = harness.server.teams.get(TEAM_ID)!.records.get("hosts")!;
+    expect(open(rows.get("team-a")!.encrypted_payload, harness.teamKey)).toMatchObject({ label: "offline edit" });
+    expect(harness.service.listStatuses()).toEqual({ [TEAM_ID]: { state: "ready", errorMessage: null } });
+    expect(harness.pendingTimers()).toEqual([]);
+  });
+
+  it("lands an offline team edit after a watch that brought only my private slot", async () => {
+    const harness = await createSyncedTeam();
+    harness.server.failWhen = () => true;
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(TEAM_ID)).update("team-a", sshDraft("offline edit"));
+    await harness.service.pushDirty();
+
+    // 그 사이 내 다른 기기가 내 칸을 고쳤다 — 감시는 내 칸만 받는다.
+    const later = "2026-10-19T01:00:00.000Z";
+    harness.server.putPrivate(TEAM_ID, "hostPrefs", "team-b", { id: "team-b", favorite: true, updatedAt: later }, later);
+    harness.server.failWhen = null;
+    await harness.tickLoops();
+    await harness.settle();
+
+    const rows = harness.server.teams.get(TEAM_ID)!.records.get("hosts")!;
+    expect(open(rows.get("team-a")!.encrypted_payload, harness.teamKey)).toMatchObject({ label: "offline edit" });
+    expect(harness.storage.readTeamMemberPrefs(TEAM_ID)?.hostPrefs).toEqual([
+      expect.objectContaining({ id: "team-b", favorite: true }),
+    ]);
+    expect(harness.pendingTimers()).toEqual([]);
+  });
+
+  it("drops the retry without asking anything when only a pull failed and nothing waits to go up", async () => {
+    const harness = await createSyncedTeam();
+    harness.server.putRecord(TEAM_ID, "hosts", "team-c", host("team-c"), harness.teamKey);
+    harness.server.failWhen = (method, pathname) => method === "GET" && pathname === `/teams/${TEAM_ID}/sync`;
+    await harness.tickLoops();
+    expect(harness.pendingTimers()).toHaveLength(1);
+
+    harness.server.failWhen = null;
+    harness.server.requests.length = 0;
+    await harness.fireTimers();
+
+    expect(harness.server.requests).toEqual([]);
+    expect(harness.pendingTimers()).toEqual([]);
+    // 실패 수도 처음으로 돌아갔다 — 다음 실패는 다시 2초부터 물러선다.
+    harness.server.failWhen = () => true;
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(TEAM_ID)).update("team-a", sshDraft("offline edit"));
+    await harness.service.pushDirty();
+    expect(harness.pendingTimers()).toHaveLength(1);
+    expect(harness.pendingTimers()[0].delayMs).toBeLessThanOrEqual(2_400);
+    harness.server.failWhen = null;
+    // 받기는 감시가 다시 한다.
+    await harness.tickLoops();
+    expect(harness.storage.getState().teams[TEAM_ID].data.hosts.map((record) => record.id).sort()).toEqual([
+      "team-a",
+      "team-b",
+      "team-c",
+    ]);
+  });
+
+  // 읽기 전용(403)은 다시 해도 된다 — 역할이 바뀌면 서버가 팀 정보 리비전을 올려 감시가 새 역할을 읽고, 그 뒤의 다시
+  // 하기는 올리지 않고 서버 것으로 맞춘다.
+  it("settles a push refused for a role turned read-only on the server copy, once the watch reads the new role", async () => {
+    const harness = await createSyncedTeam();
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(TEAM_ID)).update("team-a", sshDraft("edited as member"));
+    const team = harness.server.teams.get(TEAM_ID)!;
+    team.members.get("user-1")!.role = "viewer";
+    team.infoRevision += 1;
+
+    await harness.service.pushDirty();
+    expect(harness.server.requestsTo("POST", `/teams/${TEAM_ID}/sync`)).toHaveLength(1);
+    expect(harness.service.listStatuses()[TEAM_ID]).toMatchObject({ state: "error" });
+    expect(harness.pendingTimers()).toHaveLength(1);
+
+    await harness.tickLoops();
+    await harness.settle();
+
+    expect(harness.storage.getState().teams[TEAM_ID].info.role).toBe("viewer");
+    expect(harness.storage.getState().teams[TEAM_ID].data.hosts.find((record) => record.id === "team-a")).toMatchObject({
+      label: "team-a",
+    });
+    expect(harness.server.requestsTo("POST", `/teams/${TEAM_ID}/sync`)).toHaveLength(1);
+    expect(harness.service.listStatuses()).toEqual({ [TEAM_ID]: { state: "ready", errorMessage: null } });
+    expect(harness.pendingTimers()).toEqual([]);
+  });
+
+  it("stops trying on its own when trying again cannot help: a record too large for the proxy", async () => {
+    const harness = await createSyncedTeam();
+    harness.server.failWhen = () => true;
+    const root = harness.vaultRoot.teamVaultRoot(TEAM_ID);
+    new harness.database.SnippetRepository(root).create({ label: "huge-script", command: "y".repeat(100_000) });
+    await harness.service.pushDirty();
+    expect(harness.pendingTimers()).toHaveLength(1);
+
+    // 다시 닿았지만 스니펫이 앞단 한도를 넘는다 — 그 뒤로는 저절로 다시 하지 않는다(고치면 그 편집이 다시 부른다).
+    harness.server.failWhen = null;
+    harness.server.bodyLimit = 64 * 1024;
+    await harness.fireTimers();
+    expect(harness.server.tooLarge).toHaveLength(1);
+    expect(harness.service.listStatuses()[TEAM_ID]).toMatchObject({ state: "error", errorMessage: expect.stringMatching(/huge-script/) });
+    expect(harness.pendingTimers()).toEqual([]);
+
+    // 감시가 닿아도 다시 보내지 않는다.
+    harness.server.requests.length = 0;
+    await harness.tickLoops();
+    await harness.settle();
+    expect(harness.server.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
+      `GET /teams/${TEAM_ID}/sync/watch`,
+    ]);
+    expect(harness.server.tooLarge).toHaveLength(1);
+    expect(harness.pendingTimers()).toEqual([]);
+  });
+
+  it("stops trying on its own when my private slot is refused for an old vault epoch", async () => {
+    const harness = await createSyncedTeam();
+    harness.server.rejectPrivateEpoch = true;
+    harness.catalog().setHostFavorite("team-a", true);
+
+    await harness.service.pushDirty();
+
+    expect(harness.server.requestsTo("PUT", `/teams/${TEAM_ID}/me`)).toHaveLength(1);
+    expect(harness.service.listStatuses()[TEAM_ID]).toMatchObject({ state: "error" });
+    expect(harness.pendingTimers()).toEqual([]);
+
+    // 감시가 닿아도 다시 보내지 않는다 — 볼트를 다시 열면(새 세대) 팀을 새로 열며 올린다.
+    harness.server.requests.length = 0;
+    await harness.tickLoops();
+    await harness.settle();
+    expect(harness.server.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
+      `GET /teams/${TEAM_ID}/sync/watch`,
+    ]);
+  });
+
+  it("forgets a pending retry when the team stops: removed from the team, or signed out", async () => {
+    const harness = await createSyncedTeam();
+    const otherDek = createTeamDek();
+    harness.server.addTeam(OTHER_TEAM_ID, "Other", wrapTeamDek(otherDek, Buffer.from(PERSONAL_KEY, "base64"), OTHER_TEAM_ID));
+    await harness.service.refreshTeams();
+    await harness.tickLoops();
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(OTHER_TEAM_ID)).create("other-a", sshDraft("other"));
+    await harness.service.pushDirty();
+    harness.server.failWhen = () => true;
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(TEAM_ID)).update("team-a", sshDraft("offline edit"));
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(OTHER_TEAM_ID)).update("other-a", sshDraft("offline edit"));
+    await harness.service.pushDirty();
+    expect(harness.pendingTimers()).toHaveLength(2);
+
+    // 빠진 팀의 예약은 지운다. 다른 팀은 아직 못 올려 다시 예약한다.
+    harness.server.failWhen = (_method, pathname) => pathname === `/teams/${OTHER_TEAM_ID}/sync`;
+    harness.server.teams.get(TEAM_ID)!.members.delete("user-1");
+    await harness.tickLoops();
+    await harness.settle();
+    expect(harness.service.listStatuses()[TEAM_ID]).toBeUndefined();
+    expect(harness.pendingTimers()).toHaveLength(1);
+
+    // 로그아웃하면 남은 예약도 지운다.
+    harness.service.stop();
+    expect(harness.pendingTimers()).toEqual([]);
+  });
+
   it("asks once after a change with nothing to send, then stops asking", async () => {
     const harness = await createSyncedTeam();
     // 이 기기에만 두는 값만 바뀌었다(팀에 올리지 않는 칸) — 확인해 보면 올릴 것이 없다.

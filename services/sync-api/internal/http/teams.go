@@ -800,6 +800,17 @@ func parseTeamDataFloorHeader(value string) int {
 // rejectOutdatedClientForTeamFloor 는 팀 수준에 못 미치는 클라이언트를 426 으로 막는다(계정의
 // rejectOutdatedClientForFloor 와 같은 규칙 — 클라이언트 이름을 안 보내면 통과). true 면 응답을 보냈다.
 func rejectOutdatedClientForTeamFloor(ctx *gin.Context, floor int) bool {
+	if !clientOutdatedForTeamFloor(ctx, floor) {
+		return false
+	}
+	ctx.JSON(http.StatusUpgradeRequired, gin.H{"error": "이 팀에는 최신 버전에서 추가한 항목이 있습니다. 앱을 업데이트한 뒤 다시 시도해 주세요.", "code": "team_client_outdated"})
+	ctx.Abort()
+	return true
+}
+
+// clientOutdatedForTeamFloor 는 이 클라이언트가 그 팀 데이터 수준을 못 다루는가다(답은 하지 않는다 — 합친 감시가
+// 팀마다 표시만 한다).
+func clientOutdatedForTeamFloor(ctx *gin.Context, floor int) bool {
 	if floor <= 0 {
 		return false
 	}
@@ -814,10 +825,5 @@ func rejectOutdatedClientForTeamFloor(ctx *gin.Context, floor int) bool {
 			required = minimum
 		}
 	}
-	if required == "" || isClientVersionAtLeast(ctx.GetHeader(clientVersionHeaderName), required) {
-		return false
-	}
-	ctx.JSON(http.StatusUpgradeRequired, gin.H{"error": "이 팀에는 최신 버전에서 추가한 항목이 있습니다. 앱을 업데이트한 뒤 다시 시도해 주세요.", "code": "team_client_outdated"})
-	ctx.Abort()
-	return true
+	return required != "" && !isClientVersionAtLeast(ctx.GetHeader(clientVersionHeaderName), required)
 }

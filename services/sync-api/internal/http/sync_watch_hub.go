@@ -94,6 +94,38 @@ func (h *SyncWatchHub) subscribeTeam(teamID string, userID string, since int64) 
 	return h.subscribeKey(syncWatchKey{teamID: teamID, userID: userID}, since)
 }
 
+// syncWatchSubscription 은 합친 감시(POST /sync/watch/all)가 함께 기다리는 묶음 하나와 그 기준 값이다.
+type syncWatchSubscription struct {
+	key   syncWatchKey
+	since int64
+}
+
+// subscribeAll 은 여러 묶음(개인·팀들)을 한꺼번에 기다릴 채널을 준다 — 어느 하나라도 깨워지면 닫힌다. 기다림을
+// 마치면 반드시 release 를 불러야 한다. 묶음마다는 subscribeKey 와 같다(묶음 확인·notify 가 그대로 깨운다).
+func (h *SyncWatchHub) subscribeAll(subscriptions []syncWatchSubscription) (<-chan struct{}, func()) {
+	merged := make(chan struct{})
+	stop := make(chan struct{})
+	var once sync.Once
+	releases := make([]func(), 0, len(subscriptions))
+	for _, subscription := range subscriptions {
+		changed, release := h.subscribeKey(subscription.key, subscription.since)
+		releases = append(releases, release)
+		go func(changed <-chan struct{}) {
+			select {
+			case <-changed:
+				once.Do(func() { close(merged) })
+			case <-stop:
+			}
+		}(changed)
+	}
+	return merged, func() {
+		close(stop)
+		for _, release := range releases {
+			release()
+		}
+	}
+}
+
 func (h *SyncWatchHub) subscribeKey(key syncWatchKey, since int64) (<-chan struct{}, func()) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

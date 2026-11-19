@@ -93,6 +93,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   let teamId = "";
   let link = "";
   let secretRef = "";
+  /** 앞단이 멈춘 것처럼 — 참이면 서버로 가는 요청이 닿지 않는다(fetch 가 undici 처럼 던진다). */
+  let unreachable = false;
 
   async function api(
     token: string | null,
@@ -189,6 +191,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       getClientIdentificationHeaders: () => ({ ...CLIENT_HEADERS }),
     };
     const loops: Array<{ options: SyncWatchLoopOptions; stopped: boolean }> = [];
+    /** 실패한 맞추기를 다시 할 예약 — 시험이 깨운다(fireRetries). */
+    const retries: Array<{ callback: () => void; cancelled: boolean; fired: boolean }> = [];
     const secretStore = new SecretStore();
     // 팀을 잃으면 그 팀의 기록 대기열·녹화 올리기·녹화 캐시를 지운다(main.ts 의 연결 그대로).
     let forgetTeamHistory: (teamId: string) => void = () => undefined;
@@ -205,6 +209,15 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
             entry.stopped = true;
           },
           retryNow: () => undefined,
+        };
+      },
+      setTimer: (callback) => {
+        const entry = { callback, cancelled: false, fired: false };
+        retries.push(entry);
+        return {
+          cancel: () => {
+            entry.cancelled = true;
+          },
         };
       },
     });
@@ -293,6 +306,14 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       vaultRoot,
       tick,
       activeLoops: () => loops.filter((entry) => !entry.stopped).length,
+      pendingRetries: () => retries.filter((entry) => !entry.cancelled && !entry.fired),
+      /** 걸려 있는 예약을 깨운다 — 그것이 연 올리기는 기다리지 않는다. */
+      fireRetries: () => {
+        for (const entry of retries.filter((candidate) => !candidate.cancelled && !candidate.fired)) {
+          entry.fired = true;
+          entry.callback();
+        }
+      },
       history,
       uploads,
       viewer,
@@ -418,6 +439,10 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   }
 
   beforeAll(async () => {
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      unreachable ? Promise.reject(new TypeError("fetch failed")) : realFetch(input, init),
+    );
     workDir = mkdtempSync(path.join(os.tmpdir(), "dolgate-team-e2e-"));
     const binary = path.join(workDir, "sync-api");
     execFileSync("go", ["build", "-o", binary, "./cmd/api"], { cwd: SYNC_API_DIR, stdio: "pipe", timeout: 240_000 });
@@ -454,6 +479,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   }, 300_000);
 
   afterAll(() => {
+    vi.unstubAllGlobals();
     server?.kill("SIGTERM");
     delete process.env.DOLSSH_USER_DATA_DIR;
     if (workDir) {
@@ -614,6 +640,46 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     await deviceB.service.pushDirty();
     const after = await api(accountA.accessToken, "GET", `/teams/${teamId}/sync`);
     expect(after.etag).toBe(before.etag);
+  }, 60_000);
+
+  // 서버에 닿지 않는 동안 고친 것이, 다시 닿은 뒤에도 서버가 그대로인 한 올라가지 않았다 —
+  // 실패한 올리기를 다시 할 예약이 없었다. 앞단을 멈추는 대신 요청이 닿지 않게 한다.
+  it("A's edit made while the server is unreachable goes up on A's own retry once it is back, and wakes B", async () => {
+    const draft = (label: string) => ({
+      kind: "ssh" as const,
+      label,
+      hostname: "prod.internal",
+      port: 22,
+      username: "ubuntu",
+      authType: "password" as const,
+    });
+    unreachable = true;
+    try {
+      deviceA1.catalog.updateHost("team-host", draft("edited-offline"), secretRef);
+      await deviceA1.service.pushDirty();
+    } finally {
+      unreachable = false;
+    }
+    expect(deviceA1.service.listStatuses()[teamId]).toMatchObject({ state: "error" });
+    expect(deviceA1.pendingRetries()).toHaveLength(1);
+
+    // 다시 닿는다 — 다른 부름 없이 A 의 예약이 올린다.
+    deviceA1.fireRetries();
+    await vi.waitFor(
+      () => {
+        expect(deviceA1.service.listStatuses()[teamId]).toEqual({ state: "ready", errorMessage: null });
+        expect(deviceA1.pendingRetries()).toEqual([]);
+      },
+      { timeout: 10_000 },
+    );
+    await deviceB.tick();
+    expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "edited-offline" });
+
+    // 뒤의 시험은 B 가 붙인 이름을 본다 — 되돌려 둔다.
+    deviceA1.catalog.updateHost("team-host", draft("from-b"), secretRef);
+    await deviceA1.service.pushDirty();
+    await deviceB.tick();
+    expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "from-b" });
   }, 60_000);
 
   it("A copies a personal host and its jump host into the team, and B connects with the copied password", async () => {

@@ -1,4 +1,7 @@
 import {
+  shrinkTeamEventBatchBytes,
+  SYNC_PUSH_BATCH_BYTES,
+  takeTeamEventBatch,
   TEAM_HISTORY_FORMAT_VERSION,
   type ActivityLogRecord,
   type HostRecord,
@@ -34,13 +37,14 @@ import {
  * - 시작만 보낸 줄은 '열린 줄'로 따로 남긴다. 앱이 꺼져 끝을 못 적었으면 다음에 켤 때 '앱이 꺼져 끊겼습니다'로 닫는다.
  */
 
-/** 한 번에 올리는 줄 수(서버 상한과 같다). */
-const EVENT_BATCH_SIZE = 100;
 /**
- * 대기열 상한(모든 팀 합쳐). 넘으면 오래된 것부터 버린다. 한 줄이 1KB 안팎이라 앱 저장소의 한 값이 1MB 를 넘지 않게
- * 둔다 — 안드로이드는 2MB 넘는 값을 읽지 못할 수 있다.
+ * 대기열 상한(모든 팀 합쳐) — 줄 수와 크기. 둘 중 하나라도 넘으면 오래된 것부터 버린다. 대기열은 앱 저장소의 한 값인데
+ * 안드로이드는 2MB 넘는 값을 읽지 못해, 다시 켤 때 대기열을 통째로 잃었다. 줄은 보통 1KB 안팎이지만
+ * 긴 줄(긴 오류 문구 등)은 11KB 까지라 줄 수만으로는 그 값을 묶지 못한다.
  */
 const MAX_QUEUED_EVENTS = 1_000;
+/** 대기열에 둔 줄들을 저장한 크기(JSON, UTF-8 바이트)의 상한 — 안드로이드가 읽는 한도(2MB)의 반. */
+const MAX_QUEUED_BYTES = 1024 * 1024;
 /** 본문(잠그기 전 JSON)의 상한. 서버는 잠근 것을 16KB 까지 받는다(데스크톱과 같다). */
 const MAX_BODY_BYTES = 11 * 1024;
 /** 쓴 직후 모아 보내기까지 기다리는 시간. */
@@ -187,6 +191,14 @@ function byteLength(value: string): number {
   return new TextEncoder().encode(value).length;
 }
 
+/**
+ * 줄 하나가 저장한 대기열(JSON)에서 차지하는 바이트 — 줄 사이 쉼표까지. 팀 키 등 줄 밖의 몫은 팀마다 수십 바이트라
+ * 세지 않는다.
+ */
+function storedEntryBytes(entry: OutboxEntry): number {
+  return byteLength(JSON.stringify(entry)) + 1;
+}
+
 /** 본문이 너무 크면 메타데이터의 큰 값을 줄인다(긴 오류 문구 등) — 데스크톱 boundedBody 와 같다. */
 function boundedBody(body: TeamActivityBody): TeamActivityBody {
   if (byteLength(JSON.stringify(body)) <= MAX_BODY_BYTES) {
@@ -300,6 +312,9 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
   let flushing: Promise<void> | null = null;
   let flushAgain = false;
   let retryDelayMs = FLUSH_DELAY_MS;
+  // 올리기 묶음 하나의 본문 크기 상한 — 줄 수(서버 한도 100)로만 묶으면 긴 줄이 모인 묶음이 앞단 본문 한도(nginx 기본
+  // 1MB)를 넘었다. 413 이면 반으로 줄이고, 계정·서버가 바뀔 때(purge·resetRuntime)까지 기억한다.
+  let eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
   // 저장은 줄을 세운다 — 늦게 끝난 옛 쓰기가 새 것을 덮지 않게.
   let writes: Promise<void> = Promise.resolve();
 
@@ -344,15 +359,19 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
     );
 
   /**
-   * 모든 팀 합쳐 상한을 넘으면 먼저 넣은 줄부터 버린다. 팀마다 넣은 차례대로 놓여 있으니 팀들의 맨 앞만 견준다(줄의
-   * 시각은 차례가 아니다 — 끝 줄은 끝난 때다).
+   * 모든 팀 합쳐 줄 수나 크기가 상한을 넘으면 먼저 넣은 줄부터 버린다. 팀마다 넣은 차례대로 놓여 있으니 팀들의 맨 앞만
+   * 견준다(줄의 시각은 차례가 아니다 — 끝 줄은 끝난 때다).
    */
   const trimOutbox = () => {
-    let total = Object.values(outbox).reduce(
-      (sum, entries) => sum + entries.length,
-      0,
-    );
-    while (total > MAX_QUEUED_EVENTS) {
+    let total = 0;
+    let bytes = 0;
+    for (const entries of Object.values(outbox)) {
+      total += entries.length;
+      for (const entry of entries) {
+        bytes += storedEntryBytes(entry);
+      }
+    }
+    while (total > MAX_QUEUED_EVENTS || bytes > MAX_QUEUED_BYTES) {
       let oldest: string | null = null;
       for (const [teamId, entries] of Object.entries(outbox)) {
         if (
@@ -366,6 +385,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
       if (oldest === null) {
         return;
       }
+      bytes -= storedEntryBytes(outbox[oldest][0]);
       outbox[oldest].shift();
       if (outbox[oldest].length === 0) {
         delete outbox[oldest];
@@ -751,7 +771,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
       if (!entries || entries.length === 0) {
         return;
       }
-      const batch = entries.slice(0, EVENT_BATCH_SIZE);
+      const batch = takeTeamEventBatch(entries, eventBatchBytes);
       const outcome = await deps.send(
         teamId,
         batch.map(entry => ({
@@ -767,6 +787,17 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
         // 팀에서 빠졌거나 팀 기록을 모르는 서버 — 쌓아 두지 않는다.
         dropTeam(teamId);
         return;
+      }
+      if (outcome === 'too-large' && batch.length > 1) {
+        // 앞단(또는 서버)의 본문 한도가 이 묶음보다 작다 — 반으로 줄여 다시 묶는다.
+        eventBatchBytes = shrinkTeamEventBatchBytes(batch);
+        continue;
+      }
+      if (outcome === 'too-large') {
+        // 한 줄만으로도 너무 크다 — 다시 보내도 같으니 버리고 다음으로 간다(뒤의 줄을 막지 않게).
+        console.warn(
+          '[team-history] a line of team activity was too large to send',
+        );
       }
       if (outcome === 'rejected') {
         console.warn(
@@ -924,6 +955,8 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
     outbox = {};
     openLines.clear();
     retryDelayMs = FLUSH_DELAY_MS;
+    // 다음 계정·서버는 다른 앞단일 수 있다.
+    eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
     save(OUTBOX_KEY, null);
     save(OPEN_LINES_KEY, null);
     await writes;
@@ -938,6 +971,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
     outbox = {};
     openLines.clear();
     retryDelayMs = FLUSH_DELAY_MS;
+    eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
     loading = Promise.resolve();
   }
 

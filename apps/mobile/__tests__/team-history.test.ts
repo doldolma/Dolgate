@@ -1,10 +1,12 @@
-import type {
-  HostRecord,
-  MobileRemoteDesktopSessionRecord,
-  MobileSessionRecord,
-  MobileSftpSessionRecord,
-  MobileSftpTransferRecord,
-  TeamActivityBody,
+import {
+  teamEventBatchBytes,
+  utf8ByteLength,
+  type HostRecord,
+  type MobileRemoteDesktopSessionRecord,
+  type MobileSessionRecord,
+  type MobileSftpSessionRecord,
+  type MobileSftpTransferRecord,
+  type TeamActivityBody,
 } from '@dolssh/shared-core';
 import {
   createTeamHistory,
@@ -739,6 +741,200 @@ describe('team history — 대기열', () => {
     expect(storage.data.has(OUTBOX_KEY)).toBe(false);
   });
 
+  // 긴 줄(긴 오류 문구가 실린 접속 실패 등 — 본문 11KB 아래라 줄이지 않는다)이 모이면 100줄 묶음이 1MB 를 넘는다. 앞단
+  // (nginx 기본 본문 한도 1MB)이 413 을 주면 예전에는 같은 묶음을 끝없이 다시 보내 그 팀 기록이 영영 막혔다.
+
+  /** 앞선 실행이 남긴 것처럼 앱 저장소의 대기열에 줄을 넣는다 — 줄마다 본문 크기를 text 로 정한다. */
+  function queueLines(
+    storage: ReturnType<typeof memoryStorage>,
+    texts: string[],
+  ): string[] {
+    const startedAt = Date.parse(CONNECTED_AT);
+    const entries = texts.map((text, index) => {
+      const at = new Date(startedAt + index).toISOString();
+      return {
+        eventId: `6e0a1b2c-3d4e-4f60-8a7b-${String(index).padStart(12, '0')}`,
+        createdAt: at,
+        queuedAt: startedAt + index,
+        body: {
+          v: 1,
+          record: {
+            id: `line-${index}`,
+            level: 'error',
+            category: 'session',
+            message: 'SSH 접속 실패',
+            messageKey: null,
+            messageParams: null,
+            metadata: { error: text },
+            createdAt: at,
+            updatedAt: at,
+          },
+        },
+      };
+    });
+    storage.data.set(
+      OUTBOX_KEY,
+      JSON.stringify({ version: 1, teams: { 'team-acme': entries } }),
+    );
+    return entries.map(entry => entry.eventId);
+  }
+
+  const longText = (index: number) =>
+    `${index}: ${'0123456789abcdef'.repeat(560)}`;
+
+  /** 보낸 묶음의 본문 크기 — 앱이 보내는 JSON 과 같다(team-event-batches). */
+  const batchBytes = (events: TeamEventDraft[]) =>
+    teamEventBatchBytes(
+      events.map(event => ({
+        eventId: event.id,
+        createdAt: event.createdAt,
+        body: event.body,
+      })),
+    );
+
+  /** 본문 한도가 limit 인 앞단 — 넘으면 too-large, 아니면 받는다. 묶음마다 크기와 결과를 남긴다. */
+  function proxy(limit: () => number) {
+    const posts: Array<{ bytes: number; outcome: TeamEventsOutcome }> = [];
+    const accepted: string[] = [];
+    const send = async (_teamId: string, events: TeamEventDraft[]) => {
+      const bytes = batchBytes(events);
+      const outcome: TeamEventsOutcome = bytes > limit() ? 'too-large' : 'sent';
+      posts.push({ bytes, outcome });
+      if (outcome === 'sent') {
+        accepted.push(...events.map(event => event.id));
+      }
+      return outcome;
+    };
+    return { posts, accepted, send };
+  }
+
+  it('긴 줄이 모이면 크기로도 나눠 보낸다 — 묶음마다 앞단 기본 한도의 1/4 아래, 줄 순서 그대로', async () => {
+    const storage = memoryStorage();
+    const ids = queueLines(
+      storage,
+      Array.from({ length: 100 }, (_, index) => longText(index)),
+    );
+    const front = proxy(() => 1024 * 1024);
+    const { timers } = harness({ storage, send: front.send });
+    await settle();
+    await timers.fire();
+
+    expect(front.accepted).toEqual(ids);
+    expect(front.posts.every(post => post.outcome === 'sent')).toBe(true);
+    expect(front.posts.length).toBeGreaterThan(2);
+    expect(
+      Math.max(...front.posts.map(post => post.bytes)),
+    ).toBeLessThanOrEqual(256 * 1024);
+    expect(storage.data.has(OUTBOX_KEY)).toBe(false);
+  });
+
+  it('앞단이 413 을 주면(too-large) 묶음을 반으로 줄여 다시 보내고, 줄인 크기를 기억한다', async () => {
+    const storage = memoryStorage();
+    const ids = queueLines(
+      storage,
+      Array.from({ length: 100 }, (_, index) => longText(index)),
+    );
+    const front = proxy(() => 100 * 1024);
+    const { store, timers } = harness({ storage, send: front.send });
+    await settle();
+    await timers.fire();
+
+    expect(front.accepted).toEqual(ids);
+    const outcomes = front.posts.map(post => post.outcome);
+    expect(outcomes).toContain('too-large');
+    expect(outcomes.lastIndexOf('too-large')).toBeLessThan(
+      outcomes.indexOf('sent'),
+    );
+
+    // 그 뒤의 긴 줄도 처음부터 줄인 크기로 묶는다 — 다시 거절되지 않는다.
+    const before = front.posts.length;
+    for (let index = 0; index < 20; index += 1) {
+      store.set({
+        sessions: [terminal(`late-${index}`, 'acme-app', 'connected')],
+      });
+      store.set({
+        sessions: [
+          terminal(`late-${index}`, 'acme-app', 'error', {
+            errorMessage: longText(index),
+          }),
+        ],
+      });
+    }
+    await timers.fire();
+    expect(front.accepted).toHaveLength(140);
+    expect(
+      front.posts.slice(before).every(post => post.outcome === 'sent'),
+    ).toBe(true);
+  });
+
+  it('한 줄만으로도 너무 크면 그 줄만 버리고 앞뒤 줄은 보낸다 — 다시 보내지 않는다', async () => {
+    const storage = memoryStorage();
+    const ids = queueLines(storage, ['short', longText(0), 'short too']);
+    const front = proxy(() => 8 * 1024);
+    const { timers } = harness({ storage, send: front.send });
+    await settle();
+    await timers.fire();
+
+    expect(front.accepted).toEqual([ids[0], ids[2]]);
+    expect(storage.data.has(OUTBOX_KEY)).toBe(false);
+    expect(timers.delays()).toEqual([]);
+  });
+
+  it('지우거나(계정·서버가 바뀜) 다시 시작하면 줄인 크기를 잊는다 — 다음 앞단은 다를 수 있다', async () => {
+    const storage = memoryStorage();
+    queueLines(
+      storage,
+      Array.from({ length: 100 }, (_, index) => longText(index)),
+    );
+    let limit = 100 * 1024;
+    const front = proxy(() => limit);
+    const { store, timers, history } = harness({ storage, send: front.send });
+    await settle();
+    await timers.fire();
+    const learned = Math.max(
+      ...front.posts
+        .filter(post => post.outcome === 'sent')
+        .map(post => post.bytes),
+    );
+    expect(learned).toBeLessThanOrEqual(100 * 1024);
+
+    const longLines = (prefix: string) => {
+      for (let index = 0; index < 30; index += 1) {
+        store.set({
+          sessions: [terminal(`${prefix}-${index}`, 'acme-app', 'connected')],
+        });
+        store.set({
+          sessions: [
+            terminal(`${prefix}-${index}`, 'acme-app', 'error', {
+              errorMessage: longText(index),
+            }),
+          ],
+        });
+      }
+    };
+
+    // 지운 뒤에는 처음 크기로 묶는다.
+    await history.purge();
+    limit = 1024 * 1024;
+    let before = front.posts.length;
+    longLines('after-purge');
+    await timers.fire();
+    expect(front.posts[before]!.bytes).toBeGreaterThan(100 * 1024);
+
+    // 다시 배운 뒤 런타임을 내려놓고 다시 지켜봐도 처음 크기다.
+    limit = 100 * 1024;
+    longLines('learn-again');
+    await timers.fire();
+    history.resetRuntime();
+    history.start();
+    await settle();
+    limit = 1024 * 1024;
+    before = front.posts.length;
+    longLines('after-reset');
+    await timers.fire();
+    expect(front.posts[before]!.bytes).toBeGreaterThan(100 * 1024);
+  });
+
   it('모두 합쳐 1,000줄을 넘으면 먼저 넣은 줄부터 버린다 — 줄의 시각이 아니라 넣은 차례로', async () => {
     const now = jest.spyOn(Date, 'now');
     let clock = Date.parse('2026-10-27T03:00:00.000Z');
@@ -764,6 +960,169 @@ describe('team history — 대기열', () => {
     } finally {
       now.mockRestore();
     }
+  });
+
+  // 긴 줄(긴 오류 문구 등, 11KB 까지)이 쌓이면 줄 수 상한(1,000줄)보다 먼저 저장한 값이 커진다. 안드로이드 앱 저장소는
+  // 2MB 넘는 값을 읽지 못해, 예전에는 다시 켤 때 대기열을 통째로 잃었다.
+
+  const MAX_QUEUED_BYTES = 1024 * 1024;
+
+  /** 줄 하나가 저장한 대기열에서 차지하는 바이트 — 줄 사이 쉼표까지. */
+  const entryBytes = (entry: unknown) =>
+    utf8ByteLength(JSON.stringify(entry)) + 1;
+  const sumBytes = (entries: readonly unknown[]) =>
+    entries.reduce<number>((sum, entry) => sum + entryBytes(entry), 0);
+
+  /** 서버가 보낸 긴 한국어 안내가 실린 오류 문구 — UTF-8 로 한 글자 3바이트라 글자 수의 두 배를 넘는다. */
+  const koreanText = (index: number) =>
+    `${index}: ${'접속 정책을 확인하세요. '.repeat(260)}`;
+
+  /** 팀 호스트 접속이 count 번 붙었다가 오류로 끝난다 — 끝 줄마다 긴 오류 문구가 실린다. */
+  function failLong(store: ReturnType<typeof fakeStore>, count: number) {
+    for (let index = 0; index < count; index += 1) {
+      store.set({
+        sessions: [terminal(`long-${index}`, 'acme-app', 'connected')],
+      });
+      store.set({
+        sessions: [
+          terminal(`long-${index}`, 'acme-app', 'error', {
+            errorMessage: koreanText(index),
+          }),
+        ],
+      });
+    }
+  }
+
+  /** 줄을 '세션/시작·끝'으로 — 넣은 차례를 견줄 때. */
+  const lineNames = (entries: Array<{ body: TeamActivityBody }>) =>
+    entries.map(entry => {
+      const { sessionId } = entry.body.record.metadata as { sessionId: string };
+      return `${sessionId}/${entry.body.phase}`;
+    });
+
+  /** 2MB 넘는 값을 읽지 못하는 앱 저장소 — 안드로이드(CursorWindow). */
+  function androidStorage(): ReturnType<typeof memoryStorage> {
+    const storage = memoryStorage();
+    return {
+      ...storage,
+      getItem: async key => {
+        const value = storage.data.get(key) ?? null;
+        if (value !== null && utf8ByteLength(value) > 2 * 1024 * 1024) {
+          throw new Error('Row too big to fit into CursorWindow');
+        }
+        return value;
+      },
+    };
+  }
+
+  it('긴 줄이 쌓여 1MB 를 넘으면 줄 수 상한 전이라도 먼저 넣은 줄부터 버린다 — 넘는 만큼만', async () => {
+    const { store, storage } = harness({ send: async () => 'not-open' });
+    await settle();
+
+    failLong(store, 260);
+    await settle();
+
+    const kept = storedOutbox(storage)['team-acme'] ?? [];
+    expect(sumBytes(kept)).toBeLessThanOrEqual(MAX_QUEUED_BYTES);
+    // 긴 줄 하나를 더 남겼어도 넘는다 — 더 버리지 않았다.
+    expect(sumBytes(kept) + Math.max(...kept.map(entryBytes))).toBeGreaterThan(
+      MAX_QUEUED_BYTES,
+    );
+    // 남은 것은 나중에 넣은 줄들이다 — 마지막 접속의 끝 줄까지 넣은 차례 그대로.
+    const all = Array.from({ length: 260 }, (_, index) => [
+      `long-${index}/start`,
+      `long-${index}/end`,
+    ]).flat();
+    expect(kept.length).toBeGreaterThan(100);
+    expect(kept.length).toBeLessThan(all.length);
+    expect(lineNames(kept)).toEqual(all.slice(all.length - kept.length));
+  });
+
+  it('다시 켜면 남긴 줄을 읽어 보낸다 — 2MB 넘는 값을 못 읽는 저장소(안드로이드)에서도', async () => {
+    const storage = androidStorage();
+    const first = harness({
+      storage,
+      send: async () => {
+        throw new TypeError('Network request failed');
+      },
+    });
+    await settle();
+    failLong(first.store, 260);
+    await first.timers.fire();
+    first.history.resetRuntime();
+    const kept = storedOutbox(storage)['team-acme'] ?? [];
+    expect(kept.length).toBeGreaterThan(0);
+
+    const second = harness({ storage });
+    await settle();
+    await second.timers.fire();
+
+    expect(
+      second.sent.flatMap(batch => batch.events.map(event => event.id)),
+    ).toEqual(kept.map(entry => entry.eventId));
+    expect(storage.data.has(OUTBOX_KEY)).toBe(false);
+  });
+
+  it('크기는 저장한 값 그대로 센다 — 줄 사이 쉼표까지, 꼭 1MB 면 다 남기고 1바이트라도 넘으면 먼저 넣은 줄을 버린다', async () => {
+    /** 앞선 실행이 남긴 대기열을 줄들의 크기 합이 total 바이트가 되게 넣는다 — 맨 앞 줄의 길이로 맞춘다. */
+    const queueTotal = (
+      storage: ReturnType<typeof memoryStorage>,
+      total: number,
+    ) => {
+      const ids = queueLines(
+        storage,
+        Array.from({ length: 100 }, () => 'x'.repeat(10_000)),
+      );
+      const file = JSON.parse(storage.data.get(OUTBOX_KEY)!) as {
+        teams: Record<
+          string,
+          Array<{ body: { record: { metadata: { error: string } } } }>
+        >;
+      };
+      const entries = file.teams['team-acme']!;
+      entries[0]!.body.record.metadata.error += 'x'.repeat(
+        total - sumBytes(entries),
+      );
+      expect(sumBytes(entries)).toBe(total);
+      storage.data.set(OUTBOX_KEY, JSON.stringify(file));
+      return ids;
+    };
+    const keptIds = (storage: ReturnType<typeof memoryStorage>) =>
+      (storedOutbox(storage)['team-acme'] ?? []).map(entry => entry.eventId);
+
+    const exact = memoryStorage();
+    const exactIds = queueTotal(exact, MAX_QUEUED_BYTES);
+    harness({ storage: exact, send: async () => 'not-open' });
+    await settle();
+    expect(keptIds(exact)).toEqual(exactIds);
+
+    const over = memoryStorage();
+    const overIds = queueTotal(over, MAX_QUEUED_BYTES + 1);
+    harness({ storage: over, send: async () => 'not-open' });
+    await settle();
+    expect(keptIds(over)).toEqual(overIds.slice(1));
+  });
+
+  it('읽은 값이 1MB 를 한참 넘으면(2MB 아래라 읽을 수는 있으면) 한 번에 여러 줄을 버려 나중에 넣은 줄만 1MB 안으로 남긴다', async () => {
+    const storage = memoryStorage();
+    const ids = queueLines(
+      storage,
+      Array.from({ length: 160 }, (_, index) => longText(index)),
+    );
+    expect(utf8ByteLength(storage.data.get(OUTBOX_KEY)!)).toBeGreaterThan(
+      1.4 * MAX_QUEUED_BYTES,
+    );
+    harness({ storage, send: async () => 'not-open' });
+    await settle();
+
+    const kept = storedOutbox(storage)['team-acme'] ?? [];
+    expect(sumBytes(kept)).toBeLessThanOrEqual(MAX_QUEUED_BYTES);
+    expect(sumBytes(kept) + Math.max(...kept.map(entryBytes))).toBeGreaterThan(
+      MAX_QUEUED_BYTES,
+    );
+    expect(kept.map(entry => entry.eventId)).toEqual(
+      ids.slice(ids.length - kept.length),
+    );
   });
 
   it('다시 켜면 앞서 못 보낸 것을 먼저 보낸다', async () => {

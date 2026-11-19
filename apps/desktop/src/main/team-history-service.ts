@@ -6,6 +6,9 @@ import {
   isTeamCryptoError,
   openTeamEventBody,
   sealTeamEventBody,
+  shrinkTeamEventBatchBytes,
+  SYNC_PUSH_BATCH_BYTES,
+  takeTeamEventBatch,
   TEAM_HISTORY_FORMAT_VERSION,
   type ActivityLogRecord,
   type ServerInfoResponse,
@@ -40,8 +43,6 @@ const LIFECYCLE_KINDS = new Set(["session-lifecycle", "sftp-lifecycle", "port-fo
 const START_STATUSES = new Set(["connected", "running"]);
 const END_STATUSES = new Set(["closed", "error", "unsupported"]);
 
-/** 한 번에 올리는 줄 수(서버 상한과 같다). */
-const EVENT_BATCH_SIZE = 100;
 /** 팀마다 대기열 상한. 오래 오프라인이면 오래된 것부터 버린다. */
 const MAX_QUEUED_PER_TEAM = 10_000;
 /** 본문(잠그기 전 JSON)의 상한. 서버는 잠근 것을 16KB 까지 받는다 — base64·iv·tag 를 빼고 남는 만큼이다. */
@@ -184,6 +185,11 @@ export class TeamHistoryService {
   private flushing: Promise<void> | null = null;
   private flushAgain = false;
   private retryDelayMs = FLUSH_DELAY_MS;
+  /**
+   * 올리기 묶음 하나의 본문 크기 상한. 줄 수(서버 한도 100)로만 묶으면 긴 줄이 모인 묶음이 앞단 본문 한도(nginx 기본
+   * 1MB)를 넘었다. 앞단이 413 을 주면 반으로 줄이고, 이 계정 자리가 열려 있는 동안 기억한다.
+   */
+  private eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
   private readonly capabilities = new Map<string, { limits: TeamHistoryLimits | null; checkedAt: number }>();
   private readonly setTimer: (callback: () => void, delayMs: number) => { cancel(): void };
   private resolveTeamId: TeamLogResolver = () => null;
@@ -222,6 +228,8 @@ export class TeamHistoryService {
     this.directoryPath = null;
     this.outbox = { version: OUTBOX_VERSION, teams: {} };
     this.queuedIds.clear();
+    // 다음 계정은 다른 서버·앞단일 수 있다.
+    this.eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
   }
 
   /** 계정을 지운다 — 이 계정의 팀 기록 폴더(대기열·녹화 올리기 상태·팀 녹화 캐시)를 지우고 닫는다. */
@@ -441,7 +449,7 @@ export class TeamHistoryService {
       if (!entries || entries.length === 0) {
         return;
       }
-      const batch = entries.slice(0, EVENT_BATCH_SIZE);
+      const batch = takeTeamEventBatch(entries, this.eventBatchBytes);
       try {
         await this.options.api.appendTeamEvents(
           access.lease,
@@ -453,8 +461,16 @@ export class TeamHistoryService {
           })),
         );
       } catch (error) {
-        // 서버가 이 묶음을 받을 수 없다고 답했다(형식 오류) — 다시 보내도 같으니 버리고 다음으로 간다.
-        if (isTeamApiError(error) && error.status === 400) {
+        if (isTeamApiError(error) && error.status === 413) {
+          if (batch.length > 1) {
+            // 앞단(또는 서버)의 본문 한도가 이 묶음보다 작다 — 반으로 줄여 다시 묶는다.
+            this.eventBatchBytes = shrinkTeamEventBatchBytes(batch);
+            continue;
+          }
+          // 한 줄만으로도 너무 크다 — 다시 보내도 같으니 버리고 다음으로 간다(뒤의 줄을 막지 않게).
+          console.warn("[team-history] a line of team activity was too large to send", error);
+        } else if (isTeamApiError(error) && error.status === 400) {
+          // 서버가 이 묶음을 받을 수 없다고 답했다(형식 오류) — 다시 보내도 같으니 버리고 다음으로 간다.
           console.warn("[team-history] the server rejected a batch of team activity", error);
         } else {
           throw error;

@@ -50,6 +50,12 @@ import type { TeamAccess, TeamHistoryLimits } from "./team-history-service";
 export const TEAM_REPLAY_SEGMENT_BYTES = 512 * 1024;
 /** 팀 호스트 녹화의 구간 길이. 이만큼 지나면(그사이 출력이 있었으면) 구간을 끊어 보낸다. */
 export const TEAM_REPLAY_SEGMENT_MAX_AGE_MS = 5000;
+/**
+ * 되감기용 스냅샷 덧붙임(잠근 것) 하나의 상한. 넓은 화면에 칸마다 색이 다른 출력이 스크롤백을 채우면 스냅샷이 수 MB
+ * 가 된다 — 서버의 덧붙임 한도(1MB)도, 앞단 프록시의 본문 한도(nginx 기본 1MB)도 넘는다. 넘는
+ * 스냅샷은 보내지 않고 건너뛴다 — 다음 스냅샷은 다음 간격에 다시 뜨고, 되감기는 앞 스냅샷부터 이어 그린다.
+ */
+export const TEAM_REPLAY_SNAPSHOT_MAX_BYTES = 900 * 1024;
 /** 녹화 하나에 대해 메모리에 들고 있는 보낼 구간의 상한. 넘으면 파일에서 읽는다(오래 오프라인일 때). */
 const LIVE_MEMORY_CAP_BYTES = 32 * 1024 * 1024;
 const STATE_FILE = "replay-uploads.json";
@@ -599,19 +605,25 @@ export class TeamReplayUploads {
         const snapshot = result.step.snapshot;
         if (snapshot) {
           const piece: TeamReplaySnapshotPiece = { v: TEAM_HISTORY_FORMAT_VERSION, snapshot };
-          await this.options.api.putTeamReplayExtra(
-            access.lease,
-            state.teamId,
+          const sealed = sealTeamReplayBytes(
+            replayKey,
             state.recordingId,
-            "snapshot",
-            snapshot.segment,
-            sealTeamReplayBytes(
-              replayKey,
-              state.recordingId,
-              `snapshot:${snapshot.segment}`,
-              gzipSync(JSON.stringify(piece), { level: zlibConstants.Z_BEST_SPEED }),
-            ),
+            `snapshot:${snapshot.segment}`,
+            gzipSync(JSON.stringify(piece), { level: zlibConstants.Z_BEST_SPEED }),
           );
+          if (sealed.byteLength > TEAM_REPLAY_SNAPSHOT_MAX_BYTES) {
+            // 본문 한도를 넘는 스냅샷 — 이것만 건너뛴다. 명령 목록과 다음 스냅샷은 그대로 보낸다.
+            console.warn(`[team-replay] skipped a ${sealed.byteLength}-byte replay snapshot that would not fit the upload limit`);
+          } else {
+            await this.options.api.putTeamReplayExtra(
+              access.lease,
+              state.teamId,
+              state.recordingId,
+              "snapshot",
+              snapshot.segment,
+              sealed,
+            );
+          }
         }
       } catch (error) {
         if (isTeamApiError(error, "team_replay_too_large") || isTeamApiError(error, "team_request_too_large")) {

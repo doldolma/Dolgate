@@ -24,11 +24,23 @@ import {
   buildEmptySyncPayload,
   createDefaultMobileSettings,
   createDefaultSyncStatus,
+  createUnauthenticatedState,
   decodeSyncRecords,
 } from '../src/lib/mobile';
+import * as mobileLib from '../src/lib/mobile';
+import * as textCompare from '../src/lib/text-compare';
+import {
+  createTeamVaultStore,
+  TEAM_VAULTS_INDEX_KEY,
+} from '../src/store/team-vault-storage';
+import { watchAllChanges } from '../src/lib/team-api';
 import {
   createTeamSync,
+  decodeTeamRecords,
+  openTeamRecords,
   type PersonalVaultRecords,
+  type TakenRecordIds,
+  type TeamSync,
   type TeamSyncAccess,
   type TeamSyncStoreState,
 } from '../src/store/team-sync';
@@ -188,6 +200,8 @@ class FakeTeamServer {
   eventsOffline = false;
   /** true 면 팀 기록 올리기가 400 이다(서버가 받을 수 없는 묶음). */
   rejectEvents = false;
+  /** 서버 앞 프록시의 본문 한도(바이트) — 넘는 팀 기록 올리기는 프록시가 code 없는 HTML 413 을 준다. */
+  eventsBodyLimit: number | null = null;
   teams: FakeTeam[] = [];
   requests: string[] = [];
   /** 이 토큰이면 401 이다(만료). */
@@ -200,10 +214,31 @@ class FakeTeamServer {
   personalExpired = false;
   /** true 면 바뀐 것이 없는 감시를 실제 서버처럼 붙들고 있다(끊길 때까지). */
   holdWatch = false;
+  /** true 면 /api/info 가 변경 대기(GET /sync/watch)를 안다고 한다. */
+  watchEnabled = false;
+  /** true 면 /api/info 가 합친 감시(POST /sync/watch/all)도 안다고 한다. */
+  watchAllEnabled = false;
+  /** true 면 앞단이 합친 감시를 막는다(405 HTML) — 서버는 안다고 하는데. */
+  blockWatchAll = false;
+  /** 끊긴(abort) 합친 감시 수. */
+  watchAllAborts = 0;
+  /** 있으면 다음 합친 감시 하나를 이 상태로 답한다(한 번만). */
+  watchAllStatusOnce: number | null = null;
+  /** 앞으로 이만큼의 개인 당기기(GET /sync)를 503 으로 답한다(앞단 일시 장애). */
+  pullFailures = 0;
+  /** 개인 동기화의 지금 리비전(ETag) — 합친 감시가 견준다. */
+  personalEtag = '"1"';
+  /** 붙들고 있는 합친 감시 — wakeWatchAll 이 지금 값으로 답한다. */
+  heldWatchAll: Array<{
+    known: { personal: string; teams: Record<string, string> };
+    resolve: (response: Response) => void;
+  }> = [];
   /** 붙들고 있는 감시 — 끊겼는지(aborted)까지. */
   heldWatches: Array<{ path: string; aborted: boolean }> = [];
   /** true 면 내 개인 칸 올리기(PUT /me)가 네트워크에서 끊긴다(오프라인). */
   privateOffline = false;
+  /** true 면 내 개인 칸 올리기(PUT /me)를 볼트 세대 거절(409)로 답한다 — 다른 기기가 볼트를 초기화한 뒤의 옛 DEK. */
+  rejectPrivateEpoch = false;
   /** 있으면 내 개인 칸 올리기(PUT /me)를 이것이 풀릴 때까지 붙든다(받은 뒤 답하기 전). */
   holdPrivatePush: Promise<void> | null = null;
   /** 내 개인 칸에 올라온 것 — 팀·내용·세대 헤더. */
@@ -229,6 +264,54 @@ class FakeTeamServer {
     });
   }
 
+  /** 합친 감시가 답할 지금 값 — 물은 팀마다. */
+  watchAllState(known: { teams: Record<string, string> }) {
+    const teams: Record<string, Record<string, unknown>> = {};
+    for (const teamId of Object.keys(known.teams)) {
+      const team = this.teams.find(item => item.id === teamId);
+      if (!team || !team.member) {
+        teams[teamId] = { gone: true };
+      } else if (team.outdated) {
+        teams[teamId] = { outdated: true };
+      } else {
+        teams[teamId] = {
+          etag: `"${team.revision}.${team.infoRevision}.${team.privateRevision}"`,
+          revision: team.revision,
+          infoRevision: team.infoRevision,
+          privateRevision: team.privateRevision,
+        };
+      }
+    }
+    return { personal: { etag: this.personalEtag }, teams };
+  }
+
+  watchAllDiffers(
+    known: { personal: string; teams: Record<string, string> },
+    current: ReturnType<FakeTeamServer['watchAllState']>,
+  ): boolean {
+    if (known.personal !== current.personal.etag) {
+      return true;
+    }
+    return Object.entries(known.teams).some(([teamId, etag]) => {
+      const team = current.teams[teamId];
+      return Boolean(team?.gone || team?.outdated) || team?.etag !== etag;
+    });
+  }
+
+  /** 무언가 바뀐 뒤 — 붙들고 있던 합친 감시 가운데 값이 달라진 것을 지금 값으로 깨운다(실제 서버의 알림처럼). */
+  wakeWatchAll(): void {
+    const still: FakeTeamServer['heldWatchAll'] = [];
+    for (const held of this.heldWatchAll) {
+      const current = this.watchAllState(held.known);
+      if (this.watchAllDiffers(held.known, current)) {
+        held.resolve(json(current, 200));
+      } else {
+        still.push(held);
+      }
+    }
+    this.heldWatchAll = still;
+  }
+
   team(id: string): FakeTeam {
     const team = this.teams.find(item => item.id === id);
     if (!team) {
@@ -250,7 +333,13 @@ class FakeTeamServer {
       return json({
         serverVersion: 'test',
         capabilities: {
-          sync: { awsProfiles: true },
+          sync: {
+            awsProfiles: true,
+            ...(this.watchEnabled || this.watchAllEnabled
+              ? { watch: true }
+              : {}),
+            ...(this.watchAllEnabled ? { watchAll: true } : {}),
+          },
           sessions: { awsSsm: true },
           vault: { e2ee: true },
           ...(this.teamsEnabled
@@ -273,6 +362,44 @@ class FakeTeamServer {
         },
       });
     }
+    if (path === '/sync/watch/all' && method === 'POST') {
+      if (!this.watchAllEnabled) {
+        return json({ error: 'not found' }, 404);
+      }
+      if (this.blockWatchAll) {
+        return json('<html><body>405 Not Allowed</body></html>', 405);
+      }
+      if (this.watchAllStatusOnce !== null) {
+        const status = this.watchAllStatusOnce;
+        this.watchAllStatusOnce = null;
+        return json({ error: '만료', code: 'auth_expired' }, status);
+      }
+      const known = JSON.parse(String(init?.body)) as {
+        personal: string;
+        teams: Record<string, string>;
+      };
+      const current = this.watchAllState(known);
+      if (this.watchAllDiffers(known, current)) {
+        return json(current, 200);
+      }
+      if (!this.holdWatch) {
+        return json(null, 304);
+      }
+      return new Promise<Response>((resolve, reject) => {
+        const held = { known, resolve };
+        this.heldWatchAll.push(held);
+        const abort = () => {
+          this.heldWatchAll = this.heldWatchAll.filter(item => item !== held);
+          this.watchAllAborts += 1;
+          reject(new Error('aborted'));
+        };
+        if (init?.signal?.aborted) {
+          abort();
+        } else {
+          init?.signal?.addEventListener('abort', abort);
+        }
+      });
+    }
     if (path === '/sync') {
       if (this.personalExpired) {
         return json(
@@ -280,13 +407,17 @@ class FakeTeamServer {
           401,
         );
       }
+      if (method !== 'POST' && this.pullFailures > 0) {
+        this.pullFailures -= 1;
+        return json('<html><body>503 Service Unavailable</body></html>', 503);
+      }
       if (method === 'POST') {
         this.pushedPersonal.push(
           JSON.parse(String(init?.body)) as SyncPayloadV2,
         );
         return json({ revision: 2 }, 202);
       }
-      return json(buildEmptySyncPayload(), 200, '"1"');
+      return json(buildEmptySyncPayload(), 200, this.personalEtag);
     }
     if (path === '/auth/logout') {
       return json({}, 200);
@@ -349,6 +480,16 @@ class FakeTeamServer {
       if (this.eventsOffline) {
         throw new TypeError('Network request failed');
       }
+      if (
+        this.eventsBodyLimit !== null &&
+        new TextEncoder().encode(String(init?.body)).length >
+          this.eventsBodyLimit
+      ) {
+        return new Response(
+          '<html><head><title>413 Request Entity Too Large</title></head><body>nginx</body></html>',
+          { status: 413, headers: { 'content-type': 'text/html' } },
+        );
+      }
       const body = JSON.parse(String(init?.body)) as {
         events: Array<{ id: string; createdAt: string; payload: string }>;
       };
@@ -390,6 +531,9 @@ class FakeTeamServer {
     if (match[2] === 'me' && method === 'PUT') {
       if (this.privateOffline) {
         throw new TypeError('Network request failed');
+      }
+      if (this.rejectPrivateEpoch) {
+        return json({ error: 'epoch', code: 'vault_dek_mismatch' }, 409);
       }
       const payload = JSON.parse(String(init?.body)) as Record<
         string,
@@ -604,6 +748,9 @@ function harness(options?: {
   foreground?: boolean;
   personal?: Partial<PersonalVaultRecords>;
   onTeamForgotten?: (teamId: string, hostIds: ReadonlySet<string>) => void;
+  onTeamsChanged?: () => void;
+  /** 합친 감시를 쓰는가(스토어가 정하는 것). */
+  combined?: boolean;
 }) {
   const state: TeamSyncStoreState = {
     ...emptyPersonal(),
@@ -619,23 +766,65 @@ function harness(options?: {
     generation: 1,
   };
   const loops: SyncWatchLoopOptions[] = [];
+  /** 루프마다 돌려준 손잡이 — 멈췄는지 본다. */
+  const loopHandles: Array<{ stop: jest.Mock; retryNow: jest.Mock }> = [];
+  let combined = options?.combined ?? false;
+  /** 못 올린 내 개인 칸을 다시 올릴 예약 — 시험이 fireTimers 로 깨운다. */
+  const timers: Array<{
+    callback: () => void;
+    delayMs: number;
+    cancelled: boolean;
+    fired: boolean;
+  }> = [];
+  const pendingTimers = () =>
+    timers.filter(entry => !entry.cancelled && !entry.fired);
+  let foreground = options?.foreground ?? true;
   const refreshAccessToken = jest.fn(async () => 'fresh-token');
   const sync = createTeamSync({
     readAccess: () => (access ? { ...access } : null),
     refreshAccessToken,
     getState: () => state,
     setState: patch => Object.assign(state, patch),
-    isForeground: () => options?.foreground ?? true,
+    isForeground: () => foreground,
     onTeamForgotten: options?.onTeamForgotten,
+    onTeamsChanged: options?.onTeamsChanged,
+    usesCombinedWatch: () => combined,
     startLoop: loopOptions => {
       loops.push(loopOptions);
-      return { stop: jest.fn(), retryNow: jest.fn() };
+      const handle = { stop: jest.fn(), retryNow: jest.fn() };
+      loopHandles.push(handle);
+      return handle;
+    },
+    setTimer: (callback, delayMs) => {
+      const entry = { callback, delayMs, cancelled: false, fired: false };
+      timers.push(entry);
+      return {
+        cancel: () => {
+          entry.cancelled = true;
+        },
+      };
     },
   });
   return {
     state,
     sync,
     loops,
+    loopHandles,
+    setCombined(next: boolean) {
+      combined = next;
+    },
+    timers,
+    pendingTimers,
+    /** 걸려 있는 예약을 깨운다 — 그것이 연 올리기는 기다리지 않는다. */
+    fireTimers() {
+      for (const entry of pendingTimers()) {
+        entry.fired = true;
+        entry.callback();
+      }
+    },
+    setForeground(next: boolean) {
+      foreground = next;
+    },
     refreshAccessToken,
     setAccess(next: TeamSyncAccess | null) {
       access = next;
@@ -1003,6 +1192,267 @@ describe('team sync', () => {
 
 // ─── 스토어 배관 ──────────────────────────────────────────────────────────────
 
+// ── 합친 감시 ─────────────────────────────────────────────────
+// 폰이 개인 감시 하나와 팀마다 감시 하나를 롱폴링으로 붙잡아 서버당 연결 한도(iOS 4·6, 안드로이드 5)를 다 차지했다 —
+// 팀이 4~6개만 돼도 올리기·받기·토큰 갱신이 수십 초씩 줄을 섰다. 서버가 합친 감시를 알면 개인 감시 루프 하나가 개인과
+// 열린 팀들을 한 요청으로 기다리고, 팀 받기는 감시 루프를 켜지 않는다.
+
+/** 합친 감시 한 바퀴 — 스토어가 하는 것과 같다(실제 클라이언트로 묻고, 답을 담고, 바뀐 팀만 받는다). 개인은 늘 같다고 한다. */
+async function combinedRound(sync: TeamSync): Promise<'changed' | 'unchanged'> {
+  const result = await watchAllChanges(
+    SERVER_URL,
+    'access-token',
+    { personal: server.personalEtag, teams: sync.combinedWatchKnown() },
+    new AbortController().signal,
+  );
+  if (!result.changed) {
+    sync.noteCombinedWatchUnchanged();
+    return 'unchanged';
+  }
+  if (!sync.noteCombinedWatch(result.teams)) {
+    return 'unchanged';
+  }
+  await sync.applyCombinedWatchChanges();
+  return 'changed';
+}
+
+function teamWatchEtag(team: FakeTeam): string {
+  return `"${team.revision}.${team.infoRevision}.${team.privateRevision}"`;
+}
+
+describe('team sync — 합친 감시', () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeAll(() => {
+    globalThis.fetch = fetchMock as typeof globalThis.fetch;
+  });
+
+  afterAll(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  beforeEach(() => {
+    server = new FakeTeamServer();
+    server.watchAllEnabled = true;
+    mockKeychainStore.clear();
+    fetchMock.mockClear();
+  });
+
+  async function settle() {
+    for (let i = 0; i < 5; i += 1) {
+      await Promise.resolve();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  }
+
+  it('합친 감시를 쓰면 팀마다 감시 루프를 켜지 않고, 안 쓰게 되면 그때 켜며, 다시 쓰면 멈춘다', async () => {
+    server.teams = [acmeTeam(), newTeam('team-other', 'Other')];
+    const { sync, loops, loopHandles, setCombined, setAccess, access } =
+      harness({ combined: true });
+
+    await sync.refresh();
+    expect(loops).toHaveLength(0);
+    // 실을 값 — 열린 팀마다, 아직 감시 값을 모르면 null.
+    expect(sync.combinedWatchKnown()).toEqual({
+      'team-acme': null,
+      'team-other': null,
+    });
+
+    setCombined(false);
+    sync.combinedWatchChanged();
+    expect(loops).toHaveLength(2);
+
+    setCombined(true);
+    sync.combinedWatchChanged();
+    expect(loopHandles.map(handle => handle.stop.mock.calls.length)).toEqual([
+      1, 1,
+    ]);
+    // 다시 받아도 켜지 않는다.
+    await sync.refresh();
+    expect(loops).toHaveLength(2);
+
+    // 볼트 세대가 바뀌면(잠금·초기화) 옛 세대의 팀은 싣지 않는다.
+    setAccess({ ...access()!, generation: 2 });
+    expect(sync.combinedWatchKnown()).toEqual({});
+  });
+
+  it('합친 감시의 답으로 바뀐 팀의 바뀐 몫만 받는다 — 값이 같은 팀은 묻지 않는다', async () => {
+    const acme = acmeTeam();
+    const other = newTeam('team-other', 'Other');
+    server.teams = [acme, other];
+    const { state, sync } = harness({ combined: true });
+    await sync.refresh();
+
+    // 첫 대기는 바로 답한다(아는 값이 없다) — 다시 물으면 그대로(304).
+    expect(await combinedRound(sync)).toBe('changed');
+    expect(await combinedRound(sync)).toBe('unchanged');
+    expect(sync.combinedWatchKnown()).toEqual({
+      'team-acme': teamWatchEtag(acme),
+      'team-other': teamWatchEtag(other),
+    });
+
+    server.requests = [];
+    acme.records.snippets = [
+      sealed(
+        'acme-snippet-2',
+        {
+          id: 'acme-snippet-2',
+          label: 'uptime',
+          command: 'uptime',
+          createdAt: UPDATED_AT,
+          updatedAt: UPDATED_AT,
+        },
+        acme.dekBase64,
+      ),
+    ];
+    acme.revision += 1;
+    expect(await combinedRound(sync)).toBe('changed');
+    expect(server.requests).toEqual([
+      'POST /sync/watch/all',
+      'GET /teams/team-acme/sync',
+    ]);
+    expect(state.teamVaults[0].snippets.map(snippet => snippet.id)).toEqual([
+      'acme-snippet-2',
+    ]);
+
+    server.requests = [];
+    other.private.hostPrefs = [];
+    other.privateRevision += 1;
+    expect(await combinedRound(sync)).toBe('changed');
+    expect(server.requests).toEqual([
+      'POST /sync/watch/all',
+      'GET /teams/team-other/me',
+    ]);
+
+    server.requests = [];
+    acme.name = 'Acme Platform';
+    acme.infoRevision += 1;
+    expect(await combinedRound(sync)).toBe('changed');
+    expect(server.requests).toEqual(
+      expect.arrayContaining(['POST /sync/watch/all', 'GET /teams']),
+    );
+    expect(server.requests).not.toContain('GET /teams/team-acme/sync');
+    expect(server.requests).not.toContain('GET /teams/team-other/sync');
+    expect(state.teamVaults[0].name).toBe('Acme Platform');
+    expect(await combinedRound(sync)).toBe('unchanged');
+
+    // 개인만 바뀐 답 — 팀 값은 아는 그대로라 적을 것이 없다.
+    server.requests = [];
+    const personalOnly = await watchAllChanges(
+      SERVER_URL,
+      'access-token',
+      { personal: '"0"', teams: sync.combinedWatchKnown() },
+      new AbortController().signal,
+    );
+    expect(personalOnly.changed).toBe(true);
+    expect(
+      sync.noteCombinedWatch(personalOnly.changed ? personalOnly.teams : {}),
+    ).toBe(false);
+    expect(await sync.applyCombinedWatchChanges()).toBe(true);
+    expect(server.requests).toEqual(['POST /sync/watch/all']);
+  });
+
+  it('빠진 팀(gone)은 지우고, 낡은 앱(outdated)이면 그 팀만 멈춘다 — 담아 둔 것은 그대로고 다음 대기에서 뺀다', async () => {
+    const acme = acmeTeam();
+    const other = newTeam('team-other', 'Other');
+    other.records = {
+      snippets: [
+        sealed(
+          'other-snippet',
+          {
+            id: 'other-snippet',
+            label: 'df',
+            command: 'df -h',
+            createdAt: UPDATED_AT,
+            updatedAt: UPDATED_AT,
+          },
+          other.dekBase64,
+        ),
+      ],
+    };
+    server.teams = [acme, other];
+    const forgotten: string[] = [];
+    const { state, sync } = harness({
+      combined: true,
+      onTeamForgotten: teamId => forgotten.push(teamId),
+    });
+    await sync.refresh();
+    await combinedRound(sync);
+    await settle();
+    expect(Object.keys(storedTeamSecrets())).toEqual([
+      'team-acme',
+      'team-other',
+    ]);
+
+    server.requests = [];
+    acme.member = false;
+    other.outdated = true;
+    expect(await combinedRound(sync)).toBe('changed');
+
+    // 빠진 팀은 지우기 직전 그 팀 호스트의 연결을 닫게 한다(팀 감시의 404 와 같다).
+    expect(forgotten).toEqual(['team-acme']);
+    expect(state.teamVaults.map(vault => [vault.id, vault.state])).toEqual([
+      ['team-other', 'outdated'],
+    ]);
+    expect(state.teamVaults[0].snippets.map(snippet => snippet.id)).toEqual([
+      'other-snippet',
+    ]);
+    expect(state.teamSecrets).not.toHaveProperty('team-acme');
+    await settle();
+    expect(Object.keys(storedTeamSecrets())).toEqual(['team-other']);
+    expect(sync.combinedWatchKnown()).toEqual({});
+    // 서버에 묻는 것은 감시뿐이다 — 받을 것이 없다.
+    expect(server.requests).toEqual(['POST /sync/watch/all']);
+  });
+
+  it('열린 팀이 바뀌면 알린다 — 받는 중에 생긴 것은 다 받은 뒤 한 번만, 그대로면 알리지 않는다', async () => {
+    server.teams = [acmeTeam(), newTeam('team-other', 'Other')];
+    const seen: string[][] = [];
+    const h = harness({
+      combined: true,
+      onTeamsChanged: () =>
+        seen.push(Object.keys(h.sync.combinedWatchKnown()).sort()),
+    });
+
+    await h.sync.refresh();
+    expect(seen).toEqual([['team-acme', 'team-other']]);
+
+    await h.sync.refresh();
+    expect(seen).toHaveLength(1);
+
+    server.teams.push(newTeam('team-third', 'Third'));
+    await h.sync.refresh();
+    expect(seen.slice(1)).toEqual([['team-acme', 'team-other', 'team-third']]);
+
+    server.team('team-other').member = false;
+    await h.sync.refresh();
+    expect(seen.slice(2)).toEqual([['team-acme', 'team-third']]);
+  });
+
+  it('합친 감시가 그대로(304)면 서버에 닿은 것이다 — 못 올린 내 칸을 예약을 기다리지 않고 바로 올린다', async () => {
+    server.teams = [acmeTeam()];
+    const { state, sync, pendingTimers } = harness({ combined: true });
+    await sync.refresh();
+    await combinedRound(sync);
+    server.privateOffline = true;
+    sync.updateHostPrefs('team-acme', 'acme-app', prefs => ({
+      ...prefs,
+      favorite: null,
+    }));
+    await settle();
+    expect(pendingTimers()).toHaveLength(1);
+    expect(state.teamVaults[0].privateOutbox).toHaveLength(1);
+
+    server.privateOffline = false;
+    expect(await combinedRound(sync)).toBe('unchanged');
+    await settle();
+
+    expect(state.teamVaults[0].privateOutbox).toEqual([]);
+    expect(server.pushedPrivate.at(-1)).toMatchObject({ teamId: 'team-acme' });
+    expect(pendingTimers()).toEqual([]);
+  });
+});
+
 function v2Session(dek: Uint8Array): AuthSession {
   const kdf = createVaultKdfDescriptor();
   return {
@@ -1027,6 +1477,20 @@ function v2Session(dek: Uint8Array): AuthSession {
     },
     syncServerTime: '2026-10-27T00:00:00.000Z',
   } as AuthSession;
+}
+
+/**
+ * 서버 기다리기(enterServerWait) 모양 — 앱을 켤 때 서버가 세션을 확인해 주지 못했고 오프라인으로 쓸 기간도 끝났다. 로그인
+ * 화면을 띄우되, 서버가 돌아오면 다시 붙으려고 계정의 것(팀 것까지)을 남겨 둔다. 화면에서 서버 주소를 바꿀 수 있는 것은
+ * 로그인 화면뿐이라(로그아웃한 뒤면 이미 비었다) 앞 계정의 팀 것이 남은 채 서버를 바꾸는 길이 이것이다.
+ */
+function enterServerWaitShape(): void {
+  useMobileAppStore.setState({
+    auth: {
+      ...createUnauthenticatedState(),
+      errorMessage: '다시 로그인이 필요합니다.',
+    },
+  });
 }
 
 function bootUnlocked(options?: { keepRuntime?: boolean }): void {
@@ -1081,6 +1545,33 @@ function bootUnlocked(options?: { keepRuntime?: boolean }): void {
 }
 
 /** 개인 당기기 뒤에 도는 팀 받기는 기다려 주지 않는다(void) — 담길 때까지 한 박자씩 돌려 본다. */
+/** 가짜 앱 저장소(AsyncStorage)에 지금 남은 것 — 키마다 마지막으로 쓴 값(지웠으면 없음). */
+function storedNow(): Map<string, string> {
+  const setItem = AsyncStorage.setItem as jest.Mock;
+  const removeItem = AsyncStorage.removeItem as jest.Mock;
+  const ops = [
+    ...setItem.mock.calls.map((call, index) => ({
+      order: setItem.mock.invocationCallOrder[index] ?? 0,
+      key: call[0] as string,
+      value: call[1] as string | null,
+    })),
+    ...removeItem.mock.calls.map((call, index) => ({
+      order: removeItem.mock.invocationCallOrder[index] ?? 0,
+      key: call[0] as string,
+      value: null,
+    })),
+  ].sort((left, right) => left.order - right.order);
+  const stored = new Map<string, string>();
+  for (const op of ops) {
+    if (op.value === null) {
+      stored.delete(op.key);
+    } else {
+      stored.set(op.key, op.value);
+    }
+  }
+  return stored;
+}
+
 async function settleUntil(predicate: () => boolean): Promise<void> {
   for (let index = 0; index < 50 && !predicate(); index += 1) {
     await act(async () => {
@@ -1092,6 +1583,286 @@ async function settleUntil(predicate: () => boolean): Promise<void> {
 // ── 내 개인 칸 쓰기(작업 8-4) ─────────────────────────────────────────────────
 // 폰에서 생긴 내 것(별표·신뢰한 호스트 키·RDP 인증서·내 자격 증명)을 내 개인 칸에 올린다. 데스크톱이 받는 모양
 // (shared-core 정규화)으로 풀려야 한다 — 다르면 데스크톱이 내 설정을 잃는다.
+
+// 큰 팀: 서버는 받을 때마다 팀 전체를 준다. 고친 것이 하나여도 전부 다시 풀면 호스트 5,000·비밀값
+// 5,000 팀에서 폰이 고칠 때마다 30초 넘게 멈췄다. 같은 암호문은 앞서 푼 값을 쓰고, 처음 받기처럼 많으면 나눠 푼다.
+describe('team sync — 큰 팀 받기(앞서 푼 것 다시 쓰기)', () => {
+  const originalFetch = globalThis.fetch;
+  /** 진짜 풀기 — 아래 시험이 가짜로 감싸기 전에 잡아 둔다. */
+  const realOpenSyncRecord = mobileLib.openSyncRecord;
+
+  beforeAll(() => {
+    globalThis.fetch = fetchMock as typeof globalThis.fetch;
+  });
+
+  afterAll(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  beforeEach(() => {
+    server = new FakeTeamServer();
+    mockKeychainStore.clear();
+    fetchMock.mockClear();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  /** 팀 키로 푼 레코드 id — 부른 순서대로(내 개인 칸은 내 키라 빠진다). */
+  function openedIds(
+    open: jest.SpyInstance,
+    team: { dekBase64: string },
+  ): string[] {
+    return open.mock.calls
+      .filter(([, key]) => key === team.dekBase64)
+      .map(([record]) => (record as SyncRecord).id);
+  }
+
+  function noneTaken(): TakenRecordIds {
+    return {
+      hosts: new Set(),
+      groups: new Set(),
+      knownHosts: new Set(),
+      awsProfiles: new Set(),
+      tailnets: new Set(),
+      snippets: new Set(),
+      secrets: new Set(),
+    };
+  }
+
+  it('고친 레코드만 다시 풀고 나머지는 앞서 푼 값을 쓴다 — 결과는 처음부터 다 푼 것과 같다', async () => {
+    const team = acmeTeam();
+    server.teams = [team];
+    const open = jest.spyOn(mobileLib, 'openSyncRecord');
+    const { state, sync, loops } = harness();
+
+    await sync.refresh();
+    // 처음엔 모바일이 담는 종류를 모두 푼다. 모르는 종류(portForwards)는 풀지 않는다.
+    expect(openedIds(open, team).sort()).toEqual(
+      [
+        'acme-app',
+        'acme-aws',
+        'acme-bastion',
+        'acme-group',
+        'acme-known',
+        'acme-secret',
+        'acme-snippet',
+        'acme-tailnet',
+      ].sort(),
+    );
+
+    open.mockClear();
+    team.records.hosts = [
+      team.records.hosts[0],
+      sealed(
+        'acme-bastion',
+        sshHost('acme-bastion', 'bastion-2'),
+        team.dekBase64,
+      ),
+    ];
+    team.revision += 1;
+    expect(await watchOnce(loops[0])).toBe('changed');
+
+    expect(openedIds(open, team)).toEqual(['acme-bastion']);
+    expect(state.teamVaults[0].hosts.map(host => host.label)).toEqual([
+      'app',
+      'bastion-2',
+    ]);
+    const fresh = decodeTeamRecords(team.records, team.dekBase64, noneTaken());
+    expect(state.teamVaults[0]).toMatchObject(fresh.records);
+    expect(state.teamSecrets['team-acme']?.secretsByRef).toEqual(
+      fresh.secretsByRef,
+    );
+
+    // 다음 고침에서는 방금 새로 푼 것도 기억에서 나온다 — 고친 것만 푼다.
+    open.mockClear();
+    team.records.secrets = [
+      sealed(
+        'acme-secret',
+        {
+          secretRef: 'acme-secret',
+          label: 'app',
+          password: 'team-pw-2',
+          updatedAt: UPDATED_AT,
+        },
+        team.dekBase64,
+      ),
+    ];
+    team.revision += 1;
+    await watchOnce(loops[0]);
+    expect(openedIds(open, team)).toEqual(['acme-secret']);
+    expect(state.teamSecrets['team-acme']?.secretsByRef).toEqual({
+      'acme-secret': expect.objectContaining({ password: 'team-pw-2' }),
+    });
+  });
+
+  it('지운 레코드는 기억에서도 빠진다 — 같은 암호문으로 다시 와도 새로 푼다', async () => {
+    const team = acmeTeam();
+    server.teams = [team];
+    const open = jest.spyOn(mobileLib, 'openSyncRecord');
+    const { state, sync, loops } = harness();
+    await sync.refresh();
+    const [app, bastion] = team.records.hosts;
+
+    open.mockClear();
+    team.records.hosts = [
+      app,
+      { ...bastion, deleted_at: '2026-10-28T00:00:00.000Z' },
+    ];
+    team.revision += 1;
+    await watchOnce(loops[0]);
+    expect(openedIds(open, team)).toEqual([]);
+    expect(state.teamVaults[0].hosts.map(host => host.id)).toEqual([
+      'acme-app',
+    ]);
+
+    open.mockClear();
+    team.records.hosts = [app, bastion];
+    team.revision += 1;
+    await watchOnce(loops[0]);
+    expect(openedIds(open, team)).toEqual(['acme-bastion']);
+    expect(state.teamVaults[0].hosts.map(host => host.id)).toEqual([
+      'acme-app',
+      'acme-bastion',
+    ]);
+  });
+
+  it('볼트 세대가 바뀌면(잠금·풀림·초기화) 기억을 버리고 모두 다시 푼다', async () => {
+    const team = acmeTeam();
+    server.teams = [team];
+    const open = jest.spyOn(mobileLib, 'openSyncRecord');
+    const { state, sync, setAccess, access } = harness();
+    await sync.refresh();
+    const firstPull = openedIds(open, team).length;
+    expect(firstPull).toBe(8);
+
+    open.mockClear();
+    const current = access();
+    setAccess(current ? { ...current, generation: 2 } : null);
+    await sync.refresh();
+
+    expect(openedIds(open, team)).toHaveLength(firstPull);
+    expect(state.teamVaults[0].hosts).toHaveLength(2);
+  });
+
+  it('풀 것이 많으면 나눠 풀며 사이사이 양보한다 — 앞서 푼 것은 풀지도 양보하지도 않는다', async () => {
+    const team = acmeTeam();
+    let clock = 0;
+    const open = jest
+      .spyOn(mobileLib, 'openSyncRecord')
+      .mockImplementation(((record: SyncRecord, key: string) => {
+        clock += 20;
+        return realOpenSyncRecord(record, key);
+      }) as typeof mobileLib.openSyncRecord);
+    const pausedAfter: number[] = [];
+    const pause = jest.fn(async () => {
+      pausedAfter.push(open.mock.calls.length);
+    });
+    const options = { sliceMs: 50, now: () => clock, pause };
+
+    const memo = await openTeamRecords(
+      team.records,
+      team.dekBase64,
+      null,
+      options,
+    );
+    // 풀기 하나에 20ms — 50ms 를 넘긴 셋째(60ms)·여섯째(120ms) 뒤에 양보한다.
+    expect(pausedAfter).toEqual([3, 6]);
+    expect(memo?.size).toBe(8);
+
+    open.mockClear();
+    pause.mockClear();
+    const again = await openTeamRecords(
+      team.records,
+      team.dekBase64,
+      memo,
+      options,
+    );
+    expect(open).not.toHaveBeenCalled();
+    expect(pause).not.toHaveBeenCalled();
+    expect([...(again ?? [])]).toEqual([...(memo ?? [])]);
+  });
+
+  it('양보한 사이 그만둘 때가 되면 멈추고 아무것도 돌려주지 않는다', async () => {
+    const team = acmeTeam();
+    let clock = 0;
+    const open = jest
+      .spyOn(mobileLib, 'openSyncRecord')
+      .mockImplementation(((record: SyncRecord, key: string) => {
+        clock += 20;
+        return realOpenSyncRecord(record, key);
+      }) as typeof mobileLib.openSyncRecord);
+
+    const memo = await openTeamRecords(team.records, team.dekBase64, null, {
+      sliceMs: 50,
+      now: () => clock,
+      pause: async () => undefined,
+      alive: () => false,
+    });
+
+    expect(memo).toBeNull();
+    expect(open).toHaveBeenCalledTimes(3);
+  });
+
+  it('처음 받기를 푸는 사이 잠기면 거기서 멈추고 담지 않는다', async () => {
+    server.teams = [acmeTeam()];
+    const { state, sync, setAccess } = harness();
+    const open = jest
+      .spyOn(mobileLib, 'openSyncRecord')
+      .mockImplementation(((record: SyncRecord, key: string) => {
+        // 풀기 하나에 60ms — 하나마다 양보한다. 둘째를 푸는 사이 잠긴다.
+        const until = Date.now() + 60;
+        while (Date.now() < until) {
+          // 폰의 느린 풀기를 흉내 낸다.
+        }
+        if (open.mock.calls.length === 2) {
+          setAccess(null);
+        }
+        return realOpenSyncRecord(record, key);
+      }) as typeof mobileLib.openSyncRecord);
+
+    await sync.refresh();
+
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(state.teamVaults[0]?.hosts ?? []).toEqual([]);
+    expect(state.teamSecrets['team-acme']?.secretsByRef ?? {}).toEqual({});
+  });
+
+  it('팀 호스트는 이름순(같으면 id 순)이고, 한 번 만든 collator 로 비교한다', async () => {
+    const team = newTeam('team-sort', 'Sort');
+    const labels = ['b', 'A', 'a10', 'a2', '가', 'B', 'a2'];
+    team.records = {
+      hosts: labels.map((label, index) =>
+        sealed(
+          `h-${labels.length - index}`,
+          sshHost(`h-${labels.length - index}`, label),
+          team.dekBase64,
+        ),
+      ),
+    };
+    server.teams = [team];
+    const compare = jest.spyOn(textCompare, 'compareText');
+    const { state, sync } = harness();
+
+    await sync.refresh();
+
+    const expected = labels
+      .map((label, index) => ({ id: `h-${labels.length - index}`, label }))
+      .sort(
+        (left, right) =>
+          left.label.localeCompare(right.label) ||
+          left.id.localeCompare(right.id),
+      )
+      .map(host => host.id);
+    expect(state.teamVaults[0].hosts.map(host => host.id)).toEqual(expected);
+    expect(
+      compare.mock.calls.some(
+        ([left, right]) => labels.includes(left) && labels.includes(right),
+      ),
+    ).toBe(true);
+  });
+});
 
 describe('team sync — 내 개인 칸 쓰기', () => {
   const originalFetch = globalThis.fetch;
@@ -1209,6 +1980,160 @@ describe('team sync — 내 개인 칸 쓰기', () => {
     expect(pushedPrefs(server.pushedPrivate.length - 1)).toEqual([
       expect.objectContaining({ id: 'acme-app', favorite: null }),
     ]);
+  });
+
+  const privatePuts = () =>
+    server.requests.filter(line => line === 'PUT /teams/team-acme/me').length;
+
+  // 오프라인에서 누른 별표가 네트워크가 돌아와도 120초 안에 안 올라갔다 — 앱을 앞으로 가져와야
+  // 올라갔다. 실패한 올리기를 다시 할 예약이 없었고, 다시 붙은 감시는 서버가 그대로라 '그대로'만 받았다.
+  it('오프라인에서 고친 내 설정은 감시와 같은 간격으로 다시 올리다가, 다시 닿으면 다른 부름 없이 올라간다', async () => {
+    const { state, sync, loops, pendingTimers, fireTimers } = harness();
+    await sync.refresh();
+    await watchOnce(loops[0]);
+    server.privateOffline = true;
+
+    sync.updateHostPrefs('team-acme', 'acme-app', prefs => ({
+      ...prefs,
+      favorite: null,
+    }));
+    await settle();
+    expect(privatePuts()).toBe(1);
+
+    // 끊긴 동안은 예약 하나에 올리기 하나다. 물러서는 간격은 감시와 같다(2·5·15·30초, ±20%).
+    const delays: number[] = [];
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      expect(pendingTimers()).toHaveLength(1);
+      delays.push(pendingTimers()[0].delayMs);
+      fireTimers();
+      await settle();
+      expect(privatePuts()).toBe(attempt + 2);
+    }
+    [2_000, 5_000, 15_000, 30_000, 30_000].forEach((base, index) => {
+      expect(delays[index]).toBeGreaterThanOrEqual(base * 0.8);
+      expect(delays[index]).toBeLessThanOrEqual(base * 1.2);
+    });
+    expect(state.teamVaults[0].privateOutbox).toHaveLength(1);
+
+    // 다시 닿는다 — 다른 부름 없이 다음 예약이 올리고, 예약은 끝난다.
+    server.privateOffline = false;
+    fireTimers();
+    await settle();
+    expect(state.teamVaults[0].privateOutbox).toEqual([]);
+    expect(pushedPrefs(server.pushedPrivate.length - 1)).toEqual([
+      expect.objectContaining({ id: 'acme-app', favorite: null }),
+    ]);
+    expect(pendingTimers()).toEqual([]);
+  });
+
+  it('감시가 서버에 다시 닿으면(그대로) 예약을 기다리지 않고 바로 올린다', async () => {
+    const { state, sync, loops, pendingTimers } = harness();
+    await sync.refresh();
+    await watchOnce(loops[0]);
+    server.privateOffline = true;
+    sync.updateHostPrefs('team-acme', 'acme-app', prefs => ({
+      ...prefs,
+      favorite: null,
+    }));
+    await settle();
+    expect(pendingTimers()).toHaveLength(1);
+
+    server.privateOffline = false;
+    expect(await watchOnce(loops[0])).toBe('unchanged');
+    await settle();
+
+    expect(state.teamVaults[0].privateOutbox).toEqual([]);
+    expect(pushedPrefs(server.pushedPrivate.length - 1)).toEqual([
+      expect.objectContaining({ id: 'acme-app', favorite: null }),
+    ]);
+    expect(pendingTimers()).toEqual([]);
+
+    // 맞춘 뒤로는 감시가 닿아도 다시 올리지 않는다.
+    const puts = privatePuts();
+    await watchOnce(loops[0]);
+    await settle();
+    expect(privatePuts()).toBe(puts);
+  });
+
+  it('볼트 세대 거절은 저절로 다시 하지 않는다 — 감시가 닿아도 그대로고, 다음 받기 때 올린다', async () => {
+    const { state, sync, loops, pendingTimers, fireTimers } = harness();
+    await sync.refresh();
+    await watchOnce(loops[0]);
+    // 오프라인에서 고쳐 예약이 걸렸다가, 다시 닿았더니 다른 기기가 볼트를 초기화해 세대 거절이다.
+    server.privateOffline = true;
+    sync.updateHostPrefs('team-acme', 'acme-app', prefs => ({
+      ...prefs,
+      favorite: null,
+    }));
+    await settle();
+    expect(pendingTimers()).toHaveLength(1);
+    server.privateOffline = false;
+    server.rejectPrivateEpoch = true;
+    fireTimers();
+    await settle();
+    expect(privatePuts()).toBe(2);
+    expect(pendingTimers()).toEqual([]);
+
+    expect(await watchOnce(loops[0])).toBe('unchanged');
+    await settle();
+    expect(privatePuts()).toBe(2);
+    expect(state.teamVaults[0].privateOutbox).toHaveLength(1);
+
+    // 볼트를 다시 열면(개인 동기화가 끝나 refresh) 올린다.
+    server.rejectPrivateEpoch = false;
+    await sync.refresh();
+    expect(state.teamVaults[0].privateOutbox).toEqual([]);
+  });
+
+  it('뒤로 가면 예약을 지우고, 앞으로 오면 개인 동기화가 끝날 때 올린다', async () => {
+    const { state, sync, loops, pendingTimers, timers, setForeground } =
+      harness();
+    await sync.refresh();
+    await watchOnce(loops[0]);
+    server.privateOffline = true;
+    sync.updateHostPrefs('team-acme', 'acme-app', prefs => ({
+      ...prefs,
+      favorite: null,
+    }));
+    await settle();
+    expect(pendingTimers()).toHaveLength(1);
+    const pending = pendingTimers()[0];
+
+    // 뒤로 간다 — 감시와 함께 예약도 멈춘다. 지운 예약이 늦게 불려도 올리지 않는다.
+    setForeground(false);
+    sync.stop();
+    expect(pendingTimers()).toEqual([]);
+    server.privateOffline = false;
+    pending.callback();
+    await settle();
+    expect(privatePuts()).toBe(1);
+
+    // 앞으로 온다 — 개인 동기화가 끝나면 부르는 refresh 가 올린다.
+    setForeground(true);
+    await sync.refresh();
+    expect(state.teamVaults[0].privateOutbox).toEqual([]);
+    expect(privatePuts()).toBe(2);
+    expect(timers.filter(entry => !entry.cancelled && !entry.fired)).toEqual(
+      [],
+    );
+  });
+
+  it('팀에서 빠지면 그 팀의 예약을 지운다', async () => {
+    const { state, sync, loops, pendingTimers } = harness();
+    await sync.refresh();
+    await watchOnce(loops[0]);
+    server.privateOffline = true;
+    sync.updateHostPrefs('team-acme', 'acme-app', prefs => ({
+      ...prefs,
+      favorite: null,
+    }));
+    await settle();
+    expect(pendingTimers()).toHaveLength(1);
+
+    server.team('team-acme').member = false;
+    await watchOnce(loops[0]);
+    expect(state.teamVaults).toEqual([]);
+    expect(pendingTimers()).toEqual([]);
   });
 
   it('올리는 사이 다시 고친 것은 줄에 남았다가 다음에 올라간다 — 줄에는 레코드마다 하나다', async () => {
@@ -1603,6 +2528,30 @@ describe('team sync — 팀 기록 올리기', () => {
     expect(server.events.size).toBe(0);
   });
 
+  // 서버 앞 프록시의 본문 한도(nginx 기본 1MB)를 넘으면 프록시가 code 없는 HTML 413 을 준다. 예전에는 그것을 '잠깐의
+  // 실패'로 던져 팀 기록이 같은 묶음을 끝없이 다시 보냈다 — too-large 로 알려 묶음을 줄이게 한다.
+  it('본문이 앞단 한도를 넘으면(code 없는 413) too-large 이고, 줄인 묶음은 간다', async () => {
+    const { sync } = harness();
+    await sync.refresh();
+
+    server.eventsBodyLimit = 1024;
+    const long = {
+      ...draft,
+      body: {
+        ...body,
+        record: { ...body.record, message: 'x'.repeat(4000) },
+      },
+    };
+    await expect(sync.sendTeamEvents('team-acme', [long])).resolves.toBe(
+      'too-large',
+    );
+    expect(server.events.size).toBe(0);
+    await expect(sync.sendTeamEvents('team-acme', [draft])).resolves.toBe(
+      'sent',
+    );
+    expect(server.events.get('team-acme')).toHaveLength(1);
+  });
+
   it('팀 목록에서 사라져도, 모두 지워도(볼트 초기화) 그 팀 호스트를 알린다', async () => {
     const onTeamForgotten = jest.fn();
     const { sync } = harness({ onTeamForgotten });
@@ -1708,24 +2657,39 @@ describe('team sync — 스토어 배관', () => {
     ).not.toContain('acme-bastion');
   });
 
-  it('앱 저장소에는 팀 칸만 남기고 비밀값은 남기지 않는다', async () => {
+  // 앱 상태는 한 키에 한 값으로 쓴다. 팀 칸까지 넣으면 큰 팀에서 2MB 를 넘어 안드로이드가 다시 켤 때 못 읽었다.
+  // 팀 칸은 팀마다 따로 남긴다(store/team-vault-storage.ts).
+  it('팀 칸은 앱 상태 값에 넣지 않고 팀마다 따로 남긴다 — 비밀값은 어디에도 남기지 않는다', async () => {
     server.teams = [acmeTeam()];
     bootUnlocked();
     await act(async () => {
       await useMobileAppStore.getState().syncNow();
     });
     await settleUntil(
-      () => useMobileAppStore.getState().teamVaults.length === 1,
+      () => useMobileAppStore.getState().teamVaults[0]?.state === 'ready',
     );
+    await settleUntil(() => storedNow().has(TEAM_VAULTS_INDEX_KEY));
 
     const persisted = useMobileAppStore.persist
       .getOptions()
       .partialize?.(useMobileAppStore.getState()) as Record<string, unknown>;
-
-    expect(persisted.teamVaults).toEqual(
-      useMobileAppStore.getState().teamVaults,
-    );
+    expect(persisted).not.toHaveProperty('teamVaults');
     expect(persisted).not.toHaveProperty('teamSecrets');
+
+    const stored = storedNow();
+    const reread = await createTeamVaultStore({
+      getItem: async key => stored.get(key) ?? null,
+      setItem: async () => undefined,
+      removeItem: async () => undefined,
+    }).load();
+    expect(reread).toEqual(useMobileAppStore.getState().teamVaults);
+    const teamValues = [...stored]
+      .filter(([key]) => key.startsWith('dolgate-mobile-team-vault'))
+      .map(([, value]) => value)
+      .join('\n');
+    expect(teamValues).toContain('acme-bastion');
+    expect(teamValues).not.toContain('team-pw');
+    expect(teamValues).not.toContain('my-pw');
   });
 
   it('로그아웃하면 팀 것도 지운다', async () => {
@@ -1743,6 +2707,60 @@ describe('team sync — 스토어 배관', () => {
     expect(useMobileAppStore.getState().teamVaults).toEqual([]);
     expect(useMobileAppStore.getState().teamSecrets).toEqual({});
     expect(mockKeychainStore.has(TEAM_SECRETS_SERVICE)).toBe(false);
+  });
+
+  // 서버 주소를 바꾸면 옛 서버에서는 로그아웃한 것과 같다. 예전에는 서버 기다리기가 남겨 둔 팀 것을 그대로
+  // 두어, 다른 계정으로 다시 로그인한 홈에 앞 계정의 팀 호스트가 보이고 앞 계정의 팀 비밀값이 앱에 남았다.
+  it('서버 기다리기(로그인 화면)에서 서버 주소를 바꾸면 남겨 둔 팀 것도 지운다 — 팀 칸·팀 비밀값·키체인·팀마다 나눠 둔 칸', async () => {
+    server.teams = [acmeTeam()];
+    bootUnlocked();
+    await act(async () => {
+      await useMobileAppStore.getState().syncNow();
+    });
+    await settleUntil(
+      () =>
+        mockKeychainStore.has(TEAM_SECRETS_SERVICE) &&
+        storedNow().has(TEAM_VAULTS_INDEX_KEY),
+    );
+    expect(useMobileAppStore.getState().teamVaults).toHaveLength(1);
+    expect(Object.keys(useMobileAppStore.getState().teamSecrets)).toEqual([
+      'team-acme',
+    ]);
+    expect(mockKeychainStore.has(TEAM_SECRETS_SERVICE)).toBe(true);
+    expect(storedNow().has(TEAM_VAULTS_INDEX_KEY)).toBe(true);
+    act(() => {
+      useMobileAppStore.setState({
+        teamAwsKeyRejections: { 'acme-aws': true },
+      });
+      enterServerWaitShape();
+    });
+
+    await act(async () => {
+      await useMobileAppStore
+        .getState()
+        .updateSettings({ serverUrl: 'https://other.example.com' });
+    });
+
+    const state = useMobileAppStore.getState();
+    expect(state.settings.serverUrl).toBe('https://other.example.com');
+    expect(state.auth.status).toBe('unauthenticated');
+    expect(state.teamVaults).toEqual([]);
+    expect(state.teamSecrets).toEqual({});
+    expect(state.teamAwsKeyRejections).toEqual({});
+    expect(mockKeychainStore.has(TEAM_SECRETS_SERVICE)).toBe(false);
+    const teamVaultKeys = () =>
+      [...storedNow().keys()].filter(key =>
+        key.startsWith('dolgate-mobile-team-vault:'),
+      );
+    await settleUntil(() => teamVaultKeys().length === 0);
+    expect(teamVaultKeys()).toEqual([]);
+    const stored = storedNow();
+    const reread = await createTeamVaultStore({
+      getItem: async key => stored.get(key) ?? null,
+      setItem: async () => undefined,
+      removeItem: async () => undefined,
+    }).load();
+    expect(reread).toEqual([]);
   });
 
   it('볼트를 초기화하면 팀 것도 지운다', async () => {
@@ -1856,6 +2874,349 @@ describe('team sync — 스토어 배관', () => {
       appStateSpy.mockRestore();
       resetMobileStoreRuntimeForTests();
     }
+  });
+
+  // ── 합친 감시 ──
+  /**
+   * RN 시험 환경의 AppState 는 흉내라 앞에 있다고 하지 않는다 — 이 시험 동안만 앞에 있게 하고, 앞뒤 바꾸기를 넘겨준다.
+   * 끝나면 스토어가 돌리던 것(감시 루프)을 내려놓는다.
+   */
+  async function inForeground(
+    body: (
+      moveTo: (next: 'active' | 'background') => Promise<void>,
+    ) => Promise<void>,
+  ): Promise<void> {
+    const appState = AppState as unknown as { currentState: unknown };
+    const currentState = appState.currentState;
+    appState.currentState = 'active';
+    const appStateSpy = jest.spyOn(AppState, 'addEventListener');
+    try {
+      await body(async next => {
+        const listener = appStateSpy.mock.calls.find(
+          ([event]) => event === 'change',
+        )?.[1] as ((state: string) => void) | undefined;
+        expect(listener).toBeDefined();
+        appState.currentState = next;
+        await act(async () => {
+          listener?.(next);
+        });
+      });
+    } finally {
+      appState.currentState = currentState;
+      appStateSpy.mockRestore();
+      resetMobileStoreRuntimeForTests();
+    }
+  }
+
+  const teamWatchRequests = () =>
+    server.requests.filter(line =>
+      /^GET \/teams\/[^/]+\/sync\/watch$/.test(line),
+    );
+  const watchAllRequests = () =>
+    server.requests.filter(line => line === 'POST /sync/watch/all').length;
+  /** 합친 감시 하나가 서버에서 기다리고, 그 팀 값이 이것이다. */
+  const heldWith = (teams: Record<string, string>) =>
+    server.heldWatchAll.length === 1 &&
+    JSON.stringify(server.heldWatchAll[0].known.teams) ===
+      JSON.stringify(teams);
+
+  it('서버가 합친 감시를 알면 개인과 팀을 한 요청으로 기다린다 — 팀마다 감시는 없고, 바뀐 쪽만 받으며, 뒤로 가면 끊는다', async () => {
+    const acme = acmeTeam();
+    server.teams = [acme];
+    server.watchAllEnabled = true;
+    server.holdWatch = true;
+    await inForeground(async moveTo => {
+      bootUnlocked();
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      await settleUntil(() => heldWith({ 'team-acme': teamWatchEtag(acme) }));
+      expect(heldWith({ 'team-acme': teamWatchEtag(acme) })).toBe(true);
+      expect(server.heldWatchAll[0].known.personal).toBe('"1"');
+      expect(server.requests).not.toContain('GET /sync/watch');
+      expect(teamWatchRequests()).toEqual([]);
+
+      // 팀이 바뀌면 그 팀만 받는다 — 개인은 당기지 않는다.
+      server.requests = [];
+      acme.records.snippets = [
+        sealed(
+          'acme-snippet-2',
+          {
+            id: 'acme-snippet-2',
+            label: 'uptime',
+            command: 'uptime',
+            createdAt: UPDATED_AT,
+            updatedAt: UPDATED_AT,
+          },
+          acme.dekBase64,
+        ),
+      ];
+      acme.revision += 1;
+      server.wakeWatchAll();
+      await settleUntil(() => heldWith({ 'team-acme': teamWatchEtag(acme) }));
+      expect(
+        useMobileAppStore
+          .getState()
+          .teamVaults[0]?.snippets.map(snippet => snippet.id),
+      ).toEqual(['acme-snippet-2']);
+      expect(server.requests).toEqual([
+        'GET /teams/team-acme/sync',
+        'POST /sync/watch/all',
+      ]);
+
+      // 개인이 바뀌면 개인 동기화를 한다 — 팀 레코드는 받지 않는다.
+      server.requests = [];
+      server.personalEtag = '"2"';
+      server.wakeWatchAll();
+      await settleUntil(
+        () =>
+          server.requests.includes('GET /sync') &&
+          server.heldWatchAll[0]?.known.personal === '"2"',
+      );
+      expect(server.heldWatchAll[0]?.known.personal).toBe('"2"');
+      expect(server.requests).not.toContain('GET /teams/team-acme/sync');
+      expect(teamWatchRequests()).toEqual([]);
+
+      await moveTo('background');
+      await settleUntil(() => server.heldWatchAll.length === 0);
+      expect(server.heldWatchAll).toEqual([]);
+    });
+  });
+
+  it('기다리는 사이 새 팀이 열리면 그 대기를 끊고 새 팀까지 함께 기다린다 — 빠진 팀은 다음 대기에서 뺀다', async () => {
+    server.watchAllEnabled = true;
+    server.holdWatch = true;
+    await inForeground(async () => {
+      bootUnlocked();
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      await settleUntil(
+        () => heldWith({}) && server.requests.includes('GET /teams'),
+      );
+      expect(heldWith({})).toBe(true);
+
+      // 당겨서 새로 고침 — 그사이 들어간 팀이 열린다.
+      const acme = acmeTeam();
+      server.teams = [acme];
+      const abortsBefore = server.watchAllAborts;
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      await settleUntil(() => heldWith({ 'team-acme': teamWatchEtag(acme) }));
+      expect(heldWith({ 'team-acme': teamWatchEtag(acme) })).toBe(true);
+      expect(server.watchAllAborts).toBe(abortsBefore + 1);
+      expect(useMobileAppStore.getState().teamVaults[0]?.hosts).toHaveLength(2);
+
+      // 팀에서 빠지면(서버는 개인 리비전도 올린다) 그 팀을 지우고, 다음 대기는 그 팀 없이 기다린다 — 끊지 않는다.
+      // 답을 담는 중의 바뀜이라 감시 루프를 다시 시작하지 않는다: 다음 대기 하나만 나간다.
+      server.requests = [];
+      acme.member = false;
+      server.personalEtag = '"2"';
+      server.wakeWatchAll();
+      await settleUntil(
+        () => heldWith({}) && server.heldWatchAll[0]?.known.personal === '"2"',
+      );
+      expect(heldWith({})).toBe(true);
+      expect(useMobileAppStore.getState().teamVaults).toEqual([]);
+      expect(server.watchAllAborts).toBe(abortsBefore + 1);
+      expect(watchAllRequests()).toBe(1);
+      expect(teamWatchRequests()).toEqual([]);
+    });
+  });
+
+  it('옛 서버(합친 감시 모름)면 개인 감시와 팀마다 감시를 그대로 쓴다', async () => {
+    server.teams = [acmeTeam()];
+    server.watchEnabled = true;
+    server.holdWatch = true;
+    await inForeground(async () => {
+      bootUnlocked();
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      const held = (path: string) =>
+        server.heldWatches.some(item => item.path === path && !item.aborted);
+      await settleUntil(
+        () => held('/sync/watch') && held('/teams/team-acme/sync/watch'),
+      );
+      expect(held('/sync/watch')).toBe(true);
+      expect(held('/teams/team-acme/sync/watch')).toBe(true);
+      expect(watchAllRequests()).toBe(0);
+    });
+  });
+
+  it('안다고 한 서버가 합친 감시를 거절하면(앞단이 막음) 개인 감시와 팀마다 감시로 물러서고, 다음 당기기에도 다시 쓰지 않는다', async () => {
+    server.teams = [acmeTeam()];
+    server.watchAllEnabled = true;
+    server.blockWatchAll = true;
+    server.holdWatch = true;
+    await inForeground(async () => {
+      bootUnlocked();
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      const teamWatch = '/teams/team-acme/sync/watch';
+      const held = (path: string) =>
+        server.heldWatches.filter(item => item.path === path && !item.aborted)
+          .length;
+      await settleUntil(
+        () => held('/sync/watch') === 1 && held(teamWatch) === 1,
+      );
+      expect(held('/sync/watch')).toBe(1);
+      expect(held(teamWatch)).toBe(1);
+      expect(watchAllRequests()).toBe(1);
+
+      // 당기기가 /api/info(합친 감시를 안다고 함)를 다시 읽어도 다시 켜지 않는다 — 팀 감시도 그대로 둔다.
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      await settleUntil(() => false);
+      expect(watchAllRequests()).toBe(1);
+      expect(held(teamWatch)).toBe(1);
+      expect(
+        server.heldWatches.filter(item => item.path === teamWatch),
+      ).toEqual([{ path: teamWatch, aborted: false }]);
+    });
+  });
+
+  it('서버가 옛 버전으로 내려가면(합친 감시를 모름) 다음 당기기에서 팀마다 감시로 돌아간다', async () => {
+    const acme = acmeTeam();
+    server.teams = [acme];
+    server.watchAllEnabled = true;
+    server.holdWatch = true;
+    await inForeground(async () => {
+      bootUnlocked();
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      await settleUntil(() => heldWith({ 'team-acme': teamWatchEtag(acme) }));
+      expect(teamWatchRequests()).toEqual([]);
+
+      server.watchAllEnabled = false;
+      server.watchEnabled = true;
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      const teamWatch = '/teams/team-acme/sync/watch';
+      await settleUntil(() =>
+        server.heldWatches.some(
+          item => item.path === teamWatch && !item.aborted,
+        ),
+      );
+      expect(
+        server.heldWatches.filter(
+          item => item.path === teamWatch && !item.aborted,
+        ),
+      ).toHaveLength(1);
+    });
+  });
+
+  it('서버가 합친 감시를 알게 되면(업데이트) 다음 당기기에서 돌던 팀마다 감시를 멈춘다', async () => {
+    server.teams = [acmeTeam()];
+    server.watchEnabled = true;
+    server.holdWatch = true;
+    await inForeground(async () => {
+      bootUnlocked();
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      const teamWatch = '/teams/team-acme/sync/watch';
+      const heldTeamWatches = () =>
+        server.heldWatches.filter(
+          item => item.path === teamWatch && !item.aborted,
+        );
+      await settleUntil(() => heldTeamWatches().length === 1);
+      expect(heldTeamWatches()).toHaveLength(1);
+
+      // 서버를 새 판으로 올렸다 — 다음 당기기가 /api/info 로 알게 된다. 팀 목록을 다시 읽어도 돌던 루프는 저절로 멈추지 않는다.
+      server.watchAllEnabled = true;
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      await settleUntil(() => heldTeamWatches().length === 0);
+      expect(heldTeamWatches()).toEqual([]);
+      expect(
+        server.heldWatches.filter(item => item.path === teamWatch),
+      ).toEqual([{ path: teamWatch, aborted: true }]);
+    });
+  });
+
+  it('access 토큰이 만료돼 합친 감시가 401 이면 개인 동기화를 돌리고(토큰 갱신), 다시 기다린다', async () => {
+    const acme = acmeTeam();
+    server.teams = [acme];
+    server.watchAllEnabled = true;
+    server.holdWatch = true;
+    server.watchAllStatusOnce = 401;
+    await inForeground(async () => {
+      bootUnlocked();
+      const syncNow = useMobileAppStore.getState().syncNow;
+      const loopPulls = jest.fn(() => syncNow());
+      act(() => {
+        useMobileAppStore.setState({ syncNow: loopPulls });
+      });
+      try {
+        await act(async () => {
+          await syncNow();
+        });
+        await settleUntil(() => heldWith({ 'team-acme': teamWatchEtag(acme) }));
+        expect(server.watchAllStatusOnce).toBeNull();
+        expect(heldWith({ 'team-acme': teamWatchEtag(acme) })).toBe(true);
+        // 개인은 그대로였지만 401 이라 감시 루프가 개인 동기화를 돌렸다(그것이 토큰을 갱신한다).
+        expect(loopPulls).toHaveBeenCalledTimes(1);
+      } finally {
+        useMobileAppStore.setState({ syncNow });
+      }
+    });
+  });
+
+  it('물러선 직후의 개인 당기기가 실패해도(앞단 장애) 팀마다 감시는 물러서기가 바로 켠다', async () => {
+    const acme = acmeTeam();
+    server.teams = [acme];
+    server.watchAllEnabled = true;
+    server.holdWatch = true;
+    await inForeground(async () => {
+      bootUnlocked();
+      await act(async () => {
+        await useMobileAppStore.getState().syncNow();
+      });
+      await settleUntil(() => heldWith({ 'team-acme': teamWatchEtag(acme) }));
+
+      // 이제 앞단이 합친 감시를 막고, 다음 개인 당기기도 실패한다 — 팀 목록을 다시 읽어 줄 것이 없다.
+      const watchAllBefore = watchAllRequests();
+      server.blockWatchAll = true;
+      server.pullFailures = 1;
+      acme.records.snippets = [
+        sealed(
+          'acme-snippet-2',
+          {
+            id: 'acme-snippet-2',
+            label: 'uptime',
+            command: 'uptime',
+            createdAt: UPDATED_AT,
+            updatedAt: UPDATED_AT,
+          },
+          acme.dekBase64,
+        ),
+      ];
+      acme.revision += 1;
+      server.wakeWatchAll();
+      const teamWatch = '/teams/team-acme/sync/watch';
+      await settleUntil(
+        () =>
+          server.pullFailures === 0 &&
+          server.heldWatches.some(
+            item => item.path === teamWatch && !item.aborted,
+          ),
+      );
+      expect(server.pullFailures).toBe(0);
+      expect(
+        server.heldWatches.filter(
+          item => item.path === teamWatch && !item.aborted,
+        ),
+      ).toHaveLength(1);
+      // 막힌 합친 감시는 한 번만 보냈다.
+      expect(watchAllRequests() - watchAllBefore).toBe(1);
+    });
   });
 });
 
@@ -2166,6 +3527,91 @@ describe('team history — 스토어 배관', () => {
 
     await act(async () => {
       await useMobileAppStore.getState().logout();
+    });
+    await settleUntil(() => lastStored('dolgate-mobile-team-history') === null);
+
+    expect(server.events.size).toBe(0);
+    expect(lastStored('dolgate-mobile-team-history')).toBeNull();
+    expect(lastStored('dolgate-mobile-team-history-open')).toBeNull();
+  });
+
+  it('서버 기다리기에서 서버 주소를 바꾸면 못 올린 팀 기록도 버린다 — 새 서버나 다음 계정으로 가지 않는다', async () => {
+    await bootWithTeamHistory();
+    server.eventsOffline = true;
+    act(() => {
+      useMobileAppStore.setState({
+        sessions: [terminal('t-team', 'acme-app', 'connected')],
+      });
+    });
+    await settleUntil(
+      () => typeof lastStored('dolgate-mobile-team-history') === 'string',
+    );
+    expect(lastStored('dolgate-mobile-team-history')).toContain('"start"');
+    // 연결이 끝났다(끝 줄도 못 올림). 그 뒤 앱을 다시 켰는데 서버가 답하지 않는다(서버 기다리기).
+    act(() => {
+      useMobileAppStore.setState({
+        sessions: [terminal('t-team', 'acme-app', 'closed')],
+      });
+    });
+    await settleUntil(() =>
+      String(lastStored('dolgate-mobile-team-history')).includes('"end"'),
+    );
+    expect(lastStored('dolgate-mobile-team-history')).toContain('"end"');
+    act(() => {
+      enterServerWaitShape();
+    });
+
+    await act(async () => {
+      await useMobileAppStore
+        .getState()
+        .updateSettings({ serverUrl: 'https://other.example.com' });
+    });
+    await settleUntil(() => lastStored('dolgate-mobile-team-history') === null);
+
+    expect(server.events.size).toBe(0);
+    expect(lastStored('dolgate-mobile-team-history')).toBeNull();
+    expect(lastStored('dolgate-mobile-team-history-open')).toBeNull();
+  });
+
+  // 팀 받기의 지우기는 호스트가 있는 팀만 그 팀 기록을 버린다(그 팀 호스트의 연결을 닫으며). 호스트가 다 지워진 팀에 못
+  // 올린 줄은 팀 기록 쪽 지우기가 버린다 — 남기면 나중에 같은 팀의 다른 계정으로 올라갈 수 있다.
+  it('서버 기다리기에서 서버 주소를 바꾸면 호스트가 다 지워진 팀에 못 올린 줄도 버린다', async () => {
+    await bootWithTeamHistory();
+    server.eventsOffline = true;
+    act(() => {
+      useMobileAppStore.setState({
+        sessions: [terminal('t-team', 'acme-app', 'connected')],
+      });
+    });
+    await settleUntil(
+      () => typeof lastStored('dolgate-mobile-team-history') === 'string',
+    );
+    expect(lastStored('dolgate-mobile-team-history')).toContain('"start"');
+    // 연결이 끝났다(끝 줄도 못 올림). 그 뒤 앱을 다시 켰는데 서버가 답하지 않는다(서버 기다리기).
+    act(() => {
+      useMobileAppStore.setState({
+        sessions: [terminal('t-team', 'acme-app', 'closed')],
+      });
+    });
+    await settleUntil(() =>
+      String(lastStored('dolgate-mobile-team-history')).includes('"end"'),
+    );
+    expect(lastStored('dolgate-mobile-team-history')).toContain('"end"');
+    // 그 뒤 팀의 호스트가 다 지워졌다(받은 팀 칸에 호스트가 없다).
+    act(() => {
+      useMobileAppStore.setState(state => ({
+        teamVaults: state.teamVaults.map(vault => ({ ...vault, hosts: [] })),
+      }));
+    });
+    expect(useMobileAppStore.getState().teamVaults[0]?.hosts).toEqual([]);
+    act(() => {
+      enterServerWaitShape();
+    });
+
+    await act(async () => {
+      await useMobileAppStore
+        .getState()
+        .updateSettings({ serverUrl: 'https://other.example.com' });
     });
     await settleUntil(() => lastStored('dolgate-mobile-team-history') === null);
 

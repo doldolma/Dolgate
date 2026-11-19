@@ -54,6 +54,7 @@ import {
 } from '@dolssh/shared-core';
 import { fromByteArray, toByteArray } from 'base64-js';
 import { APP_VERSION } from './app-metadata';
+import { compareText } from './text-compare';
 import { getServerUrlValidationMessage } from '../i18n/shared-messages';
 import { getAppLocale, t } from '../i18n';
 
@@ -357,6 +358,32 @@ export function getSettingsValidationMessage(serverUrl: string): string | null {
   return getServerUrlValidationMessage(serverUrl);
 }
 
+/**
+ * 세션과 그 세션을 준 서버. 갱신 토큰은 이 서버에만 보낸다 — 저장된 앱 상태를 못 읽어 설정의 서버 주소가
+ * 기본값으로 돌아갔을 때, 앱이 다른 서버로 갱신 토큰을 보냈다. 저장 세션에도 함께 적는다(옛 저장 모양에는 없다 — 옛 앱이
+ * 읽어도 모르는 칸일 뿐이다).
+ */
+export type IssuedAuthSession = AuthSession & { issuerServerUrl?: string };
+
+/** 세션을 준 서버. 옛 저장 모양이면 null. */
+export function sessionIssuerServerUrl(session: AuthSession): string | null {
+  const issuer = (session as IssuedAuthSession).issuerServerUrl;
+  return typeof issuer === 'string' && issuer ? issuer : null;
+}
+
+/** 그 서버가 세션을 준 서버인가. 어느 서버 것인지 모르는 옛 세션이면 참이다(부르는 쪽이 먼저 묶는다). */
+export function isSessionServer(session: AuthSession, serverUrl: string): boolean {
+  const issuer = sessionIssuerServerUrl(session);
+  if (!issuer) {
+    return true;
+  }
+  try {
+    return normalizeServerUrl(issuer) === normalizeServerUrl(serverUrl);
+  } catch {
+    return false;
+  }
+}
+
 export async function loadStoredAuthSession(): Promise<AuthSession | null> {
   const credentials = await Keychain.getGenericPassword({
     service: AUTH_SESSION_SERVICE,
@@ -643,8 +670,8 @@ async function buildAuthRequestHeaders(): Promise<Record<string, string>> {
 export async function fetchExchangeSession(
   serverUrl: string,
   code: string,
-): Promise<AuthSession> {
-  return fetchJson<AuthSession>(
+): Promise<IssuedAuthSession> {
+  const session = await fetchJson<AuthSession>(
     new URL('/auth/exchange', normalizeServerUrl(serverUrl)).toString(),
     {
       method: 'POST',
@@ -652,14 +679,20 @@ export async function fetchExchangeSession(
       body: JSON.stringify({ code }),
     },
   );
+  // 받은 서버를 세션에 적는다 — 요청 사이 설정이 바뀌어도 이 세션은 이 서버 것이다(IssuedAuthSession 주석).
+  return { ...session, issuerServerUrl: normalizeServerUrl(serverUrl) };
 }
 
 export async function refreshAuthSession(
   serverUrl: string,
   session: AuthSession,
   options?: FetchRequestOptions,
-): Promise<AuthSession> {
-  return fetchJson<AuthSession>(
+): Promise<IssuedAuthSession> {
+  // 갱신 토큰은 그 세션을 준 서버에만 보낸다(IssuedAuthSession 주석).
+  if (!isSessionServer(session, serverUrl)) {
+    throw new Error(t('mobileLib.sessionServerMismatch'));
+  }
+  const refreshed = await fetchJson<AuthSession>(
     new URL('/auth/refresh', normalizeServerUrl(serverUrl)).toString(),
     {
       method: 'POST',
@@ -670,13 +703,15 @@ export async function refreshAuthSession(
     },
     options,
   );
+  return { ...refreshed, issuerServerUrl: normalizeServerUrl(serverUrl) };
 }
 
 export async function logoutRemoteSession(
   serverUrl: string,
   session: AuthSession | null,
 ): Promise<void> {
-  if (!session?.tokens.refreshToken) {
+  // 다른 서버에는 갱신 토큰을 보내지 않는다(IssuedAuthSession 주석) — 로그아웃은 이 기기에서만 끝난다.
+  if (!session?.tokens.refreshToken || !isSessionServer(session, serverUrl)) {
     return;
   }
 
@@ -1208,15 +1243,27 @@ export function describeOversizedSyncRecords(
     : t('store.syncRecordsTooLarge', { name: first.label, size, count: rest.length });
 }
 
+/**
+ * 레코드를 여는 쪽. 키(base64)를 주면 레코드마다 푼다. 함수를 주면 그것이 연다 — 팀 받기는 앞서 푼 값을 다시
+ * 쓰려고 이것을 준다(store/team-sync.ts).
+ */
+export type SyncRecordKey = string | ((record: SyncRecord) => unknown);
+
+/** 레코드 하나를 푼다(동기화 봉투, AES-GCM). */
+export function openSyncRecord<T>(record: SyncRecord, keyBase64: string): T {
+  return decodeEncryptedPayload<T>(record.encrypted_payload, keyBase64);
+}
+
 export function decodeSyncRecords<T>(
   records: SyncRecord[],
-  keyBase64: string,
+  key: SyncRecordKey,
 ): T[] {
-  return records
-    .filter(record => !record.deleted_at)
-    .map(record =>
-      decodeEncryptedPayload<T>(record.encrypted_payload, keyBase64),
-    );
+  const open =
+    typeof key === 'string'
+      ? (record: SyncRecord) =>
+          decodeEncryptedPayload<T>(record.encrypted_payload, key)
+      : (record: SyncRecord) => key(record) as T;
+  return records.filter(record => !record.deleted_at).map(open);
 }
 
 /**
@@ -1242,9 +1289,9 @@ export function decodeSshHosts(
 
 export function decodeSupportedHosts(
   payload: SyncPayloadV2,
-  keyBase64: string,
+  key: SyncRecordKey,
 ): HostRecord[] {
-  return decodeSyncRecords<HostRecord>(payload.hosts, keyBase64).filter(
+  return decodeSyncRecords<HostRecord>(payload.hosts, key).filter(
     host =>
       isSshHostRecord(host) ||
       isAwsEc2HostRecord(host) ||
@@ -1263,26 +1310,26 @@ export function resolveMobileSyncDataFloor(
 
 export function decodeGroups(
   payload: SyncPayloadV2,
-  keyBase64: string,
+  key: SyncRecordKey,
 ): GroupRecord[] {
-  return decodeSyncRecords<GroupRecord>(payload.groups, keyBase64);
+  return decodeSyncRecords<GroupRecord>(payload.groups, key);
 }
 
 export function decodeKnownHosts(
   payload: SyncPayloadV2,
-  keyBase64: string,
+  key: SyncRecordKey,
 ): KnownHostRecord[] {
-  return decodeSyncRecords<KnownHostRecord>(payload.knownHosts, keyBase64);
+  return decodeSyncRecords<KnownHostRecord>(payload.knownHosts, key);
 }
 
 export function decodeManagedSecrets(
   payload: SyncPayloadV2,
-  keyBase64: string,
+  key: SyncRecordKey,
 ): ManagedSecretsMap {
   const next: ManagedSecretsMap = {};
   for (const record of decodeSyncRecords<ManagedSecretPayload>(
     payload.secrets,
-    keyBase64,
+    key,
   )) {
     next[record.secretRef] = record;
   }
@@ -1291,35 +1338,34 @@ export function decodeManagedSecrets(
 
 export function decodeAwsProfiles(
   payload: SyncPayloadV2,
-  keyBase64: string,
+  key: SyncRecordKey,
 ): ManagedAwsProfilePayload[] {
   return decodeSyncRecords<ManagedAwsProfilePayload>(
     payload.awsProfiles,
-    keyBase64,
-  ).sort((left, right) => left.name.localeCompare(right.name));
+    key,
+  ).sort((left, right) => compareText(left.name, right.name));
 }
 
 export function decodeTailnets(
   payload: SyncPayloadV2,
-  keyBase64: string,
+  key: SyncRecordKey,
 ): TailnetPayload[] {
   // 구버전 서버는 tailnets 필드 자체를 모른다.
-  return decodeSyncRecords<TailnetPayload>(payload.tailnets ?? [], keyBase64)
+  return decodeSyncRecords<TailnetPayload>(payload.tailnets ?? [], key)
     .filter(
       tailnet => typeof tailnet.id === 'string' && tailnet.id.trim().length > 0,
     )
-    .sort((left, right) => left.label.localeCompare(right.label));
+    .sort((left, right) => compareText(left.label, right.label));
 }
 
 export function decodeSnippets(
   payload: SyncPayloadV2,
-  keyBase64: string,
+  key: SyncRecordKey,
 ): SnippetRecord[] {
   // 구버전 서버는 snippets 필드 자체를 모른다.
-  return decodeSyncRecords<SnippetRecord>(
-    payload.snippets ?? [],
-    keyBase64,
-  ).sort((left, right) => left.label.localeCompare(right.label));
+  return decodeSyncRecords<SnippetRecord>(payload.snippets ?? [], key).sort(
+    (left, right) => compareText(left.label, right.label),
+  );
 }
 
 export function buildKnownHostsSyncPayload(
@@ -1480,7 +1526,7 @@ export function deriveSecretMetadata(
         updatedAt: record.updatedAt,
       }),
     )
-    .sort((left, right) => left.label.localeCompare(right.label));
+    .sort((left, right) => compareText(left.label, right.label));
 }
 
 export function mergePromptedSecrets(

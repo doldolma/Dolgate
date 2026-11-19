@@ -146,6 +146,40 @@ describe("TeamApi", () => {
     await expect(api.getRecords(lease(), "t1", null)).rejects.toMatchObject({ code: null, message: "code 없는 실패입니다." });
   });
 
+  // 서버 앞의 리버스 프록시는 본문이 크면 서버에 닿기 전에 HTML 413 을 준다 — code 가 없다. 그것도 '요청이 너무
+  // 큼'으로 봐야 기록·녹화가 같은 요청을 끝없이 다시 보내지 않는다.
+  it("takes a proxy's 413 without a code as a request that is too large, and keeps the server's own 413 code", async () => {
+    const api = new TeamApi({
+      refreshSession: vi.fn(),
+      getAccessToken: () => "access-old",
+      getClientIdentificationHeaders: () => ({}),
+    });
+    const nginx413 =
+      "<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(nginx413, { status: 413, headers: { "content-type": "text/html" } })),
+    );
+    const event = { id: "6e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b", createdAt: "2026-11-17T00:00:00.000Z", payload: "x" };
+    await expect(api.appendTeamEvents(lease(), "t1", [event])).rejects.toMatchObject({
+      status: 413,
+      code: "team_request_too_large",
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ error: "녹화가 한 개 최대를 넘었습니다.", code: "team_replay_too_large" }, 413)),
+    );
+    await expect(api.putTeamReplayExtra(lease(), "t1", "r1", "snapshot", 1, new Uint8Array(4))).rejects.toMatchObject({
+      status: 413,
+      code: "team_replay_too_large",
+    });
+
+    // 다른 상태의 code 없는 실패는 그대로 code 가 없다.
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>bad gateway</html>", { status: 502 })));
+    await expect(api.appendTeamEvents(lease(), "t1", [event])).rejects.toMatchObject({ status: 502, code: null });
+  });
+
   // 압축 프록시(nginx gzip·Cloudflare)는 ETag 를 W/ 로 약하게 바꾼다. 서버가 낸 모양으로 되돌려 둬야 다음 요청에
   // 그대로 돌려줘도 옛 서버까지 같은 값으로 본다.
   it("reads a proxy-weakened ETag in the form the server sent", async () => {

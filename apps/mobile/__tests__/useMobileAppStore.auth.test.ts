@@ -45,6 +45,10 @@ import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
 } from "../src/store/useMobileAppStore";
+import {
+  createTeamVaultStore,
+  TEAM_VAULTS_INDEX_KEY,
+} from "../src/store/team-vault-storage";
 import { listHosts, teamAwsKeyToEnter } from "../src/store/vault-catalog";
 import { STSClient } from "@aws-sdk/client-sts";
 
@@ -482,6 +486,226 @@ describe("useMobileAppStore auth and sync flows", () => {
     resetMobileStoreRuntimeForTests();
     await act(async () => {
       resetStore();
+    });
+  });
+
+  // 저장된 앱 상태를 못 읽어(안드로이드는 한 값이 2MB 를 넘으면 못 읽는다) 설정의 서버가 기본값으로 돌아갔을 때, 앱이 기본
+  // 서버로 갱신 토큰을 보내고 로그아웃됐다. 세션은 그 세션을 준 서버와 묶인다.
+  describe("세션은 그 세션을 준 서버와 묶인다", () => {
+    const SELF = "https://self.example.com";
+
+    async function settle(predicate: () => boolean): Promise<void> {
+      for (let index = 0; index < 50 && !predicate(); index += 1) {
+        await act(async () => {
+          await new Promise(resolve => setTimeout(resolve, 0));
+        });
+      }
+    }
+
+    function answerRefreshOnly(): void {
+      fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+        if (new URL(String(input)).pathname === "/auth/refresh") {
+          return createJsonResponse(createAuthSession());
+        }
+        // 그 밖의 요청은 붙들어 둔다 — 이 시험은 어디로 가는지만 본다.
+        return new Promise<Response>(() => undefined);
+      });
+    }
+
+    function failToReadAppState(): void {
+      asyncStorageMock.getItem.mockImplementation(async (key: string) => {
+        if (key === "dolgate-mobile-store") {
+          throw new Error("Row too big to fit into CursorWindow");
+        }
+        return null;
+      });
+    }
+
+    const origins = () =>
+      fetchMock.mock.calls.map(([input]) => new URL(String(input)).origin);
+
+    afterEach(() => {
+      asyncStorageMock.getItem.mockImplementation(async () => null);
+    });
+
+    it("앱 상태를 못 읽었으면 설정을 세션의 서버로 되돌리고, 다른 서버로는 아무것도 보내지 않는다", async () => {
+      mockStoredCredentials({
+        session: { ...createAuthSession(), issuerServerUrl: SELF } as AuthSession,
+      });
+      answerRefreshOnly();
+      failToReadAppState();
+
+      await act(async () => {
+        resetStore({ authGateResolved: false, secureStateReady: false });
+        await useMobileAppStore.persist.rehydrate();
+        await useMobileAppStore.getState().initializeApp();
+      });
+      await settle(() => origins().length > 0);
+
+      expect(useMobileAppStore.getState().settings.serverUrl).toBe(SELF);
+      expect(origins()).toContain(SELF);
+      expect(origins().every(origin => origin === SELF)).toBe(true);
+    });
+
+    it("어느 서버 것인지 모르는 옛 세션은, 앱 상태를 못 읽었으면 어디에도 보내지 않고 지운다", async () => {
+      mockStoredCredentials({ session: createAuthSession() });
+      answerRefreshOnly();
+      failToReadAppState();
+
+      await act(async () => {
+        resetStore({ authGateResolved: false, secureStateReady: false });
+        await useMobileAppStore.persist.rehydrate();
+        await useMobileAppStore.getState().initializeApp();
+      });
+      await settle(() => false);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(useMobileAppStore.getState().auth.status).toBe("unauthenticated");
+      expect(keychainMock.resetGenericPassword).toHaveBeenCalledWith(
+        expect.objectContaining({ service: "dolgate.mobile.auth-session" }),
+      );
+    });
+
+    it("옛 세션은 앱 상태를 읽었으면 지금 서버로 한 번 묶어 저장하고, 그 서버로 갱신한다", async () => {
+      mockStoredCredentials({ session: createAuthSession() });
+      // 오프라인으로 켠다(갱신 실패) — 묶은 것은 갱신과 상관없이 먼저 남아야 한다.
+      fetchMock.mockImplementation(async () => {
+        throw new TypeError("Network request failed");
+      });
+
+      await act(async () => {
+        resetStore({
+          authGateResolved: false,
+          secureStateReady: false,
+          settings: { ...createDefaultMobileSettings(), serverUrl: SELF },
+        });
+        await useMobileAppStore.getState().initializeApp();
+      });
+      await settle(() => origins().length > 0);
+
+      const savedSessions = keychainMock.setGenericPassword.mock.calls
+        .filter(([, , options]) => options?.service === "dolgate.mobile.auth-session")
+        .map(([, value]) => JSON.parse(value as string) as { issuerServerUrl?: string });
+      expect(savedSessions[0]?.issuerServerUrl).toBe(SELF);
+      expect(origins()).toContain(SELF);
+      expect(origins().every(origin => origin === SELF)).toBe(true);
+    });
+
+    it("나눠 둔 팀 칸은 다시 켤 때 읽어 온다 — 앱 상태를 못 읽어도, 다 읽기 전에는 지우지 않는다", async () => {
+      const team = {
+        id: "team-split",
+        name: "Split",
+        role: "member",
+        wrappedTeamDek: "wrapped",
+        state: "ready",
+        errorMessage: null,
+        hosts: [],
+        groups: [],
+        knownHosts: [],
+        awsProfiles: [],
+        tailnets: [],
+        snippets: [],
+        hostPrefs: [],
+      };
+      const disk = new Map<string, string>();
+      await createTeamVaultStore({
+        getItem: async key => disk.get(key) ?? null,
+        setItem: async (key, value) => {
+          disk.set(key, value);
+        },
+        removeItem: async key => {
+          disk.delete(key);
+        },
+      }).save([team as never]);
+      asyncStorageMock.getItem.mockImplementation(async (key: string) => {
+        if (key === "dolgate-mobile-store") {
+          throw new Error("Row too big to fit into CursorWindow");
+        }
+        return disk.get(key) ?? null;
+      });
+      asyncStorageMock.setItem.mockImplementation(async (key: string, value: string) => {
+        disk.set(key, value);
+      });
+      asyncStorageMock.removeItem.mockImplementation(async (key: string) => {
+        disk.delete(key);
+      });
+
+      // 앱이 막 켜졌을 때처럼 — 다 읽기 전이고, 저장 모듈은 아직 아무것도 쓰지 않았다.
+      await act(async () => {
+        useMobileAppStore.setState({ hydrated: false });
+      });
+      resetMobileStoreRuntimeForTests();
+      await act(async () => {
+        // 다 읽기 전의 빈 칸 — 이것을 쓰면 저장된 팀이 지워진다.
+        useMobileAppStore.setState({ teamVaults: [] });
+      });
+      // (잘못) 쓴다면 그것이 다 끝날 시간을 준 뒤 읽는다 — 읽기와 겹치면 곧이어 다시 써져 흔적이 사라진다.
+      await settle(() => false);
+      await act(async () => {
+        await useMobileAppStore.persist.rehydrate();
+      });
+      await settle(() => useMobileAppStore.getState().teamVaults.length > 0);
+
+      expect(useMobileAppStore.getState().teamVaults).toEqual([team]);
+      asyncStorageMock.setItem.mockImplementation(async () => null);
+      asyncStorageMock.removeItem.mockImplementation(async () => null);
+    });
+
+    it("옛 저장 모양(앱 상태 안의 팀 칸)은 다 읽은 뒤 팀마다 따로 옮겨 쓰고, 앱 상태 값에서는 뺀다", async () => {
+      const oldTeam = {
+        id: "team-old",
+        name: "Old",
+        role: "member",
+        wrappedTeamDek: "wrapped",
+        state: "ready",
+        errorMessage: null,
+        hosts: [
+          {
+            id: "old-host",
+            kind: "ssh",
+            label: "old",
+            hostname: "old.internal",
+            port: 22,
+            username: "ops",
+            authType: "password",
+            groupName: null,
+            createdAt: "2026-10-27T00:00:00.000Z",
+            updatedAt: "2026-10-27T00:00:00.000Z",
+          },
+        ],
+        groups: [],
+        knownHosts: [],
+        awsProfiles: [],
+        tailnets: [],
+        snippets: [],
+        hostPrefs: [],
+      };
+      asyncStorageMock.getItem.mockImplementation(async (key: string) =>
+        key === "dolgate-mobile-store"
+          ? JSON.stringify({ state: { teamVaults: [oldTeam] }, version: 0 })
+          : null,
+      );
+      const lastWrite = (key: string) =>
+        asyncStorageMock.setItem.mock.calls.filter(([written]) => written === key).at(-1)?.[1] as
+          | string
+          | undefined;
+
+      await act(async () => {
+        useMobileAppStore.setState({ hydrated: false });
+        await useMobileAppStore.persist.rehydrate();
+      });
+      await settle(() => lastWrite(TEAM_VAULTS_INDEX_KEY) !== undefined);
+
+      expect(useMobileAppStore.getState().teamVaults).toEqual([oldTeam]);
+      expect(
+        JSON.parse(lastWrite(TEAM_VAULTS_INDEX_KEY) ?? "{}").teams.map(
+          (entry: { id: string }) => entry.id,
+        ),
+      ).toEqual(["team-old"]);
+      expect(lastWrite("dolgate-mobile-team-vault:team-old:meta")).toBeDefined();
+      expect(JSON.parse(lastWrite("dolgate-mobile-store") ?? "{}").state).not.toHaveProperty(
+        "teamVaults",
+      );
     });
   });
 

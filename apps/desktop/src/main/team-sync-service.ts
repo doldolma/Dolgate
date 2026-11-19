@@ -12,6 +12,7 @@ import {
   parseTeamInviteLink,
   startSyncWatchLoop,
   SYNC_WATCH_CLIENT_TIMEOUT_MS,
+  syncWatchBackoffMs,
   unwrapTeamDek,
   wrapTeamDek,
   type DnsOverrideRecord,
@@ -60,6 +61,7 @@ import {
   secretMetadataFromSyncedSecret,
   SyncRecordTooLargeError,
   syncRecordLabel,
+  SyncVaultDekMismatchError,
 } from "./sync-service";
 import {
   isTeamApiError,
@@ -157,6 +159,8 @@ export interface TeamSyncServiceOptions {
   storage?: DesktopStateStorage;
   /** 시험용. */
   startWatchLoop?: (options: SyncWatchLoopOptions) => SyncWatchLoop;
+  /** 시험용 — 실패한 맞추기를 다시 할 예약. */
+  setTimer?: (callback: () => void, delayMs: number) => { cancel(): void };
 }
 
 interface TeamLease extends TeamRequestLease {
@@ -202,6 +206,11 @@ interface TeamRuntime {
    * 그대로인 동안 다시 보내지 않고, 남아 있는 동안 받은 것을 적용하지 않는다 — 적용하면 서버 사본으로 갈아 끼워 잃는다.
    */
   oversized: Map<string, OversizedTeamRecord>;
+  /**
+   * 실패한 맞추기를 다시 할 예약과 이어진 실패 수. 끊긴 동안 고친 것은 감시가 깨우지 않는다 — 서버는 그대로라 다시 붙은
+   * 감시도 '그대로'만 받는다. 그래서 실패하면 감시와 같은 간격(2·5·15·30초)으로 다시 올린다. 다 맞추면 지운다.
+   */
+  retry: { timer: { cancel(): void } | null; failures: number };
 }
 
 interface OversizedTeamRecord {
@@ -291,6 +300,12 @@ function liveRecords(payload: TeamSyncPayload, kind: string): SyncRecord[] {
   return (payload[kind] ?? []).filter((record) => !record.deleted_at);
 }
 
+function defaultTimer(callback: () => void, delayMs: number): { cancel(): void } {
+  const handle = setTimeout(callback, delayMs);
+  handle.unref?.();
+  return { cancel: () => clearTimeout(handle) };
+}
+
 function isStale(error: unknown): boolean {
   return (
     error instanceof TeamLeaseExpiredError ||
@@ -307,6 +322,7 @@ export class TeamSyncService {
   private readonly onChanged: () => void;
   private readonly onTeamForgotten: (teamId: string, hostIds: ReadonlySet<string>) => void;
   private readonly startWatchLoop: (options: SyncWatchLoopOptions) => SyncWatchLoop;
+  private readonly setTimer: (callback: () => void, delayMs: number) => { cancel(): void };
   private readonly runtimes = new Map<string, TeamRuntime>();
   private readonly statuses = new Map<string, TeamSyncStatus>();
   private context: AuthSyncContext | null = null;
@@ -324,6 +340,7 @@ export class TeamSyncService {
     this.onChanged = options.onChanged ?? (() => undefined);
     this.onTeamForgotten = options.onTeamForgotten ?? (() => undefined);
     this.startWatchLoop = options.startWatchLoop ?? startSyncWatchLoop;
+    this.setTimer = options.setTimer ?? defaultTimer;
   }
 
   /** 팀마다의 상태. 잘 돌고 있는 팀은 "ready" 다. */
@@ -383,19 +400,20 @@ export class TeamSyncService {
    * 묻지 않고 지나간다 — 남이 고친 것은 감시가 받아 온다.
    */
   pushDirty(): Promise<void> {
-    return Promise.all(
-      [...this.runtimes.values()].map((runtime) => {
-        if (!runtime.queuedPush && !this.hasLocalChanges(runtime)) {
-          return undefined;
-        }
-        if (!runtime.queuedPush) {
-          runtime.queuedPush = this.syncTeam(runtime.teamId, RECORDS_AND_PRIVATE, () => {
-            runtime.queuedPush = null;
-          }).then(() => undefined);
-        }
-        return runtime.queuedPush;
-      }),
-    ).then(() => undefined);
+    return Promise.all([...this.runtimes.values()].map((runtime) => this.pushTeam(runtime))).then(() => undefined);
+  }
+
+  /** 그 팀에 올릴 것이 있으면 올리는 차례를 연다. 줄에 선 차례가 이미 있으면 거기에 붙는다. */
+  private pushTeam(runtime: TeamRuntime): Promise<void> | undefined {
+    if (!runtime.queuedPush && !this.hasLocalChanges(runtime)) {
+      return undefined;
+    }
+    if (!runtime.queuedPush) {
+      runtime.queuedPush = this.syncTeam(runtime.teamId, RECORDS_AND_PRIVATE, () => {
+        runtime.queuedPush = null;
+      }).then(() => undefined);
+    }
+    return runtime.queuedPush;
   }
 
   /** 팀 목록이 바뀌었다고 알린다(팀 관리가 로컬 목록을 먼저 고쳤을 때). */
@@ -682,6 +700,7 @@ export class TeamSyncService {
       tail: Promise.resolve(),
       queuedPush: null,
       oversized: new Map(),
+      retry: { timer: null, failures: 0 },
     };
     this.runtimes.set(teamId, runtime);
     this.statuses.set(teamId, { state: "ready", errorMessage: null });
@@ -696,6 +715,8 @@ export class TeamSyncService {
     runtime.abort.abort();
     runtime.loop?.stop();
     runtime.loop = null;
+    runtime.retry.timer?.cancel();
+    runtime.retry.timer = null;
   }
 
   private markBlocked(teamId: string, state: Exclude<TeamSyncState, "ready">, message: string | null): void {
@@ -758,6 +779,8 @@ export class TeamSyncService {
     try {
       const result = await this.api.watch(teamLease, runtime.teamId, runtime.watch.etag, teamLease.signal);
       if (!result.changed) {
+        // 서버에 닿았다 — 끊긴 동안 못 올린 것이 있으면 지금 올린다(다시 연결된 직후). 서버는 그대로라 감시는 깨지 않는다.
+        this.retryPush(runtime);
         return "unchanged";
       }
       const seen = runtime.watch.seen;
@@ -805,6 +828,8 @@ export class TeamSyncService {
     runtime.watch.etag = pending.etag;
     runtime.watch.seen = pending.seen;
     runtime.watch.pending = null;
+    // 받은 것이 팀 정보나 한쪽(레코드·개인 칸)뿐이었으면 못 올린 다른 쪽이 남아 있을 수 있다.
+    this.retryPush(runtime);
     return true;
   }
 
@@ -845,6 +870,10 @@ export class TeamSyncService {
         changed = (await this.syncPrivate(lease, runtime)) || changed;
       }
       this.statuses.set(runtime.teamId, { state: "ready", errorMessage: null });
+      // 다 올렸으면 다시 할 것이 없다. 한쪽만 받았거나 그 사이 고쳤으면 예약을 그대로 둔다.
+      if (runtime.retry.failures > 0 && !this.hasLocalChanges(runtime)) {
+        this.clearRetry(runtime);
+      }
       if (changed) {
         this.onChanged();
       }
@@ -853,9 +882,50 @@ export class TeamSyncService {
       if (isStale(error) || !lease.isActive()) {
         return false;
       }
-      await this.settleTeamFailure(runtime.teamId, error);
+      if (!(await this.settleTeamFailure(runtime.teamId, error))) {
+        this.scheduleRetry(runtime, error);
+      }
       return false;
     }
+  }
+
+  /**
+   * 맞추기가 실패했다(팀에서 빠짐·앱이 낡음은 빼고 — 그 팀은 멈췄다). 감시와 같은 간격으로 다시 올린다. 다시 해도 같은
+   * 실패 — 너무 커서 붙든 레코드, 옛 볼트 세대 — 는 다시 하지 않는다. 그것을 고치면 그 편집이, 볼트를 다시 열면 팀을 새로
+   * 여는 것이 다시 부른다.
+   */
+  private scheduleRetry(runtime: TeamRuntime, error: unknown): void {
+    runtime.retry.timer?.cancel();
+    runtime.retry.timer = null;
+    if (error instanceof SyncRecordTooLargeError || error instanceof SyncVaultDekMismatchError) {
+      runtime.retry.failures = 0;
+      return;
+    }
+    runtime.retry.failures += 1;
+    runtime.retry.timer = this.setTimer(() => {
+      runtime.retry.timer = null;
+      this.retryPush(runtime);
+    }, syncWatchBackoffMs(runtime.retry.failures));
+  }
+
+  private clearRetry(runtime: TeamRuntime): void {
+    runtime.retry.timer?.cancel();
+    runtime.retry = { timer: null, failures: 0 };
+  }
+
+  /**
+   * 실패한 뒤로 아직 다 맞추지 못했으면 다시 올린다 — 예약한 때와, 감시가 서버에 닿았을 때. 올릴 것이 없으면(받기만
+   * 실패했다) 예약을 지운다 — 받기는 감시가 다시 한다.
+   */
+  private retryPush(runtime: TeamRuntime): void {
+    if (runtime.retry.failures === 0 || this.runtimes.get(runtime.teamId) !== runtime) {
+      return;
+    }
+    if (!runtime.queuedPush && !this.hasLocalChanges(runtime)) {
+      this.clearRetry(runtime);
+      return;
+    }
+    void this.pushTeam(runtime);
   }
 
   /** 팀 하나의 실패. 팀에서 빠졌거나(404) 앱이 낡았으면(426) 그 팀을 멈추고 true. */

@@ -723,10 +723,17 @@ const TEAM_API_ERROR_KEYS = new Map<string, string>([
   ["team_replay_deleted", "teams.api.replayDeleted"],
 ]);
 
+/** 서버가 본문이 너무 큰 요청에 붙이는 code(sync-api respondTeamBodyError). */
+const TEAM_REQUEST_TOO_LARGE = "team_request_too_large";
+
 function toError(status: number, failure: { message: string; code: string | null }): Error {
   if (status === 409 && isVaultEpochRejectionCode(failure.code ?? "")) {
     return new SyncVaultDekMismatchError(failure.message);
   }
-  const key = failure.code ? TEAM_API_ERROR_KEYS.get(failure.code) : undefined;
-  return new TeamApiError(status, failure.code, key ? t(key) : failure.message);
+  // 서버의 413 에는 code 가 붙는다(team_request_too_large·team_replay_too_large). 서버 앞의 리버스 프록시가 본문 한도로
+  // 주는 413 은 HTML 이라 code 가 없다 — 그것도 '요청이 너무 큼'으로 본다. 아니면 기록·녹화가 같은 요청을 끝없이 다시
+  // 보낸다.
+  const code = failure.code ?? (status === 413 ? TEAM_REQUEST_TOO_LARGE : null);
+  const key = code ? TEAM_API_ERROR_KEYS.get(code) : undefined;
+  return new TeamApiError(status, code, key ? t(key) : failure.message);
 }

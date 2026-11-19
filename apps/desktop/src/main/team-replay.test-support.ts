@@ -1,7 +1,7 @@
 import path from "node:path";
 import { vi } from "vitest";
 import { bytesToBase64, createTeamDek } from "@shared";
-import { createInProcessScanHost } from "./replay-scan-host";
+import { createInProcessScanHost, type ReplayScanHost } from "./replay-scan-host";
 import { ReplayEventsWriter, type ReplaySegmentRecord } from "./session-replay-events";
 import { TeamApiError, type RawTeamReplay, type RawTeamReplayDetail, type TeamReplayFrame } from "./team-api";
 import { TeamReplayUploads } from "./team-replay-uploads";
@@ -19,6 +19,9 @@ export interface FakeReplay {
   complete: { endMeta: string; lastSegment: number; cut: boolean } | null;
   state: RawTeamReplay["state"];
 }
+
+/** 가짜 서버의 덧붙임(명령 목록·스냅샷) 본문 한도 — 실제 서버(sync-api teamReplayExtraMaxBytes)와 같다. */
+const TEST_EXTRA_MAX_BYTES = 1 << 20;
 
 export function createFakeTeamReplayServer() {
   const replays = new Map<string, FakeReplay>();
@@ -80,6 +83,10 @@ export function createFakeTeamReplayServer() {
       async (_lease: unknown, _teamId: string, recordingId: string, kind: string, index: number, data: Uint8Array) => {
         const failure = reject?.(`${kind}:${index}`);
         if (failure) throw failure;
+        if (data.length > TEST_EXTRA_MAX_BYTES) {
+          // 실제 서버도 덧붙임 본문이 한도를 넘으면 413 이다(teamReplayExtraMaxBytes).
+          throw new TeamApiError(413, "team_request_too_large", "요청이 너무 큽니다.");
+        }
         replayOf(recordingId).extras.set(`${kind}:${index}`, data);
       },
     ),
@@ -180,13 +187,15 @@ export function createTestUploads(options: {
   open?: () => boolean;
   active?: (recordingId: string) => boolean;
   onTruncated?: () => void;
+  /** 훑기를 갈아 끼운다(없으면 메인 스레드에서 실제로 훑는다). */
+  scanHost?: ReplayScanHost;
 }) {
   const timers: FakeTimer[] = [];
   const uploads = new TeamReplayUploads({
     api: options.server.api as never,
     getHistoryLimits: async () => HISTORY,
     openTeamAccess: () => ((options.open ?? (() => true))() ? testTeamAccess() : null),
-    scanHost: createInProcessScanHost(),
+    scanHost: options.scanHost ?? createInProcessScanHost(),
     isRecordingActive: options.active ?? (() => false),
     onTruncated: options.onTruncated ?? (() => undefined),
     setTimer: (callback, delayMs) => {

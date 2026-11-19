@@ -26,6 +26,7 @@ export * from "./sync-watch";
 export * from "./terminal-autocomplete";
 export * from "./team-api-types";
 export * from "./team-crypto";
+export * from "./team-event-batches";
 export * from "./team-history-crypto";
 export * from "./team-member-prefs";
 export * from "./team-roles";

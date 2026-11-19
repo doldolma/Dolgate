@@ -669,6 +669,7 @@
     "hoursAgo": "{{hours}}시간 전",
     "daysAgo": "{{days}}일 전",
     "sessionStoreFailed": "인증 세션을 보안 저장소에 저장하지 못했습니다.",
+    "sessionServerMismatch": "이 세션은 다른 서버의 것입니다. 다시 로그인해 주세요.",
     "vaultKeyStoreFailed": "동기화 키를 보안 저장소에 저장하지 못했습니다.",
     "requestTimeout": "요청 시간이 초과되었습니다.",
     "requestFailed": "요청이 실패했습니다. ({{status}})"

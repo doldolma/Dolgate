@@ -1,3 +1,4 @@
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -37,10 +38,14 @@ interface FakeServer {
   events: Map<string, Array<{ id: string; createdAt: string; payload: string }>>;
   fail: Error | null;
   history: typeof HISTORY | null;
+  /** 서버 앞 프록시의 본문 한도(바이트). 넘으면 프록시가 413 을 준다. null 이면 없음. */
+  proxyLimit: number | null;
+  /** 올리기 요청마다 본문 크기와 결과. */
+  posts: Array<{ bytes: number; status: number }>;
 }
 
 function createHarness(options: { open?: (teamId: string) => boolean } = {}) {
-  const server: FakeServer = { events: new Map(), fail: null, history: HISTORY };
+  const server: FakeServer = { events: new Map(), fail: null, history: HISTORY, proxyLimit: null, posts: [] };
   const timers: Array<{ callback: () => void; delayMs: number; cancelled: boolean }> = [];
   const lease = { serverUrl: "https://sync.example.com", accessToken: "t", vaultEpoch: 1, signal: new AbortController().signal, isActive: () => true };
   const api = {
@@ -49,6 +54,13 @@ function createHarness(options: { open?: (teamId: string) => boolean } = {}) {
       if (server.fail) {
         throw server.fail;
       }
+      const bytes = Buffer.byteLength(JSON.stringify({ events }), "utf8");
+      if (server.proxyLimit !== null && bytes > server.proxyLimit) {
+        server.posts.push({ bytes, status: 413 });
+        // 프록시의 HTML 413 — TeamApi 는 code 를 붙여 던진다(toError).
+        throw new TeamApiError(413, "team_request_too_large", "Request Entity Too Large");
+      }
+      server.posts.push({ bytes, status: 200 });
       const stored = server.events.get(teamId) ?? [];
       let accepted = 0;
       for (const event of events) {
@@ -300,6 +312,93 @@ describe("TeamHistoryService mirroring", () => {
     const [body] = sentBodies();
     expect(String(body.record.metadata?.message).length).toBeLessThan(400);
     expect(body.record.metadata?.hostId).toBe("team-host");
+  });
+
+  // 긴 줄(긴 오류 문구가 실린 접속 실패 등 — 본문 11KB 아래라 줄이지 않는다)이 모이면 100줄 묶음이 1MB 를 넘는다. 앞단
+  // (nginx 기본 본문 한도 1MB)이 413 을 주면 예전에는 같은 묶음을 끝없이 다시 보내 그 팀 기록이 영영 막혔다.
+  const longLine = (index: number) =>
+    auditRecord(randomUUID(), { hostId: "team-host", error: `${index}: ${randomBytes(4500).toString("hex")}` });
+
+  it("sends a pile of long lines in batches a 1MB proxy takes, and a later line is not stuck behind them", async () => {
+    const { service, server, runTimers, sentBodies } = createHarness();
+    server.proxyLimit = 1024 * 1024;
+    service.activate(tempScope());
+    for (let index = 0; index < 100; index += 1) {
+      service.mirror(longLine(index));
+    }
+    await runTimers();
+    service.mirror(auditRecord(randomUUID(), { hostId: "team-host" }));
+    await runTimers();
+
+    expect(sentBodies()).toHaveLength(101);
+    expect(server.posts.every((post) => post.status === 200)).toBe(true);
+    expect(server.posts.length).toBeGreaterThan(2);
+    expect(Math.max(...server.posts.map((post) => post.bytes))).toBeLessThanOrEqual(256 * 1024);
+  });
+
+  it("halves the batch when the proxy takes less than the first batch, and keeps the smaller size", async () => {
+    const { service, server, runTimers, sentBodies } = createHarness();
+    server.proxyLimit = 100 * 1024;
+    service.activate(tempScope());
+    for (let index = 0; index < 100; index += 1) {
+      service.mirror(longLine(index));
+    }
+    await runTimers();
+
+    expect(sentBodies()).toHaveLength(100);
+    const statuses = server.posts.map((post) => post.status);
+    expect(statuses).toContain(413);
+    // 줄여 다시 묶은 뒤로는 거절이 없다 — 받은 묶음은 모두 한도 아래다.
+    expect(statuses.lastIndexOf(413)).toBeLessThan(statuses.indexOf(200));
+    expect(server.posts.filter((post) => post.status === 200).every((post) => post.bytes <= 100 * 1024)).toBe(true);
+
+    const before = server.posts.length;
+    for (let index = 0; index < 30; index += 1) {
+      service.mirror(longLine(100 + index));
+    }
+    await runTimers();
+    expect(sentBodies()).toHaveLength(130);
+    expect(server.posts.slice(before).every((post) => post.status === 200)).toBe(true);
+  });
+
+  it("forgets the smaller batch size when the account's history closes — the next account may sit behind another proxy", async () => {
+    const { service, server, runTimers } = createHarness();
+    server.proxyLimit = 100 * 1024;
+    service.activate(tempScope());
+    for (let index = 0; index < 100; index += 1) {
+      service.mirror(longLine(index));
+    }
+    await runTimers();
+    expect(server.posts.map((post) => post.status)).toContain(413);
+
+    service.deactivate();
+    server.proxyLimit = 1024 * 1024;
+    service.activate(tempScope());
+    const before = server.posts.length;
+    for (let index = 0; index < 30; index += 1) {
+      service.mirror(longLine(100 + index));
+    }
+    await runTimers();
+    expect(server.posts[before]!.bytes).toBeGreaterThan(100 * 1024);
+  });
+
+  it("drops a line too large to send even on its own and sends the lines around it", async () => {
+    const { service, server, runTimers, timers, sentBodies } = createHarness();
+    server.proxyLimit = 8 * 1024;
+    service.activate(tempScope());
+    const first = auditRecord(randomUUID(), { hostId: "team-host" });
+    const last = auditRecord(randomUUID(), { hostId: "team-host" });
+    service.mirror(first);
+    service.mirror(longLine(0));
+    service.mirror(last);
+    await runTimers();
+
+    expect(sentBodies().map((body) => body.record.id)).toEqual([first.id, last.id]);
+    // 그 줄은 버렸다 — 다시 보내지 않는다.
+    const posts = server.posts.length;
+    expect(timers.filter((timer) => !timer.cancelled)).toHaveLength(0);
+    await service.flush();
+    expect(server.posts).toHaveLength(posts);
   });
 });
 

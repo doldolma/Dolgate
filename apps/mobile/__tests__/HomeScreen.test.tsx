@@ -1,6 +1,6 @@
 import React from "react";
 import renderer, { act } from "react-test-renderer";
-import { Alert, BackHandler, FlatList, Platform, Text, TextInput } from "react-native";
+import { Alert, BackHandler, FlatList, Platform, StyleSheet, Text, TextInput, View } from "react-native";
 import type {
   AuthState,
   GroupRecord,
@@ -22,10 +22,15 @@ import {
 } from "../src/components/SwipeableRow";
 import { GroupNamePromptModal } from "../src/components/GroupNamePromptModal";
 import { HomeScreen } from "../src/screens/HomeScreen";
+import * as textCompare from "../src/lib/text-compare";
+import * as swipeableRowModule from "../src/components/SwipeableRow";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
 import type { MobileTeamVault } from "../src/store/team-sync";
 
 const mockNavigate = jest.fn();
+// 실제 앱의 navigation 은 렌더마다 같은 객체다. 렌더마다 새 객체를 주면 그것에 기대는 콜백이 매번 새로 만들어져
+// 다시 그리지 않기(호스트 카드 memo)를 시험할 수 없다.
+const mockNavigation = { navigate: mockNavigate };
 const mockFlatListScrollToOffset = jest.fn();
 let mockScrollToTopRef: React.RefObject<{ scrollToTop: () => void }> | null = null;
 let mockHardwareBackHandler: (() => boolean) | null = null;
@@ -39,9 +44,7 @@ function setPlatformOs(os: "ios" | "android") {
 }
 
 jest.mock("@react-navigation/native", () => ({
-  useNavigation: () => ({
-    navigate: mockNavigate,
-  }),
+  useNavigation: () => mockNavigation,
   useFocusEffect: (callback: () => void | (() => void)) => {
     const React = require("react") as typeof import("react");
     React.useEffect(() => callback(), [callback]);
@@ -406,6 +409,180 @@ describe("HomeScreen group browsing", () => {
     expect(positionOf("Alpha box")).toBeGreaterThanOrEqual(0);
     expect(positionOf("Alpha box")).toBeLessThan(positionOf("Bravo box"));
     expect(positionOf("Bravo box")).toBeLessThan(positionOf("Zulu box"));
+
+    await act(async () => {
+      jest.runOnlyPendingTimers();
+      tree!.unmount();
+    });
+  });
+
+  // 호스트가 5,000개면 글자마다 다시 정렬하는 것만으로 몇 초씩 멈췄다. 검색하는 동안은 한 번
+  // 정렬해 둔 순서대로 거른다 — 순서는 이름 오름차순 그대로다.
+  it("sorts search results by name once and only filters them while typing", async () => {
+    const labels = ["Zulu box", "alpha box", "Bravo box", "가나 box", "box 10", "box 9", "Nas"];
+    useMobileAppStore.setState({
+      groups: [],
+      sessions: [],
+      hosts: labels.map((label, index) => ({
+        ...hosts[0],
+        id: `host-search-${index}`,
+        label,
+        groupName: null,
+      })),
+    });
+    const compare = jest.spyOn(textCompare, "compareText");
+
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderHome();
+    });
+    const searchInput = tree!.root.findByType(TextInput);
+
+    compare.mockClear();
+    await act(async () => {
+      searchInput.props.onChangeText("b");
+    });
+    expect(compare).toHaveBeenCalled();
+    const expected = labels
+      .filter((label) => label.toLowerCase().includes("bo"))
+      .sort((left, right) => left.localeCompare(right));
+
+    compare.mockClear();
+    await act(async () => {
+      searchInput.props.onChangeText("bo");
+    });
+    expect(compare).not.toHaveBeenCalled();
+    const text = collectText(tree!.toJSON());
+    expect(text.filter((item) => labels.includes(item))).toEqual(expected);
+
+    await act(async () => {
+      jest.runOnlyPendingTimers();
+      tree!.unmount();
+    });
+  });
+
+  // 글자마다 화면에 붙은 카드(밀기 줄·애니메이션 포함)를 전부 다시 그리면 호스트가 많을 때 글자마다 0.5~2초씩
+  // 멈췄다. 결과가 같은 글자에서는 카드를 다시 그리지 않는다.
+  it("does not redraw host cards while more typing keeps the same results", async () => {
+    useMobileAppStore.setState({
+      groups: [],
+      sessions: [],
+      hosts: ["box 1", "box 2", "box 3", "box 4"].map((label, index) => ({
+        ...hosts[0],
+        id: `host-box-${index}`,
+        label,
+        groupName: null,
+      })),
+    });
+    // 첫 렌더 전에 감싼다 — 도중에 감싸면 다른 컴포넌트로 보여 카드가 새로 만들어진다.
+    const row = jest.spyOn(swipeableRowModule, "SwipeableRow");
+
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderHome();
+    });
+    const searchInput = tree!.root.findByType(TextInput);
+    await act(async () => {
+      searchInput.props.onChangeText("b");
+    });
+    expect(row).toHaveBeenCalled();
+
+    row.mockClear();
+    await act(async () => {
+      searchInput.props.onChangeText("bo");
+    });
+    await act(async () => {
+      searchInput.props.onChangeText("box");
+    });
+    expect(row).not.toHaveBeenCalled();
+
+    await act(async () => {
+      jest.runOnlyPendingTimers();
+      tree!.unmount();
+    });
+  });
+
+  // 목록은 줄이 빈틈없이 이어진다고 보고 그릴 범위를 정한다. 담는 칸에 gap 을 주면 범위 끝이 줄 사이 틈에 떨어질 때
+  // 끝을 못 찾아 목록 끝까지 그린다(업데이트마다 12줄씩 더) — 호스트 5,000개에서 카드가 수백 장 붙었다.
+  it("spaces the home list with an item separator, not a gap in the content container", async () => {
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderHome();
+    });
+    const list = tree!.root.findByType(FlatList);
+    const content = StyleSheet.flatten(list.props.contentContainerStyle) ?? {};
+    expect(content).not.toHaveProperty("gap");
+    expect(content).not.toHaveProperty("rowGap");
+    const Separator = list.props.ItemSeparatorComponent as React.ComponentType;
+    expect(Separator).toBeDefined();
+    let separator: renderer.ReactTestRenderer;
+    await act(async () => {
+      separator = renderer.create(<Separator />);
+    });
+    expect(StyleSheet.flatten(separator!.root.findByType(View).props.style)).toMatchObject({
+      height: 12,
+    });
+    await act(async () => {
+      separator!.unmount();
+    });
+
+    await act(async () => {
+      jest.runOnlyPendingTimers();
+      tree!.unmount();
+    });
+  });
+
+  // 다시 그리지 않는 대신, 카드가 보여 주는 것(이름·최근 사용·테마)이 바뀌면 그 카드는 다시 그려야 한다.
+  it("redraws a host card when what it shows changes", async () => {
+    const box = { ...hosts[0], id: "host-box", label: "box", groupName: null };
+    useMobileAppStore.setState({ groups: [], sessions: [], hosts: [box] });
+
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderHome();
+    });
+    const cardOf = (label: string) =>
+      tree!.root.findAll(
+        (node) =>
+          node.props.accessibilityLabel === `${label} 접속` &&
+          typeof node.props.onPress === "function",
+      )[0];
+    const cardText = (label: string) =>
+      cardOf(label)
+        .findAllByType(Text)
+        .map((node) => [node.props.children].flat().join(""));
+    expect(cardText("box").join(" ")).toContain("세션 없음");
+
+    await act(async () => {
+      useMobileAppStore.setState({
+        sessions: [
+          { ...sessions[0], hostId: "host-box", lastEventAt: new Date().toISOString() },
+        ],
+      });
+    });
+    expect(cardText("box").join(" ")).toContain("최근 사용");
+    expect(cardText("box").join(" ")).not.toContain("세션 없음");
+
+    await act(async () => {
+      useMobileAppStore.setState({ hosts: [{ ...box, label: "box renamed" }] });
+    });
+    expect(cardText("box renamed")).toContain("box renamed");
+
+    const background = () =>
+      [cardOf("box renamed").props.style]
+        .flat(Infinity)
+        .reduce<string | undefined>(
+          (found, style) => (style && style.backgroundColor) || found,
+          undefined,
+        );
+    const before = background();
+    await act(async () => {
+      useMobileAppStore.setState((state) => ({
+        settings: { ...state.settings, theme: "light" },
+      }));
+    });
+    expect(background()).toBeDefined();
+    expect(background()).not.toBe(before);
 
     await act(async () => {
       jest.runOnlyPendingTimers();

@@ -54,3 +54,23 @@ export interface TeamWatchRevisions {
 export type TeamWatchResult =
   | { changed: false }
   | { changed: true; etag: string | null; revisions: TeamWatchRevisions };
+
+/**
+ * 합친 감시(POST /sync/watch/all)가 주는 팀 하나의 지금 값. gone 은 멤버가 아니게 됐거나 팀이 지워진 것(팀 감시의 404),
+ * outdated 는 이 앱 버전이 그 팀 데이터 수준을 못 다루는 것(팀 감시의 426)이다.
+ */
+export interface WatchAllTeamState {
+  etag: string | null;
+  revisions: TeamWatchRevisions;
+  gone: boolean;
+  outdated: boolean;
+}
+
+/** 합친 감시의 결과. changed 가 아니면 대기 시간 동안 아무것도 바뀌지 않았다(304). */
+export type WatchAllResult =
+  | { changed: false }
+  | {
+      changed: true;
+      personalEtag: string | null;
+      teams: Record<string, WatchAllTeamState>;
+    };

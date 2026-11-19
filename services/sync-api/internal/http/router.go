@@ -124,6 +124,9 @@ type serverInfoSyncCapabilities struct {
 	// watch: 변경 대기(GET /sync/watch, 롱폴링)를 지원하는가. 없으면 클라이언트는 30초 폴링으로
 	// 물러선다.
 	Watch bool `json:"watch"`
+	// watchAll: 합친 감시(POST /sync/watch/all — 개인과 내 팀들을 한 요청으로)를 지원하는가. 없으면 앱은 개인
+	// 감시와 팀마다 감시를 따로 붙잡는다(옛 서버).
+	WatchAll bool `json:"watchAll"`
 }
 
 type serverInfoVaultCapabilities struct {
@@ -638,6 +641,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 					AWSProfiles: true,
 					DataFloor:   true,
 					Watch:       true,
+					WatchAll:    true,
 				},
 				Sessions: serverInfoSessionCapabilities{
 					AWSSsm:            config.AwsSsmRuntime.Enabled,
@@ -1770,6 +1774,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			// 이 기기는 이미 그 리비전이다(다른 기기 몫의 신호). 남은 시간 동안 다시 기다린다.
 		}
 	})
+	registerSyncWatchAllRoute(syncGroup, store, syncWatch, syncWatchHold)
 	syncGroup.POST("", func(ctx *gin.Context) {
 		userID := ctx.GetString("userId")
 		// 클라이언트가 "이 데이터는 이 수준이 필요하다" 고 알려 주면 계정 하한을 올린다.

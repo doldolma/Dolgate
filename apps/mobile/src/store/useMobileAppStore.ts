@@ -1,6 +1,10 @@
 import { Buffer } from 'buffer';
 import { create } from 'zustand';
-import { createJSONStorage, persist } from 'zustand/middleware';
+import {
+  persist,
+  type PersistStorage,
+  type StorageValue,
+} from 'zustand/middleware';
 import { AppState } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {
@@ -42,6 +46,7 @@ import type {
   VncImageQuality,
   VaultCacheOwner,
   VaultKdfDescriptor,
+  WatchAllResult,
 } from '@dolssh/shared-core';
 // 그룹 트리 변형 규칙. 데스크톱 메인도 같은 함수를 쓴다 — 두 벌이 되면 같은 그룹을 폰에서
 // 지운 것과 PC 에서 지운 것이 다른 결과를 낳는다.
@@ -163,6 +168,9 @@ import {
   loadStoredAuthSession,
   loadStoredSecrets,
   ApiError,
+  isSessionServer,
+  sessionIssuerServerUrl,
+  type IssuedAuthSession,
 } from '../lib/mobile';
 import {
   getAuthCallbackStateErrorMessage,
@@ -197,10 +205,11 @@ import {
   startSsmShellSession,
 } from '../lib/aws-ssm-direct';
 import { appendSessionBanner } from '../lib/terminal-banner';
+import { compareText } from '../lib/text-compare';
 import { AwsSftpHostKeyChallengeError, connectAwsSftp } from '../lib/aws-sftp';
 import { openAwsSsoBrowser } from '../lib/aws-sso-bridge';
 import { closeInAppBrowser, openInAppBrowser } from '../lib/in-app-browser';
-import { fetchTeams } from '../lib/team-api';
+import { fetchTeams, watchAllChanges } from '../lib/team-api';
 import {
   compareVaultResetTeams,
   type VaultResetTeam,
@@ -308,10 +317,11 @@ import {
 } from './vault-catalog';
 import {
   createTeamSync,
-  teamVaultsForPersist,
+  persistTeamVaultsOnChange,
   type TeamSync,
   type TeamSyncSlice,
 } from './team-sync';
+import { createTeamVaultStore } from './team-vault-storage';
 import {
   createTeamHistory,
   type SftpCounts,
@@ -1385,13 +1395,65 @@ let vaultSyncGeneration = 0;
 let syncWatchLoop: SyncWatchLoop | null = null;
 // 서버가 변경 대기(GET /sync/watch)를 지원하는가 — 서버 URL 별로 기억한다. 동기화 때 읽는
 // /api/info 로 알게 되고, 대기 요청이 404 등을 받으면 지원하지 않는 것으로 바꾼다.
-let syncWatchSupport: { serverUrl: string; supported: boolean } | null = null;
+let syncWatchSupport: {
+  serverUrl: string;
+  supported: boolean;
+  /** 합친 감시(POST /sync/watch/all — 개인과 내 팀들을 한 요청으로)를 지원하는가. */
+  watchAll: boolean;
+} | null = null;
+// 마지막 대기가 합친 감시였는가 — 그러면 당기기(onChange)는 바뀐 쪽(개인·팀)만 받는다.
+let combinedWatchActive = false;
+// 합친 감시에서 개인 쪽이 바뀌었는가 — 그러면 당기기가 개인 동기화를 한다.
+let combinedPersonalChanged = false;
+// 합친 감시가 서버에서 기다리는 중인가(그 대기의 표식) — 그때 열린 팀이 바뀌면 다시 건다(지금 대기는 옛 팀들만
+// 기다린다). 기다리는 중이 아니면(답을 담는 중·당기는 중) 다음 대기가 새 팀까지 싣는다.
+let combinedWaiting: object | null = null;
+// 합친 감시를 거절한 서버(앞단이 그 경로를 막는 등) — 이번 실행 동안은 /api/info 가 안다고 해도 쓰지 않는다. 안 그러면
+// 거절 → 물러섬 → 당기기가 읽는 /api/info 가 다시 켬을 되풀이하며 팀마다 감시도 켰다 껐다 해, 결국 30초 폴링이 된다.
+let combinedWatchRefusedBy: string | null = null;
 // 팀 받기(store/team-sync.ts). 스토어를 만들 때 하나 생긴다 — 토큰 갱신 등 스토어 안의 것을 쓴다.
 let teamSync: TeamSync | null = null;
 // 팀 기록(store/team-history.ts) — 팀 호스트 접속의 시작·끝을 팀에 남긴다. 앱을 켤 때(initializeApp) 지켜보기 시작한다.
 let teamHistory: TeamHistory | null = null;
 /** 로그아웃 직전 팀 기록의 끝 줄을 올려 보는 시간. 못 올린 것은 버린다(팀 데이터와 함께). */
 const TEAM_HISTORY_LOGOUT_FLUSH_MS = 2000;
+// 팀 칸은 앱 상태의 한 값에 넣지 않고 팀마다 나눠 둔다(store/team-vault-storage.ts).
+let teamVaultStore = createTeamVaultStore(AsyncStorage);
+// 저장된 앱 상태를 못 읽어 기본값으로 시작했는가(안드로이드는 한 값이 2MB 를 넘으면 못 읽는다). 그러면 설정의 서버
+// 주소도 기본값이라, 어느 서버 것인지 모르는 옛 세션은 쓰지 않는다(initializeApp).
+let persistedStateUnreadable = false;
+
+/**
+ * 앱 상태 저장소 — 앱 상태는 한 키에, 팀 칸은 팀마다 따로 읽어 함께 돌려준다. 앱 상태를 못 읽어도 팀 칸은 읽는다(그 팀이 어느
+ * 계정 것인지는 initializeApp 이 세션으로 가린다). 옛 저장 모양(앱 상태 안의 teamVaults)은 그대로 돌려주고, 다음 쓰기가 옮긴다.
+ */
+function createAppStateStorage<S>(): PersistStorage<S> {
+  return {
+    getItem: async name => {
+      let value: StorageValue<S> | null = null;
+      try {
+        const raw = await AsyncStorage.getItem(name);
+        value = raw === null ? null : (JSON.parse(raw) as StorageValue<S>);
+      } catch (error) {
+        persistedStateUnreadable = true;
+        console.warn('Failed to read the persisted app state.', error);
+      }
+      const teamVaults = await teamVaultStore.load().catch(error => {
+        console.warn('Failed to read the persisted team vaults.', error);
+        return null;
+      });
+      if (teamVaults === null) {
+        return value;
+      }
+      return {
+        version: value?.version ?? 0,
+        state: { ...(value?.state ?? {}), teamVaults } as S,
+      };
+    },
+    setItem: (name, value) => AsyncStorage.setItem(name, JSON.stringify(value)),
+    removeItem: name => AsyncStorage.removeItem(name),
+  };
+}
 let appStateSubscription: { remove: () => void } | null = null;
 let pendingServerKeyResolver: ((accepted: boolean) => void) | null = null;
 let pendingCredentialResolver:
@@ -1543,11 +1605,48 @@ function startSyncPolling(): void {
       if (!shouldPollSync(state)) {
         return true;
       }
+      if (combinedWatchActive && teamSync) {
+        // 합친 감시 — 바뀐 쪽만 받는다. 개인 쪽이 바뀌었으면 개인 동기화(그 끝에 팀 목록도 다시 읽는다), 팀은 그 팀만.
+        let personalOk = true;
+        if (combinedPersonalChanged) {
+          combinedPersonalChanged = false;
+          await state.syncNow().catch(() => undefined);
+          personalOk =
+            useMobileAppStore.getState().syncStatus.status === 'ready';
+        }
+        const teamsOk = await teamSync.applyCombinedWatchChanges();
+        return personalOk && teamsOk;
+      }
       // 중복은 syncWithSession 의 syncPromise 가이드가 막는다. 오류는 syncStatus 에 남는다.
       await state.syncNow().catch(() => undefined);
       return useMobileAppStore.getState().syncStatus.status === 'ready';
     },
   });
+}
+
+/**
+ * 열린 팀이 바뀌었다(team-sync onTeamsChanged). 합친 감시로 기다리는 중이면 다시 걸어 새 팀까지 함께 기다린다 — 지금
+ * 대기는 옛 팀들만 기다린다. 기다리는 중이 아니면(답을 담는 중·당기는 중) 다음 대기가 새 팀까지 싣는다.
+ */
+function rearmCombinedWatch(): void {
+  if (!combinedWaiting || !syncWatchLoop) {
+    return;
+  }
+  combinedWaiting = null;
+  stopSyncPolling();
+  if (shouldPollSync(useMobileAppStore.getState())) {
+    startSyncPolling();
+  }
+}
+
+/** 합친 감시를 쓰는가 — 지금 서버가 알고(대기도 알고), 이번 실행 동안 거절한 적이 없다. 팀 받기도 이것을 본다. */
+function combinedWatchEnabled(): boolean {
+  const serverUrl = useMobileAppStore.getState().settings.serverUrl;
+  return (
+    syncWatchSupport?.serverUrl === serverUrl &&
+    syncWatchSupport.supported &&
+    syncWatchSupport.watchAll
+  );
 }
 
 function noteSyncWatchSupport(
@@ -1557,10 +1656,17 @@ function noteSyncWatchSupport(
   if (info === null) {
     return;
   }
+  const capabilities = info === 'unsupported' ? null : info.capabilities?.sync;
+  const supported = capabilities?.watch === true;
   syncWatchSupport = {
     serverUrl,
-    supported: info !== 'unsupported' && info.capabilities?.sync?.watch === true,
+    supported,
+    watchAll:
+      supported &&
+      capabilities?.watchAll === true &&
+      combinedWatchRefusedBy !== serverUrl,
   };
+  teamSync?.combinedWatchChanged();
 }
 
 async function resolveSyncWatchSupport(serverUrl: string): Promise<boolean> {
@@ -1600,9 +1706,14 @@ async function watchForSyncChanges(
     return 'unchanged';
   }
   if (!(await resolveSyncWatchSupport(serverUrl))) {
+    combinedWatchActive = false;
     await abortableSleep(SYNC_WATCH_FALLBACK_POLL_MS, signal);
     return 'changed';
   }
+  if (teamSync && combinedWatchEnabled()) {
+    return watchAllForSyncChanges(serverUrl, session, signal);
+  }
+  combinedWatchActive = false;
   try {
     const result = await watchSyncChanges(
       serverUrl,
@@ -1628,12 +1739,83 @@ async function watchForSyncChanges(
       // 서버가 대기를 모른다 — 옛 버전으로 되돌려졌다. 재시도만 하면 그동안 아무것도 당기지
       // 않는다. 옛 서버처럼 30초 폴링으로 물러선다. 당길 때 /api/info 를 다시 읽으므로 서버가
       // 다시 올라오면 롱폴링으로 돌아온다.
-      syncWatchSupport = { serverUrl, supported: false };
+      syncWatchSupport = { serverUrl, supported: false, watchAll: false };
+      teamSync?.combinedWatchChanged();
       await abortableSleep(SYNC_WATCH_FALLBACK_POLL_MS, signal);
       return 'changed';
     }
     throw error;
   }
+}
+
+/**
+ * 합친 감시로 한 번 기다린다 — 개인과 열린 팀들을 한 요청으로(POST /sync/watch/all). 폰이 개인 감시
+ * 하나와 팀마다 감시 하나를 붙잡으면 서버당 연결 한도(iOS 4·6, 안드로이드 5)가 차 다른 요청이 줄을 섰다.
+ *
+ * - 그대로(304)면 팀마다 '서버에 닿았다'를 알린다(끊긴 동안 못 올린 내 칸을 올린다).
+ * - 바뀌었으면 개인 쪽이 바뀌었는지 적고(자기 push 의 메아리는 빼고), 팀마다 받을 몫을 적어 둔다(빠진 팀은 지운다).
+ * - 401 이면 당기기(syncNow)가 토큰을 갱신한다. 서버가 합친 감시를 모르거나 받지 못하면(400·404 등) 개인 감시와 팀마다
+ *   감시로 물러선다.
+ */
+async function watchAllForSyncChanges(
+  serverUrl: string,
+  session: AuthSession,
+  signal: AbortSignal,
+): Promise<SyncWatchOutcome> {
+  const sync = teamSync;
+  if (!sync) {
+    return 'unchanged';
+  }
+  combinedWatchActive = true;
+  const waiting = {};
+  combinedWaiting = waiting;
+  let result: WatchAllResult;
+  try {
+    result = await watchAllChanges(
+      serverUrl,
+      session.tokens.accessToken,
+      { personal: lastSyncRevision, teams: sync.combinedWatchKnown() },
+      signal,
+    );
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      combinedPersonalChanged = true;
+      return 'changed';
+    }
+    if (
+      error instanceof ApiError &&
+      [400, 404, 405, 501].includes(error.status ?? 0)
+    ) {
+      // 안다고 한 서버가 받지 못한다(앞단이 그 경로를 막음·팀이 너무 많음 등) — 이번 실행 동안은 이 서버에 쓰지 않고
+      // 개인 감시와 팀마다 감시로 물러선다.
+      combinedWatchRefusedBy = serverUrl;
+      if (syncWatchSupport?.serverUrl === serverUrl) {
+        syncWatchSupport = { ...syncWatchSupport, watchAll: false };
+      }
+      combinedWatchActive = false;
+      sync.combinedWatchChanged();
+      return 'changed';
+    }
+    throw error;
+  } finally {
+    // 답이 왔다 — 이제 열린 팀이 바뀌어도 다시 걸지 않는다(다음 대기가 싣는다). 다시 걸어 새 대기가 시작됐으면 그것의 표식은
+    // 그대로 둔다.
+    if (combinedWaiting === waiting) {
+      combinedWaiting = null;
+    }
+  }
+  if (!result.changed) {
+    sync.noteCombinedWatchUnchanged();
+    return 'unchanged';
+  }
+  if (
+    result.personalEtag === null ||
+    result.personalEtag !== lastSyncRevision
+  ) {
+    combinedPersonalChanged = true;
+  }
+  const teamsChanged = sync.noteCombinedWatch(result.teams);
+  return combinedPersonalChanged || teamsChanged ? 'changed' : 'unchanged';
 }
 
 // 동기화 라이프사이클을 앱 수명 동안 한 번 설정한다: 포그라운드 복귀 시 즉시 pull + 변경 대기
@@ -1724,19 +1906,18 @@ function countSyncPayloadRecords(payload: SyncPayloadV2): number {
   );
 }
 
+// 이름 정렬은 한 번 만든 collator 로 한다(lib/text-compare.ts — localeCompare 와 같은 결과, 많으면 훨씬 빠르다).
 function sortHosts(hosts: HostRecord[]): HostRecord[] {
-  return [...hosts].sort((left, right) =>
-    left.label.localeCompare(right.label),
-  );
+  return [...hosts].sort((left, right) => compareText(left.label, right.label));
 }
 
 function sortGroups(groups: GroupRecord[]): GroupRecord[] {
-  return [...groups].sort((left, right) => left.path.localeCompare(right.path));
+  return [...groups].sort((left, right) => compareText(left.path, right.path));
 }
 
 function sortKnownHosts(knownHosts: KnownHostRecord[]): KnownHostRecord[] {
   return [...knownHosts].sort((left, right) => {
-    const hostComparison = left.host.localeCompare(right.host);
+    const hostComparison = compareText(left.host, right.host);
     if (hostComparison !== 0) {
       return hostComparison;
     }
@@ -3089,6 +3270,8 @@ export const useMobileAppStore = create<MobileAppState>()(
 
       // 팀은 E2EE(v2) 볼트가 풀려 있을 때만 받는다 — 팀 키가 내 개인 DEK 로 감싸여 있다. 옛 v1 볼트는 팀이 없다.
       teamSync = createTeamSync({
+        onTeamsChanged: rearmCombinedWatch,
+        usesCombinedWatch: combinedWatchEnabled,
         readAccess: () => {
           const state = get();
           const session =
@@ -3780,6 +3963,35 @@ export const useMobileAppStore = create<MobileAppState>()(
             kdf: vault.kdf,
           },
         };
+      };
+
+      /**
+       * 앱을 켤 때 저장 세션을 그 세션을 준 서버와 맞춘다(lib/mobile 의 IssuedAuthSession).
+       * - 설정의 서버와 다르면 저장된 앱 상태를 못 읽어 기본값으로 시작한 것이다(서버를 바꾸면 세션이 지워진다) — 설정을 세션의
+       *   서버로 되돌린다.
+       * - 어느 서버 것인지 모르는 옛 세션은 지금 설정의 서버로 한 번 묶는다. 다만 앱 상태를 못 읽었으면 그 서버도 기본값일 수
+       *   있어 쓰지 않는다(지우고 로그인부터) — 다른 서버로 토큰이 가지 않게.
+       */
+      const bindStoredSessionToServer = async (
+        session: AuthSession,
+      ): Promise<AuthSession | null> => {
+        const issuer = sessionIssuerServerUrl(session);
+        if (issuer) {
+          if (!isSessionServer(session, get().settings.serverUrl)) {
+            set(state => ({ settings: { ...state.settings, serverUrl: issuer } }));
+          }
+          return session;
+        }
+        if (persistedStateUnreadable) {
+          await clearStoredAuthSession().catch(() => undefined);
+          return null;
+        }
+        const bound: IssuedAuthSession = {
+          ...session,
+          issuerServerUrl: normalizeServerUrl(get().settings.serverUrl),
+        };
+        await saveStoredAuthSession(bound).catch(() => undefined);
+        return bound;
       };
 
       // 모든 온라인 세션 수신 경로가 같은 epoch floor와 Keychain 저장 규칙을 탄다.
@@ -8985,8 +9197,11 @@ export const useMobileAppStore = create<MobileAppState>()(
             try {
               const finishStoredAuthLoadTiming =
                 beginStartupTiming('stored auth load');
-              const storedSession = await loadStoredAuthSession();
+              const loadedSession = await loadStoredAuthSession();
               finishStoredAuthLoadTiming?.();
+              const storedSession = loadedSession
+                ? await bindStoredSessionToServer(loadedSession)
+                : null;
               if (!storedSession) {
                 clearOfflineRecoveryLoop();
                 secureStateRestoreVersion += 1;
@@ -9947,6 +10162,12 @@ export const useMobileAppStore = create<MobileAppState>()(
             await Promise.allSettled([
               clearStoredAuthSession(),
               clearStoredSecrets(),
+              // 팀 것(팀 칸·팀 비밀값·키체인의 팀 칸)과 팀 기록 대기열도 그 서버·계정의 것이다 — 로그아웃처럼 지운다.
+              // 서버는 로그인 화면에서만 바꾸는데, 서버 기다리기(enterServerWait)는 다시 붙으려고 팀 것을 남겨
+              // 둔 채 그 화면을 띄운다. 남기면 다음 계정이 앞 계정의 팀 호스트를 보고, 남은 팀 비밀값으로 붙을 수 있다. 팀
+              // 받기의 지우기는 키체인에 쓰던 것을 기다린 뒤 지운다 — 늦게 끝난 쓰기가 옛 비밀값을 되살리지 못한다.
+              teamSync?.purge() ?? Promise.resolve(),
+              teamHistory?.purge() ?? Promise.resolve(),
               clearStoredAwsProfiles(),
               clearStoredAwsSsoTokens(),
               clearStoredTailnets(),
@@ -9970,6 +10191,8 @@ export const useMobileAppStore = create<MobileAppState>()(
               knownHosts: [],
               secretMetadata: [],
               secretsByRef: {},
+              // 팀 칸·팀 비밀값은 위의 팀 받기 지우기가 비웠다.
+              teamAwsKeyRejections: {},
               sessions: [],
               sftpSessions: [],
               sftpEditor: null,
@@ -12009,7 +12232,7 @@ export const useMobileAppStore = create<MobileAppState>()(
     },
     {
       name: 'dolgate-mobile-store',
-      storage: createJSONStorage(() => AsyncStorage),
+      storage: createAppStateStorage(),
       partialize: state => ({
         settings: state.settings,
         terminalGrid: state.terminalGrid,
@@ -12026,8 +12249,7 @@ export const useMobileAppStore = create<MobileAppState>()(
         // 호스트의 startupCommand 와 같고, secrets 는 여전히 persist 하지 않는다.
         snippets: state.snippets,
         knownHosts: state.knownHosts,
-        // 받은 팀 것도 남긴다 — 오프라인에서도 팀 호스트에 붙게. 비밀값은 여기 없다(키체인).
-        ...teamVaultsForPersist(state),
+        // 받은 팀 것(teamVaults)은 여기 넣지 않는다 — 팀마다 따로 둔다(createAppStateStorage, store/team-vault-storage.ts).
         sessions: compactPersistedSessions(state.sessions),
         // 닫힌 RD 기록만 남는다 — 최근 세션에서 재연결할 근거다.
         remoteDesktopSessions: compactPersistedRemoteDesktopSessions(
@@ -12080,6 +12302,12 @@ export const useMobileAppStore = create<MobileAppState>()(
   ),
 );
 
+// 팀 칸이 바뀌면 그 팀만 따로 쓴다(createAppStateStorage 와 짝).
+persistTeamVaultsOnChange(
+  listener => useMobileAppStore.subscribe(listener),
+  vaults => teamVaultStore.save(vaults),
+);
+
 /**
  * 테스트에서 SFTP 런타임을 심는다. 편집기 동작(충돌 판정·저장 후 기준 갱신)은 이 런타임의
  * 연결을 지나므로, 실제 엔진을 띄우지 않고 검증하려면 주입할 자리가 필요하다.
@@ -12094,6 +12322,8 @@ export function registerSftpRuntimeForTests(
 
 export function resetMobileStoreRuntimeForTests(): void {
   resetSyncedTailnetRuntimeForTests();
+  teamVaultStore = createTeamVaultStore(AsyncStorage);
+  persistedStateUnreadable = false;
   initializePromise = null;
   syncPromise = null;
   syncPromiseGeneration = 0;
@@ -12102,6 +12332,10 @@ export function resetMobileStoreRuntimeForTests(): void {
   vaultSyncGeneration = 0;
   stopSyncPolling();
   syncWatchSupport = null;
+  combinedWatchActive = false;
+  combinedPersonalChanged = false;
+  combinedWaiting = null;
+  combinedWatchRefusedBy = null;
   teamSync?.resetRuntime();
   teamHistory?.resetRuntime();
   if (appStateSubscription) {

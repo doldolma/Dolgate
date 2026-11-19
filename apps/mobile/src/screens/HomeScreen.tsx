@@ -39,6 +39,7 @@ import { HostActionSheet } from "../components/HostActionSheet";
 import { closeOpenSwipeableRow, SwipeableRow } from "../components/SwipeableRow";
 import { IosEdgeSwipeBack } from "../components/IosEdgeSwipeBack";
 import { formatRelativeTime } from "../lib/mobile";
+import { compareText } from "../lib/text-compare";
 import type {
   MainTabParamList,
   RootStackParamList,
@@ -51,7 +52,7 @@ import {
   teamNamesByHostId,
   type VaultView,
 } from "../store/vault-catalog";
-import { useMobilePalette } from "../theme";
+import { useMobilePalette, type MobilePalette } from "../theme";
 import { hostSubtitleLabels } from '../i18n/shared-messages';
 import { useTranslation } from "react-i18next";
 
@@ -161,6 +162,11 @@ function actionKey(action: HomeAction): string {
   return "action:quick-connect";
 }
 
+/** 호스트 목록을 이름 오름차순으로 — 아래 searchableHosts 주석 참고. */
+function sortHostsByLabel(hosts: HostRecord[]): HostRecord[] {
+  return [...hosts].sort((left, right) => compareText(left.label, right.label));
+}
+
 function homeListItemKey(item: HomeListItem): string {
   switch (item.kind) {
     case "favorites":
@@ -185,6 +191,180 @@ function homeListItemKey(item: HomeListItem): string {
  * 보인다). 채운 판이 필요한 자리는 여기뿐이라 상수로 둔다 — iOS 다크 모드의 시스템 빨강이다.
  */
 const DESTRUCTIVE_ACTION_BG = "#FF453A";
+
+/** 홈 목록의 줄 사이 — FlatList 의 ItemSeparatorComponent 주석 참고. */
+function HomeListSeparator(): React.JSX.Element {
+  return <View style={styles.listSeparator} />;
+}
+
+function getHomeHostBadgeLabel(host: HostRecord): string {
+  switch (host.kind) {
+    case "aws-ec2":
+      return "AWS SSM";
+    case "aws-ecs":
+      return "ECS";
+    case "warpgate-ssh":
+      return "WARP";
+    case "serial":
+      return "SER";
+    case "rdp":
+      return "RDP";
+    case "vnc":
+      return "VNC";
+    default:
+      return "SSH";
+  }
+}
+
+interface HomeHostCardProps {
+  host: HostRecord;
+  /** 스크린리더가 읽는 '누르면 무엇을 하는지'. */
+  connectLabel: string;
+  /** 검색 결과에서 단 그룹 줄. 없으면 null. */
+  groupMeta: string | null;
+  /** 주소·최근 사용 줄. */
+  meta: string;
+  /** 볼트가 섞인 목록에서 팀 호스트에 다는 '팀 · 주소' 줄. 달지 않으면 null(그때는 meta 를 쓴다). */
+  teamMeta: string | null;
+  /** 팀 호스트는 폰에서 고치지 않는다 — 밀어도 수정·삭제가 없다. */
+  editable: boolean;
+  editLabel: string;
+  deleteLabel: string;
+  palette: MobilePalette;
+  onConnect: (host: HostRecord) => unknown;
+  /** 길게 누르기 — 액션 시트. */
+  onOpenActions: (host: HostRecord) => void;
+  onEdit: (host: HostRecord) => void;
+  onDelete: (host: HostRecord) => void;
+}
+
+/**
+ * 홈 목록의 호스트 카드. 화면이 카드에 쓸 글자와 값을 만들어 넘기고, 같으면 다시 그리지 않는다(memo).
+ *
+ * 검색은 글자마다 목록을 다시 만든다. 카드를 화면 안에서 그리면 화면에 붙은 카드(밀기 제스처·애니메이션 포함)가 글자마다
+ * 전부 다시 그려졌다 — 호스트가 5,000개면 글자마다 0.5~2초씩 멈췄다(안드로이드 개발 빌드). 그래서
+ * 카드가 쓰는 것은 모두 props 로 받는다: 바뀌면(호스트·글자·팔레트·번역) 다시 그리고, 아니면 건너뛴다.
+ */
+const HomeHostCard = React.memo(function HomeHostCard({
+  host,
+  connectLabel,
+  groupMeta,
+  meta,
+  teamMeta,
+  editable,
+  editLabel,
+  deleteLabel,
+  palette,
+  onConnect,
+  onOpenActions,
+  onEdit,
+  onDelete,
+}: HomeHostCardProps): React.JSX.Element {
+  const card = (
+    <Pressable
+      accessibilityRole="button"
+      // 그룹 카드에는 라벨이 있는데 호스트 카드에는 없었다. 스크린리더가 카드 안의
+      // 글자를 죄다 읽어 주는 대신 무엇을 누르는 것인지 먼저 알려 준다.
+      accessibilityLabel={connectLabel}
+      onPress={() => void onConnect(host)}
+      onLongPress={() => onOpenActions(host)}
+      style={[
+        styles.hostCard,
+        {
+          backgroundColor: palette.surface,
+          borderColor: palette.border,
+        },
+      ]}
+    >
+      <View style={styles.hostRow}>
+        <Text
+          numberOfLines={1}
+          style={[styles.hostTitle, { color: palette.text }]}
+        >
+          {host.label}
+        </Text>
+        <View
+          style={[
+            styles.badge,
+            {
+              backgroundColor: palette.accentSoft,
+            },
+          ]}
+        >
+          <Text style={[styles.badgeText, { color: palette.accent }]}>
+            {getHomeHostBadgeLabel(host)}
+          </Text>
+        </View>
+      </View>
+      {groupMeta ? (
+        <Text
+          numberOfLines={1}
+          style={[styles.hostGroupMeta, { color: palette.mutedText }]}
+        >
+          {groupMeta}
+        </Text>
+      ) : null}
+      {/* 볼트가 섞인 목록에서는 팀 호스트의 주소 줄 앞에 팀을 단다 — 데스크톱 명령 팔레트와 같은 표시이고
+          카드 높이가 개인 호스트와 같다(8-3 후보 M1b). 팀 볼트 안에서는 어디인지 아니까 달지 않는다. */}
+      {teamMeta ? (
+        <View style={styles.teamMetaLine}>
+          <Ionicons name="people-outline" size={11} color={palette.mutedText} />
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.hostMeta,
+              styles.teamMetaText,
+              { color: palette.mutedText },
+            ]}
+          >
+            {teamMeta}
+          </Text>
+        </View>
+      ) : (
+        <Text
+          numberOfLines={1}
+          style={[styles.hostMeta, { color: palette.mutedText }]}
+        >
+          {meta}
+        </Text>
+      )}
+    </Pressable>
+  );
+
+  return (
+    // 밀어서 수정·삭제. 길게 누르기(액션 시트)는 그대로 둔다 — 거기에는 연결·SFTP·
+    // 즐겨찾기까지 들어 있어서 스와이프가 대신할 수 없다.
+    //
+    // 팀 호스트는 폰에서 고치지 않으므로 액션이 없다. 그래도 밀기 줄로 감싼다 — 감싸지 않으면
+    // 카드를 밀다 손을 뗀 것이 누르기로 읽혀 접속이 시작된다(8-3c 에서 찾음).
+    <SwipeableRow
+      actions={
+        editable
+          ? [
+              {
+                key: "edit",
+                label: editLabel,
+                icon: "pencil-outline",
+                background: palette.tabInactive,
+                onPress: () => onEdit(host),
+              },
+              {
+                key: "delete",
+                label: deleteLabel,
+                icon: "trash-outline",
+                // 화면에 빨강은 이것 하나뿐이다. 수정까지 색을 주면 둘 다 "눌러 주세요" 로
+                // 보여서, 지우려던 게 아닌데 빨강을 누를 확률이 올라간다.
+                background: DESTRUCTIVE_ACTION_BG,
+                onPress: () => onDelete(host),
+              },
+            ]
+          : []
+      }
+    >
+      {card}
+    </SwipeableRow>
+  );
+});
 
 export function HomeScreen(): React.JSX.Element {
   const { t: translate } = useTranslation();
@@ -290,7 +470,7 @@ export function HomeScreen(): React.JSX.Element {
     return map;
   }, [currentVault]);
 
-  // 이 값은 정렬(sortHosts)에 의존하지 않으므로 앞에서 구한다 — 아래 경로 정리 로직이
+  // 이 값은 정렬(sortHostsByLabel)에 의존하지 않으므로 앞에서 구한다 — 아래 경로 정리 로직이
   // 즐겨찾기 목적지를 모르면 화면을 되돌려 보낸다.
   const hasFavorites = useMemo(
     () => hosts.some((host) => host.favorite === true),
@@ -403,8 +583,13 @@ export function HomeScreen(): React.JSX.Element {
   // 정렬하지 않는다는 것은 이미 적혀 있다(useMobileAppStore 의 sortSessionsByRecency 주석:
   // "타이핑하는 중에 탭이 손가락 밑에서 맨 왼쪽으로 튄다") — 이 목록도 같은 함정이었다.
   // 최근 사용 시각은 부제(getCompactHostMeta)에 그대로 남으니 정보가 사라지는 것은 아니다.
-  const sortHosts = (nextHosts: HostRecord[]) =>
-    [...nextHosts].sort((left, right) => left.label.localeCompare(right.label));
+  //
+  // 검색은 글자마다 다시 거르는데, 그때마다 다시 정렬하면 호스트가 5,000개일 때 글자마다 몇 초씩 멈췄다.
+  // 검색하는 동안은 한 번 정렬해 둔 목록을 그 순서대로 걸러 쓴다.
+  const searchableHosts = useMemo(
+    () => (isSearching ? sortHostsByLabel(hosts) : []),
+    [hosts, isSearching],
+  );
 
   // 그룹 트리는 볼트마다 따로 돈다 — 같은 경로(`Prod`)가 개인과 팀에 다 있어도 섞이지 않는다.
   const visibleGroups = useMemo(() => {
@@ -421,7 +606,7 @@ export function HomeScreen(): React.JSX.Element {
   // 즐겨찾기는 호스트 레코드의 favorite 필드에서 파생된다 — 데스크톱과 같은 출처이고
   // 동기화로 넘어온다. 팀 호스트의 별표는 내 개인 칸의 것이다(찾기 입구가 얹어 준다).
   const favoriteHosts = useMemo(
-    () => sortHosts(hosts.filter((host) => host.favorite === true)),
+    () => sortHostsByLabel(hosts.filter((host) => host.favorite === true)),
     [hosts],
   );
 
@@ -430,25 +615,26 @@ export function HomeScreen(): React.JSX.Element {
     if (isFavoritesView) {
       return favoriteHosts;
     }
-    const nextHosts = isSearching
-      ? hosts.filter((host) =>
-          getHostSearchText(host)
-            .join(" ")
-            .toLowerCase()
-            .includes(normalizedQuery),
-        )
-      : (currentVault?.hosts ?? []).filter((host) =>
-          isDirectHostChild(host.groupName ?? null, vaultGroupPath),
-        );
-
-    return sortHosts(nextHosts);
+    if (isSearching) {
+      return searchableHosts.filter((host) =>
+        getHostSearchText(host)
+          .join(" ")
+          .toLowerCase()
+          .includes(normalizedQuery),
+      );
+    }
+    return sortHostsByLabel(
+      (currentVault?.hosts ?? []).filter((host) =>
+        isDirectHostChild(host.groupName ?? null, vaultGroupPath),
+      ),
+    );
   }, [
     currentVault,
     favoriteHosts,
-    hosts,
     isFavoritesView,
     isSearching,
     query,
+    searchableHosts,
     vaultGroupPath,
   ]);
 
@@ -841,25 +1027,6 @@ export function HomeScreen(): React.JSX.Element {
     return `${subtitle} • ${activityLabel}`;
   };
 
-  const getHomeHostBadgeLabel = (host: HostRecord): string => {
-    switch (host.kind) {
-      case "aws-ec2":
-        return "AWS SSM";
-      case "aws-ecs":
-        return "ECS";
-      case "warpgate-ssh":
-        return "WARP";
-      case "serial":
-        return "SER";
-      case "rdp":
-        return "RDP";
-      case "vnc":
-        return "VNC";
-      default:
-        return "SSH";
-    }
-  };
-
   return (
     <IosEdgeSwipeBack onBack={() => void goBackInHome()}>
       <View
@@ -981,10 +1148,11 @@ export function HomeScreen(): React.JSX.Element {
           maxToRenderPerBatch={12}
           windowSize={5}
           removeClippedSubviews
-          contentContainerStyle={[
-            styles.listContent,
-            { paddingBottom: screenPadding.paddingBottom },
-          ]}
+          // 줄 사이는 구분자로 띄운다 — 담는 칸에 gap 을 주면 안 된다. 목록은 줄이 빈틈없이 이어진다고 보고 그릴
+          // 범위의 끝 줄을 찾는데, 그 자리가 줄 사이 틈에 떨어지면 끝을 못 찾고 목록 끝까지 그린다(업데이트마다
+          // 12줄씩 더). 호스트 5,000개에서 검색하면 카드가 수백 장 붙으며 글자마다 멈췄다.
+          ItemSeparatorComponent={HomeListSeparator}
+          contentContainerStyle={{ paddingBottom: screenPadding.paddingBottom }}
           ListEmptyComponent={
             <View
               style={[
@@ -1286,121 +1454,38 @@ export function HomeScreen(): React.JSX.Element {
             }
 
 
+            // 카드에 쓸 글자는 여기서 만들어 넘긴다 — 같으면 카드는 다시 그리지 않는다(HomeHostCard 주석).
             const searchGroupMeta = item.showLocation
               ? getSearchGroupMeta(item.host)
               : null;
             const compactMeta = getCompactHostMeta(item.host);
             const teamName = teamNameByHostId.get(item.host.id);
-
-            const card = (
-              <Pressable
-                accessibilityRole="button"
-                // 그룹 카드에는 라벨이 있는데 호스트 카드에는 없었다. 스크린리더가 카드 안의
-                // 글자를 죄다 읽어 주는 대신 무엇을 누르는 것인지 먼저 알려 준다.
-                accessibilityLabel={translate("home.connectHost", {
+            return (
+              <HomeHostCard
+                host={item.host}
+                connectLabel={translate("home.connectHost", {
                   name: item.host.label,
                 })}
-                onPress={() => void handleConnect(item.host)}
-                onLongPress={() => setActionSheetHost(item.host)}
-                style={[
-                  styles.hostCard,
-                  {
-                    backgroundColor: palette.surface,
-                    borderColor: palette.border,
-                  },
-                ]}
-              >
-                <View style={styles.hostRow}>
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.hostTitle, { color: palette.text }]}
-                  >
-                    {item.host.label}
-                  </Text>
-                  <View
-                    style={[
-                      styles.badge,
-                      {
-                        backgroundColor: palette.accentSoft,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.badgeText, { color: palette.accent }]}>
-                      {getHomeHostBadgeLabel(item.host)}
-                    </Text>
-                  </View>
-                </View>
-                {searchGroupMeta ? (
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.hostGroupMeta, { color: palette.mutedText }]}
-                  >
-                    {translate("home.groupMeta", { meta: searchGroupMeta })}
-                  </Text>
-                ) : null}
-                {/* 볼트가 섞인 목록에서는 팀 호스트의 주소 줄 앞에 팀을 단다 — 데스크톱 명령 팔레트와 같은 표시이고
-                    카드 높이가 개인 호스트와 같다(8-3 후보 M1b). 팀 볼트 안에서는 어디인지 아니까 달지 않는다. */}
-                {item.showLocation && teamName ? (
-                  <View style={styles.teamMetaLine}>
-                    <Ionicons
-                      name="people-outline"
-                      size={11}
-                      color={palette.mutedText}
-                    />
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.hostMeta,
-                        styles.teamMetaText,
-                        { color: palette.mutedText },
-                      ]}
-                    >
-                      {`${teamName} · ${compactMeta}`}
-                    </Text>
-                  </View>
-                ) : (
-                  <Text
-                    numberOfLines={1}
-                    style={[styles.hostMeta, { color: palette.mutedText }]}
-                  >
-                    {compactMeta}
-                  </Text>
-                )}
-              </Pressable>
-            );
-
-            return (
-              // 밀어서 수정·삭제. 길게 누르기(액션 시트)는 그대로 둔다 — 거기에는 연결·SFTP·
-              // 즐겨찾기까지 들어 있어서 스와이프가 대신할 수 없다.
-              //
-              // 팀 호스트는 폰에서 고치지 않으므로 액션이 없다. 그래도 밀기 줄로 감싼다 — 감싸지 않으면
-              // 카드를 밀다 손을 뗀 것이 누르기로 읽혀 접속이 시작된다(8-3c 에서 찾음).
-              <SwipeableRow
-                actions={
-                  teamName
-                    ? []
-                    : [
-                        {
-                          key: "edit",
-                          label: translate("common.edit"),
-                          icon: "pencil-outline",
-                          background: palette.tabInactive,
-                          onPress: () => handleEditHost(item.host),
-                        },
-                        {
-                          key: "delete",
-                          label: translate("common.delete"),
-                          icon: "trash-outline",
-                          // 화면에 빨강은 이것 하나뿐이다. 수정까지 색을 주면 둘 다 "눌러 주세요" 로
-                          // 보여서, 지우려던 게 아닌데 빨강을 누를 확률이 올라간다.
-                          background: DESTRUCTIVE_ACTION_BG,
-                          onPress: () => handleDeleteHost(item.host),
-                        },
-                      ]
+                groupMeta={
+                  searchGroupMeta
+                    ? translate("home.groupMeta", { meta: searchGroupMeta })
+                    : null
                 }
-              >
-                {card}
-              </SwipeableRow>
+                meta={compactMeta}
+                teamMeta={
+                  item.showLocation && teamName
+                    ? `${teamName} · ${compactMeta}`
+                    : null
+                }
+                editable={!teamName}
+                editLabel={translate("common.edit")}
+                deleteLabel={translate("common.delete")}
+                palette={palette}
+                onConnect={handleConnect}
+                onOpenActions={setActionSheetHost}
+                onEdit={handleEditHost}
+                onDelete={handleDeleteHost}
+              />
             );
           }}
         />
@@ -1559,8 +1644,8 @@ const styles = StyleSheet.create({
     flex: 1,
     marginTop: 12,
   },
-  listContent: {
-    gap: 12,
+  listSeparator: {
+    height: 12,
   },
   groupCard: {
     borderWidth: 1,
