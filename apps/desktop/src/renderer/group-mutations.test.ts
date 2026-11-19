@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GroupRecord, HostRecord } from '@shared';
-import { createGroupIn, removeGroupFrom, renameGroupIn } from '@shared';
+import { createGroupIn, dedupeGroupPaths, moveGroupIn, removeGroupFrom, renameGroupIn } from '@shared';
 
 // 이 규칙들은 데스크톱과 모바일이 같은 함수로 돌려야 한다. 눈에 잘 안 띄는 것들이라
 // (합쳐짐 · 이름 재계산 · 그룹 레코드 없는 그룹) 두 벌이 되면 조용히 어긋난다.
@@ -165,5 +165,99 @@ describe('pathAlsoOccupied', () => {
       /not found/,
     );
     expect(() => renameGroupIn([], [], 'legacy', 'archive', OPTIONS)).toThrow(/not found/);
+  });
+});
+
+// 두 사람(또는 내 두 기기)이 서로 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘 생긴다. 화면에는 하나로
+// 보이지만 이름 바꾸기·옮기기가 둘을 같은 새 경로로 옮기다 'Group already exists' 로 멈췄다. 이제 같은
+// 경로는 하나로 본다 — id 가 가장 작은 것을 남기고 나머지는 지운 것으로 돌려준다. 기기마다 따로 해도 같은 것이 남는다.
+describe('same-path groups', () => {
+  const twin = (id: string, path: string, extra: Partial<GroupRecord> = {}): GroupRecord => ({ ...group(path), id, ...extra });
+
+  it('keeps the smallest id of each path, in the order given, and leaves a clean list as it is', () => {
+    const groups = [twin('g-b', 'prod'), group('ops'), twin('g-a', 'prod'), twin('g-c', 'prod')];
+
+    expect(dedupeGroupPaths(groups)).toEqual({ groups: [group('ops'), twin('g-a', 'prod')], removedGroupIds: ['g-b', 'g-c'] });
+    const clean = [group('ops'), group('prod')];
+    expect(dedupeGroupPaths(clean).groups).toBe(clean);
+    expect(dedupeGroupPaths(clean).removedGroupIds).toEqual([]);
+    // 같은 레코드가 두 번 들어 있으면 하나로 줄이되, 그 id 를 지우라고 하지는 않는다.
+    expect(dedupeGroupPaths([group('ops'), group('ops')])).toEqual({ groups: [group('ops')], removedGroupIds: [] });
+  });
+
+  it('renames a group that two people created at once, whatever order the records came in', () => {
+    const hosts = [host('h-a', 'prod'), host('h-b', 'prod'), host('h-c', 'ops')];
+    for (const groups of [
+      [twin('g-b', 'prod', { sortRank: 7 }), twin('g-a', 'prod', { sortRank: 3 }), group('ops')],
+      [group('ops'), twin('g-a', 'prod', { sortRank: 3 }), twin('g-b', 'prod', { sortRank: 7 })],
+    ]) {
+      const result = renameGroupIn(groups, hosts, 'prod', 'production', OPTIONS);
+
+      expect(result.groups.map((record) => [record.id, record.path, record.name])).toEqual(
+        expect.arrayContaining([
+          ['g-a', 'production', 'production'],
+          ['g:ops', 'ops', 'ops'],
+        ]),
+      );
+      expect(result.groups).toHaveLength(2);
+      // 남는 쪽의 속성(정렬 순서 등)을 그대로 쓴다.
+      expect(result.groups.find((record) => record.id === 'g-a')?.sortRank).toBe(3);
+      expect(result.removedGroupIds).toEqual(['g-b']);
+      expect(result.hosts.map((record) => record.groupName)).toEqual(['production', 'production', 'ops']);
+    }
+  });
+
+  it('moves such a group under another one, with its children that were also made twice', () => {
+    const result = moveGroupIn(
+      [twin('g-b', 'prod'), twin('g-a', 'prod'), twin('w-b', 'prod/web'), twin('w-a', 'prod/web'), group('infra')],
+      [host('h-a', 'prod/web')],
+      'prod',
+      'infra',
+      OPTIONS,
+    );
+
+    expect(result.groups.map((record) => `${record.id}:${record.path}`).sort()).toEqual([
+      'g-a:infra/prod',
+      'g:infra:infra',
+      'w-a:infra/prod/web',
+    ]);
+    expect(result.removedGroupIds.sort()).toEqual(['g-b', 'w-b']);
+    expect(result.hosts[0]?.groupName).toBe('infra/prod/web');
+  });
+
+  it('merges twins elsewhere too instead of dropping one silently, and still refuses a real clash', () => {
+    const result = renameGroupIn(
+      [group('ops'), twin('s-b', 'staging'), twin('s-a', 'staging')],
+      [],
+      'ops',
+      'operations',
+      OPTIONS,
+    );
+    expect(result.groups.map((record) => record.id).sort()).toEqual(['g:ops', 's-a']);
+    expect(result.removedGroupIds).toEqual(['s-b']);
+
+    // 다른 그룹이 이미 그 경로에 있으면 지금처럼 거부한다(같은 경로 둘과는 다르다).
+    expect(() => renameGroupIn([group('prod'), group('staging')], [], 'prod', 'staging', OPTIONS)).toThrow(
+      /already exists/,
+    );
+    expect(() =>
+      moveGroupIn([group('prod'), group('prod/web'), group('infra'), group('infra/web')], [], 'infra/web', 'prod', OPTIONS),
+    ).toThrow(/already exists/);
+  });
+
+  it('removes such a group with both records, and never drops a twin elsewhere without saying so', () => {
+    const subtree = removeGroupFrom([twin('g-b', 'prod'), twin('g-a', 'prod'), group('ops')], [], 'prod', 'delete-subtree', OPTIONS);
+    expect(subtree.groups.map((record) => record.id)).toEqual(['g:ops']);
+    expect(subtree.removedGroupIds.sort()).toEqual(['g-a', 'g-b']);
+
+    const reparent = removeGroupFrom(
+      [group('work'), group('work/aws'), twin('s-b', 'staging'), twin('s-a', 'staging')],
+      [],
+      'work',
+      'reparent-descendants',
+      OPTIONS,
+    );
+    expect(reparent.groups.map((record) => record.id).sort()).toEqual(['g:work/aws', 's-a']);
+    expect(reparent.removedGroupIds.sort()).toEqual(['g:work', 's-b']);
   });
 });

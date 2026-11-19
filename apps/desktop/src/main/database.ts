@@ -1457,13 +1457,13 @@ export class GroupRepository {
     return created;
   }
 
-  move(targetPath: string, targetParentPath: string | null): GroupPathMutationResult {
+  move(targetPath: string, targetParentPath: string | null): GroupPathMutationResult & { removedGroupIds: string[] } {
     return this.applyPathMutation(targetPath, (groups, hosts, options) =>
       moveGroupIn(groups, hosts, targetPath, targetParentPath, options)
     );
   }
 
-  rename(targetPath: string, name: string): GroupPathMutationResult {
+  rename(targetPath: string, name: string): GroupPathMutationResult & { removedGroupIds: string[] } {
     return this.applyPathMutation(targetPath, (groups, hosts, options) =>
       renameGroupIn(groups, hosts, targetPath, name, options)
     );
@@ -1485,9 +1485,10 @@ export class GroupRepository {
         normalizeHost: (host: HostRecord) => HostRecord;
         pathAlsoOccupied: boolean;
       }
-    ) => { groups: GroupRecord[]; hosts: HostRecord[]; nextPath: string }
-  ): GroupPathMutationResult {
+    ) => { groups: GroupRecord[]; hosts: HostRecord[]; nextPath: string; removedGroupIds: string[] }
+  ): GroupPathMutationResult & { removedGroupIds: string[] } {
     let nextPath = '';
+    let removedGroupIds: string[] = [];
     const timestamp = nowIso();
     const nextState = stateStorage.updateState((state) => {
       const result = mutate(this.root.edit(state).groups, this.root.edit(state).hosts, {
@@ -1512,13 +1513,15 @@ export class GroupRepository {
           : { ...workspace, groupName, updatedAt: timestamp };
       });
       nextPath = result.nextPath;
+      removedGroupIds = result.removedGroupIds;
     });
 
     return {
       groups: this.root.data(nextState).groups.sort((left, right) => left.path.localeCompare(right.path)),
       hosts: this.root.data(nextState).hosts.sort(compareHosts),
       savedWorkspaces: this.root.data(nextState).savedWorkspaces.slice().sort(compareSavedWorkspaces),
-      nextPath
+      nextPath,
+      removedGroupIds
     };
   }
 

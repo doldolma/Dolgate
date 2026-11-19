@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   canEditTeamVault,
   collectGroupPaths,
+  dedupeGroupPaths,
   deriveTeamInviteJoinToken,
   isKnownHostKind,
   isTeamCryptoError,
@@ -47,10 +48,12 @@ import {
   type SyncDeletionRecord,
   type TeamHostPrefsRecord,
   type TeamMemberPrefsSnapshot,
+  type TeamPrivateKind,
   type TeamPrivateSecretKind,
   type TeamPrivateSecretRecord,
   type TeamWorkspacePrefsRecord,
 } from "./state-storage";
+import { writeTimeAfter } from "./team-write-times";
 import {
   collectRenamedGroupPaths,
   decodeEncryptedPayload,
@@ -228,6 +231,9 @@ function nowIso(): string {
 function baselineKey(kind: string, id: string): string {
   return `${kind}\u0000${id}`;
 }
+
+/** 내 칸의 레코드 종류 — 서버에 이 이름 그대로 올라간다. */
+const TEAM_PRIVATE_KINDS: readonly TeamPrivateKind[] = ["hostPrefs", "workspacePrefs", ...TEAM_PRIVATE_SECRET_KINDS];
 
 function buildBaseline(payload: TeamSyncPayload): Map<string, number> {
   const baseline = new Map<string, number>();
@@ -762,8 +768,9 @@ export class TeamSyncService {
   private async watchTeam(runtime: TeamRuntime, signal: AbortSignal): Promise<SyncWatchOutcome> {
     const lease = this.captureLease();
     if (!lease || this.runtimes.get(runtime.teamId) !== runtime) {
-      // 잠겼거나 로그아웃했거나 이 팀이 멈췄다. 루프를 내려놓으면 다음 팀 목록 읽기(볼트를 다시 열 때의
-      // 개인 pull)가 새로 시작한다.
+      // 잠겼거나 로그아웃했거나 이 팀이 멈췄다 — 또는 토큰 갱신이 끊김과 겹쳐 잠깐 로그인 상태가 아니다(offline-
+      // authenticated). 루프를 내려놓으면 다음 팀 목록 읽기가 새로 시작한다 — 볼트를 다시 열 때의 개인 pull, 그리고
+      // 인증이 로그인 상태로 돌아올 때(main 의 setOnAuthenticated).
       this.stopRuntime(runtime);
       if (this.runtimes.get(runtime.teamId) === runtime) {
         this.runtimes.delete(runtime.teamId);
@@ -1061,7 +1068,12 @@ export class TeamSyncService {
       (record: T) =>
         !ids.has(record.id);
 
-    const groups = decode<GroupRecord>("groups").filter(free(taken.groups));
+    const received = decode<GroupRecord>("groups").filter(free(taken.groups));
+    // 두 멤버가 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘이다 — 정해진 규칙(dedupeGroupPaths)으로 하나만
+    // 담고 나머지는 지움으로 올린다(개인 pull 과 같다). 읽기 전용이면 올리지 못하니 받은 그대로 둔다.
+    const { groups, removedGroupIds: duplicateGroupIds } = this.canEditRecords(teamId)
+      ? dedupeGroupPaths(received)
+      : { groups: received, removedGroupIds: [] as string[] };
     // 이 빌드가 모르는 종류는 담지 않는다(개인 pull 과 같은 이유). 서버 사본은 그대로 남는다.
     const hosts = decode<HostRecord>("hosts")
       .filter((record) => isKnownHostKind(record?.kind))
@@ -1097,7 +1109,13 @@ export class TeamSyncService {
       this.storage.getTeamState(teamId)?.secure,
     );
     this.storage.replaceTeamVault(teamId, stored.records, stored.secure);
-    return savedWorkspaces.some((record, index) => record !== workspaces[index]);
+    // 뺀 레코드의 지움은 그 레코드의 시각보다 뒤로 적는다 — 시계 빠른 멤버가 만든 것이어도 서버가 받게(team-write-times).
+    const removedAt = nowIso();
+    for (const id of duplicateGroupIds) {
+      const removed = received.find((record) => record.id === id);
+      scope.syncOutbox.upsertDeletion("groups", id, writeTimeAfter(removedAt, removed?.updatedAt));
+    }
+    return savedWorkspaces.some((record, index) => record !== workspaces[index]) || duplicateGroupIds.length > 0;
   }
 
   /**
@@ -1185,11 +1203,20 @@ export class TeamSyncService {
             };
       });
     };
-    this.storage.replaceTeamMemberPrefs(teamId, {
-      hostPrefs: decode<TeamHostPrefsRecord>("hostPrefs", normalizeTeamHostPrefsRecord),
-      workspacePrefs: decode<TeamWorkspacePrefsRecord>("workspacePrefs", normalizeTeamWorkspacePrefsRecord),
-      hostCredentials: receiveCredentials("hostCredentials"),
-    });
+    this.storage.replaceTeamMemberPrefs(
+      teamId,
+      {
+        hostPrefs: decode<TeamHostPrefsRecord>("hostPrefs", normalizeTeamHostPrefsRecord),
+        workspacePrefs: decode<TeamWorkspacePrefsRecord>("workspacePrefs", normalizeTeamWorkspacePrefsRecord),
+        hostCredentials: receiveCredentials("hostCredentials"),
+      },
+      // 지운 칸은 이 기기에 남지 않는다 — 같은 칸을 다시 쓸 때 그 지움보다 뒤로 적도록 저장소가 기억한다.
+      TEAM_PRIVATE_KINDS.flatMap((kind) =>
+        (payload[kind] ?? [])
+          .filter((record) => record.deleted_at)
+          .map((record) => ({ kind, recordId: record.id, deletedAt: record.updated_at })),
+      ),
+    );
     runtime.private = {
       etag: remote.etag,
       baseline: buildBaseline(payload),

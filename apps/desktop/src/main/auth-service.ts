@@ -555,6 +555,7 @@ export class AuthService {
   private onSessionActivated:
     | ((context: SessionActivatedContext) => Promise<void> | void)
     | null = null;
+  private onAuthenticated: (() => void) | null = null;
   private loopbackCallbackServer: Server | null = null;
   private clientInstallationId: string | null = null;
 
@@ -627,6 +628,17 @@ export class AuthService {
     callback: (context: SessionActivatedContext) => Promise<void> | void,
   ): void {
     this.onSessionActivated = callback;
+  }
+
+  /**
+   * 상태가 다른 것에서 `authenticated` 로 들어올 때마다 부른다 — 로그인, 앱을 켤 때, 오프라인(offline-authenticated)이나
+   * 서버 기다리기에서 돌아올 때. 이미 `authenticated` 인 채 토큰만 갱신할 때는 부르지 않는다.
+   *
+   * 잠깐 로그인 상태가 아니었던 동안 멈춘 일(팀 감시 등)을 다시 세우는 자리다. 토큰 갱신이 네트워크 끊김과 겹치면
+   * 잠깐 offline-authenticated 가 되는데, 그 사이 팀 감시가 그 팀을 내려놓고 돌아와도 다시 서지 못했다.
+   */
+  setOnAuthenticated(callback: () => void): void {
+    this.onAuthenticated = callback;
   }
 
   async bootstrap(): Promise<AuthState> {
@@ -2973,6 +2985,7 @@ export class AuthService {
   }
 
   private patchState(patch: Partial<AuthState>): void {
+    const previousStatus = this.state.status;
     // 패치 적용 후의 status 를 미리 계산한다(capabilities 게이트가 최신 status 를 봐야 하므로).
     const nextStatus = patch.status ?? this.state.status;
     // 이번 실행에서 아직 /api/info 를 못 받았으면 기억해 둔 판정을 쓴다(오프라인 시작).
@@ -3023,6 +3036,19 @@ export class AuthService {
       },
     };
     this.broadcast(this.state);
+    if (nextStatus === "authenticated" && previousStatus !== "authenticated") {
+      this.notifyAuthenticated();
+    }
+  }
+
+  // 로그인 상태로 들어왔다고 알린다. 알림 쪽이 던져도 로그인은 그대로 이어진다 — 여기서 던지면 세션을
+  // 저장하던 쪽(persistSession)의 실패로 번져 세션을 정리하는 길로 갈 수 있다.
+  private notifyAuthenticated(): void {
+    try {
+      this.onAuthenticated?.();
+    } catch {
+      // 알림은 덤이다.
+    }
   }
 
   private broadcast(state: AuthState): void {

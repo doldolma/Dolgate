@@ -929,6 +929,70 @@ async function watchOnce(loop: SyncWatchLoopOptions): Promise<string> {
       expect(phone.sync.noteCombinedWatch(personalWoke.teams)).toBe(false);
     }, 60_000);
 
+    // 시계 빠른 내 다른 기기(데스크톱)가 지운 내 자격 증명을 폰에서 다시 두면, 예전에는 폰이
+    // '지금'으로 올려 서버가 받지 않았고(지움 그대로) 다음 받기에서 폰에서도 사라졌다.
+    it('B 의 시계 빠른 데스크톱이 지운 내 자격 증명을 폰에서 다시 두면, 그 지움보다 뒤로 올라가 서버와 폰에 남는다', async () => {
+      const phone = phoneOf(accountB);
+      await phone.sync.refresh();
+      await watchOnce(phone.loops[0]);
+      const aheadOfPhone = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+      const cleared = await api(
+        accountB.accessToken,
+        'PUT',
+        `/teams/${teamId}/me`,
+        {
+          hostCredentials: [
+            {
+              id: 'e2e-app',
+              encrypted_payload: '',
+              updated_at: aheadOfPhone,
+              deleted_at: aheadOfPhone,
+            },
+          ],
+        },
+        { 'X-Dolgate-Vault-Epoch': String(accountB.epoch) },
+      );
+      expect(cleared.status).toBeLessThan(300);
+      expect(await watchOnce(phone.loops[0])).toBe('changed');
+      expect(
+        phone.state.teamSecrets[teamId]?.hostCredentials['e2e-app'],
+      ).toBeUndefined();
+
+      await phone.sync.updateHostCredentials(teamId, 'e2e-app', current => ({
+        ...current,
+        username: 'b-app',
+        password: 'set-again-on-phone',
+      }));
+      // 올리기는 팀마다 한 줄로 돈다 — 다시 받기가 그 줄 끝까지 기다린다.
+      await phone.sync.refresh();
+
+      const slot = await api(
+        accountB.accessToken,
+        'GET',
+        `/teams/${teamId}/me`,
+      );
+      const row = ((slot.body.hostCredentials ?? []) as SyncRecord[]).find(
+        record => record.id === 'e2e-app',
+      );
+      expect(row?.deleted_at).toBeFalsy();
+      expect(Date.parse(row?.updated_at ?? '')).toBe(
+        Date.parse(aheadOfPhone) + 1,
+      );
+      const [opened] = decodeSyncRecords<{ credentials: unknown }>(
+        row ? [row] : [],
+        fromByteArray(accountB.dek),
+      );
+      expect(normalizeTeamHostCredentials(opened?.credentials)).toEqual({
+        username: 'b-app',
+        password: 'set-again-on-phone',
+      });
+      // 다시 받아도 폰에 남는다.
+      expect(await watchOnce(phone.loops[0])).toBe('changed');
+      expect(
+        phone.state.teamSecrets[teamId]?.hostCredentials['e2e-app'],
+      ).toEqual({ username: 'b-app', password: 'set-again-on-phone' });
+    }, 60_000);
+
     it('감시로 A 가 올린 것을 받고, A 가 B 를 빼면 B 의 폰에서 그 팀이 지워진다', async () => {
       const phone = phoneOf(accountB);
       await phone.sync.refresh();

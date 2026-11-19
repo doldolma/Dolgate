@@ -2374,6 +2374,73 @@ describe("AuthService 서버가 세션을 확인해 주지 못할 때", () => {
     expect(service.getState().status).toBe("authenticated");
   });
 
+  // 토큰 갱신이 끊김과 겹쳐 잠깐 offline-authenticated 가 된 사이 팀 감시가 팀을 내려놓았는데,
+  // 돌아와도 다시 세울 계기가 없었다. 로그인 상태로 '들어올' 때 알리고(main 이 팀 목록을 다시 읽음), 평소 갱신에는 알리지 않는다.
+  it("켜 둔 채 갱신이 끊김과 겹쳐 오프라인이 됐다 돌아오면 '로그인 상태로 들어옴'을 한 번 알리고, 평소 갱신에는 알리지 않는다", async () => {
+    const { service } = await prepare(new Date(Date.now() + 60 * 60_000));
+    vi.useFakeTimers();
+    const onAuthenticated = vi.fn();
+    service.setOnAuthenticated(onAuthenticated);
+    // 부를 때마다 새 응답 — 같은 Response 를 두 번 주면 두 번째에 본문을 못 읽어 오프라인으로 빠진다.
+    const online = () => Promise.resolve(sessionResponse(createSession(serverUrl)));
+    const fetchMock = vi.fn().mockImplementation(online);
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect((await service.bootstrap()).status).toBe("authenticated");
+    expect(onAuthenticated).toHaveBeenCalledTimes(1);
+
+    // 평소 갱신(만료 60초 전 = 840초 뒤) — authenticated 그대로다.
+    await vi.advanceTimersByTimeAsync(840_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(service.getState().status).toBe("authenticated");
+    expect(onAuthenticated).toHaveBeenCalledTimes(1);
+
+    // 다음 갱신이 끊김과 겹친다 — 오프라인 임대로 버틴다.
+    fetchMock.mockImplementation(() => Promise.reject(new Error("network down")));
+    await vi.advanceTimersByTimeAsync(840_000);
+    expect(service.getState().status).toBe("offline-authenticated");
+    expect(onAuthenticated).toHaveBeenCalledTimes(1);
+
+    // 네트워크가 돌아온 뒤 오프라인 재시도(30초)가 성공한다.
+    fetchMock.mockImplementation(online);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(service.getState().status).toBe("authenticated");
+    expect(onAuthenticated).toHaveBeenCalledTimes(2);
+  });
+
+  it("서버를 기다리다(unauthenticated) 서버가 돌아와도 '로그인 상태로 들어옴'을 한 번 알린다", async () => {
+    const { service } = await prepare(new Date(Date.now() - 60_000));
+    vi.useFakeTimers();
+    const onAuthenticated = vi.fn();
+    service.setOnAuthenticated(onAuthenticated);
+    const fetchMock = vi.fn().mockRejectedValueOnce(new Error("network down"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect((await service.bootstrap()).status).toBe("unauthenticated");
+    expect(onAuthenticated).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValue(sessionResponse(createSession(serverUrl)));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(service.getState().status).toBe("authenticated");
+    expect(onAuthenticated).toHaveBeenCalledTimes(1);
+  });
+
+  it("'로그인 상태로 들어옴' 알림이 던져도 로그인은 그대로 이어진다", async () => {
+    const { service, secretStore, session } = await prepare(new Date(Date.now() + 60 * 60_000));
+    service.setOnAuthenticated(() => {
+      throw new Error("listener failed");
+    });
+    const refreshed = createSession(serverUrl);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(sessionResponse(refreshed)));
+
+    const state = await service.bootstrap();
+
+    expect(state.status).toBe("authenticated");
+    expect(state.session?.tokens.accessToken).toBe(refreshed.tokens.accessToken);
+    await expect(secretStore.load("auth:refresh-token")).resolves.not.toBeNull();
+    expect(session.user.id).toBe(state.session?.user.id);
+  });
+
   it("켜 둔 채 임대가 끝나도 토큰을 남기고, 서버가 돌아오면 다시 로그인한다", async () => {
     const { service, secretStore, session } = await prepare(new Date(Date.now() + 120_000));
     vi.useFakeTimers();

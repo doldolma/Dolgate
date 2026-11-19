@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostRecord, ManagedSecretPayload, SnippetRecord, SyncRecord } from "@shared";
+import type { GroupRecord, HostRecord, ManagedSecretPayload, SnippetRecord, SyncRecord } from "@shared";
 import type { AuthSyncContext } from "./auth-service";
 
 /*
@@ -659,5 +659,53 @@ describe("SyncService personal push — deletions and an emptied server", () => 
     expect(harness.server.posts.every((post) => post.status === 202)).toBe(true);
     expect(harness.server.ids("hosts")).toHaveLength(801);
     expect(harness.repos.hosts.list()).toHaveLength(801);
+  });
+});
+
+// 내 두 기기가 서로 받기 전에 같은 이름의 그룹을 만들면 서버에 같은 경로 레코드가 둘이다. 화면엔 하나로 보이지만 이름
+// 바꾸기·옮기기가 막혔다. 받으면 정해진 규칙(id 가 가장 작은 것)으로 하나만 남기고 나머지는 지운다.
+describe("SyncService personal pull — two groups with the same path", () => {
+  const prod = (id: string, updatedAt: string): GroupRecord => ({
+    id,
+    name: "prod",
+    path: "prod",
+    parentPath: null,
+    createdAt: updatedAt,
+    updatedAt,
+  });
+
+  it("keeps the smallest id, sends the other's deletion, and the next pull does not bring it back", async () => {
+    const harness = await createHarness();
+    harness.seedServerPreferences();
+    harness.server.put("groups", "g-b", prod("g-b", T1), T1);
+    harness.server.put("groups", "g-a", prod("g-a", T2), T2);
+    harness.server.put("groups", "ops", { ...prod("ops", T1), name: "ops", path: "ops" }, T1);
+
+    await harness.service.bootstrap();
+
+    expect(harness.repos.groups.list().map((record) => record.id)).toEqual(["ops", "g-a"]);
+    expect(harness.repos.outbox.list().map((entry) => `${entry.kind}:${entry.recordId}`)).toEqual(["groups:g-b"]);
+    expect(harness.service.getState().pendingPush).toBe(true);
+
+    await harness.service.pushDirty();
+    expect(harness.server.pushedIds()).toEqual(["groups:g-b(지움)"]);
+    expect(harness.server.ids("groups")).toEqual(["g-a", "ops"]);
+    expect(harness.repos.outbox.list()).toEqual([]);
+
+    await harness.service.bootstrap();
+    expect(harness.repos.groups.list().map((record) => record.id)).toEqual(["ops", "g-a"]);
+    expect(harness.server.pushedIds()).toEqual(["groups:g-b(지움)"]);
+  });
+
+  it("leaves a vault without same-path groups alone — no deletion, nothing to send back", async () => {
+    const harness = await createHarness();
+    harness.seedServerPreferences();
+    harness.server.put("groups", "g-a", prod("g-a", T1), T1);
+
+    await harness.service.bootstrap();
+
+    expect(harness.repos.groups.list().map((record) => record.id)).toEqual(["g-a"]);
+    expect(harness.repos.outbox.list()).toEqual([]);
+    expect(harness.service.getState().pendingPush).toBe(false);
   });
 });

@@ -314,6 +314,18 @@ export class FakeTeamServer {
     member.privateRevision += 1;
   }
 
+  /** 내 다른 기기가 내 칸을 지운 것처럼 지움 표시를 둔다. */
+  deletePrivate(teamId: string, kind: string, id: string, deletedAt: string): void {
+    const member = this.teams.get(teamId)!.members.get(this.userId)!;
+    upsert(member.private, { [kind]: [{ id, encrypted_payload: "", updated_at: deletedAt, deleted_at: deletedAt }] });
+    member.privateRevision += 1;
+  }
+
+  /** 서버에 있는 내 칸 레코드 하나(지움 표시 포함). 없으면 null. */
+  privateRow(teamId: string, kind: string, id: string): Row | null {
+    return this.teams.get(teamId)!.members.get(this.userId)!.private.get(kind)?.get(id) ?? null;
+  }
+
   requestsTo(method: string, pathname: string): RecordedRequest[] {
     return this.requests.filter((request) => request.method === method && request.path === pathname);
   }

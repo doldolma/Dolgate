@@ -107,6 +107,11 @@ export interface MobileTeamVault {
    * 자격 증명 자체는 키체인(teamSecrets)에 있다.
    */
   credentialsUpdatedAt?: Record<string, string>;
+  /**
+   * 받은 내 개인 칸에서 지운 레코드의 시각(`종류:id`). 지운 칸은 폰에 남지 않아, 같은 칸을 다시 쓸 때 그보다 뒤로 적으려고
+   * 둔다 — 시계 빠른 내 다른 기기가 지운 것을 폰에서 다시 두면 서버가 옛것으로 보고 받지 않았다.
+   */
+  privateDeletedAt?: Record<string, string>;
   /** 아직 못 올린 내 개인 칸 변경 — 오프라인이어도 남았다가 다시 닿으면 올라간다. */
   privateOutbox?: TeamPrivateOutboxEntry[];
 }
@@ -487,13 +492,42 @@ function emptyHostPrefs(
   };
 }
 
-/** 다음 쓰기 시각 — 지금, 단 그 레코드의 마지막 시각보다는 뒤다(서버는 나중 것만 받는다 — 데스크톱과 같다). */
-function nextUpdatedAt(previous: string | undefined): string {
-  const now = Date.now();
-  const known = previous ? Date.parse(previous) : Number.NaN;
-  return new Date(
-    Number.isFinite(known) && known >= now ? known + 1 : now,
-  ).toISOString();
+/**
+ * 다음 쓰기 시각 — 지금, 단 그 레코드의 마지막 시각들(폰에 있는 판, 받은 지움)보다는 뒤다(서버는 나중 것만 받는다 —
+ * 데스크톱과 같다).
+ */
+function nextUpdatedAt(...previous: Array<string | undefined>): string {
+  let next = Date.now();
+  for (const time of previous) {
+    const known = time ? Date.parse(time) : Number.NaN;
+    if (Number.isFinite(known) && known >= next) {
+      next = known + 1;
+    }
+  }
+  return new Date(next).toISOString();
+}
+
+/** 내 개인 칸 레코드 하나의 열쇠(`종류:id`) — 받은 지움을 찾을 때. */
+function privateRecordKey(kind: TeamPrivateKind, id: string): string {
+  return `${kind}:${id}`;
+}
+
+/**
+ * 받은 내 개인 칸의 지움 — `종류:id` 마다 그 시각. 서버는 updated_at 으로 나중 것을 가리므로 그 칸을 본다(지움은 deleted_at
+ * 과 같은 값이다).
+ */
+function receivedPrivateDeletions(
+  payload: TeamSyncPayload,
+): Record<string, string> {
+  const deleted: Record<string, string> = {};
+  for (const kind of ['hostPrefs', 'hostCredentials'] as const) {
+    for (const record of payload[kind] ?? []) {
+      if (record.deleted_at) {
+        deleted[privateRecordKey(kind, record.id)] = record.updated_at;
+      }
+    }
+  }
+  return deleted;
 }
 
 /** 정적 프로필의 id — 이 기기에서 넣은 팀 AWS 키는 이것들에만 남긴다. */
@@ -876,6 +910,7 @@ export function createTeamSync(deps: TeamSyncDeps): TeamSync {
         ),
       ],
       credentialsUpdatedAt,
+      privateDeletedAt: receivedPrivateDeletions(result.payload),
     });
     await patchSecrets(runtime.teamId, { hostCredentials });
     runtime.privateEtag = result.etag;
@@ -1486,7 +1521,10 @@ export function createTeamSync(deps: TeamSyncDeps): TeamSync {
       return;
     }
     const current = vault.hostPrefs.find(record => record.id === hostId);
-    const updatedAt = nextUpdatedAt(current?.updatedAt);
+    const updatedAt = nextUpdatedAt(
+      current?.updatedAt,
+      vault.privateDeletedAt?.[privateRecordKey('hostPrefs', hostId)],
+    );
     const next: TeamHostPrefsRecord = {
       ...change(current ?? emptyHostPrefs(hostId, updatedAt)),
       id: hostId,
@@ -1521,7 +1559,10 @@ export function createTeamSync(deps: TeamSyncDeps): TeamSync {
     if (!next) {
       return;
     }
-    const updatedAt = nextUpdatedAt(vault.credentialsUpdatedAt?.[hostId]);
+    const updatedAt = nextUpdatedAt(
+      vault.credentialsUpdatedAt?.[hostId],
+      vault.privateDeletedAt?.[privateRecordKey('hostCredentials', hostId)],
+    );
     queuePrivate(
       teamId,
       { kind: 'hostCredentials', id: hostId, updatedAt },

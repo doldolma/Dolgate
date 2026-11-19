@@ -88,7 +88,16 @@ function vault(id: string, hostCount: number, extra: Partial<MobileTeamVault> = 
 describe('team vault storage', () => {
   it('팀마다 나눠 쓰고 그대로 다시 읽는다 — 레코드는 정한 크기 조각으로', async () => {
     const storage = androidLikeStorage();
-    const vaults = [vault('a', 40), vault('b', 3)];
+    // 내 칸의 시각들(받은 지움 포함)도 가벼운 칸에 함께 남는다.
+    const vaults = [
+      vault('a', 40),
+      vault('b', 3, {
+        credentialsUpdatedAt: { 'b-h1': '2026-11-17T00:00:00.000Z' },
+        privateDeletedAt: {
+          'hostCredentials:b-h2': '2099-01-01T00:00:00.000Z',
+        },
+      }),
+    ];
     await createTeamVaultStore(storage, { chunkChars: 1000 }).save(vaults);
 
     const index = JSON.parse(storage.data.get(TEAM_VAULTS_INDEX_KEY) ?? '{}');

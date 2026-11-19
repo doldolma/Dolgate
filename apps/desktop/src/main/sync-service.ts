@@ -26,6 +26,7 @@ import {
   formatSyncRevisionEtag,
   isKnownHostKind,
   collectGroupPaths,
+  dedupeGroupPaths,
   materializeImplicitHostGroups,
   isGroupWithinPath,
   normalizeGroupPath,
@@ -1609,14 +1610,18 @@ export class SyncService {
     const vaultKeyBase64 = lease.vaultKeyBase64;
     const shouldSyncAwsProfiles = this.shouldSyncAwsProfiles(awsProfilesServerSupport);
 
-    const groups = payload.groups
-      .filter((record) => !record.deleted_at)
-      .map((record) =>
-        decodeEncryptedPayload<GroupRecord>(
-          record.encrypted_payload,
-          vaultKeyBase64
+    // 내 두 기기가 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘이다 — 정해진 규칙(dedupeGroupPaths)으로 하나만
+    // 담고 나머지는 지움으로 올린다. 같은 규칙이라 기기마다 따로 정리해도 같은 것이 남는다.
+    const { groups, removedGroupIds: duplicateGroupIds } = dedupeGroupPaths(
+      payload.groups
+        .filter((record) => !record.deleted_at)
+        .map((record) =>
+          decodeEncryptedPayload<GroupRecord>(
+            record.encrypted_payload,
+            vaultKeyBase64
+          )
         )
-      );
+    );
     // **이 빌드가 모르는 종류는 상태에 넣지 않는다.** 다른 기기의 새 버전이 만든 호스트가
     // 그대로 들어오면, 그 레코드의 없는 필드를 읽는 코드가 렌더 중에 던져 목록을 그리다 화면이
     // 통째로 빈다(1.8.10 이 RDP 호스트를 받고 그렇게 됐다). 걸러낸 레코드는 버리는 것이 아니라
@@ -1754,10 +1759,13 @@ export class SyncService {
         }
       }
     });
+    if (duplicateGroupIds.length > 0) {
+      this.outbox.upsertDeletions('groups', duplicateGroupIds);
+    }
     await this.onAppliedSnapshot?.();
     this.assertSyncLeaseActive(lease);
-    // 둘 다 "pull 이 로컬을 고쳤으니 되올려야 한다" 는 같은 뜻이라 한 신호로 합친다.
-    return hadAwsProfileConflicts || rebasedWorkspaceGroups;
+    // 모두 "pull 이 로컬을 고쳤으니 되올려야 한다" 는 같은 뜻이라 한 신호로 합친다.
+    return hadAwsProfileConflicts || rebasedWorkspaceGroups || duplicateGroupIds.length > 0;
   }
 
   private scheduleRetry(): void {

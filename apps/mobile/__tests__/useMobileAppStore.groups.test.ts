@@ -230,6 +230,49 @@ describe("useMobileAppStore group mutations", () => {
     ).toBe("office/aws");
   });
 
+  // 두 기기가 서로 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘이다. 예전에는 이름 바꾸기가 둘을 같은 새
+  // 경로로 옮기다 'Group already exists' 로 멈췄다. 이제 하나로 합치고(id 가 가장 작은 것), 뺀 것은
+  // 같은 올리기에 지움으로 싣는다.
+  it("renames a group that two devices created at once, sending the merged-away one as deleted", async () => {
+    const pushed = capturePushes();
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(),
+        groups: [
+          { ...group("work"), id: "group-b" },
+          { ...group("work"), id: "group-a" },
+        ],
+        hosts: [host("h1", "work")],
+      });
+    });
+
+    await act(async () => {
+      await useMobileAppStore.getState().renameGroup("work", "office");
+    });
+
+    expect(
+      useMobileAppStore.getState().groups.map(record => [record.id, record.path]),
+    ).toEqual([["group-a", "office"]]);
+    expect(pushed).toHaveLength(1);
+    const payload = pushed[0]!;
+    expect(
+      payload.groups
+        .filter(record => !record.deleted_at)
+        .map(record => [
+          record.id,
+          decryptRecord<GroupRecord>(record.encrypted_payload).path,
+        ]),
+    ).toEqual([["group-a", "office"]]);
+    expect(
+      payload.groups
+        .filter(record => record.deleted_at)
+        .map(record => record.id),
+    ).toEqual(["group-b"]);
+    expect(
+      decryptRecord<SshHostRecord>(payload.hosts[0]!.encrypted_payload).groupName,
+    ).toBe("office");
+  });
+
   // push 가 실패하면 로컬도 그대로여야 한다. 폰만 바뀌면 되돌릴 방법이 없다.
   // 로컬 우선이다 — 서버가 죽어 있어도 이름은 바뀌고, 못 민 변경은 큐에 남는다.
   it("keeps the rename locally and queues it when the push fails", async () => {

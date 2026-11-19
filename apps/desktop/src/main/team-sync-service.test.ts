@@ -316,6 +316,32 @@ describe("TeamSyncService", () => {
     expect(harness.pendingTimers()).toEqual([]);
   });
 
+  // 토큰 갱신이 끊김과 겹쳐 잠깐 offline-authenticated 이면 물러서 있던 감시가 그 팀을 내려놓는다.
+  // 인증이 돌아와도 개인 쪽에 바뀐 게 없으면 팀 목록을 다시 읽을 일이 없어 받기·올리기가 다시 서지 않았다. main 은 이제 인증이
+  // 로그인 상태로 들어올 때(auth-service setOnAuthenticated) 팀 목록을 다시 읽는다 — 그것으로 되살아나는지.
+  it("brings a team back after a brief offline-authenticated once the team list is read again, landing the edit made meanwhile", async () => {
+    const harness = await createSyncedTeam();
+    const signedIn = harness.auth.getState;
+    harness.auth.getState = () => ({ status: "offline-authenticated" });
+    await harness.tickLoops();
+    expect(harness.activeLoops()).toBe(0);
+
+    // 갱신이 성공해 돌아왔다. 감시가 없는 동안 이 기기에서 팀 호스트를 고쳤다 — 올릴 차례가 없다.
+    harness.auth.getState = signedIn;
+    new harness.database.HostRepository(harness.vaultRoot.teamVaultRoot(TEAM_ID)).update("team-a", sshDraft("edited while dropped"));
+    await harness.service.pushDirty();
+    expect(harness.server.requestsTo("POST", `/teams/${TEAM_ID}/sync`)).toEqual([]);
+
+    // 인증 알림에 main 이 부르는 것 — 내려간 팀을 새로 열어 받고, 그 사이 고친 것을 올린다.
+    await harness.service.refreshTeams();
+    expect(harness.activeLoops()).toBe(1);
+    await harness.tickLoops();
+    await harness.settle();
+    const rows = harness.server.teams.get(TEAM_ID)!.records.get("hosts")!;
+    expect(open(rows.get("team-a")!.encrypted_payload, harness.teamKey)).toMatchObject({ label: "edited while dropped" });
+    expect(harness.service.listStatuses()).toEqual({ [TEAM_ID]: { state: "ready", errorMessage: null } });
+  });
+
   it("lands an offline team edit after a watch that brought only my private slot", async () => {
     const harness = await createSyncedTeam();
     harness.server.failWhen = () => true;
@@ -767,6 +793,108 @@ describe("TeamSyncService", () => {
     expect(catalog.getHost("team-a")).toMatchObject({ favorite: true });
   });
 
+  // 내 다른 기기의 시계가 한 시간 빠르면 그 기기가 쓴 내 칸의 시각이 이 기기의 '지금'보다 뒤다. 예전에는 그것을 받은 뒤
+  // 이 기기에서 고친 것·지운 것·다시 둔 것이 서버에 옛것으로 보여 올라가지 않고, 다음 받기에서 덮였다.
+  describe("my own values against my other device whose clock runs an hour ahead", () => {
+    const NOW = "2026-10-19T06:00:00.000Z";
+    const AHEAD = "2026-10-19T07:00:00.000Z";
+    const after = (time: string, ms: number) => new Date(Date.parse(time) + ms).toISOString();
+    const credentialsOf = (password: string) => ({ username: "alice", password });
+
+    async function receivedFromFastDevice() {
+      const harness = await createSyncedTeam();
+      const catalog = harness.catalog();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(NOW));
+      harness.server.putPrivate(
+        TEAM_ID,
+        "hostPrefs",
+        "team-a",
+        { id: "team-a", favorite: true, agentForwarding: true, updatedAt: AHEAD },
+        AHEAD,
+      );
+      harness.server.putPrivate(
+        TEAM_ID,
+        "hostCredentials",
+        "team-a",
+        { id: "team-a", updatedAt: AHEAD, credentials: credentialsOf("from-fast-device") },
+        AHEAD,
+      );
+      await harness.tickLoops();
+      expect(catalog.getHost("team-a")).toMatchObject({ favorite: true, agentForwarding: true });
+      expect(catalog.getMyHostCredentials("team-a")).toEqual(credentialsOf("from-fast-device"));
+      harness.server.requests.length = 0;
+      const sent = () => harness.server.requestsTo("PUT", `/teams/${TEAM_ID}/me`).map((request) => request.body);
+      const serverCredentials = () => {
+        const row = harness.server.privateRow(TEAM_ID, "hostCredentials", "team-a");
+        return !row ? "(none)" : row.deleted_at ? "(deleted)" : open<{ credentials: { password: string } }>(row.encrypted_payload, PERSONAL_KEY).credentials.password;
+      };
+      return { harness, catalog, sent, serverCredentials };
+    }
+
+    it("sends my edits of what came from it, and keeps them after the next pull", async () => {
+      const { harness, catalog, sent, serverCredentials } = await receivedFromFastDevice();
+
+      catalog.setHostFavorite("team-a", false);
+      catalog.setMyHostCredentials("team-a", credentialsOf("from-this-device"));
+      await harness.service.pushDirty();
+
+      expect(sent()).toEqual([
+        {
+          hostPrefs: [expect.objectContaining({ id: "team-a", updated_at: after(AHEAD, 1) })],
+          hostCredentials: [expect.objectContaining({ id: "team-a", updated_at: after(AHEAD, 1) })],
+        },
+      ]);
+      expect(open(harness.server.privateRow(TEAM_ID, "hostPrefs", "team-a")!.encrypted_payload, PERSONAL_KEY)).toMatchObject({
+        favorite: null,
+        agentForwarding: true,
+      });
+      expect(serverCredentials()).toBe("from-this-device");
+      // 내 다른 기기가 무엇이든 다시 바꿔 내 칸을 다시 받아도 이 기기에서 고친 것이 남는다.
+      harness.server.putPrivate(TEAM_ID, "workspacePrefs", "ws-1", { id: "ws-1", favorite: true, updatedAt: AHEAD }, AHEAD);
+      await harness.tickLoops();
+      expect(catalog.getHost("team-a")).toMatchObject({ favorite: null, agentForwarding: true });
+      expect(catalog.getMyHostCredentials("team-a")).toEqual(credentialsOf("from-this-device"));
+    });
+
+    it("clears what came from it, then sets it again here", async () => {
+      const { harness, catalog, sent, serverCredentials } = await receivedFromFastDevice();
+
+      catalog.setMyHostCredentials("team-a", null);
+      await harness.service.pushDirty();
+      expect(sent()).toEqual([
+        { hostCredentials: [expect.objectContaining({ id: "team-a", deleted_at: after(AHEAD, 1) })] },
+      ]);
+      expect(serverCredentials()).toBe("(deleted)");
+
+      // 올린 지움은 이 기기에 남지 않는다 — 그래도 다시 둔 것이 그 지움보다 뒤라 올라간다.
+      catalog.setMyHostCredentials("team-a", credentialsOf("set-again"));
+      await harness.service.pushDirty();
+      expect(sent()[1]).toEqual({ hostCredentials: [expect.objectContaining({ id: "team-a", updated_at: after(AHEAD, 2) })] });
+      expect(serverCredentials()).toBe("set-again");
+      await harness.tickLoops();
+      expect(catalog.getMyHostCredentials("team-a")).toEqual(credentialsOf("set-again"));
+    });
+
+    it("sets again here what it cleared", async () => {
+      const { harness, catalog, sent, serverCredentials } = await receivedFromFastDevice();
+      const DELETED_AHEAD = after(AHEAD, 30_000);
+      harness.server.deletePrivate(TEAM_ID, "hostCredentials", "team-a", DELETED_AHEAD);
+      await harness.tickLoops();
+      expect(catalog.getMyHostCredentials("team-a")).toBeNull();
+
+      catalog.setMyHostCredentials("team-a", credentialsOf("set-here"));
+      await harness.service.pushDirty();
+
+      expect(sent()).toEqual([
+        { hostCredentials: [expect.objectContaining({ id: "team-a", updated_at: after(DELETED_AHEAD, 1) })] },
+      ]);
+      expect(serverCredentials()).toBe("set-here");
+      await harness.tickLoops();
+      expect(catalog.getMyHostCredentials("team-a")).toEqual(credentialsOf("set-here"));
+    });
+  });
+
   it("only pulls for a read-only member: nothing goes up, leftovers go back to the server's copy, my own slot still goes up", async () => {
     const harness = await createSyncedTeam();
     const root = harness.vaultRoot.teamVaultRoot(TEAM_ID);
@@ -824,6 +952,66 @@ describe("TeamSyncService", () => {
       "team-e",
     ]);
     expect(harness.server.requestsTo("POST", `/teams/${TEAM_ID}/sync`)).toEqual([]);
+  });
+
+  // 두 멤버가 서로 받기 전에 같은 이름의 그룹을 만들면 서버에 같은 경로 레코드가 둘이다. 화면엔 하나로 보이지만 이름
+  // 바꾸기·옮기기가 막혔다. 받으면 정해진 규칙(id 가 가장 작은 것)으로 하나만 남기고 나머지는 지움으로
+  // 올린다 — 그 레코드를 시계 빠른 멤버가 만들었어도 지움이 그 뒤로 적혀 서버가 받는다.
+  describe("two groups with the same path", () => {
+    const AHEAD = "2026-10-19T09:00:00.000Z";
+    const prod = (id: string, updatedAt: string) => ({
+      id,
+      name: "prod",
+      path: "prod",
+      parentPath: null,
+      createdAt: updatedAt,
+      updatedAt,
+    });
+    const groupIds = (harness: Awaited<ReturnType<typeof createSyncedTeam>>) =>
+      harness.storage.getState().teams[TEAM_ID].data.groups.map((group) => group.id).sort();
+
+    it("keeps the smallest id and deletes the other on the server, even one made on a clock running ahead", async () => {
+      const harness = await createSyncedTeam();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-10-19T06:00:00.000Z"));
+      harness.server.putRecord(TEAM_ID, "groups", "g-b", prod("g-b", AHEAD), harness.teamKey, AHEAD);
+      harness.server.putRecord(TEAM_ID, "groups", "g-a", prod("g-a", T0), harness.teamKey, T0);
+
+      await harness.tickLoops();
+      expect(groupIds(harness)).toEqual(["g-a"]);
+      // 받은 뒤 고친 것은 이어 거는 올리기가 보낸다(워크스페이스 경로를 옮길 때와 같은 길) — 그것이 끝나기를 기다린다.
+      await harness.service.pushDirty();
+
+      expect(groupIds(harness)).toEqual(["g-a"]);
+      const posts = harness.server.requestsTo("POST", `/teams/${TEAM_ID}/sync`);
+      expect(posts).toHaveLength(1);
+      expect(posts[0].body.groups).toEqual([
+        expect.objectContaining({ id: "g-b", deleted_at: "2026-10-19T09:00:00.001Z" }),
+      ]);
+      expect(harness.server.teams.get(TEAM_ID)!.records.get("groups")!.get("g-b")!.deleted_at).toBeTruthy();
+      expect(harness.storage.getState().teams[TEAM_ID].data.syncOutbox).toEqual([]);
+
+      // 다음 받기가 되살리지 않고, 더 보낼 것도 없다.
+      harness.server.requests.length = 0;
+      harness.server.putRecord(TEAM_ID, "hosts", "team-c", host("team-c"), harness.teamKey);
+      await harness.tickLoops();
+      expect(groupIds(harness)).toEqual(["g-a"]);
+      expect(harness.server.requestsTo("POST", `/teams/${TEAM_ID}/sync`)).toEqual([]);
+    });
+
+    it("leaves them as they came for a read-only member — it cannot send the deletion", async () => {
+      const harness = await createSyncedTeam();
+      harness.server.teams.get(TEAM_ID)!.members.get("user-1")!.role = "viewer";
+      harness.storage.upsertTeamInfo(TEAM_ID, { ...harness.storage.getTeamState(TEAM_ID)!.info, role: "viewer" });
+      harness.server.putRecord(TEAM_ID, "groups", "g-b", prod("g-b", T0), harness.teamKey);
+      harness.server.putRecord(TEAM_ID, "groups", "g-a", prod("g-a", T0), harness.teamKey);
+
+      await harness.tickLoops();
+
+      expect(groupIds(harness)).toEqual(["g-a", "g-b"]);
+      expect(harness.server.requestsTo("POST", `/teams/${TEAM_ID}/sync`)).toEqual([]);
+      expect(harness.storage.getState().teams[TEAM_ID].data.syncOutbox).toEqual([]);
+    });
   });
 
   it("takes in a host key my other device trusted while read-only, and uses it here", async () => {

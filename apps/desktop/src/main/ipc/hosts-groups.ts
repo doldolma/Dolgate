@@ -382,7 +382,12 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     ipcChannels.groups.move,
     async (event, path: string, targetParentPath: string | null, vaultId?: string | null) => {
-      const result = groupVault(vaultId).groups.move(path, targetParentPath);
+      const vault = groupVault(vaultId);
+      const { removedGroupIds, ...result } = vault.groups.move(path, targetParentPath);
+      // 같은 경로라 하나로 합치며 뺀 그룹은 지우기처럼 지움 기록을 남긴다.
+      if (removedGroupIds.length > 0) {
+        vault.syncOutbox.upsertDeletions("groups", removedGroupIds);
+      }
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.groupMoved'), {
         vaultId: vaultId ?? null,
         path,
@@ -410,7 +415,12 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     ipcChannels.groups.rename,
     async (event, path: string, name: string, vaultId?: string | null) => {
-      const result = groupVault(vaultId).groups.rename(path, name);
+      const vault = groupVault(vaultId);
+      const { removedGroupIds, ...result } = vault.groups.rename(path, name);
+      // 같은 경로라 하나로 합치며 뺀 그룹은 지우기처럼 지움 기록을 남긴다.
+      if (removedGroupIds.length > 0) {
+        vault.syncOutbox.upsertDeletions("groups", removedGroupIds);
+      }
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.groupRenamed'), {
         vaultId: vaultId ?? null,
         path,

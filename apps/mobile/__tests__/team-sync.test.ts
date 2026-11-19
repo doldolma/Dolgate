@@ -2256,6 +2256,133 @@ describe('team sync — 내 개인 칸 쓰기', () => {
     );
   });
 
+  // 시계 빠른 내 다른 기기(데스크톱)가 지운 내 칸은 폰에 남지 않는다. 예전에는 그것을 폰에서 다시 두면 '지금'으로 올라가
+  // 서버가 옛것으로 보고 받지 않았고, 다음 받기에서 폰에서도 사라졌다.
+  describe('시계 빠른 내 다른 기기가 지운 것을 폰에서 다시 둘 때', () => {
+    const DELETED_AT = '2099-01-01T00:00:00.000Z';
+    const AFTER = '2099-01-01T00:00:00.001Z';
+    const tombstone = (id: string): SyncRecord => ({
+      id,
+      encrypted_payload: '',
+      updated_at: DELETED_AT,
+      deleted_at: DELETED_AT,
+    });
+    const serverRow = (kind: 'hostPrefs' | 'hostCredentials', id: string) =>
+      server.team('team-acme').private[kind]?.find(record => record.id === id);
+
+    it('내 자격 증명은 그 지움보다 뒤로 올라가, 다음 받기 뒤에도 서버와 폰에 남는다', async () => {
+      server.team('team-acme').private.hostCredentials = [
+        tombstone('acme-bastion'),
+      ];
+      const { state, sync, loops } = harness();
+      await sync.refresh();
+      await watchOnce(loops[0]);
+      expect(state.teamVaults[0].privateDeletedAt).toEqual({
+        'hostCredentials:acme-bastion': DELETED_AT,
+      });
+
+      await sync.updateHostCredentials(
+        'team-acme',
+        'acme-bastion',
+        current => ({
+          ...current,
+          username: 'me',
+          password: 'set-on-phone',
+        }),
+      );
+      await settle();
+
+      expect(pushedCredentials()).toEqual([
+        {
+          id: 'acme-bastion',
+          updatedAt: AFTER,
+          credentials: { username: 'me', password: 'set-on-phone' },
+        },
+      ]);
+      expect(serverRow('hostCredentials', 'acme-bastion')).toMatchObject({
+        updated_at: AFTER,
+      });
+      expect(
+        serverRow('hostCredentials', 'acme-bastion')?.deleted_at,
+      ).toBeFalsy();
+      // 내 다른 기기가 무엇이든 바꿔 다시 받아도 폰에 남는다. 받은 지움도 서버를 따라 비워진다.
+      server.team('team-acme').privateRevision += 1;
+      await watchOnce(loops[0]);
+      await settle();
+      expect(
+        state.teamSecrets['team-acme'].hostCredentials['acme-bastion'],
+      ).toEqual({ username: 'me', password: 'set-on-phone' });
+      expect(state.teamVaults[0].privateDeletedAt).toEqual({});
+    });
+
+    it('내 설정(별표)도 그 지움보다 뒤로 올라간다', async () => {
+      const team = server.team('team-acme');
+      team.private.hostPrefs = [
+        ...(team.private.hostPrefs ?? []).filter(
+          record => record.id !== 'acme-bastion',
+        ),
+        tombstone('acme-bastion'),
+      ];
+      const { sync, loops } = harness();
+      await sync.refresh();
+      await watchOnce(loops[0]);
+
+      sync.updateHostPrefs('team-acme', 'acme-bastion', prefs => ({
+        ...prefs,
+        favorite: true,
+      }));
+      await settle();
+
+      expect(pushedPrefs()).toEqual([
+        expect.objectContaining({
+          id: 'acme-bastion',
+          favorite: true,
+          updatedAt: AFTER,
+        }),
+      ]);
+      expect(serverRow('hostPrefs', 'acme-bastion')).toMatchObject({
+        updated_at: AFTER,
+      });
+      expect(serverRow('hostPrefs', 'acme-bastion')?.deleted_at).toBeFalsy();
+    });
+
+    it('받은 지움은 팀 칸에 남아, 다시 켠 뒤 받기 전에 다시 둬도 그 뒤로 적는다', async () => {
+      server.team('team-acme').private.hostCredentials = [
+        tombstone('acme-bastion'),
+      ];
+      const before = harness();
+      await before.sync.refresh();
+      expect(before.state.teamVaults[0].privateDeletedAt).toEqual({
+        'hostCredentials:acme-bastion': DELETED_AT,
+      });
+
+      // 다시 켬 — 앱 저장소에서 읽은 팀 칸만 있고, 팀은 아직 열지도 받지도 않았다.
+      const { state, sync } = harness();
+      state.teamVaults = JSON.parse(JSON.stringify(before.state.teamVaults));
+      await sync.updateHostCredentials(
+        'team-acme',
+        'acme-bastion',
+        current => ({
+          ...current,
+          username: 'me',
+          password: 'after-restart',
+        }),
+      );
+      expect(state.teamVaults[0].privateOutbox).toEqual([
+        { kind: 'hostCredentials', id: 'acme-bastion', updatedAt: AFTER },
+      ]);
+
+      await sync.refresh();
+      await settle();
+      expect(serverRow('hostCredentials', 'acme-bastion')).toMatchObject({
+        updated_at: AFTER,
+      });
+      expect(
+        serverRow('hostCredentials', 'acme-bastion')?.deleted_at,
+      ).toBeFalsy();
+    });
+  });
+
   it('올리다 팀에서 빠졌으면(404) 그 팀을 지운다', async () => {
     const { state, sync } = harness();
     await sync.refresh();

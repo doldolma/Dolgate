@@ -45,6 +45,7 @@ function createContext() {
     },
     syncOutbox: {
       upsertDeletion: vi.fn(),
+      upsertDeletions: vi.fn(),
     },
     queueSync: vi.fn(),
   }) as any;
@@ -545,8 +546,8 @@ describe("registerHostsGroupsIpcHandlers", () => {
     const mutation = { groups: [], hosts: [], savedWorkspaces: [] };
     const teamGroups = {
       create: vi.fn((id: string, name: string, parentPath?: string | null) => ({ id, name, path: name, parentPath: parentPath ?? null })),
-      rename: vi.fn(() => ({ ...mutation, nextPath: "Prod2" })),
-      move: vi.fn(() => ({ ...mutation, nextPath: "Ops/Prod2" })),
+      rename: vi.fn(() => ({ ...mutation, nextPath: "Prod2", removedGroupIds: [] })),
+      move: vi.fn(() => ({ ...mutation, nextPath: "Ops/Prod2", removedGroupIds: [] })),
       setSortRanks: vi.fn(() => []),
       remove: vi.fn(() => ({
         ...mutation,
@@ -555,7 +556,7 @@ describe("registerHostsGroupsIpcHandlers", () => {
         removedWorkspaceIds: ["workspace-t"],
       })),
     };
-    const teamOutbox = { upsertDeletion: vi.fn() };
+    const teamOutbox = { upsertDeletion: vi.fn(), upsertDeletions: vi.fn() };
     ctx.vaults = {
       ...ctx.vaults,
       getScope: vi.fn((vaultId: string) => (vaultId === "team-1" ? { id: "team-1", groups: teamGroups, syncOutbox: teamOutbox } : null)),
@@ -591,6 +592,36 @@ describe("registerHostsGroupsIpcHandlers", () => {
     ctx.groups.create.mockReturnValue({ id: "group-p", name: "Home", path: "Home", parentPath: null });
     await getRegisteredHandler(ipcChannels.groups.create)({}, "Home", null);
     expect(ctx.groups.create).toHaveBeenCalledWith(expect.any(String), "Home", null);
+  });
+
+  // 같은 이름 그룹이 둘(두 기기가 받기 전에 만듦)이면 이름 바꾸기·옮기기가 하나로 합친다 — 뺀 레코드는 지우기처럼 그
+  // 볼트의 대기열에 지움을 남긴다. 화면에 돌려주는 모양은 그대로다.
+  it("records the deletion of a same-path group that a rename or move merged, in that vault", async () => {
+    const ctx = createContext();
+    const merged = { groups: [{ id: "g-a", path: "prod2" }], hosts: [], savedWorkspaces: [], removedGroupIds: ["g-b"] };
+    ctx.groups.rename.mockReturnValue({ ...merged, nextPath: "prod2" });
+    const teamGroups = { move: vi.fn(() => ({ ...merged, nextPath: "infra/prod", removedGroupIds: ["t-b", "t-c"] })) };
+    const teamOutbox = { upsertDeletion: vi.fn(), upsertDeletions: vi.fn() };
+    ctx.vaults = {
+      ...ctx.vaults,
+      getScope: vi.fn((vaultId: string) => (vaultId === "team-1" ? { id: "team-1", groups: teamGroups, syncOutbox: teamOutbox } : null)),
+    };
+    registerHostsGroupsIpcHandlers(ctx);
+
+    const renamed = await getRegisteredHandler(ipcChannels.groups.rename)({}, "prod", "prod2");
+    const moved = await getRegisteredHandler(ipcChannels.groups.move)({}, "prod", "infra", "team-1");
+
+    expect(ctx.syncOutbox.upsertDeletions).toHaveBeenCalledWith("groups", ["g-b"]);
+    expect(teamOutbox.upsertDeletions).toHaveBeenCalledWith("groups", ["t-b", "t-c"]);
+    expect(ctx.syncOutbox.upsertDeletions).toHaveBeenCalledTimes(1);
+    expect(renamed).toEqual({ groups: [{ id: "g-a", path: "prod2" }], hosts: [], savedWorkspaces: [], nextPath: "prod2" });
+    expect(moved).toEqual({ groups: [{ id: "g-a", path: "prod2" }], hosts: [], savedWorkspaces: [], nextPath: "infra/prod" });
+    expect(ctx.queueSync).toHaveBeenCalledTimes(2);
+
+    // 합친 것이 없으면 지움을 남기지 않는다.
+    ctx.groups.rename.mockReturnValue({ ...merged, nextPath: "prod3", removedGroupIds: [] });
+    await getRegisteredHandler(ipcChannels.groups.rename)({}, "prod2", "prod3");
+    expect(ctx.syncOutbox.upsertDeletions).toHaveBeenCalledTimes(1);
   });
 
   it("writes Workspace tombstones when deleting a group subtree", async () => {

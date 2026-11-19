@@ -614,6 +614,12 @@ if (termiusHelperArgIndex >= 0) {
   syncService.setOnBootstrapFailed(() => {
     void teamSyncService.refreshTeams().catch(() => undefined);
   });
+  // 로그인 상태로 들어올 때(오프라인·서버 기다리기에서 돌아올 때 포함)도 팀 목록을 다시 읽는다. 토큰 갱신이 네트워크
+  // 끊김과 겹쳐 잠깐 offline-authenticated 가 되면 팀 감시가 그 팀을 내려놓는데, 개인 쪽에 바뀐 게 없으면 위의 개인
+  // pull 이 오지 않아 팀 받기·올리기가 다시 서지 않았다.
+  authService.setOnAuthenticated(() => {
+    void teamSyncService.refreshTeams().catch(() => undefined);
+  });
   syncService.setOnPurgedSyncedCache(() =>
     awsService.purgeManagedProfileArtifacts()
   );

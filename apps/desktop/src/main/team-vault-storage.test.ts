@@ -131,6 +131,52 @@ describe("repositories on a team vault root", () => {
     expect(state.teams[TEAM_ID].data.syncOutbox.map((entry) => entry.recordId)).toEqual(["gone-from-team"]);
   });
 
+  // 두 멤버가 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘이다. 저장소의 이름 바꾸기·옮기기는
+  // 하나로 합치고 뺀 id 를 돌려준다 — IPC 가 그것을 지움으로 남기면, 뺀 레코드를 시계 빠른 멤버가 만들었어도 그 뒤 시각이다.
+  it("renames and moves a team group that two members created at once, giving back the merged-away records", async () => {
+    const { storage, database, vaultRoot, addTeam } = await load();
+    addTeam(TEAM_ID);
+    const root = vaultRoot.teamVaultRoot(TEAM_ID);
+    const AHEAD = "2099-01-01T00:00:00.000Z";
+    const twin = (id: string, path: string, updatedAt: string) => ({
+      id,
+      name: path,
+      path,
+      parentPath: null,
+      createdAt: updatedAt,
+      updatedAt,
+    });
+    storage.updateState((state) => {
+      state.teams[TEAM_ID].data.groups = [
+        twin("g-b", "prod", AHEAD),
+        twin("g-a", "prod", "2026-10-19T00:00:00.000Z"),
+        twin("s-b", "stage", "2026-10-19T00:00:00.000Z"),
+        twin("s-a", "stage", "2026-10-19T00:00:00.000Z"),
+        twin("infra", "infra", "2026-10-19T00:00:00.000Z"),
+      ];
+    });
+    const groups = new database.GroupRepository(root);
+    const outbox = new database.SyncOutboxRepository(root);
+
+    const renamed = groups.rename("prod", "production");
+    // 앱의 IPC 처럼 뺀 것마다 지움을 남긴다.
+    outbox.upsertDeletions("groups", renamed.removedGroupIds);
+    const moved = groups.move("stage", "infra");
+    outbox.upsertDeletions("groups", moved.removedGroupIds);
+
+    // 이름 바꾸기가 다른 경로의 같은 이름 그룹(stage)도 함께 합친다 — 옮길 때는 이미 하나다.
+    expect(renamed.removedGroupIds).toEqual(["g-b", "s-b"]);
+    expect(moved.removedGroupIds).toEqual([]);
+    expect(groups.list().map((group) => `${group.id}:${group.path}`)).toEqual([
+      "infra:infra",
+      "s-a:infra/stage",
+      "g-a:production",
+    ]);
+    const deletions = Object.fromEntries(outbox.list().map((entry) => [entry.recordId, entry.deletedAt]));
+    expect(Object.keys(deletions).sort()).toEqual(["g-b", "s-b"]);
+    expect(deletions["g-b"]).toBe("2099-01-01T00:00:00.001Z");
+  });
+
   it("stores tailnet auth keys and AWS profile values in the team's own secure maps", async () => {
     const { storage, database, vaultRoot, addTeam } = await load();
     addTeam(TEAM_ID);
@@ -374,6 +420,159 @@ describe("values that differ per member", () => {
     expect(() => storage.updateTeamHostPrefs("gone", "host-1", { favorite: true })).toThrow(vaultRoot.TeamVaultNotFoundError);
     expect(() => storage.setTeamHostTerminalTheme("gone", "host-1", "night-owl")).toThrow(vaultRoot.TeamVaultNotFoundError);
     expect(storage.readTeamMemberPrefs("gone")).toBeNull();
+  });
+});
+
+// 내 칸은 서버 사본보다 늦은 것만 올라가고 서버도 늦은 것만 받는다. 내 다른 기기의 시계가 빠르면 그 기기가 쓴 판의 시각이
+// 이 기기의 '지금'보다 뒤라, 지금으로만 적으면 받은 뒤 고친 것·지운 것이 올라가지 않았다. 그래서 이 기기가
+// 아는 그 칸의 마지막 시각보다 뒤로 적는다 — 팀 레코드와 같은 규칙이다.
+describe("the time my own values are written with", () => {
+  const NOW = "2026-11-17T06:00:00.000Z";
+  /** 시계가 한 시간 빠른 내 다른 기기가 쓴 시각. */
+  const AHEAD = "2026-11-17T07:00:00.000Z";
+  const after = (time: string, ms: number) => new Date(Date.parse(time) + ms).toISOString();
+  const mine = { username: "alice", authType: "password" as const, password: "from-this-device" };
+
+  async function setUp() {
+    const loaded = await load();
+    loaded.addTeam(TEAM_ID);
+    const root = loaded.vaultRoot.teamVaultRoot(TEAM_ID);
+    new loaded.database.HostRepository(root).create("team-host", sshDraft("shared"));
+    const workspace = new loaded.database.SavedWorkspaceRepository(root).create({
+      name: "Team ops",
+      root: {
+        id: "workspace-root",
+        kind: "split",
+        axis: "horizontal",
+        ratio: 0.6,
+        first: { id: "workspace-host", kind: "leaf", target: { kind: "host", hostId: "team-host", label: "Prod" } },
+        second: { id: "workspace-local", kind: "leaf", target: { kind: "local", label: "Local shell" } },
+      },
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(NOW));
+    const team = () => loaded.storage.getState().teams[TEAM_ID];
+    const lockedCredentials = (password: string) =>
+      loaded.secretStore.encodeSecretForStorage(JSON.stringify({ username: "alice", authType: "password", password }));
+    return { ...loaded, catalog: loaded.createCatalog(), workspaceId: workspace.id, team, lockedCredentials };
+  }
+
+  it("writes after the version this device holds, when my other device's clock ran ahead", async () => {
+    const { storage, catalog, workspaceId, team, lockedCredentials } = await setUp();
+    storage.replaceTeamMemberPrefs(TEAM_ID, {
+      hostPrefs: [
+        { id: "team-host", favorite: true, agentForwarding: null, rdpCertificateFingerprint: null, knownHosts: [], updatedAt: AHEAD },
+      ],
+      workspacePrefs: [{ id: workspaceId, favorite: true, lastOpenedAt: null, updatedAt: AHEAD }],
+      hostCredentials: [{ id: "team-host", value: lockedCredentials("from-fast-device"), updatedAt: AHEAD }],
+    });
+
+    catalog.setHostFavorite("team-host", false);
+    catalog.setWorkspaceFavorite(workspaceId, false);
+    catalog.setMyHostCredentials("team-host", mine);
+
+    expect(team().private.hostPrefs).toEqual([expect.objectContaining({ favorite: null, updatedAt: after(AHEAD, 1) })]);
+    expect(team().private.workspacePrefs).toEqual([expect.objectContaining({ favorite: false, updatedAt: after(AHEAD, 1) })]);
+    expect(team().private.hostCredentials).toEqual([expect.objectContaining({ updatedAt: after(AHEAD, 1) })]);
+    expect(catalog.getMyHostCredentials("team-host")).toEqual(mine);
+
+    // 내 시계가 따라잡으면 지금 그대로다 — 앞선 판이 없으면 미루지 않는다.
+    vi.setSystemTime(new Date(after(AHEAD, 60_000)));
+    catalog.setHostFavorite("team-host", true);
+    catalog.setMyHostCredentials("team-host", { ...mine, password: "later" });
+    expect(team().private.hostPrefs).toEqual([expect.objectContaining({ favorite: true, updatedAt: after(AHEAD, 60_000) })]);
+    expect(team().private.hostCredentials).toEqual([expect.objectContaining({ updatedAt: after(AHEAD, 60_000) })]);
+  });
+
+  it("writes now when the version this device holds is older", async () => {
+    const { storage, catalog, workspaceId, team, lockedCredentials } = await setUp();
+    const earlier = "2026-11-17T05:00:00.000Z";
+    storage.replaceTeamMemberPrefs(TEAM_ID, {
+      hostPrefs: [
+        { id: "team-host", favorite: true, agentForwarding: null, rdpCertificateFingerprint: null, knownHosts: [], updatedAt: earlier },
+      ],
+      workspacePrefs: [{ id: workspaceId, favorite: true, lastOpenedAt: null, updatedAt: earlier }],
+      hostCredentials: [{ id: "team-host", value: lockedCredentials("older"), updatedAt: earlier }],
+    });
+
+    catalog.setHostFavorite("team-host", false);
+    catalog.setWorkspaceFavorite(workspaceId, false);
+    catalog.setMyHostCredentials("team-host", null);
+
+    expect(team().private.hostPrefs).toEqual([expect.objectContaining({ updatedAt: NOW })]);
+    expect(team().private.workspacePrefs).toEqual([expect.objectContaining({ updatedAt: NOW })]);
+    expect(team().private.syncOutbox).toEqual([{ kind: "hostCredentials", recordId: "team-host", deletedAt: NOW }]);
+  });
+
+  it("deletes after the version it deletes, also when the team host is gone", async () => {
+    const { storage, database, vaultRoot, catalog, workspaceId, team, lockedCredentials } = await setUp();
+    storage.replaceTeamMemberPrefs(TEAM_ID, {
+      hostPrefs: [
+        { id: "team-host", favorite: true, agentForwarding: null, rdpCertificateFingerprint: null, knownHosts: [], updatedAt: AHEAD },
+      ],
+      workspacePrefs: [{ id: workspaceId, favorite: true, lastOpenedAt: null, updatedAt: after(AHEAD, 5) }],
+      hostCredentials: [{ id: "team-host", value: lockedCredentials("from-fast-device"), updatedAt: after(AHEAD, 10) }],
+    });
+
+    catalog.setMyHostCredentials("team-host", null);
+    expect(team().private.syncOutbox).toEqual([
+      { kind: "hostCredentials", recordId: "team-host", deletedAt: after(AHEAD, 11) },
+    ]);
+
+    // 팀 호스트·워크스페이스가 사라지면 내 값의 지움도 칸마다 그 판보다 뒤다.
+    storage.replaceTeamMemberPrefs(TEAM_ID, {
+      hostPrefs: [
+        { id: "team-host", favorite: true, agentForwarding: null, rdpCertificateFingerprint: null, knownHosts: [], updatedAt: AHEAD },
+      ],
+      workspacePrefs: [{ id: workspaceId, favorite: true, lastOpenedAt: null, updatedAt: after(AHEAD, 5) }],
+      hostCredentials: [{ id: "team-host", value: lockedCredentials("from-fast-device"), updatedAt: after(AHEAD, 20) }],
+    });
+    const root = vaultRoot.teamVaultRoot(TEAM_ID);
+    new database.HostRepository(root).remove("team-host");
+    new database.SavedWorkspaceRepository(root).remove(workspaceId);
+    expect(storage.pruneTeamMemberPrefs(TEAM_ID)).toBe(true);
+    expect(team().private.syncOutbox).toEqual([
+      { kind: "hostPrefs", recordId: "team-host", deletedAt: after(AHEAD, 1) },
+      { kind: "workspacePrefs", recordId: workspaceId, deletedAt: after(AHEAD, 6) },
+      { kind: "hostCredentials", recordId: "team-host", deletedAt: after(AHEAD, 21) },
+    ]);
+  });
+
+  it("writes again after a deletion this device knows of: received, still queued or already sent", async () => {
+    const { storage, database, vaultRoot, addTeam, createCatalog, catalog, team } = await setUp();
+    const credentialTime = () => team().private.hostCredentials[0]?.updatedAt;
+    const empty = { hostPrefs: [], workspacePrefs: [], hostCredentials: [] };
+
+    // 내 다른 기기(시계 빠름)가 지운 것을 받았다 — 이 기기엔 그 칸이 없다. 더 옛 지움이 뒤에 와도 늦은 것을 기억한다.
+    storage.replaceTeamMemberPrefs(TEAM_ID, empty, [{ kind: "hostCredentials", recordId: "team-host", deletedAt: AHEAD }]);
+    storage.replaceTeamMemberPrefs(TEAM_ID, empty, [
+      { kind: "hostCredentials", recordId: "team-host", deletedAt: "2026-11-17T05:00:00.000Z" },
+    ]);
+    catalog.setMyHostCredentials("team-host", mine);
+    expect(credentialTime()).toBe(after(AHEAD, 1));
+
+    // 지우고 올리기 전에 다시 둔다 — 아직 대기열에 있는 지움보다 뒤.
+    catalog.setMyHostCredentials("team-host", null);
+    expect(team().private.syncOutbox).toEqual([
+      { kind: "hostCredentials", recordId: "team-host", deletedAt: after(AHEAD, 2) },
+    ]);
+    catalog.setMyHostCredentials("team-host", mine);
+    expect(credentialTime()).toBe(after(AHEAD, 3));
+    expect(team().private.syncOutbox).toEqual([]);
+
+    // 지움을 올린 뒤(대기열에서 거둠) 다시 둔다 — 올린 지움보다 뒤.
+    catalog.setMyHostCredentials("team-host", null);
+    storage.settleTeamPrivatePush(TEAM_ID, storage.listTeamPrivateDeletions(TEAM_ID));
+    expect(team().private.syncOutbox).toEqual([]);
+    catalog.setMyHostCredentials("team-host", mine);
+    expect(credentialTime()).toBe(after(AHEAD, 5));
+
+    // 팀이 이 기기에서 지워지면(로그아웃·팀에서 빠짐) 잊는다 — 다시 들어온 팀에는 지금으로 적는다.
+    expect(storage.removeTeam(TEAM_ID)).toBe(true);
+    addTeam(TEAM_ID);
+    new database.HostRepository(vaultRoot.teamVaultRoot(TEAM_ID)).create("team-host", sshDraft("shared"));
+    createCatalog().setMyHostCredentials("team-host", mine);
+    expect(credentialTime()).toBe(NOW);
   });
 });
 

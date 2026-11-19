@@ -77,7 +77,7 @@ import {
   type LocalHistoryOwner
 } from './local-history-scope';
 import { assertTeamVaultEditable, PERSONAL_VAULT_ID, TeamVaultNotFoundError } from './vault-root';
-import { beginTeamWrites, endTeamWrites } from './team-write-times';
+import { beginTeamWrites, endTeamWrites, writeTimeAfter } from './team-write-times';
 
 const STORAGE_DIRNAME = 'storage';
 const STATE_FILE_NAME = 'state.json';
@@ -369,6 +369,10 @@ export interface VaultCopyWrite {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function teamPrivateRecordKey(kind: TeamPrivateKind, recordId: string): string {
+  return `${kind}\u0000${recordId}`;
 }
 
 function resolveUserDataPath(): string {
@@ -1838,6 +1842,12 @@ class DesktopStateStorage {
   private activityLogs: ActivityLogRecord[] = [];
   private activityLogScopeId: string | null = null;
   private activityLogFilePath: string | null = null;
+  /**
+   * 서버에 있다고 아는 내 칸의 지움 — 팀마다 `종류\0id` → 지운 시각. 받은 내 칸에 있던 것과 이 기기가 올린 것이다. 지운
+   * 칸은 이 기기에 남지 않아, 같은 칸을 다시 쓸 때 그 시각보다 뒤로 적으려고 기억한다(teamPrivateWriteTime). 이 실행
+   * 동안만이다 — 다시 켜면 첫 받기가 다시 채운다.
+   */
+  private readonly knownTeamPrivateDeletions = new Map<string, Map<string, string>>();
 
   activateActivityLogScope(owner: LocalHistoryOwner): void {
     this.ensureLoaded();
@@ -2244,6 +2254,7 @@ class DesktopStateStorage {
     }
     this.updateState((draft) => {
       const team = this.requireTeam(teamId, draft);
+      const updatedAt = this.teamPrivateWriteTime(teamId, team, 'hostPrefs', hostId);
       team.private.hostPrefs = [
         ...team.private.hostPrefs.filter((record) => record.id !== hostId),
         {
@@ -2252,7 +2263,7 @@ class DesktopStateStorage {
           agentForwarding,
           rdpCertificateFingerprint,
           knownHosts: knownHosts.map((record) => ({ ...record })),
-          updatedAt: nowIso()
+          updatedAt
         }
       ];
       this.markTeamPrivateChanged(team, 'hostPrefs', hostId);
@@ -2278,16 +2289,18 @@ class DesktopStateStorage {
     }
     this.updateState((draft) => {
       const team = this.requireTeam(teamId, draft);
+      // 지움도 지우는 판보다 뒤다 — 앞서면 서버가 그 판을 남기고, 다음 받기가 지운 것을 되살린다.
+      const writtenAt = this.teamPrivateWriteTime(teamId, team, kind, recordId);
       const others = team.private[kind].filter((entry) => entry.id !== recordId);
       if (value) {
-        team.private[kind] = [...others, { id: recordId, value: { ...value }, updatedAt: nowIso() }];
+        team.private[kind] = [...others, { id: recordId, value: { ...value }, updatedAt: writtenAt }];
         this.markTeamPrivateChanged(team, kind, recordId);
         return;
       }
       team.private[kind] = others;
       team.private.syncOutbox = [
         ...team.private.syncOutbox.filter((entry) => !(entry.kind === kind && entry.recordId === recordId)),
-        { kind, recordId, deletedAt: nowIso() }
+        { kind, recordId, deletedAt: writtenAt }
       ];
       team.sync.privatePendingPush = true;
     });
@@ -2304,9 +2317,10 @@ class DesktopStateStorage {
     }
     this.updateState((draft) => {
       const team = this.requireTeam(teamId, draft);
+      const updatedAt = this.teamPrivateWriteTime(teamId, team, 'workspacePrefs', workspaceId);
       team.private.workspacePrefs = [
         ...team.private.workspacePrefs.filter((record) => record.id !== workspaceId),
-        { id: workspaceId, favorite, lastOpenedAt, updatedAt: nowIso() }
+        { id: workspaceId, favorite, lastOpenedAt, updatedAt }
       ];
       this.markTeamPrivateChanged(team, 'workspacePrefs', workspaceId);
     });
@@ -2383,6 +2397,7 @@ class DesktopStateStorage {
     this.updateState((draft) => {
       delete draft.teams[teamId];
     });
+    this.knownTeamPrivateDeletions.delete(teamId);
     return true;
   }
 
@@ -2457,13 +2472,17 @@ class DesktopStateStorage {
     return deepClone(this.state.teams[teamId]?.private.syncOutbox ?? []);
   }
 
-  /** 개인 칸을 받아 내 설정을 갈아 끼운다. 이 기기의 테마는 그대로다. */
+  /**
+   * 개인 칸을 받아 내 설정을 갈아 끼운다. 이 기기의 테마는 그대로다. deletions 는 받은 것 가운데 지운 칸이다 — 이 기기에는
+   * 남지 않지만, 같은 칸을 다시 쓸 때 그보다 뒤로 적으려고 기억한다.
+   */
   replaceTeamMemberPrefs(
     teamId: string,
     prefs: Record<TeamPrivateSecretKind, TeamPrivateSecretRecord[]> & {
       hostPrefs: TeamHostPrefsRecord[];
       workspacePrefs: TeamWorkspacePrefsRecord[];
-    }
+    },
+    deletions: ReadonlyArray<TeamPrivateDeletionRecord> = []
   ): void {
     this.updateState((draft) => {
       const team = this.requireTeam(teamId, draft);
@@ -2473,6 +2492,7 @@ class DesktopStateStorage {
         team.private[kind] = prefs[kind].map((record) => ({ ...record, value: { ...record.value } }));
       }
     });
+    this.noteTeamPrivateDeletions(teamId, deletions);
   }
 
   /**
@@ -2509,7 +2529,17 @@ class DesktopStateStorage {
     }
     this.updateState((draft) => {
       const target = this.requireTeam(teamId, draft);
-      const deletedAt = nowIso();
+      // 지움마다 그 칸의 마지막 시각보다 뒤 — 지우기 전에 센다.
+      const tombstone = (kind: TeamPrivateKind, recordId: string): TeamPrivateDeletionRecord => ({
+        kind,
+        recordId,
+        deletedAt: this.teamPrivateWriteTime(teamId, target, kind, recordId)
+      });
+      const tombstones: TeamPrivateDeletionRecord[] = [
+        ...goneHostPrefs.map((record) => tombstone('hostPrefs', record.id)),
+        ...goneWorkspacePrefs.map((record) => tombstone('workspacePrefs', record.id)),
+        ...goneSecrets.map((secret) => tombstone(secret.kind, secret.recordId))
+      ];
       target.private.hostPrefs = target.private.hostPrefs.filter((record) => hostIds.has(record.id));
       target.private.workspacePrefs = target.private.workspacePrefs.filter((record) => workspaceIds.has(record.id));
       for (const kind of TEAM_PRIVATE_SECRET_KINDS) {
@@ -2518,11 +2548,6 @@ class DesktopStateStorage {
       for (const hostId of goneThemes) {
         delete target.local.terminalThemeByHostId[hostId];
       }
-      const tombstones: TeamPrivateDeletionRecord[] = [
-        ...goneHostPrefs.map((record) => ({ kind: 'hostPrefs' as const, recordId: record.id, deletedAt })),
-        ...goneWorkspacePrefs.map((record) => ({ kind: 'workspacePrefs' as const, recordId: record.id, deletedAt })),
-        ...goneSecrets.map((secret) => ({ ...secret, deletedAt }))
-      ];
       if (tombstones.length > 0) {
         target.private.syncOutbox = [
           ...target.private.syncOutbox.filter(
@@ -2555,6 +2580,42 @@ class DesktopStateStorage {
       );
       team.sync.privatePendingPush = team.private.syncOutbox.length > 0;
     });
+    // 대기열에서는 거뒀지만 서버에는 있다(또는 서버가 더 나중 것을 갖고 있다) — 다시 쓸 때 그보다 뒤로.
+    this.noteTeamPrivateDeletions(teamId, sentDeletions);
+  }
+
+  /**
+   * 내 칸 레코드에 쓸 시각 — 지금, 단 이 기기가 아는 그 칸의 마지막 시각보다 뒤(team-write-times 의 writeTimeAfter). 마지막
+   * 시각은 이 기기에 있는 판(받은 것 포함), 아직 못 올린 지움, 서버에 있다고 아는 지움 가운데 가장 늦은 것이다.
+   *
+   * 올리기는 서버 사본보다 늦은 것만 보내고 서버도 늦은 것만 받는다. 내 다른 기기의 시계가 빠르면 그 기기가 쓴 판의 시각이
+   * 내 '지금'보다 뒤라, 지금으로만 적으면 받은 뒤 고친 것·지운 것이 올라가지 않고 다음 받기에 덮였다. 팀
+   * 레코드(team-write-times)·모바일 내 칸(nextUpdatedAt)과 같은 규칙이다.
+   */
+  private teamPrivateWriteTime(teamId: string, team: DesktopTeamState, kind: TeamPrivateKind, recordId: string): string {
+    const records: ReadonlyArray<{ id: string; updatedAt: string }> = team.private[kind];
+    let time = writeTimeAfter(nowIso(), records.find((record) => record.id === recordId)?.updatedAt);
+    time = writeTimeAfter(
+      time,
+      team.private.syncOutbox.find((entry) => entry.kind === kind && entry.recordId === recordId)?.deletedAt
+    );
+    return writeTimeAfter(time, this.knownTeamPrivateDeletions.get(teamId)?.get(teamPrivateRecordKey(kind, recordId)));
+  }
+
+  /** 서버에 있다고 아는 지움을 더한다 — 칸마다 가장 늦은 시각만. */
+  private noteTeamPrivateDeletions(teamId: string, deletions: ReadonlyArray<TeamPrivateDeletionRecord>): void {
+    if (deletions.length === 0) {
+      return;
+    }
+    const known = this.knownTeamPrivateDeletions.get(teamId) ?? new Map<string, string>();
+    for (const entry of deletions) {
+      const key = teamPrivateRecordKey(entry.kind, entry.recordId);
+      const current = known.get(key);
+      if (current === undefined || Date.parse(entry.deletedAt) > Date.parse(current)) {
+        known.set(key, entry.deletedAt);
+      }
+    }
+    this.knownTeamPrivateDeletions.set(teamId, known);
   }
 
   private requireTeam(teamId: string, state?: DesktopStateFile): DesktopTeamState {

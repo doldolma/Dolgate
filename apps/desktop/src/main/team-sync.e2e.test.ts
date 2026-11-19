@@ -1296,4 +1296,82 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect(deviceA1.catalog.getHost("skew-host")).toBeNull();
     expect(deviceA2.catalog.getHost("skew-host")).toBeNull();
   }, 60_000);
+
+  // 내 칸(별표·내 자격 증명)도 같다. 예전에는 시계 빠른 내 다른 기기가 둔 것을 받은 뒤 이 기기에서 고치거나, 그 기기가 지운
+  // 것을 이 기기에서 다시 두면 올라가지 않고 다음 받기에서 덮였다.
+  it("lets my own values set on this device win over my other device whose clock runs an hour ahead", async () => {
+    const credentials = (password: string) => ({ username: "alice", authType: "password" as const, password });
+    const serverCredentials = async () => {
+      const body = (await api(accountA.accessToken, "GET", `/teams/${teamId}/me`)).body;
+      const row = (body.hostCredentials as Array<{ id: string; encrypted_payload: string; deleted_at?: string | null }> | undefined)?.find(
+        (record) => record.id === "skew-mine",
+      );
+      return !row
+        ? "(none)"
+        : row.deleted_at
+          ? "(deleted)"
+          : decrypt<{ credentials: { password: string } }>(row.encrypted_payload, accountA.dekBase64).credentials.password;
+    };
+    const onFastClock = async (work: () => Promise<void>) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 60 * 60 * 1000);
+      try {
+        await work();
+      } finally {
+        vi.useRealTimers();
+      }
+    };
+    deviceA1.catalog.createHost(
+      teamId,
+      "skew-mine",
+      { kind: "ssh", label: "mine", hostname: "mine.internal", port: 22, username: "ubuntu", authType: "password" },
+      null,
+    );
+    await deviceA1.service.pushDirty();
+    await deviceA2.tick();
+
+    // 시계 빠른 A2 가 별표와 내 자격 증명을 두고, A1 이 받는다.
+    await onFastClock(async () => {
+      deviceA2.catalog.setHostFavorite("skew-mine", true);
+      deviceA2.catalog.setMyHostCredentials("skew-mine", credentials("from-fast-clock"));
+      await deviceA2.service.pushDirty();
+    });
+    await deviceA1.tick();
+    expect(deviceA1.catalog.getHost("skew-mine")).toMatchObject({ favorite: true });
+    expect(deviceA1.catalog.getMyHostCredentials("skew-mine")).toEqual(credentials("from-fast-clock"));
+
+    // A1 에서 고친 것이 서버와 A2 로 간다.
+    deviceA1.catalog.setHostFavorite("skew-mine", false);
+    deviceA1.catalog.setMyHostCredentials("skew-mine", credentials("from-a1-after"));
+    await deviceA1.service.pushDirty();
+    await deviceA2.tick();
+    expect(await serverCredentials()).toBe("from-a1-after");
+    expect(deviceA2.catalog.getHost("skew-mine")).toMatchObject({ favorite: null });
+    expect(deviceA2.catalog.getMyHostCredentials("skew-mine")).toEqual(credentials("from-a1-after"));
+
+    // 시계 빠른 A2 가 지운 것을 A1 이 받고 다시 둔다.
+    await onFastClock(async () => {
+      deviceA2.catalog.setMyHostCredentials("skew-mine", null);
+      await deviceA2.service.pushDirty();
+    });
+    await deviceA1.tick();
+    expect(deviceA1.catalog.getMyHostCredentials("skew-mine")).toBeNull();
+    deviceA1.catalog.setMyHostCredentials("skew-mine", credentials("again-on-a1"));
+    await deviceA1.service.pushDirty();
+    await deviceA2.tick();
+    expect(await serverCredentials()).toBe("again-on-a1");
+    expect(deviceA2.catalog.getMyHostCredentials("skew-mine")).toEqual(credentials("again-on-a1"));
+
+    // A1 이 지웠다가 다시 둔다 — 그 칸의 시각은 A2 의 시계 쪽에 있다.
+    deviceA1.catalog.setMyHostCredentials("skew-mine", null);
+    await deviceA1.service.pushDirty();
+    expect(await serverCredentials()).toBe("(deleted)");
+    deviceA1.catalog.setMyHostCredentials("skew-mine", credentials("third-on-a1"));
+    await deviceA1.service.pushDirty();
+    await deviceA2.tick();
+    expect(await serverCredentials()).toBe("third-on-a1");
+    for (const device of [deviceA1, deviceA2]) {
+      expect(device.catalog.getMyHostCredentials("skew-mine"), device.name).toEqual(credentials("third-on-a1"));
+    }
+  }, 60_000);
 });

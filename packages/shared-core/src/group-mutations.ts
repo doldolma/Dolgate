@@ -46,6 +46,8 @@ export interface GroupPathMutation {
   groups: GroupRecord[];
   hosts: HostRecord[];
   nextPath: string;
+  /** 같은 경로라 하나로 합치며 뺀 그룹 레코드(dedupeGroupPaths). 부르는 쪽이 지움으로 올린다. */
+  removedGroupIds: string[];
 }
 
 export interface GroupRemoval {
@@ -85,6 +87,35 @@ export function createGroupIn(
     updatedAt: input.timestamp
   };
   return { groups: [...groups, created], created };
+}
+
+/**
+ * 같은 경로의 그룹 레코드를 하나로 합친다 — 경로마다 id 가 가장 작은 것(문자열 그대로 견줌)만 남기고, 뺀 것의 id 를
+ * 돌려준다. 남는 것의 순서는 그대로다.
+ *
+ * 두 사람(또는 내 두 기기)이 서로 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘 생긴다. 화면에는 하나로
+ * 보이지만, 이름 바꾸기·옮기기가 둘을 같은 새 경로로 옮기다 'Group already exists' 로 멈췄다. 규칙이
+ * 정해져 있어 여러 기기가 따로 합쳐도 같은 것을 남긴다. 기기마다 문자열 정렬 규칙이 다를 수 있어 localeCompare 는 쓰지
+ * 않는다. 바뀌는 것이 없으면 받은 배열을 그대로 돌려준다.
+ */
+export function dedupeGroupPaths(groups: GroupRecord[]): { groups: GroupRecord[]; removedGroupIds: string[] } {
+  const keptByPath = new Map<string, GroupRecord>();
+  for (const record of groups) {
+    const kept = keptByPath.get(record.path);
+    if (!kept || record.id < kept.id) {
+      keptByPath.set(record.path, record);
+    }
+  }
+  if (keptByPath.size === groups.length) {
+    return { groups, removedGroupIds: [] };
+  }
+  const kept = new Set(keptByPath.values());
+  const keptIds = new Set([...kept].map((record) => record.id));
+  return {
+    groups: groups.filter((record) => kept.has(record)),
+    // 같은 id 가 두 번 들어 있던 것은 지우지 않는다 — 남긴 레코드다.
+    removedGroupIds: groups.filter((record) => !keptIds.has(record.id)).map((record) => record.id),
+  };
 }
 
 /**
@@ -128,7 +159,9 @@ export function mutateGroupPathIn(
   nextPath: string,
   options: GroupMutationOptions
 ): GroupPathMutation {
-  groups = materializeImplicitHostGroups(groups, hosts, targetPath);
+  // 같은 경로 레코드는 먼저 하나로 합친다(dedupeGroupPaths). 아니면 둘이 같은 새 경로로 가며 부딪힌다.
+  const unique = dedupeGroupPaths(materializeImplicitHostGroups(groups, hosts, targetPath));
+  groups = unique.groups;
   const affectedGroups = groups.filter((record) => isGroupWithinPath(record.path, targetPath));
   const affectedHosts = hosts.filter((record) =>
     isGroupWithinPath(normalizeGroupPath(record.groupName), targetPath)
@@ -186,7 +219,8 @@ export function mutateGroupPathIn(
         updatedAt: options.timestamp
       });
     }),
-    nextPath
+    nextPath,
+    removedGroupIds: unique.removedGroupIds
   };
 }
 
@@ -274,6 +308,10 @@ export function removeGroupFrom(
     throw new Error('Group path is invalid');
   }
 
+  // 같은 경로 레코드는 먼저 하나로 합친다(dedupeGroupPaths) — 재부모화의 경로 맵이 그중 하나를 말없이 버리지 않게.
+  // 뺀 것은 지운 것으로 돌려준다.
+  const unique = dedupeGroupPaths(groups);
+  groups = unique.groups;
   const affectedGroups = groups.filter((record) =>
     isGroupWithinPath(record.path, normalizedTargetPath)
   );
@@ -295,12 +333,12 @@ export function removeGroupFrom(
       hosts: hosts.filter(
         (record) => !isGroupWithinPath(normalizeGroupPath(record.groupName), normalizedTargetPath)
       ),
-      removedGroupIds: affectedGroups.map((record) => record.id),
+      removedGroupIds: [...unique.removedGroupIds, ...affectedGroups.map((record) => record.id)],
       removedHostIds: affectedHosts.map((record) => record.id)
     };
   }
 
-  const removedGroupIds: string[] = [];
+  const removedGroupIds: string[] = [...unique.removedGroupIds];
   const nextGroupsByPath = new Map<string, GroupRecord>();
   for (const record of groups) {
     if (!isGroupWithinPath(record.path, normalizedTargetPath)) {
