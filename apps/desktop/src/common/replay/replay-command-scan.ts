@@ -31,7 +31,11 @@ import {
   isAtRestBoundary,
   serializeHiddenState,
 } from './replay-terminal-state';
-import { readCommandTextFromBuffer, unescapeReportedCommand } from './command-text';
+import {
+  readCommandTextFromBuffer,
+  splitPastedCommands,
+  unescapeReportedCommand,
+} from './command-text';
 
 export type ReplayCommandState = 'ok' | 'interrupted' | 'failed' | 'running';
 
@@ -170,6 +174,9 @@ export class ReplayCommandScanner {
   private currentCwd: string | null = null;
   // 셸이 알려 준 명령 원문. C 보다 먼저 오고, 한 번 쓰면 버린다(라이브와 같은 규칙).
   private reportedCommand: string | null = null;
+  // 여러 줄을 붙여넣어 한 번에 실행한 묶음 — 첫 명령 때 화면에서 읽은 글자와 그 뒤 프롬프트 없이 이어 온
+  // 명령들. 다음 프롬프트(B)에서 줄 수와 명령 수가 맞으면 줄마다 나눠 준다(라이브와 같은 규칙).
+  private pasteGroup: { text: string; lineCount: number; blocks: ReplayCommandBlock[] } | null = null;
   private queuedBytes = 0;
   private bytesSinceSnapshot = 0;
   /** 앞 구간을 다 반영해 시각을 이 구간의 시작으로 맞춰야 한다(다음 구간의 시작을 모른 채 먹였다). */
@@ -226,10 +233,14 @@ export class ReplayCommandScanner {
     if (data.startsWith('B;2')) {
       // 이어지는 줄(PS2)의 프롬프트 폭. 첫 프롬프트가 없으면 기준이 없어 버린다.
       this.pendingPrompt?.continuationEndX.set(buffer.baseY + buffer.cursorY, buffer.cursorX);
+      // 붙여넣은 묶음 도중 셸이 이어지는 줄을 물었다면 붙여넣은 글자 밖에서 입력이 더 들어온다 —
+      // 화면에서 읽은 줄로는 그 명령을 다 알 수 없으니 나누지 않는다.
+      this.pasteGroup = null;
       return true;
     }
 
     if (kind === 'B') {
+      this.finishPasteGroup();
       // 실제 명령이 실행될지는 아직 모르므로 위치만 기억하고 C 에서 승격한다.
       // 새 프롬프트가 떴으면 직전 명령의 E 는 쓸 데가 없다.
       this.reportedCommand = null;
@@ -244,30 +255,35 @@ export class ReplayCommandScanner {
     if (kind === 'C') {
       const outputStartLine = buffer.baseY + buffer.cursorY;
       const pendingPrompt = this.pendingPrompt;
+      const reported = this.reportedCommand;
+      // 셸은 앞 명령이 끝나기 전에 다음 명령을 시작하지 못한다 — 실행 중인 블록이 남아 있으면 끝난
+      // 것이다(라이브와 같은 규칙, 종료 코드는 모른다). bash 5.1+ 는 붙여넣은 줄 사이에 D 를 보내지
+      // 않아, 이렇게 닫지 않으면 앞줄들이 녹화 끝까지 '실행 중'으로 남았다.
+      this.closeRunningBlock(null);
+      const screenText =
+        reported === null && pendingPrompt && pendingPrompt.marker.line >= 0
+          ? readCommandTextFromBuffer(
+              buffer,
+              pendingPrompt.marker.line,
+              pendingPrompt.promptEndX,
+              outputStartLine,
+              pendingPrompt.continuationEndX,
+            )
+          : null;
       this.sequence += 1;
-      this.blocks.push({
+      const block: ReplayCommandBlock = {
         id: this.sequence,
         atMs: this.currentAtMs,
         endAtMs: null,
         durationMs: null,
-        command:
-          this.reportedCommand ??
-          ((pendingPrompt && pendingPrompt.marker.line >= 0
-            ? readCommandTextFromBuffer(
-                buffer,
-                pendingPrompt.marker.line,
-                pendingPrompt.promptEndX,
-                outputStartLine,
-                pendingPrompt.continuationEndX,
-              )
-            : null
-          )?.text ??
-            null),
+        command: reported ?? screenText?.text ?? null,
         exitCode: null,
         cwd: this.currentCwd,
         state: 'running',
-      });
+      };
+      this.blocks.push(block);
       this.changedIds.add(this.sequence);
+      this.trackPasteGroup(block, pendingPrompt !== null, reported !== null, screenText);
       this.reportedCommand = null;
       pendingPrompt?.marker.dispose();
       this.pendingPrompt = null;
@@ -277,23 +293,69 @@ export class ReplayCommandScanner {
     if (kind === 'D') {
       // bash/zsh 는 D 다음 A 를 같은 훅에서 내보내므로 시간차를 가정하지 않고
       // 뒤에서 running 블록을 찾아 닫는다.
-      const exitCode = parseExitCode(data);
-      for (let index = this.blocks.length - 1; index >= 0; index -= 1) {
-        const block = this.blocks[index];
-        if (block.state !== 'running') {
-          continue;
-        }
-        block.endAtMs = this.currentAtMs;
-        block.durationMs = Math.max(0, this.currentAtMs - block.atMs);
-        block.exitCode = exitCode;
-        block.state = classifyCommandExit(exitCode);
-        this.changedIds.add(block.id);
-        break;
-      }
+      this.closeRunningBlock(parseExitCode(data));
       return true;
     }
 
     return true;
+  }
+
+  /** 가장 최근 실행 중 블록을 닫는다. 없으면 아무 일도 하지 않는다. */
+  private closeRunningBlock(exitCode: number | null): void {
+    for (let index = this.blocks.length - 1; index >= 0; index -= 1) {
+      const block = this.blocks[index];
+      if (block.state !== 'running') {
+        continue;
+      }
+      block.endAtMs = this.currentAtMs;
+      block.durationMs = Math.max(0, this.currentAtMs - block.atMs);
+      block.exitCode = exitCode;
+      block.state = classifyCommandExit(exitCode);
+      this.changedIds.add(block.id);
+      return;
+    }
+  }
+
+  /**
+   * 새 블록이 붙여넣은 묶음에 드는지 본다. 묶음은 프롬프트 뒤 첫 명령의 글자가 여러 줄일 때 시작하고, 그 뒤
+   * 프롬프트 없이 온 명령을 모은다. 셸이 원문을 알려 준 명령(E)이 끼거나 명령이 줄보다 많아지면 버린다.
+   */
+  private trackPasteGroup(
+    block: ReplayCommandBlock,
+    afterPrompt: boolean,
+    reported: boolean,
+    screenText: ReturnType<typeof readCommandTextFromBuffer>,
+  ): void {
+    if (afterPrompt) {
+      this.pasteGroup =
+        screenText && !screenText.truncated && screenText.text.includes('\n')
+          ? { text: screenText.text, lineCount: screenText.text.split('\n').length, blocks: [block] }
+          : null;
+      return;
+    }
+    const group = this.pasteGroup;
+    if (group && !reported && group.blocks.length < group.lineCount) {
+      group.blocks.push(block);
+      return;
+    }
+    this.pasteGroup = null;
+  }
+
+  /** 묶음이 끝났다(다음 프롬프트). 명령 수와 줄 수가 맞으면 줄마다 나눠 준다. */
+  private finishPasteGroup(): void {
+    const group = this.pasteGroup;
+    this.pasteGroup = null;
+    if (!group || group.blocks.length < 2) {
+      return;
+    }
+    const commands = splitPastedCommands(group.text, group.blocks.length);
+    if (!commands) {
+      return;
+    }
+    group.blocks.forEach((block, index) => {
+      block.command = commands[index];
+      this.changedIds.add(block.id);
+    });
   }
 
   /**

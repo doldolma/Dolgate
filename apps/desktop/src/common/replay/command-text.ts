@@ -53,6 +53,8 @@ export interface CommandText {
    * 막는다 — 조용히 다른 명령을 실행하는 것보다 버튼이 비활성인 편이 낫다.
    */
   unreliable: boolean;
+  /** 행 예산에 걸려 뒤가 잘렸다(잘렸을 때만 있다). 잘린 글자는 줄 수도 믿을 수 없다. */
+  truncated?: true;
 }
 
 /**
@@ -79,7 +81,8 @@ export function readCommandTextFromBuffer(
   const budgetLine = promptLine + MAX_COMMAND_ROWS;
   const lastLine = Math.min(endLineExclusive, budgetLine);
   // 예산 때문에 잘렸으면 읽은 값이 명령의 앞부분일 뿐이다.
-  let unreliable = endLineExclusive > budgetLine;
+  const truncated = endLineExclusive > budgetLine;
+  let unreliable = truncated;
   let text = '';
   for (let line = promptLine; line < lastLine; line += 1) {
     const bufferLine = buffer.getLine(line);
@@ -113,7 +116,29 @@ export function readCommandTextFromBuffer(
     unreliable = true;
   }
   const trimmed = text.trim();
-  return trimmed.length > 0 ? { text: trimmed, unreliable } : null;
+  if (trimmed.length === 0) {
+    return null;
+  }
+  return truncated ? { text: trimmed, unreliable, truncated } : { text: trimmed, unreliable };
+}
+
+/**
+ * 여러 줄을 붙여넣어 Enter 한 번에 실행한 묶음을 명령마다 나눈다. 못 나누면 null.
+ *
+ * bash 는 그 줄들을 차례로 실행하며 명령마다 133;C 를 보내지만, 프롬프트(133;B)는 첫 줄 앞에만
+ * 그린다(남은 줄을 readline 버퍼에서 읽으므로 다시 묻지 않는다). 그래서 둘째 명령부터는 화면을
+ * 읽을 기준이 없다. 대신 첫 명령 때 읽은 글자에 붙여넣은 줄이 모두 들어 있다.
+ *
+ * 명령은 적어도 한 줄을 쓰므로, 실행된 명령 수가 줄 수와 같으면 한 줄이 한 명령이다. 다르면 어느
+ * 줄이 어느 명령인지 모른다 — for 문·`\` 이어쓰기·heredoc(한 명령이 여러 줄), 주석 줄(명령 없음).
+ * 그때 추측해 엉뚱한 줄을 붙이느니 나누지 않는다.
+ */
+export function splitPastedCommands(text: string, commandCount: number): readonly string[] | null {
+  const lines = text.split('\n').map((line) => line.trim());
+  if (lines.length !== commandCount || lines.some((line) => line.length === 0)) {
+    return null;
+  }
+  return lines;
 }
 
 /**

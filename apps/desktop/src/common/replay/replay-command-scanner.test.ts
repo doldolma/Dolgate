@@ -53,6 +53,36 @@ describe('ReplayCommandScanner (녹화하는 동안 이어 훑기)', () => {
     expect(merge(pieces)[1]).toMatchObject({ command: 'sleep 9', atMs: 500, endAtMs: 900, state: 'interrupted' });
   });
 
+  // 붙여넣은 여러 줄은 다음 프롬프트에서야 줄마다 나눈다 — 그때는 앞 구간에서 이미 보낸 명령을 고친다.
+  // 팀 녹화를 보는 쪽은 같은 id 의 나중 것으로 바꿔 끼우므로, 고친 명령도 그 구간의 changed 로 나가야 한다.
+  it.each([1, 2, 3])('splits pasted lines the same as a one-shot scan when fed %i entries at a time', async (perSegment) => {
+    const pasted: SessionReplayEntry[] = [
+      output(0, 'user@host:~$ \x1b]133;B\x07'),
+      output(100, 'echo one\r\necho two\r\necho three\r\n\x1b]133;C\x07'),
+      output(110, 'one\r\n\x1b]133;C\x07'),
+      output(120, 'two\r\n\x1b]133;C\x07'),
+      output(130, 'three\r\n\x1b]133;D;0\x07\x1b]133;A\x07'),
+      output(140, 'user@host:~$ \x1b]133;B\x07'),
+    ];
+    const { segments, readSegment } = segmentReplayEntries(pasted, perSegment);
+    const whole = await scanReplayCommands({ initialCols: 80, initialRows: 24, segments, readSegment });
+
+    const scanner = new ReplayCommandScanner({ initialCols: 80, initialRows: 24 });
+    await scanner.open(null);
+    const pieces: ReplayCommandBlock[][] = [];
+    for (let start = 0, index = 0; start < pasted.length; start += perSegment, index += 1) {
+      const step = await scanner.feed(packReplaySegment(pasted.slice(start, start + perSegment)), index, {
+        startAtMs: null,
+        exists: true,
+      });
+      pieces.push(step!.changed);
+    }
+    scanner.dispose();
+
+    expect(whole.blocks.map((block) => block.command)).toEqual(['echo one', 'echo two', 'echo three']);
+    expect(merge(pieces)).toEqual(whole.blocks);
+  });
+
   it('reports a command when it starts and again when it ends', async () => {
     const scanner = new ReplayCommandScanner({ initialCols: 80, initialRows: 24 });
     await scanner.open(null);

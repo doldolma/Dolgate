@@ -256,6 +256,135 @@ describe.each([
     expect(result.blocks).toHaveLength(1);
     expect(result.blocks[0].command).toBe('ls');
   });
+
+  // 여러 줄을 붙여넣어 Enter 한 번에 실행하면 bash 는 명령마다 C 를 보내지만 프롬프트(B)는 첫 줄 앞에만
+  // 그린다. 둘째 명령부터 "명령을 읽지 못했습니다" 가 됐다(2026-11-24 실제 녹화 20개 중 7개).
+  describe('붙여넣은 여러 줄', () => {
+    const PROMPT = 'user@host:~$ \x1b]133;B\x07';
+    const PASTED = 'echo one\r\necho two\r\necho three\r\n\x1b[?2004l\r';
+
+    it('bash 5.0: 줄 사이에 D·A 가 와도 줄마다 제 명령을 붙인다', async () => {
+      const result = await scanReplayCommands(
+        recordingOf([
+          output(0, PROMPT),
+          output(100, `${PASTED}\x1b]133;C\x07`),
+          output(110, 'one\r\n\x1b]133;D;0\x07\x1b]133;A\x07\x1b]7;file:///home/u\x07\x1b]133;C\x07'),
+          output(120, 'two\r\n\x1b]133;D;1\x07\x1b]133;A\x07\x1b]7;file:///home/u\x07\x1b]133;C\x07'),
+          output(130, 'three\r\n\x1b]133;D;0\x07\x1b]133;A\x07\x1b]7;file:///home/u\x07'),
+          output(140, PROMPT),
+        ]),
+      );
+
+      expect(result.blocks.map((block) => block.command)).toEqual(['echo one', 'echo two', 'echo three']);
+      expect(result.blocks.map((block) => [block.atMs, block.endAtMs, block.exitCode])).toEqual([
+        [100, 110, 0],
+        [110, 120, 1],
+        [120, 130, 0],
+      ]);
+    });
+
+    it('bash 5.1+: 줄 사이에 D 가 없어도 앞줄을 실행 중으로 남기지 않는다', async () => {
+      const result = await scanReplayCommands(
+        recordingOf([
+          output(0, PROMPT),
+          output(100, `${PASTED}\x1b]133;C\x07`),
+          output(110, 'one\r\n\x1b]133;C\x07'),
+          output(120, 'two\r\n\x1b]133;C\x07'),
+          output(130, 'three\r\n\x1b]133;D;0\x07\x1b]133;A\x07'),
+          output(140, PROMPT),
+        ]),
+      );
+
+      expect(result.blocks.map((block) => block.command)).toEqual(['echo one', 'echo two', 'echo three']);
+      // 다음 명령이 시작되면 앞 명령은 끝난 것이다(라이브와 같다). 셸이 앞줄의 종료 코드는 주지 않는다.
+      expect(result.blocks.map((block) => [block.state, block.endAtMs, block.exitCode])).toEqual([
+        ['ok', 110, null],
+        ['ok', 120, null],
+        ['ok', 130, 0],
+      ]);
+    });
+
+    it('한 명령이 여러 줄이면(for 문) 줄과 명령이 안 맞으므로 나누지 않는다', async () => {
+      const result = await scanReplayCommands(
+        recordingOf([
+          output(0, PROMPT),
+          output(100, 'for i in 1 2; do\r\necho $i\r\ndone\r\necho after\r\n\x1b]133;C\x07'),
+          output(110, '1\r\n2\r\n\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C\x07'),
+          output(120, 'after\r\n\x1b]133;D;0\x07\x1b]133;A\x07'),
+          output(130, PROMPT),
+        ]),
+      );
+
+      expect(result.blocks.map((block) => block.command)).toEqual([
+        'for i in 1 2; do\necho $i\ndone\necho after',
+        null,
+      ]);
+    });
+
+    it('묶음 도중 셸이 이어지는 줄을 물으면 나누지 않는다', async () => {
+      // 붙여넣은 마지막 줄이 `\` 로 끝나 셸이 PS2 로 더 물었다 — 둘째 명령은 붙여넣은 줄보다 길다.
+      const result = await scanReplayCommands(
+        recordingOf([
+          output(0, PROMPT),
+          output(100, 'echo one\r\ncat \\\r\n\x1b]133;C\x07'),
+          output(110, 'one\r\n\x1b]133;D;0\x07\x1b]133;A\x07'),
+          output(120, '> \x1b]133;B;2\x07file.txt\r\n\x1b]133;C\x07'),
+          output(130, '\x1b]133;D;0\x07\x1b]133;A\x07'),
+          output(140, PROMPT),
+        ]),
+      );
+
+      expect(result.blocks.map((block) => block.command)).toEqual(['echo one\ncat \\', null]);
+    });
+
+    it('셸이 알려 준 원문(E)은 화면의 줄로 덮지 않는다', async () => {
+      const result = await scanReplayCommands(
+        recordingOf([
+          output(0, PROMPT),
+          output(100, 'echo one\r\necho two\r\n\x1b]133;C\x07'),
+          output(110, 'one\r\n\x1b]133;E;echo reported\x07\x1b]133;C\x07'),
+          output(120, 'reported\r\n\x1b]133;D;0\x07\x1b]133;A\x07'),
+          output(130, PROMPT),
+        ]),
+      );
+
+      expect(result.blocks.map((block) => block.command)).toEqual(['echo one\necho two', 'echo reported']);
+    });
+
+    it('행 예산에 잘린 글자는 줄 수를 믿을 수 없으므로 나누지 않는다', async () => {
+      // 25줄 중 앞 6줄이 for 문 하나라 명령은 20개다. 예산(20행)에 잘려 읽힌 20줄과 수가 우연히 맞는다.
+      const lines = [
+        'for i in 1; do',
+        'echo a',
+        'echo b',
+        'echo c',
+        'echo d',
+        'done',
+        ...Array.from({ length: 19 }, (_, index) => `echo ${index}`),
+      ];
+      const entries = [output(0, PROMPT), output(100, `${lines.join('\r\n')}\r\n\x1b]133;C\x07`)];
+      for (let index = 0; index < 19; index += 1) {
+        entries.push(output(110 + index, `out\r\n\x1b]133;D;0\x07\x1b]133;A\x07\x1b]133;C\x07`));
+      }
+      entries.push(output(200, '\x1b]133;D;0\x07\x1b]133;A\x07'), output(210, PROMPT));
+      const result = await scanReplayCommands(recordingOf(entries));
+
+      expect(result.blocks).toHaveLength(20);
+      expect(result.blocks.slice(1).every((block) => block.command === null)).toBe(true);
+    });
+
+    it('녹화가 묶음 도중 끝나면 나누지 않은 채로 둔다(다음 프롬프트가 묶음의 끝이다)', async () => {
+      const result = await scanReplayCommands(
+        recordingOf([
+          output(0, PROMPT),
+          output(100, `${PASTED}\x1b]133;C\x07`),
+          output(110, 'one\r\n\x1b]133;C\x07'),
+        ]),
+      );
+
+      expect(result.blocks.map((block) => block.command)).toEqual(['echo one\necho two\necho three', null]);
+    });
+  });
 });
 
 function screenLines(terminal: Terminal): string[] {

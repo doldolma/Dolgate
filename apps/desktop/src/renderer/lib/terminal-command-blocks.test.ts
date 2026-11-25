@@ -1513,3 +1513,143 @@ describe('ConPTY 가 다시 그린 뒤 블록 위치 맞추기 (실제 xterm)', 
     }
   });
 });
+
+// 여러 줄을 붙여넣어 Enter 한 번에 실행하면 bash 는 명령마다 C 를 보내지만 프롬프트(B)는 첫 줄 앞에만
+// 그린다. 둘째 명령부터 "명령을 읽지 못했습니다" 가 됐다 — 다음 프롬프트에서 줄 수와 명령 수가 맞으면
+// 줄마다 나눈다(리플레이 훑기와 같은 규칙).
+describe('붙여넣은 여러 줄', () => {
+  const PROMPT_END_X = 13; // 'user@host:~$ '
+
+  /** 붙여넣은 줄들과 그 출력이 찍힌 화면. 출력은 줄마다 한 행이다. */
+  function pastedScreen(lines: string[], outputs: string[]) {
+    const fake = createFakeTerminal([
+      `user@host:~$ ${lines[0]}`,
+      ...lines.slice(1),
+      ...outputs,
+      'user@host:~$ ',
+    ]);
+    fake.buffer.cursorX = PROMPT_END_X;
+    notePromptCommandStart(SESSION, fake.terminal);
+    fake.buffer.cursorX = 0;
+    fake.buffer.cursorY = lines.length;
+    return fake;
+  }
+
+  function commands() {
+    return getCommandBlocks(SESSION).map((block) => block.command);
+  }
+
+  it('bash 5.0: 줄 사이에 D 가 와도 다음 프롬프트에서 줄마다 제 명령을 붙인다', () => {
+    const fake = pastedScreen(['echo one', 'echo two', 'echo three'], ['one', 'two', 'three']);
+    beginCommandBlock(SESSION, fake.terminal, null);
+    for (const exitCode of [0, 1]) {
+      fake.buffer.cursorY += 1;
+      finishCommandBlock(SESSION, fake.terminal, exitCode);
+      beginCommandBlock(SESSION, fake.terminal, null);
+    }
+    fake.buffer.cursorY += 1;
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    // 묶음이 끝나기 전에는 몇 줄이 몇 명령인지 모른다.
+    expect(commands()).toEqual(['echo one\necho two\necho three', null, null]);
+
+    const before = getCommandBlocksVersion(SESSION);
+    fake.buffer.cursorX = PROMPT_END_X;
+    notePromptCommandStart(SESSION, fake.terminal);
+
+    expect(commands()).toEqual(['echo one', 'echo two', 'echo three']);
+    // 한 줄이 셸이 실행한 한 명령 그대로다 — 묶음 전체로는 막혀 있던 재실행을 연다.
+    expect(getCommandBlocks(SESSION).map((block) => block.commandUnreliable)).toEqual([false, false, false]);
+    expect(getCommandBlocks(SESSION).map((block) => block.exitCode)).toEqual([0, 1, 0]);
+    expect(getCommandBlocksVersion(SESSION)).toBeGreaterThan(before);
+  });
+
+  it('bash 5.1+: 줄 사이에 D 가 없어도 나누고, 앞줄은 다음 명령이 시작될 때 닫힌다', () => {
+    const fake = pastedScreen(['echo one', 'echo two', 'echo three'], ['one', 'two', 'three']);
+    beginCommandBlock(SESSION, fake.terminal, null);
+    fake.buffer.cursorY += 1;
+    beginCommandBlock(SESSION, fake.terminal, null);
+    fake.buffer.cursorY += 1;
+    beginCommandBlock(SESSION, fake.terminal, null);
+    fake.buffer.cursorY += 1;
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    fake.buffer.cursorX = PROMPT_END_X;
+    notePromptCommandStart(SESSION, fake.terminal);
+
+    expect(commands()).toEqual(['echo one', 'echo two', 'echo three']);
+    expect(getCommandBlocks(SESSION).map((block) => block.state)).toEqual(['ok', 'ok', 'ok']);
+  });
+
+  it('한 명령이 여러 줄이면(for 문) 줄과 명령이 안 맞으므로 나누지 않는다', () => {
+    const fake = pastedScreen(['for i in 1 2; do', 'echo $i', 'done', 'echo after'], ['1', '2', 'after']);
+    beginCommandBlock(SESSION, fake.terminal, null);
+    fake.buffer.cursorY += 2;
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    beginCommandBlock(SESSION, fake.terminal, null);
+    fake.buffer.cursorY += 1;
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    fake.buffer.cursorX = PROMPT_END_X;
+    notePromptCommandStart(SESSION, fake.terminal);
+
+    expect(commands()).toEqual(['for i in 1 2; do\necho $i\ndone\necho after', null]);
+  });
+
+  it('묶음 도중 셸이 이어지는 줄을 물으면 나누지 않는다', () => {
+    // 붙여넣은 마지막 줄이 `\` 로 끝나 셸이 PS2 로 더 물었다 — 둘째 명령은 붙여넣은 줄보다 길다.
+    const fake = pastedScreen(['echo one', 'cat \\'], ['one', '> file.txt']);
+    beginCommandBlock(SESSION, fake.terminal, null);
+    fake.buffer.cursorY += 1;
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    fake.buffer.cursorX = 2;
+    noteContinuationPrompt(SESSION, fake.terminal);
+    fake.buffer.cursorX = 0;
+    fake.buffer.cursorY += 1;
+    beginCommandBlock(SESSION, fake.terminal, null);
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    fake.buffer.cursorX = PROMPT_END_X;
+    notePromptCommandStart(SESSION, fake.terminal);
+
+    expect(commands()).toEqual(['echo one\ncat \\', null]);
+  });
+
+  it('셸이 알려 준 원문(E)은 화면의 줄로 덮지 않는다', () => {
+    const fake = pastedScreen(['echo one', 'echo two'], ['one', 'reported']);
+    beginCommandBlock(SESSION, fake.terminal, null);
+    fake.buffer.cursorY += 1;
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    noteReportedCommand(SESSION, 'echo reported');
+    beginCommandBlock(SESSION, fake.terminal, null);
+    fake.buffer.cursorY += 1;
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    fake.buffer.cursorX = PROMPT_END_X;
+    notePromptCommandStart(SESSION, fake.terminal);
+
+    expect(commands()).toEqual(['echo one\necho two', 'echo reported']);
+  });
+
+  it('행 예산에 잘린 글자는 줄 수를 믿을 수 없으므로 나누지 않는다', () => {
+    // 25줄 중 앞 6줄이 for 문 하나라 명령은 20개다. 예산(20행)에 잘려 읽힌 20줄과 수가 우연히 맞는다.
+    const lines = [
+      'for i in 1; do',
+      'echo a',
+      'echo b',
+      'echo c',
+      'echo d',
+      'done',
+      ...Array.from({ length: 19 }, (_, index) => `echo ${index}`),
+    ];
+    const fake = pastedScreen(lines, Array.from({ length: 20 }, () => 'out'));
+    beginCommandBlock(SESSION, fake.terminal, null);
+    for (let index = 0; index < 19; index += 1) {
+      fake.buffer.cursorY += 1;
+      finishCommandBlock(SESSION, fake.terminal, 0);
+      beginCommandBlock(SESSION, fake.terminal, null);
+    }
+    fake.buffer.cursorY += 1;
+    finishCommandBlock(SESSION, fake.terminal, 0);
+    fake.buffer.cursorX = PROMPT_END_X;
+    notePromptCommandStart(SESSION, fake.terminal);
+
+    expect(commands()).toHaveLength(20);
+    expect(commands().slice(1).every((command) => command === null)).toBe(true);
+  });
+});

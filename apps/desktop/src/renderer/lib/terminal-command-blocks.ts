@@ -10,6 +10,7 @@
 import type { IBuffer, IDecoration, IMarker, Terminal } from '@xterm/xterm';
 import {
   readCommandTextFromBuffer,
+  splitPastedCommands,
   unescapeReportedCommand,
   type CommandText,
 } from '../../common/replay/command-text';
@@ -75,6 +76,12 @@ interface PendingPrompt {
   continuationEndX: Map<number, number>;
 }
 
+interface PasteGroup {
+  text: string;
+  lineCount: number;
+  blocks: TerminalCommandBlock[];
+}
+
 interface SessionBlocks {
   seq: number;
   pendingPrompt: PendingPrompt | null;
@@ -97,6 +104,15 @@ interface SessionBlocks {
    * 사용자가 넣은 뒤 줄을 고쳐서 실행하면 값이 달라지므로 그때는 그대로 막힌다.
    */
   insertedCommand: string | null;
+  /**
+   * 여러 줄을 붙여넣어 Enter 한 번에 실행한 묶음. 첫 명령 때 화면에서 읽은 글자와, 그 뒤 프롬프트 없이
+   * 이어 온 블록들이다.
+   *
+   * bash 는 붙여넣은 줄을 명령마다 C 로 알리지만 프롬프트(B)는 첫 줄 앞에만 그린다 — 둘째 명령부터는
+   * 화면을 읽을 기준이 없어 "명령을 읽지 못했습니다" 가 됐다. 다음 프롬프트에서 줄 수와 명령 수가 맞으면
+   * 줄마다 나눠 준다(splitPastedCommands, 리플레이 훑기와 같은 규칙).
+   */
+  pasteGroup: PasteGroup | null;
   blocks: TerminalCommandBlock[];
   /**
    * 블록 목록이 바뀔 때마다 오르는 카운터. 목록을 보는 UI(세션 패널 히스토리)가 구독으로
@@ -163,6 +179,7 @@ function getSession(sessionId: string): SessionBlocks {
       pendingPrompt: null,
       reportedCommand: null,
       insertedCommand: null,
+      pasteGroup: null,
       blocks: [],
       version: 0,
     };
@@ -397,6 +414,7 @@ export function notePromptCommandStart(sessionId: string, terminal: Terminal): v
       return;
     }
     const session = getSession(sessionId);
+    finishPasteGroup(session, sessionId);
     session.pendingPrompt?.marker.dispose();
     // 새 프롬프트가 떴으면 직전 명령의 E 는 쓸 데가 없다 — 남겨 두면 다음 블록에 붙는다.
     session.reportedCommand = null;
@@ -424,7 +442,13 @@ export function noteContinuationPrompt(sessionId: string, terminal: Terminal): v
     if (!sessionId || !isNormalBuffer(terminal)) {
       return;
     }
-    const pending = sessions.get(sessionId)?.pendingPrompt;
+    const session = sessions.get(sessionId);
+    if (session) {
+      // 붙여넣은 묶음 도중 셸이 이어지는 줄을 물었다면 붙여넣은 글자 밖에서 입력이 더 들어온다 —
+      // 화면에서 읽은 줄로는 그 명령을 다 알 수 없으니 나누지 않는다.
+      session.pasteGroup = null;
+    }
+    const pending = session?.pendingPrompt;
     if (!pending) {
       // 첫 프롬프트를 못 받은 상태의 이어지는 줄은 기준이 없어 쓸 수 없다.
       return;
@@ -488,9 +512,8 @@ function beginCommandBlockUnsafe(
   session.reportedCommand = null;
   const inserted = session.insertedCommand;
   session.insertedCommand = null;
-  let commandText: CommandText | null = reported
-    ? { text: reported, unreliable: false }
-    : pending
+  const screenText =
+    !reported && pending
       ? readCommandTextFromBuffer(
           buffer,
           marker.line,
@@ -499,6 +522,9 @@ function beginCommandBlockUnsafe(
           pending.continuationEndX,
         )
       : null;
+  let commandText: CommandText | null = reported
+    ? { text: reported, unreliable: false }
+    : screenText;
   // 화면에서 읽은 값이 앱이 방금 넣은 원문과 같으면 믿을 수 있다 — 증명할 방법이 없어서
   // 막았던 것이고(위 insertedCommand 주석), 이 대조가 그 증명이다.
   if (
@@ -526,6 +552,7 @@ function beginCommandBlockUnsafe(
     decoration: null,
   };
   bindBlockMarker(session, sessionId, terminal, block, marker);
+  trackPasteGroup(session, block, pending !== null, reported !== null, screenText);
 
   session.blocks.push(block);
   // 상한을 넘으면 오래된 것부터 실제로 버린다 — 마커가 사라지는 것(위치만 잃음)과 달리
@@ -538,6 +565,55 @@ function beginCommandBlockUnsafe(
   }
   notifyCommandBlocksChanged(session, sessionId);
   return block.command;
+}
+
+/**
+ * 새 블록이 붙여넣은 묶음에 드는지 본다. 묶음은 프롬프트 뒤 첫 명령의 글자가 여러 줄일 때 시작하고, 그 뒤
+ * 프롬프트 없이 온 명령을 모은다. 셸이 원문을 알려 준 명령(E)이 끼거나 명령이 줄보다 많아지면 버린다.
+ */
+function trackPasteGroup(
+  session: SessionBlocks,
+  block: TerminalCommandBlock,
+  afterPrompt: boolean,
+  reported: boolean,
+  screenText: CommandText | null,
+): void {
+  if (afterPrompt) {
+    session.pasteGroup =
+      screenText && !screenText.truncated && screenText.text.includes('\n')
+        ? { text: screenText.text, lineCount: screenText.text.split('\n').length, blocks: [block] }
+        : null;
+    return;
+  }
+  const group = session.pasteGroup;
+  if (group && !reported && group.blocks.length < group.lineCount) {
+    group.blocks.push(block);
+    return;
+  }
+  session.pasteGroup = null;
+}
+
+/**
+ * 묶음이 끝났다(다음 프롬프트). 명령 수와 줄 수가 맞으면 줄마다 나눠 준다.
+ *
+ * 나눈 줄은 셸이 한 명령으로 실행한 줄 그대로라 재실행을 막지 않는다 — 묶음 전체로는 "여러 줄 입력"
+ * 이라 막혀 있었다. 잘린 글자(행 예산)는 묶음을 시작하지 않으므로 여기 오지 않는다.
+ */
+function finishPasteGroup(session: SessionBlocks, sessionId: string): void {
+  const group = session.pasteGroup;
+  session.pasteGroup = null;
+  if (!group || group.blocks.length < 2) {
+    return;
+  }
+  const commands = splitPastedCommands(group.text, group.blocks.length);
+  if (!commands) {
+    return;
+  }
+  group.blocks.forEach((block, index) => {
+    block.command = commands[index];
+    block.commandUnreliable = false;
+  });
+  notifyCommandBlocksChanged(session, sessionId);
 }
 
 /**
