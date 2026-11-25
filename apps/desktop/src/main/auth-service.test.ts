@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSign, generateKeyPairSync } from "node:crypto";
 import type { AuthSession } from "@shared";
+import { createDesktopServerInfoReader } from "./server-info";
 
 let tempDir = "";
 
@@ -2207,6 +2208,42 @@ describe("AuthService 로컬 전용", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         ),
       ),
+    );
+
+    await expect(service.beginBrowserLogin()).rejects.toThrow();
+    expect(shell.openExternal).not.toHaveBeenCalled();
+  });
+
+  // 앱의 서버 정보 읽기는 읽은 것을 기억해 함께 쓴다. 로그인은 사용자가 고른 서버를 지금 보아야 한다 — 그 사이 서버를 내렸을 수 있다.
+  it("로그인은 앱이 읽어 둔 서버 정보가 있어도 새로 읽고, 읽은 것은 동기화와 함께 쓴다", async () => {
+    const serverUrl = "https://ssh.doldolma.com";
+    const { service } = await createService(serverUrl);
+    const { shell } = await import("electron");
+    const reader = createDesktopServerInfoReader();
+    service.setServerInfoReader(reader);
+    let dataFloor = true;
+    const fetchMock = vi.fn(async () =>
+      Response.json({ serverVersion: "1.9.5", capabilities: { sync: { dataFloor } } }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    // 동기화가 방금 읽어 둔 것.
+    await reader.read(serverUrl);
+    // 그 사이 서버를 옛 판으로 내렸다.
+    dataFloor = false;
+
+    await expect(service.beginBrowserLogin()).rejects.toThrow();
+    expect(shell.openExternal).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(reader.peek(serverUrl)).toMatchObject({ kind: "info", info: { capabilities: { sync: { dataFloor: false } } } });
+  });
+
+  it("/api/info 가 아예 없는 서버(404)로는 브라우저를 열지 않는다", async () => {
+    const serverUrl = "https://old.example.com";
+    const { service } = await createService(serverUrl);
+    const { shell } = await import("electron");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("404 page not found", { status: 404 })),
     );
 
     await expect(service.beginBrowserLogin()).rejects.toThrow();

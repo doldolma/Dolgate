@@ -126,10 +126,10 @@ describe("TeamService", () => {
 
     const created = await harness.teams.create("Acme");
 
-    // 서버에는 만들어졌다. 다음 목록 읽기가 키를 풀고 동기화를 시작한다.
-    expect(created).toMatchObject({ name: "Acme", role: "owner", syncState: "idle" });
-    await harness.teams.refresh();
-    expect(harness.teams.list()).toEqual([{ ...created, syncState: "ready" }]);
+    // 서버에는 만들어졌고 이 기기 목록에도 있다. 만들기는 루프의 다시 하기를 기다리지 않고 돌아오고(끊긴 동안 화면이
+    // 멈추지 않게), 루프가 스스로 목록을 다시 읽어 키를 풀고 그 팀을 연다.
+    expect(created).toMatchObject({ name: "Acme", role: "owner" });
+    await vi.waitFor(() => expect(harness.teams.list()).toEqual([{ ...created, syncState: "ready" }]));
   });
 
   it("renames, hands over ownership, and leaves, keeping the local list in step", async () => {

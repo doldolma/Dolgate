@@ -41,6 +41,24 @@ type userRow struct {
 	// 단조성이 유지된다 — push fence(WHERE vault_epoch = ?)와 클라이언트의 신선도 비교
 	// ("descriptor 의 epoch 이 내 캐시보다 낮으면 낡은 응답") 양쪽의 근거다.
 	VaultEpoch int64 `gorm:"column:vault_epoch;not null;default:0"`
+	// teams_revision 은 이 사람의 팀 목록(GET /teams 의 답 — 팀·이름·역할·키 사본·멤버 수·수준)이 바뀔 때마다 +1 이다.
+	// 감시(GET /sync/watch)가 알려 앱이 팀 목록을 다시 읽는다. 팀 쪽 트랜잭션이 커밋된 뒤 따로 올린다
+	// (TouchTeamsRevisions — 잠금 순서 users → teams 를 거꾸로 잡지 않으려고).
+	TeamsRevision int64 `gorm:"column:teams_revision;not null;default:0"`
+	// 바뀐 것만 받기(GET /sync?since=)의 두 기준. 레코드 줄의 change_revision 과 함께 쓴다.
+	//
+	// sync_changes_revision 은 "모든 줄의 change_revision 이 맞게 찍혀 있는 마지막 리비전"이다. 이 서버의 쓰기는
+	// 리비전을 올릴 때 이 값도 같이 올린다. sync_revision 과 다르면 이 서버 모르게 리비전이 움직인 것이다 — 이
+	// 칸이 생기기 전에 쓴 계정, 또는 이 칸을 모르는 옛 서버로 내린 사이에 쓴 줄(새 줄은 0, 고친 줄은 옛 값이
+	// 남는다). 그때는 바뀐 것만 줄 수 없어 통째로 준다.
+	//
+	// sync_changes_floor 는 바뀐 것만 줄 수 있는 가장 이른 since 다. 위가 어긋났던 것을 다음 올리기가 바로잡을 때
+	// 그 리비전으로 올린다(그 전의 줄은 언제 바뀌었는지 모르므로 그보다 이른 since 는 통째). 볼트 세대가 바뀔
+	// 때(초기화·재설정)는 레코드가 지운 표시 없이 사라지는데, 그 길은 리비전만 올리고 위를 그대로 두어 어긋나게
+	// 한다 — 그래서 그 뒤 첫 올리기가 여기를 올려, 세대가 바뀌기 전의 since 는 통째가 된다. 둘 다 이 칸이 생기기
+	// 전 계정은 0 이다(리비전이 0 보다 크면 위가 어긋나 통째로 시작한다).
+	SyncChangesRevision int64 `gorm:"column:sync_changes_revision;not null;default:0"`
+	SyncChangesFloor    int64 `gorm:"column:sync_changes_floor;not null;default:0"`
 	// vault_version_floor는 계정이 한 번이라도 사용한 최소 볼트 프로토콜이다. v2 설정 뒤
 	// reset으로 볼트 행이 사라져도 2가 남아 구클라이언트의 v1 lazy 재생성을 막는다.
 	VaultVersionFloor int `gorm:"column:vault_version_floor;not null;default:1"`
@@ -188,11 +206,15 @@ func (userClientObservationRow) TableName() string {
 
 type syncRecordRow struct {
 	ID               string     `gorm:"column:id;primaryKey;type:varchar(191)"`
-	UserID           string     `gorm:"column:user_id;primaryKey;index;type:varchar(191)"`
+	UserID           string     `gorm:"column:user_id;primaryKey;index;index:idx_sync_records_user_change,priority:1;type:varchar(191)"`
 	Kind             string     `gorm:"column:kind;primaryKey;type:varchar(64)"`
 	EncryptedPayload string     `gorm:"column:encrypted_payload;not null;type:text"`
 	UpdatedAt        time.Time  `gorm:"column:updated_at;not null;autoUpdateTime:false"`
 	DeletedAt        *time.Time `gorm:"column:deleted_at"`
+	// change_revision 은 이 줄을 마지막으로 쓴 올리기의 sync_revision 이다. 바뀐 것만 받기
+	// (GET /sync?since=)가 "since 뒤에 쓴 줄"을 고르는 데 쓴다. 이 칸이 생기기 전에 쓴 줄과 옛 서버가 쓴 줄은
+	// 맞지 않을 수 있다 — 그것은 users 의 sync_changes_revision·sync_changes_floor 가 가린다(그쪽 주석).
+	ChangeRevision int64 `gorm:"column:change_revision;not null;default:0;index:idx_sync_records_user_change,priority:2"`
 }
 
 func (syncRecordRow) TableName() string {
@@ -1090,6 +1112,8 @@ func finalizeVaultCreateTx(tx *gorm.DB, userID string, row userVaultKeyRow, out 
 		}).Error; err != nil {
 		return err
 	}
+	// 바뀐 것만 받기의 기준(sync_changes_revision)은 일부러 그대로 둔다 — 레코드 없이 리비전만 올라 기준이
+	// 어긋나므로, 다음 올리기가 새 출발점을 잡을 때까지 통째로 준다. 새 세대의 since 는 그 뒤에만 쓸 수 있다.
 	epoch, err := getVaultEpochTx(tx, userID)
 	if err != nil {
 		return err
@@ -1244,6 +1268,8 @@ func (s *GormStore) ResetUserVault(ctx context.Context, userID string, expectedE
 			}).Error; err != nil {
 			return err
 		}
+		// 레코드가 지운 표시 없이 사라졌다. 바뀐 것만 받기의 기준은 그대로 두어 어긋나게 한다 — 다음 올리기가 새
+		// 출발점을 잡을 때까지 통째로 준다(볼트 만들기도 같다).
 		epoch, err = getVaultEpochTx(tx, userID)
 		return err
 	})
@@ -1318,6 +1344,96 @@ func listAllSyncRecordsTx(tx *gorm.DB, userID string) (syncmodel.Payload, error)
 		payload[kind] = append(payload[kind], toSyncRecord(row))
 	}
 	return payload, nil
+}
+
+// listSyncRecordsChangedSinceTx 는 since 뒤의 올리기가 쓴 줄(지운 표시 포함)만 kind 로 묶어 준다.
+// (user_id, change_revision) 색인을 탄다.
+func listSyncRecordsChangedSinceTx(tx *gorm.DB, userID string, since int64) (syncmodel.Payload, error) {
+	var rows []syncRecordRow
+	if err := tx.
+		Where("user_id = ? AND change_revision > ?", userID, since).
+		Order("updated_at DESC").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+
+	payload := make(syncmodel.Payload)
+	for _, row := range rows {
+		kind := syncmodel.Kind(row.Kind)
+		payload[kind] = append(payload[kind], toSyncRecord(row))
+	}
+	return payload, nil
+}
+
+// restartUserChangesTx 는 지금 리비전을 바뀐 것만 받기의 새 출발점으로 삼는다: 그 전의 since 는 통째로 주고
+// (floor), 지금부터의 쓰기는 다시 맞게 찍힌다(changes_revision). 리비전을 바꾸지 않는 문장이라 어느 DB 에서나
+// 지금 값을 본다.
+func restartUserChangesTx(tx *gorm.DB, userID string) error {
+	return tx.Model(&userRow{}).
+		Where("id = ?", userID).
+		UpdateColumns(map[string]any{
+			"sync_changes_floor":    gorm.Expr("sync_revision"),
+			"sync_changes_revision": gorm.Expr("sync_revision"),
+		}).Error
+}
+
+// SyncChanges 는 바뀐 것만 받기의 답이다. Full 이면 Payload 는 통째(지운 표시 포함)이고, 아니면 since 뒤에
+// 쓴 줄만이다. Revision 은 그 답이 맞춰진 볼트 리비전이다 — 앱은 다음 since 로 이 값을 쓴다.
+type SyncChanges struct {
+	Revision int64
+	Full     bool
+	Payload  syncmodel.Payload
+}
+
+// changesNeedFull 은 since 로 바뀐 것만 줄 수 없는 경우다(개인·팀 같다): since 가 없음, 지금 리비전보다 큼(다른
+// 서버의 값이거나 DB 를 되돌렸다), 이 서버 모르게 리비전이 움직였음(changesRevision 이 어긋남 — 칸이 생기기 전
+// 볼트, 옛 서버가 쓴 사이, 레코드 없이 리비전만 올린 볼트 세대 바꾸기), 바뀐 것만 줄 수 있는 가장 이른 since
+// (floor)보다 앞. floor 는 늘 0 이상이라 음수 since 도 여기서 걸린다. 개인은 키 세대도 본다.
+func changesNeedFull(since *int64, revision int64, changesRevision int64, floor int64) bool {
+	return since == nil || *since > revision || changesRevision != revision || *since < floor
+}
+
+// GetSyncChanges 는 since(앱이 마지막으로 받은 리비전) 뒤에 쓴 레코드만 준다. changesNeedFull 이거나 epoch 이
+// 없거나 지금 볼트 세대와 다르면 통째로 준다. since 가 지금 리비전과 같으면 빈 답이다.
+//
+// 리비전과 레코드를 한 읽기 트랜잭션에서 읽는다(GetSyncSnapshot 과 같은 까닭).
+func (s *GormStore) GetSyncChanges(ctx context.Context, userID string, since *int64, epoch *int64) (SyncChanges, error) {
+	result := SyncChanges{Payload: make(syncmodel.Payload)}
+	read := func(tx *gorm.DB) error {
+		var row userRow
+		if err := tx.Select("sync_revision", "vault_epoch", "sync_changes_revision", "sync_changes_floor").
+			Where("id = ?", userID).Take(&row).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		result.Revision = row.SyncRevision
+		full := changesNeedFull(since, row.SyncRevision, row.SyncChangesRevision, row.SyncChangesFloor) ||
+			epoch == nil || *epoch != row.VaultEpoch
+		result.Full = full
+		if full {
+			payload, err := listAllSyncRecordsTx(tx, userID)
+			result.Payload = payload
+			return err
+		}
+		if *since == row.SyncRevision {
+			return nil
+		}
+		payload, err := listSyncRecordsChangedSinceTx(tx, userID, *since)
+		result.Payload = payload
+		return err
+	}
+	var err error
+	if s.driver == "sqlite" {
+		err = s.db.WithContext(ctx).Transaction(read)
+	} else {
+		err = s.db.WithContext(ctx).Transaction(read, &sql.TxOptions{
+			Isolation: sql.LevelRepeatableRead,
+			ReadOnly:  true,
+		})
+	}
+	if err != nil {
+		return SyncChanges{}, err
+	}
+	return result, nil
 }
 
 func listSyncRecordsTx(tx *gorm.DB, userID string, kind syncmodel.Kind) ([]syncmodel.Record, error) {
@@ -1408,9 +1524,29 @@ func (s *GormStore) UpsertSyncRecords(ctx context.Context, userID string, kind s
 		if err := s.lockUserRowTx(tx, userID); err != nil {
 			return err
 		}
-		_, err := upsertSyncRecordsTx(tx, userID, kind, records)
-		return err
+		// 리비전을 올리지 않고 쓰는 길이다(바뀐 것만 받기가 이 줄을 실을 리비전이 없다). 그래서 바뀐 것만 받기를
+		// 어긋남으로 두어, 다음 올리기가 다시 출발점을 잡을 때까지 통째로 주게 한다.
+		if _, err := upsertSyncRecordsTx(tx, userID, kind, records, 0); err != nil {
+			return err
+		}
+		return tx.Model(&userRow{}).Where("id = ?", userID).UpdateColumn("sync_changes_revision", -1).Error
 	})
+}
+
+// lockUserSyncRevisionTx 는 lockUserRowTx 처럼 사용자 행을 잠그고, 잠근 그 읽기로 지금 sync_revision 과
+// 바뀐 것만 받기의 기준(sync_changes_revision)을 돌려준다. 올리기는 리비전 + 1 을 새로 쓰는 줄의
+// change_revision 으로 찍는다. 잠금 읽기로 받아야 MySQL RR 에서도 마지막으로 커밋된 값이다(평범한 읽기는
+// 트랜잭션 스냅숏을 볼 수 있다). SQLite 는 pool=1 이 모든 접근을 직렬화하므로 평범하게 읽는다.
+func (s *GormStore) lockUserSyncRevisionTx(tx *gorm.DB, userID string) (userRow, error) {
+	query := tx
+	if s.driver != "sqlite" {
+		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var row userRow
+	if err := query.Select("id", "sync_revision", "sync_changes_revision").Where("id = ?", userID).Take(&row).Error; err != nil {
+		return userRow{}, err
+	}
+	return row, nil
 }
 
 // lockUserRowTx 는 사용자 행을 SELECT ... FOR UPDATE 로 잠가, 이 사용자의 볼트/레코드
@@ -1435,7 +1571,10 @@ func (s *GormStore) lockUserRowTx(tx *gorm.DB, userID string) error {
 // 행 수를 돌려준다(개별 tx 를 열지 않는다). ApplyPushRecords 가 모든 kind + revision bump
 // 를 한 트랜잭션으로 묶고, 변경 0건이면 bump 를 생략하는 데 쓴다. 동시성 안전은 호출자의
 // 사용자 행 선잠금(lockUserRowTx)이 보장한다.
-func upsertSyncRecordsTx(tx *gorm.DB, userID string, kind syncmodel.Kind, records []syncmodel.Record) (int, error) {
+//
+// changeRevision 은 실제로 쓴 줄에 찍을 리비전(이 올리기가 만들 sync_revision)이다. 시각에 져서 건너뛴 줄과
+// 같은 내용의 재-push 는 쓰지 않으므로 찍히지 않는다 — 바뀐 것만 받기에 실리지 않는다.
+func upsertSyncRecordsTx(tx *gorm.DB, userID string, kind syncmodel.Kind, records []syncmodel.Record, changeRevision int64) (int, error) {
 	written := 0
 	for _, record := range records {
 		row, err := toSyncRecordRow(userID, kind, record)
@@ -1444,6 +1583,7 @@ func upsertSyncRecordsTx(tx *gorm.DB, userID string, kind syncmodel.Kind, record
 			// 아니라 400 으로 분류되도록 sentinel 을 감싼다.
 			return written, fmt.Errorf("%w: %v", ErrBadSyncRecord, err)
 		}
+		row.ChangeRevision = changeRevision
 
 		var current syncRecordRow
 		readErr := tx.Where("id = ? AND user_id = ? AND kind = ?", row.ID, row.UserID, row.Kind).Take(&current).Error
@@ -1476,6 +1616,7 @@ func upsertSyncRecordsTx(tx *gorm.DB, userID string, kind syncmodel.Kind, record
 					"encrypted_payload",
 					"updated_at",
 					"deleted_at",
+					"change_revision",
 				}),
 			}).
 			Create(&row).Error; err != nil {
@@ -1505,27 +1646,34 @@ func (s *GormStore) ApplyPushRecords(ctx context.Context, userID string, payload
 	var revision int64
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// 사용자 행 선잠금 — 이 사용자의 push 전체를 직렬화해 LWW 판정이 항상 최신
-		// 커밋 기준이 되게 한다(신규 레코드 동시 생성 경쟁 포함).
-		if err := s.lockUserRowTx(tx, userID); err != nil {
+		// 커밋 기준이 되게 한다(신규 레코드 동시 생성 경쟁 포함). 잠근 읽기로 지금 리비전도 받는다 —
+		// 이 올리기가 만들 리비전(+1)을 쓰는 줄에 찍는다.
+		locked, err := s.lockUserSyncRevisionTx(tx, userID)
+		if err != nil {
 			return err
 		}
 		if err := validateVaultPushFenceTx(tx, userID, fence); err != nil {
 			return err
 		}
+		current := locked.SyncRevision
+		// 이 서버 모르게 리비전이 움직였으면(칸이 생기기 전 계정, 옛 서버가 쓴 사이) 지금을 새 출발점으로 삼는다 —
+		// 그 전의 since 는 통째로 받고, 지금부터는 다시 바뀐 것만 줄 수 있다. 바뀐 것이 없는 올리기여도 한다.
+		if locked.SyncChangesRevision != current {
+			if err := restartUserChangesTx(tx, userID); err != nil {
+				return err
+			}
+		}
+		next := current + 1
 		totalWritten := 0
 		for _, kind := range kinds {
-			written, err := upsertSyncRecordsTx(tx, userID, kind, payload[kind])
+			written, err := upsertSyncRecordsTx(tx, userID, kind, payload[kind], next)
 			if err != nil {
 				return err
 			}
 			totalWritten += written
 		}
 		if totalWritten == 0 {
-			var row userRow
-			if err := tx.Select("sync_revision").Where("id = ?", userID).Take(&row).Error; err != nil {
-				return err
-			}
-			revision = row.SyncRevision
+			revision = current
 			return nil
 		}
 		result := tx.Model(&userRow{}).
@@ -1539,6 +1687,15 @@ func (s *GormStore) ApplyPushRecords(ctx context.Context, userID string, payload
 		}
 		var row userRow
 		if err := tx.Select("sync_revision").Where("id = ?", userID).Take(&row).Error; err != nil {
+			return err
+		}
+		// 잠근 채라 다른 쓰기가 끼어들 수 없다. 그래도 어긋나면 찍은 change_revision 이 거짓이 되므로
+		// 커밋하지 않는다.
+		if row.SyncRevision != next {
+			return fmt.Errorf("sync revision moved during push: got %d, want %d", row.SyncRevision, next)
+		}
+		// 이번에 쓴 줄은 모두 next 로 찍었다 — 기준도 같이 올린다.
+		if err := tx.Model(&userRow{}).Where("id = ?", userID).UpdateColumn("sync_changes_revision", next).Error; err != nil {
 			return err
 		}
 		revision = row.SyncRevision
@@ -1698,36 +1855,36 @@ func (s *GormStore) UserExists(ctx context.Context, userID string) (bool, error)
 // 읽어야 "새 ETag + 옛 데이터" 로 어긋나지 않는다(GetSyncSnapshot 주석 참고).
 func (s *GormStore) GetSyncGate(ctx context.Context, userID string) (SyncGate, error) {
 	var row userRow
-	err := s.db.WithContext(ctx).Select("sync_data_floor", "sync_revision").Where("id = ?", userID).Take(&row).Error
+	err := s.db.WithContext(ctx).Select("sync_data_floor", "sync_revision", "teams_revision").Where("id = ?", userID).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return SyncGate{}, nil
 	}
 	if err != nil {
 		return SyncGate{}, err
 	}
-	return SyncGate{Exists: true, DataFloor: row.SyncDataFloor, Revision: row.SyncRevision}, nil
+	return SyncGate{Exists: true, DataFloor: row.SyncDataFloor, Revision: row.SyncRevision, TeamsRevision: row.TeamsRevision}, nil
 }
 
-// syncRevisionBatchSize 는 GetSyncRevisions 가 IN 목록 하나에 담는 사용자 수다. 드라이버마다
+// syncRevisionBatchSize 는 GetSyncWatchValues 가 IN 목록 하나에 담는 사용자 수다. 드라이버마다
 // 바인드 변수 상한이 달라(옛 SQLite 는 999) 넉넉히 아래로 잡는다.
 const syncRevisionBatchSize = 500
 
-// GetSyncRevisions 는 롱폴링 묶음 확인이 대기 중인 사용자들의 리비전을 한 번에 읽는 길이다.
+// GetSyncWatchValues 는 롱폴링 묶음 확인이 대기 중인 사용자들의 감시 값(SyncGate.WatchValue)을 한 번에 읽는 길이다.
 // 대기자마다 따로 읽으면 대기자 수만큼 왕복이 곱해진다.
-func (s *GormStore) GetSyncRevisions(ctx context.Context, userIDs []string) (map[string]int64, error) {
-	revisions := make(map[string]int64, len(userIDs))
+func (s *GormStore) GetSyncWatchValues(ctx context.Context, userIDs []string) (map[string]int64, error) {
+	values := make(map[string]int64, len(userIDs))
 	for start := 0; start < len(userIDs); start += syncRevisionBatchSize {
 		end := min(start+syncRevisionBatchSize, len(userIDs))
 		var rows []userRow
-		err := s.db.WithContext(ctx).Select("id", "sync_revision").Where("id IN ?", userIDs[start:end]).Find(&rows).Error
+		err := s.db.WithContext(ctx).Select("id", "sync_revision", "teams_revision").Where("id IN ?", userIDs[start:end]).Find(&rows).Error
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
-			revisions[row.ID] = row.SyncRevision
+			values[row.ID] = SyncGate{Revision: row.SyncRevision, TeamsRevision: row.TeamsRevision}.WatchValue()
 		}
 	}
-	return revisions, nil
+	return values, nil
 }
 
 // DeleteUserData 는 회원 탈퇴용으로 사용자의 모든 행을 단일 트랜잭션으로 hard delete 한다.

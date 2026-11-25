@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// 팀 볼트에 쓰는 시각은 "지금, 단 내가 본 그 레코드의 시각보다 뒤"다. 다른 팀원 기기의 시계가 빠르면 그 사람이 막 고친
+// 볼트(개인·팀)에 쓰는 시각은 "지금, 단 내가 본 그 레코드의 시각보다 뒤"다. 다른 팀원 기기의 시계가 빠르면 그 사람이 막 고친
 // 레코드의 시각이 내 '지금'보다 뒤라, 그대로 적으면 내 수정·지움이 서버에 가지 않고 다음 받기에서 덮였다(2026-11-02 리뷰).
 
 let tempDir = "";
@@ -11,6 +11,7 @@ let tempDir = "";
 vi.mock("electron", () => ({
   app: {
     getPath: vi.fn(() => tempDir),
+    getAppPath: vi.fn(() => tempDir),
     getVersion: vi.fn(() => "1.9.14-test"),
     isPackaged: false,
   },
@@ -50,7 +51,7 @@ async function load() {
   stateStorage.resetDesktopStateStorageForTests();
   const vaultRoot = await import("./vault-root");
   const database = await import("./database");
-  const times = await import("./team-write-times");
+  const times = await import("./vault-write-times");
   const teamScope = await import("./team-vault-scope");
   const secretStore = await import("./secret-store");
   const storage = stateStorage.getDesktopStateStorage();
@@ -80,7 +81,7 @@ async function load() {
 }
 
 beforeEach(() => {
-  tempDir = mkdtempSync(path.join(os.tmpdir(), "dolgate-team-write-times-"));
+  tempDir = mkdtempSync(path.join(os.tmpdir(), "dolgate-vault-write-times-"));
 });
 
 afterEach(() => {
@@ -167,11 +168,13 @@ describe("team vault write times", () => {
     expect(teamRecord("hosts", "team-a")).toMatchObject({ label: "mine", updatedAt: AFTER_AHEAD });
   });
 
-  it("does not touch the personal vault", async () => {
+  it("moves personal vault writes the same way, and leaves received personal data alone", async () => {
     const { storage, vaultRoot } = await load();
+    // 받은 것처럼 둔다(뿌리의 edit 를 거치지 않는다 — 개인 받기의 적용과 같다). 시계가 빠른 내 다른 기기가 쓴 시각이다.
     storage.updateState((state) => {
       (state.data.hosts as unknown as Timed[]).push({ id: "mine", updatedAt: AHEAD });
     });
+    expect((storage.getState().data.hosts as unknown as Timed[])[0]?.updatedAt).toBe(AHEAD);
 
     const now = new Date().toISOString();
     storage.updateState((state) => {
@@ -179,7 +182,7 @@ describe("team vault write times", () => {
       data.hosts = data.hosts.map((record) => ({ ...record, updatedAt: now }));
     });
 
-    expect((storage.getState().data.hosts as unknown as Timed[])[0]?.updatedAt).toBe(now);
+    expect((storage.getState().data.hosts as unknown as Timed[])[0]?.updatedAt).toBe(AFTER_AHEAD);
   });
 
   it("does not move times of received team data", async () => {
@@ -288,7 +291,7 @@ describe("team vault deletions", () => {
     expect(deletion(storage)).toEqual([{ kind: "hosts", recordId: "team-a", deletedAt: AFTER_AHEAD }]);
   });
 
-  it("never moves a recorded deletion earlier, and leaves unknown records and the personal vault alone", async () => {
+  it("never moves a recorded deletion earlier, leaves unknown records alone, and moves personal deletions too", async () => {
     const { storage, outbox, editTeam, database } = await withHost();
     editTeam((data) => {
       data.hosts = data.hosts.filter((record) => record.id !== "team-a");
@@ -297,7 +300,7 @@ describe("team vault deletions", () => {
     // 같은 지움을 다시 남겨도(이제 기억한 시각이 없다) 앞당기지 않는다.
     outbox.upsertDeletion("hosts", "team-a", PAST);
     outbox.upsertDeletion("snippets", "never-here", PAST);
-    // 개인 볼트는 레코드의 시각이 뒤라도 준 시각 그대로다(지금까지와 같다).
+    // 개인 볼트도 지움은 그 레코드의 시각보다 뒤다(시계가 빠른 내 다른 기기가 쓴 레코드).
     storage.updateState((state) => {
       (state.data.hosts as unknown as Timed[]).push({ id: "personal-host", updatedAt: AHEAD });
     });
@@ -307,7 +310,9 @@ describe("team vault deletions", () => {
       { kind: "hosts", recordId: "team-a", deletedAt: AFTER_AHEAD },
       { kind: "snippets", recordId: "never-here", deletedAt: PAST },
     ]);
-    expect(storage.getState().data.syncOutbox).toEqual([{ kind: "hosts", recordId: "personal-host", deletedAt: PAST }]);
+    expect(storage.getState().data.syncOutbox).toEqual([
+      { kind: "hosts", recordId: "personal-host", deletedAt: AFTER_AHEAD },
+    ]);
   });
 });
 
@@ -351,10 +356,34 @@ describe("team secrets and AWS profiles", () => {
     // 시각을 그대로 둔 저장은 그대로다.
     expect(profiles.upsert({ ...payload, name: "again", updatedAt: AFTER_AHEAD } as never).updatedAt).toBe(AFTER_AHEAD);
 
-    // 개인 프로필은 그대로다.
+    // 개인 프로필도 같다.
     const personal = new database.AwsProfileRepository();
     personal.upsert({ ...payload, id: "aws-mine", updatedAt: AHEAD } as never);
     const now = new Date().toISOString();
-    expect(personal.upsert({ ...payload, id: "aws-mine", updatedAt: now } as never).updatedAt).toBe(now);
+    expect(personal.upsert({ ...payload, id: "aws-mine", updatedAt: now } as never).updatedAt).toBe(AFTER_AHEAD);
+  });
+
+  it("saves a personal secret after the time inside the stored one, and leaves tokens alone", async () => {
+    const { secretStore } = await load();
+    const store = new secretStore.SecretStore();
+    const ref = "secret:mine";
+    const stored = { secretRef: ref, label: "db", password: "theirs", updatedAt: AHEAD };
+    await store.save(ref, JSON.stringify(stored));
+
+    await store.save(ref, JSON.stringify({ ...stored, password: "mine", updatedAt: new Date().toISOString() }));
+    expect(JSON.parse((await store.load(ref))!)).toMatchObject({ password: "mine", updatedAt: AFTER_AHEAD });
+
+    await store.save("auth:refresh-token", "token-1");
+    await store.save("auth:refresh-token", "token-2");
+    expect(await store.load("auth:refresh-token")).toBe("token-2");
+  });
+
+  it("writes the synced terminal theme after the time it had", async () => {
+    const { storage, database } = await load();
+    storage.updateState((state) => {
+      state.terminal.globalThemeUpdatedAt = AHEAD;
+    });
+    new database.SettingsRepository().update({ globalTerminalThemeId: "dracula" } as never);
+    expect(storage.getState().terminal).toMatchObject({ globalThemeId: "dracula", globalThemeUpdatedAt: AFTER_AHEAD });
   });
 });

@@ -4,10 +4,11 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord, SyncRecord } from "@shared";
 import type { AuthSyncContext } from "./auth-service";
+import { FakeSyncServer, fetchViaFakeServer } from "./sync-loop-server.test-support";
 
 // 2026-10-23 사고: 옛 빌드가 지움 기록의 id 자리에 배열을 썼다. 서버는 그런 기록 하나로 push 전체를 400 으로 거절하고
-// 앱은 같은 것을 다시 보내, 그 뒤의 변경이 하나도 올라가지 않았다(개인 부트스트랩이 실패해 팀 동기화도 시작하지 않았다).
-// 실제 서버로 돌리는 것은 team-sync.e2e.test.ts 의 같은 이름 시험이다. 여기서는 평소 시험에서 같은 길을 본다.
+// 앱은 같은 것을 다시 보내, 그 뒤의 변경이 하나도 올라가지 않았다. 지금은 동기화 루프가 올리기 전에 그런 줄을 거르고
+// 대기열에서 뺀다. 실제 서버로 돌리는 것은 team-sync.e2e.test.ts 의 같은 이름 시험이다.
 
 let tempDir = "";
 
@@ -69,8 +70,11 @@ async function createHarness(options: { hosts: HostRecord[]; outbox: unknown[] }
     getAccessToken: vi.fn(() => CONTEXT.accessToken),
     refreshSession: vi.fn(),
     handleVaultDekRejected: vi.fn(),
+    forceUnauthenticated: vi.fn(),
     getVaultStatus: vi.fn(() => "unlocked"),
     noteServerVaultSupport: vi.fn(),
+    noteServerWebauthnSupport: vi.fn(),
+    noteServerDataFloorSupport: vi.fn(),
   };
   const emptyRepository = { list: vi.fn(() => []), listPayloads: vi.fn(() => []), replaceAll: vi.fn() };
   const settings = {
@@ -81,12 +85,15 @@ async function createHarness(options: { hosts: HostRecord[]; outbox: unknown[] }
     })),
     clearSyncedTerminalPreferences: vi.fn(),
   };
-  // 실제 대기열처럼 올린 것은 지운다 — 안 지우면 "지움 기록이 남았으면 다시 올린다" 가 끝나지 않는다.
-  let entries = [...options.outbox];
+  // 실제 대기열(SyncOutboxRepository.clearMany)처럼 (종류, id, 지운 시각)으로 맞춰 지운다.
+  type Deletion = { kind: string; recordId: unknown; deletedAt: string };
+  const keyOf = (entry: Deletion) => `${entry.kind}:${String(entry.recordId)}:${entry.deletedAt}`;
+  let entries = [...(options.outbox as Deletion[])];
   const outbox = {
     list: vi.fn(() => [...entries]),
-    clearMany: vi.fn((records: unknown[]) => {
-      entries = entries.filter((entry) => !records.includes(entry));
+    clearMany: vi.fn((records: Deletion[]) => {
+      const cleared = new Set(records.map(keyOf));
+      entries = entries.filter((entry) => !cleared.has(keyOf(entry)));
     }),
     clearAll: vi.fn(),
   };
@@ -111,31 +118,17 @@ async function createHarness(options: { hosts: HostRecord[]; outbox: unknown[] }
   return { service, outbox };
 }
 
-/** push 본문을 잡아 둔다. rejectPush 면 실제 서버처럼 400 으로 거절한다. */
-function stubFetch(options: { rejectPush?: boolean } = {}) {
+/** 가짜 서버로 잇고, 올리기(POST /sync) 본문을 잡아 둔다. */
+function stubFetch() {
   const pushed: Array<Record<string, SyncRecord[]>> = [];
+  const server = new FakeSyncServer();
+  server.addUser(CONTEXT.userId);
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (url: URL, init?: RequestInit) => {
-      if (new URL(String(url)).pathname === "/api/info") {
-        return new Response(JSON.stringify({ capabilities: { sync: { awsProfiles: true }, vault: { e2ee: true } } }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+    fetchViaFakeServer(server, CONTEXT.userId, ({ path, method, body }) => {
+      if (method === "POST" && path === "/sync") {
+        pushed.push(body as Record<string, SyncRecord[]>);
       }
-      if (init?.method === "POST") {
-        pushed.push(JSON.parse(String(init.body)) as Record<string, SyncRecord[]>);
-        return options.rejectPush
-          ? new Response(JSON.stringify({ error: "잘못된 요청입니다." }), {
-              status: 400,
-              headers: { "content-type": "application/json" },
-            })
-          : new Response(JSON.stringify({ revision: 2 }), { status: 202, headers: { "content-type": "application/json" } });
-      }
-      return new Response(JSON.stringify({ hosts: [] }), {
-        status: 200,
-        headers: { "content-type": "application/json", etag: '"2"' },
-      });
     }),
   );
   return pushed;
@@ -162,29 +155,19 @@ describe("서버가 받지 않을 레코드", () => {
     const pushed = stubFetch();
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    await expect(service.pushDirty()).resolves.toMatchObject({ status: "ready", errorMessage: null });
+    await expect(service.bootstrap()).resolves.toMatchObject({ status: "ready", errorMessage: null });
+    service.pause();
 
-    const body = pushed.at(-1)!;
+    expect(pushed).toHaveLength(1);
+    const body = pushed[0]!;
     const ids = Object.values(body).flat().map((record) => record.id);
     expect(ids.every((id) => typeof id === "string")).toBe(true);
     expect(body.hosts!.map((record) => record.id)).toEqual(["good"]);
     expect(body.secrets!.map((record) => [record.id, record.deleted_at])).toEqual([["secret:gone", VALID_DELETION.deletedAt]]);
-    // 올린 뒤 대기열을 치울 때 잘못된 기록도 함께 치운다 — 다음 push 에 다시 실리지 않는다.
-    expect(outbox.clearMany).toHaveBeenCalledWith(expect.arrayContaining([POISONED, VALID_DELETION]));
-  });
-
-  it("부트스트랩이 실패하면 알린다 — main 이 이것으로 팀 동기화를 따로 띄운다", async () => {
-    const { service } = await createHarness({ hosts: [host("good", "2026-10-23T09:29:00.000Z")], outbox: [VALID_DELETION] });
-    const onFailed = vi.fn();
-    service.setOnBootstrapFailed(onFailed);
-
-    stubFetch({ rejectPush: true });
-    await expect(service.bootstrap()).rejects.toThrow("잘못된 요청입니다.");
-    expect(onFailed).toHaveBeenCalledTimes(1);
-
-    stubFetch();
-    await service.bootstrap();
-    expect(onFailed).toHaveBeenCalledTimes(1);
+    // 올린 지움 기록도, 거른 잘못된 기록도 대기열에서 치운다 — 다음 올리기에 다시 실리지 않는다.
+    const cleared = outbox.clearMany.mock.calls.flatMap(([records]) => records as unknown[]);
+    expect(cleared).toEqual(expect.arrayContaining([POISONED, VALID_DELETION]));
+    expect(outbox.list()).toEqual([]);
   });
 });
 

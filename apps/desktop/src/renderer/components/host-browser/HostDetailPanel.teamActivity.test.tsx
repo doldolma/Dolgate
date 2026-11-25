@@ -74,7 +74,11 @@ function teamItem(
 const ME = { id: 'u-me', email: 'me@acme.dev' };
 const ALICE = { id: 'u-alice', email: 'alice@acme.dev' };
 
-function renderHost(hostId: string, activityLogs: ActivityLogRecord[]) {
+function renderHost(
+  hostId: string | null,
+  activityLogs: ActivityLogRecord[],
+  options: { active?: boolean; vaultTrees?: unknown[] } = {},
+) {
   appStore.setState({
     vaultIndex: {
       ...createEmptyVaultIndex(),
@@ -96,14 +100,41 @@ function renderHost(hostId: string, activityLogs: ActivityLogRecord[]) {
     // 읽기 전용 팀(Viewer)이 아닌 볼트 — 편집 길이 열려 있다.
     isReadOnlyVault: () => false,
     isReadOnlyAsset: () => false,
+    currentVault: null,
+    vaultTrees: options.vaultTrees ?? [],
   } as unknown as HostBrowserModel;
-  render(<HostDetailPanel hb={hb} />);
-  return { onOpenReplay };
+  const view = render(<HostDetailPanel hb={hb} active={options.active} />);
+  return { onOpenReplay, setActive: (active: boolean) => view.rerender(<HostDetailPanel hb={hb} active={active} />) };
 }
 
 afterEach(() => {
   appStore.setState(appStore.getInitialState(), true);
   vi.clearAllMocks();
+});
+
+describe('HostDetailPanel — 홈이 안 보이는 동안', () => {
+  // 홈은 다른 탭을 보는 동안에도 붙어 있다. 그동안 팀 기록을 서버에 묻지 않고, 다시 보이면 바로 받는다.
+  it('does not ask for a team host’s activity while the home is behind another tab, and asks once it is shown', async () => {
+    vi.mocked(listTeamActivity).mockResolvedValue([]);
+    vi.mocked(getTeamReplayStatuses).mockResolvedValue([]);
+    const { setActive } = renderHost('h-team', [], { active: false });
+    await waitFor(() => expect(screen.getAllByText('h-team').length).toBeGreaterThan(0));
+    expect(listTeamActivity).not.toHaveBeenCalled();
+
+    setActive(true);
+    await waitFor(() => expect(listTeamActivity).toHaveBeenCalledWith(TEAM, { limit: 100 }));
+  });
+
+  it('does not ask for the teams’ activity behind the empty detail while the home is behind another tab', async () => {
+    vi.mocked(listTeamActivity).mockResolvedValue([]);
+    vi.mocked(getTeamReplayStatuses).mockResolvedValue([]);
+    const { setActive } = renderHost(null, [], { active: false, vaultTrees: [{ vault: { kind: 'team', id: TEAM } }] });
+    await Promise.resolve();
+    expect(listTeamActivity).not.toHaveBeenCalled();
+
+    setActive(true);
+    await waitFor(() => expect(listTeamActivity).toHaveBeenCalledWith(TEAM, { limit: 100 }));
+  });
 });
 
 describe('HostDetailPanel — 팀 호스트의 Recent Activity', () => {

@@ -394,11 +394,10 @@ func TestTeamSyncAndPrivateSlots(t *testing.T) {
 }
 
 // 압축 프록시(nginx gzip·Cloudflare)가 팀 응답의 ETag 를 W/ 로 약하게 바꿔도 같은 값으로 본다 — 개인 /sync 와
-// 같다. 다른 값으로 보면 팀 감시가 기다리지 않고 바로 답해, 앱이 팀 데이터를 쉬지 않고 다시 받는다.
+// 같다. 다른 값으로 보면 앱이 팀 데이터를 쉬지 않고 다시 받는다.
 func TestTeamWeakETag(t *testing.T) {
 	env := newWatchTestEnv(t)
-	hub := env.hub(t, time.Hour)
-	router := env.router(t, httpserver.RouterConfig{SyncWatch: hub, SyncWatchHold: 400 * time.Millisecond})
+	router := env.router(t, httpserver.RouterConfig{SyncWatch: env.hub(t, time.Hour)})
 	owner := newWatchTestAccount(t, router, "weak-team-owner@example.com")
 	teamID := createTeamOverHTTP(t, router, owner, "Acme")
 	expectStatus(t, teamCall(router, owner, http.MethodPost, "/teams/"+teamID+"/sync",
@@ -415,14 +414,6 @@ func TestTeamWeakETag(t *testing.T) {
 		if got := unchanged.Header().Get("ETag"); got != etag {
 			t.Fatalf("%s 304 ETag = %q, want the server's %q", path, got, etag)
 		}
-	}
-
-	// 감시도 바로 답하지 않고 기다렸다가 304 로 끝난다.
-	etag := currentTeamWatchETag(t, router, owner, teamID)
-	recorder := awaitWatch(t, teamWatchAsync(t, router, hub, owner, teamID, "W/"+etag), 5*time.Second, "weak team watch")
-	expectStatus(t, recorder, http.StatusNotModified, "weak team watch")
-	if got := recorder.Header().Get("ETag"); got != etag {
-		t.Fatalf("team watch 304 ETag = %q, want the server's %q", got, etag)
 	}
 }
 
@@ -445,144 +436,6 @@ func TestTeamDataFloorGatesOnlyThatTeam(t *testing.T) {
 	expectStatus(t, teamCall(router, owner, http.MethodGet, "/sync", "", oldDesktop), http.StatusOK, "old desktop personal sync")
 	newDesktop := map[string]string{"X-Dolgate-Client": "desktop", "X-Dolgate-Client-Version": "9.0.0"}
 	expectStatus(t, teamCall(router, owner, http.MethodGet, "/teams/"+gated+"/sync", "", newDesktop), http.StatusOK, "new desktop on gated team")
-}
-
-// teamWatchAsync 는 팀 감시를 고루틴에서 걸고, 허브에 실제로 걸릴 때까지 기다린다.
-func teamWatchAsync(t *testing.T, router *gin.Engine, hub *httpserver.SyncWatchHub, account *watchTestAccount, teamID string, etag string) <-chan *httptest.ResponseRecorder {
-	t.Helper()
-	before := hub.WaitersForTest()
-	result := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		result <- teamCall(router, account, http.MethodGet, "/teams/"+teamID+"/sync/watch", "", map[string]string{"If-None-Match": etag})
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for hub.WaitersForTest() <= before {
-		select {
-		case recorder := <-result:
-			t.Fatalf("team watch answered before waiting: %d %s", recorder.Code, recorder.Body.String())
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("team watch never started waiting")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	return result
-}
-
-func currentTeamWatchETag(t *testing.T, router *gin.Engine, account *watchTestAccount, teamID string) string {
-	t.Helper()
-	recorder := teamCall(router, account, http.MethodGet, "/teams/"+teamID+"/sync/watch", "", nil)
-	expectStatus(t, recorder, http.StatusOK, "first team watch")
-	return recorder.Header().Get("ETag")
-}
-
-func TestTeamWatchWakesMembersAndOnlyTheOwnerOfAPrivateSlot(t *testing.T) {
-	env := newWatchTestEnv(t)
-	hub := env.hub(t, time.Hour)
-	router := env.router(t, httpserver.RouterConfig{SyncWatch: hub, SyncWatchHold: 400 * time.Millisecond})
-	owner := newWatchTestAccount(t, router, "watch-team-owner@example.com")
-	member := newWatchTestAccount(t, router, "watch-team-member@example.com")
-	teamID := createTeamOverHTTP(t, router, owner, "Acme")
-	addMemberOverHTTP(t, router, teamID, owner, member)
-
-	// 다른 멤버의 push 에 바로 깨어난다.
-	memberETag := currentTeamWatchETag(t, router, member, teamID)
-	waiting := teamWatchAsync(t, router, hub, member, teamID, memberETag)
-	expectStatus(t, teamCall(router, owner, http.MethodPost, "/teams/"+teamID+"/sync",
-		`{"hosts":[{"id":"h1","encrypted_payload":"x","updated_at":"2026-10-19T01:00:00.000Z"}]}`, nil), http.StatusAccepted, "owner push")
-	woke := awaitWatch(t, waiting, 2*time.Second, "member watch after push")
-	expectStatus(t, woke, http.StatusOK, "member watch after push")
-	var changed struct {
-		Revision        int64 `json:"revision"`
-		PrivateRevision int64 `json:"privateRevision"`
-	}
-	decodeJSON(t, woke, &changed)
-	if changed.Revision != 1 {
-		t.Fatalf("watch body = %s", woke.Body.String())
-	}
-
-	// 내 개인 칸이 바뀌면 내 기기만 깨어난다 — 다른 멤버는 대기 시간이 다 돼 304 다.
-	memberETag = woke.Header().Get("ETag")
-	ownerETag := currentTeamWatchETag(t, router, owner, teamID)
-	memberWaiting := teamWatchAsync(t, router, hub, member, teamID, memberETag)
-	ownerWaiting := teamWatchAsync(t, router, hub, owner, teamID, ownerETag)
-	expectStatus(t, teamCall(router, owner, http.MethodPut, "/teams/"+teamID+"/me",
-		`{"hostPrefs":[{"id":"h1","encrypted_payload":"mine","updated_at":"2026-10-19T01:00:00.000Z"}]}`, epochHeader(owner)), http.StatusAccepted, "owner private push")
-	ownerWoke := awaitWatch(t, ownerWaiting, 2*time.Second, "owner watch after private push")
-	expectStatus(t, ownerWoke, http.StatusOK, "owner watch after private push")
-	decodeJSON(t, ownerWoke, &changed)
-	if changed.PrivateRevision != 1 {
-		t.Fatalf("owner watch body = %s", ownerWoke.Body.String())
-	}
-	expectStatus(t, awaitWatch(t, memberWaiting, 2*time.Second, "member watch after owner's private push"), http.StatusNotModified, "member watch after owner's private push")
-
-	// 제거되면 기다리던 감시가 404 로 끝난다.
-	memberWaiting = teamWatchAsync(t, router, hub, member, teamID, memberETag)
-	var members struct {
-		Members []struct {
-			UserID string `json:"userId"`
-		} `json:"members"`
-	}
-	listed := teamCall(router, owner, http.MethodGet, "/teams/"+teamID+"/members", "", nil)
-	decodeJSON(t, listed, &members)
-	expectStatus(t, teamCall(router, owner, http.MethodPost, "/teams/"+teamID+"/members/"+members.Members[1].UserID+"/remove", "", nil), http.StatusNoContent, "remove")
-	expectTeamCode(t, awaitWatch(t, memberWaiting, 2*time.Second, "removed member watch"), http.StatusNotFound, "team_not_found", "removed member watch")
-}
-
-// 다른 서버로 들어온 팀 변경도 묶음 확인이 잡는다.
-func TestTeamWatchWakesWhenThePushLandsOnAnotherServer(t *testing.T) {
-	env := newWatchTestEnv(t)
-	hubA := env.hub(t, 20*time.Millisecond)
-	routerA := env.router(t, httpserver.RouterConfig{SyncWatch: hubA})
-	routerB := env.router(t, httpserver.RouterConfig{SyncWatch: env.hub(t, time.Hour)})
-	owner := newWatchTestAccount(t, routerA, "watch-other-owner@example.com")
-	teamID := createTeamOverHTTP(t, routerA, owner, "Acme")
-
-	waiting := teamWatchAsync(t, routerA, hubA, owner, teamID, currentTeamWatchETag(t, routerA, owner, teamID))
-	expectStatus(t, teamCall(routerB, owner, http.MethodPost, "/teams/"+teamID+"/sync",
-		`{"hosts":[{"id":"h1","encrypted_payload":"x","updated_at":"2026-10-19T01:00:00.000Z"}]}`, nil), http.StatusAccepted, "push on server B")
-	expectStatus(t, awaitWatch(t, waiting, 2*time.Second, "watch on server A"), http.StatusOK, "watch on server A")
-}
-
-// 팀 목록이 바뀐 사람의 다른 기기는 개인 감시로 알게 된다(참여·제거·팀 삭제).
-func TestTeamMembershipChangesWakeThePersonalWatch(t *testing.T) {
-	env := newWatchTestEnv(t)
-	hub := env.hub(t, time.Hour)
-	router := env.router(t, httpserver.RouterConfig{SyncWatch: hub})
-	owner := newWatchTestAccount(t, router, "personal-owner@example.com")
-	member := newWatchTestAccount(t, router, "personal-member@example.com")
-	teamID := createTeamOverHTTP(t, router, owner, "Acme")
-
-	code, token := createInviteOverHTTP(t, router, owner, teamID, time.Hour)
-	waiting := member.watchAsync(t, router, hub, member.currentETag(t, router))
-	expectStatus(t, joinOverHTTP(router, member, code, token), http.StatusOK, "join")
-	expectStatus(t, awaitWatch(t, waiting, 2*time.Second, "member's personal watch after join"), http.StatusOK, "member's personal watch after join")
-	expectStatus(t, teamCall(router, member, http.MethodPut, "/teams/"+teamID+"/key", `{"wrappedTeamDek":"member-copy"}`, epochHeader(member)), http.StatusNoContent, "put key")
-
-	var members struct {
-		Members []struct {
-			UserID string `json:"userId"`
-		} `json:"members"`
-	}
-	decodeJSON(t, teamCall(router, owner, http.MethodGet, "/teams/"+teamID+"/members", "", nil), &members)
-	waiting = member.watchAsync(t, router, hub, member.currentETag(t, router))
-	expectStatus(t, teamCall(router, owner, http.MethodPost, "/teams/"+teamID+"/members/"+members.Members[1].UserID+"/remove", "", nil), http.StatusNoContent, "remove")
-	expectStatus(t, awaitWatch(t, waiting, 2*time.Second, "member's personal watch after removal"), http.StatusOK, "member's personal watch after removal")
-
-	addMemberOverHTTP(t, router, teamID, owner, member)
-	ownerWaiting := owner.watchAsync(t, router, hub, owner.currentETag(t, router))
-	memberWaiting := member.watchAsync(t, router, hub, member.currentETag(t, router))
-	expectStatus(t, teamCall(router, owner, http.MethodDelete, "/teams/"+teamID, "", nil), http.StatusNoContent, "delete team")
-	expectStatus(t, awaitWatch(t, ownerWaiting, 2*time.Second, "owner's personal watch after delete"), http.StatusOK, "owner's personal watch after delete")
-	expectStatus(t, awaitWatch(t, memberWaiting, 2*time.Second, "member's personal watch after delete"), http.StatusOK, "member's personal watch after delete")
-	var list struct {
-		Teams []any `json:"teams"`
-	}
-	decodeJSON(t, teamCall(router, member, http.MethodGet, "/teams", "", nil), &list)
-	if len(list.Teams) != 0 {
-		t.Fatalf("member still sees the deleted team: %#v", list.Teams)
-	}
 }
 
 // 볼트를 초기화하면 모든 팀에서 빠지고, 소유자였으면 가장 먼저 들어온 멤버가 잇는다.
@@ -631,11 +484,11 @@ func TestServerInfoAdvertisesTeams(t *testing.T) {
 	}
 }
 
-// 초기화·탈퇴로 빠진 사람이 있으면 남은 멤버의 팀 감시가 바로 깨어난다(묶음 확인을 기다리지 않는다).
+// 초기화·탈퇴로 빠진 사람이 있으면 남은 멤버의 감시가 바로 깨어난다(묶음 확인을 기다리지 않는다) — 멤버 수가 바뀌었다.
 func TestTeamVaultResetAndAccountDeletionWakeRemainingMembers(t *testing.T) {
 	env := newWatchTestEnv(t)
 	hub := env.hub(t, time.Hour)
-	router := env.router(t, httpserver.RouterConfig{SyncWatch: hub})
+	router := env.router(t, httpserver.RouterConfig{SyncWatch: hub, SyncWatchHold: 10 * time.Second})
 	owner := newWatchTestAccount(t, router, "wake-owner@example.com")
 	member := newWatchTestAccount(t, router, "wake-member@example.com")
 	other := newWatchTestAccount(t, router, "wake-other@example.com")
@@ -643,13 +496,21 @@ func TestTeamVaultResetAndAccountDeletionWakeRemainingMembers(t *testing.T) {
 	addMemberOverHTTP(t, router, teamID, owner, member)
 	addMemberOverHTTP(t, router, teamID, owner, other)
 
-	waiting := teamWatchAsync(t, router, hub, member, teamID, currentTeamWatchETag(t, router, member, teamID))
+	known := currentWatchTeams(t, router, member)
+	waiting := watchTeamsAsync(t, router, hub, member, known)
 	expectStatus(t, teamCall(router, owner, http.MethodPost, "/auth/vault/reset", fmt.Sprintf(`{"expectedEpoch":%d}`, owner.epoch), nil), http.StatusOK, "owner vault reset")
-	expectStatus(t, awaitWatch(t, waiting, 2*time.Second, "member team watch after owner reset"), http.StatusOK, "member team watch after owner reset")
+	answer := decodeWatchTeams(t, awaitWatch(t, waiting, 2*time.Second, "member watch after owner reset"), "member watch after owner reset")
+	if answer.TeamsRevision <= known.TeamsRevision {
+		t.Fatalf("member answer after owner reset = %+v, known %+v", answer, known)
+	}
 
-	waiting = teamWatchAsync(t, router, hub, other, teamID, currentTeamWatchETag(t, router, other, teamID))
+	known = currentWatchTeams(t, router, other)
+	waiting = watchTeamsAsync(t, router, hub, other, known)
 	expectStatus(t, teamCall(router, member, http.MethodDelete, "/auth/account", "", nil), http.StatusNoContent, "member account deletion")
-	expectStatus(t, awaitWatch(t, waiting, 2*time.Second, "other team watch after member deletion"), http.StatusOK, "other team watch after member deletion")
+	answer = decodeWatchTeams(t, awaitWatch(t, waiting, 2*time.Second, "other watch after member deletion"), "other watch after member deletion")
+	if answer.TeamsRevision <= known.TeamsRevision {
+		t.Fatalf("other answer after member deletion = %+v, known %+v", answer, known)
+	}
 }
 
 // 링크 페이지는 로그인 없이 열리고 팀 이름만 보인다 — 이름은 HTML 로 이스케이프되고, 초대한 사람·상자는 없다.

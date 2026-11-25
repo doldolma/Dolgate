@@ -3070,6 +3070,24 @@ describe("home review regressions", () => {
     } finally { detail.mockRestore(); log.mockRestore(); }
   });
 
+  // 홈은 다른 탭을 보는 동안에도 붙어 있다 — 상세 패널(최근 로그)이 그동안 팀 기록을 묻지 않게 '보이는가'를 넘긴다.
+  it("tells the detail panel whether the home is shown, so its recent log stops asking for team activity behind another tab", () => {
+    const seen: Array<boolean | undefined> = [];
+    const detail = vi.spyOn(hostDetailModule, "HostDetailPanel").mockImplementation(((props: { active?: boolean }) => {
+      seen.push(props.active);
+      return null;
+    }) as never);
+    try {
+      const view = renderBrowser({ active: false });
+      expect(seen.at(-1)).toBe(false);
+      view.unmount();
+      renderBrowser({ active: true });
+      expect(seen.at(-1)).toBe(true);
+    } finally {
+      detail.mockRestore();
+    }
+  });
+
   // 호스트는 한 번에 지워서 함께 성공하거나 함께 실패한다. 실패하면 어느 자격증명도 지우지 않고, 다시 누르면 지운다.
   it("keeps the credentials when the hosts could not be deleted and cleans them on the retry", async () => {
     const onRemoveHosts = vi.fn().mockRejectedValueOnce(new Error("cannot delete"));

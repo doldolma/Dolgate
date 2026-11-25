@@ -49,7 +49,6 @@ var teamRouteRules = map[string]teamRouteRule{
 	"PUT /teams/:teamId/me":                                       anyTeamMember,
 	"GET /teams/:teamId/sync":                                     anyTeamMember,
 	"POST /teams/:teamId/sync":                                    teamWritersOnly,
-	"GET /teams/:teamId/sync/watch":                               anyTeamMember,
 	"GET /teams/:teamId/versions":                                 teamAdminsOnly,
 	"POST /teams/:teamId/events":                                  anyTeamMember,
 	"GET /teams/:teamId/events":                                   anyTeamMember,
@@ -398,20 +397,22 @@ func TestTeamRolesOverHTTP(t *testing.T) {
 	}
 }
 
-// 역할이 바뀌면 바뀐 사람의 다른 기기는 개인 감시로 팀 목록(역할)을 다시 읽고, 그 팀을 보는 기기는 팀 감시로 안다.
-func TestTeamRoleChangesWakeTheTargetAndTheTeam(t *testing.T) {
+// 역할이 바뀌면 바뀐 사람의 다른 기기가 감시로 팀 목록(역할)이 바뀐 것을 안다.
+func TestTeamRoleChangesWakeTheTarget(t *testing.T) {
 	env := newWatchTestEnv(t)
 	hub := env.hub(t, time.Hour)
-	router := env.router(t, httpserver.RouterConfig{SyncWatch: hub})
+	router := env.router(t, httpserver.RouterConfig{SyncWatch: hub, SyncWatchHold: 10 * time.Second})
 	owner := newWatchTestAccount(t, router, "role-wake-owner@example.com")
 	member := newWatchTestAccount(t, router, "role-wake-member@example.com")
 	teamID := createTeamOverHTTP(t, router, owner, "Acme")
 	addMemberOverHTTP(t, router, teamID, owner, member)
 	memberID := teamMemberIDByEmail(t, router, owner, teamID, "role-wake-member@example.com")
 
-	personal := member.watchAsync(t, router, hub, member.currentETag(t, router))
-	team := teamWatchAsync(t, router, hub, owner, teamID, currentTeamWatchETag(t, router, owner, teamID))
+	known := currentWatchTeams(t, router, member)
+	waiting := watchTeamsAsync(t, router, hub, member, known)
 	setTeamRoleOverHTTP(t, router, owner, teamID, memberID, "viewer")
-	expectStatus(t, awaitWatch(t, personal, 2*time.Second, "member's personal watch after the role change"), http.StatusOK, "member's personal watch after the role change")
-	expectStatus(t, awaitWatch(t, team, 2*time.Second, "team watch after the role change"), http.StatusOK, "team watch after the role change")
+	answer := decodeWatchTeams(t, awaitWatch(t, waiting, 2*time.Second, "member's watch after the role change"), "member's watch after the role change")
+	if answer.TeamsRevision != known.TeamsRevision+1 {
+		t.Fatalf("answer = %+v, known %+v", answer, known)
+	}
 }

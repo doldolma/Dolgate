@@ -246,6 +246,37 @@ describe('LogsPanel — team history', () => {
     expect(screen.getByText('e@example.com 님이 팀에 들어왔습니다')).toBeInTheDocument();
   });
 
+  // 홈은 다른 탭을 보는 동안에도 붙어 있다 — 그동안 새 줄을 묻지 않고, 다시 보이면 바로 받는다.
+  it('does not take new rows while the home is behind another tab, and takes them as soon as it is shown', async () => {
+    // 30초 받기 타이머만 센다(시험 도구의 타이머는 그대로 둔다).
+    const intervals: Array<() => void> = [];
+    const realSetInterval = window.setInterval.bind(window);
+    vi.spyOn(window, 'setInterval').mockImplementation(((callback: () => void, delay?: number) => {
+      if (delay === 30_000) {
+        intervals.push(callback);
+        return 9000 + intervals.length;
+      }
+      return realSetInterval(callback, delay);
+    }) as never);
+    mocks.listTeamActivity.mockResolvedValueOnce([
+      activityItem(200, sessionLog('p200', { status: 'closed', connectedAt: '2026-10-21T01:00:00.000Z' }), 'end'),
+    ]);
+    const panel = (active: boolean) => (
+      <LogsPanel logs={[]} onClear={vi.fn().mockResolvedValue(undefined)} onOpenReplay={vi.fn()} teams={TEAMS} active={active} />
+    );
+    const view = render(panel(false));
+    chooseTeam();
+    expect(await screen.findByText('web-p200')).toBeInTheDocument();
+    expect(intervals).toHaveLength(0);
+
+    mocks.listTeamActivity.mockResolvedValueOnce([
+      activityItem(201, sessionLog('fresh', { status: 'closed', connectedAt: '2026-10-21T02:00:00.000Z' }), 'end'),
+    ]);
+    view.rerender(panel(true));
+    expect(await screen.findByText('web-fresh')).toBeInTheDocument();
+    expect(mocks.listTeamActivity).toHaveBeenLastCalledWith('team-1', { after: 200, limit: 100 });
+  });
+
   it('takes new rows every 30 seconds and older ones once scrolled to the end', async () => {
     const intervals: Array<() => void> = [];
     vi.spyOn(window, 'setInterval').mockImplementation(((callback: () => void) => {

@@ -1,7 +1,6 @@
 import {
-  shrinkTeamEventBatchBytes,
-  SYNC_PUSH_BATCH_BYTES,
-  takeTeamEventBatch,
+  boundTeamEventBody,
+  createTeamEventOutbox,
   TEAM_HISTORY_FORMAT_VERSION,
   type ActivityLogRecord,
   type HostRecord,
@@ -12,7 +11,7 @@ import {
   type SessionConnectionKind,
   type SessionLifecycleLogMetadata,
   type SftpLifecycleLogMetadata,
-  type TeamActivityBody,
+  type TeamEventOutboxEntry,
 } from '@dolssh/shared-core';
 import { t } from '../i18n';
 import { createRandomUuid } from '../lib/mobile';
@@ -45,11 +44,6 @@ import {
 const MAX_QUEUED_EVENTS = 1_000;
 /** 대기열에 둔 줄들을 저장한 크기(JSON, UTF-8 바이트)의 상한 — 안드로이드가 읽는 한도(2MB)의 반. */
 const MAX_QUEUED_BYTES = 1024 * 1024;
-/** 본문(잠그기 전 JSON)의 상한. 서버는 잠근 것을 16KB 까지 받는다(데스크톱과 같다). */
-const MAX_BODY_BYTES = 11 * 1024;
-/** 쓴 직후 모아 보내기까지 기다리는 시간. */
-const FLUSH_DELAY_MS = 1000;
-const MAX_RETRY_DELAY_MS = 60_000;
 /** SFTP 줄이 기억하는 들른 경로 수 — 들른 곳 수(visitedPathCount)는 여기까지 센다. */
 const MAX_VISITED_PATHS = 500;
 const OUTBOX_KEY = 'dolgate-mobile-team-history';
@@ -149,13 +143,8 @@ interface OpenLine {
   visitedPaths?: string[];
 }
 
-interface OutboxEntry {
-  eventId: string;
-  createdAt: string;
-  /** 대기열에 넣은 때(ms) — 상한을 넘으면 이것이 이른 줄부터 버린다. 팀마다 넣은 차례대로 놓인다. */
-  queuedAt: number;
-  body: TeamActivityBody;
-}
+/** 대기열의 한 줄 — 데스크톱과 같은 공용 대기열의 줄. 폰은 넣은 때(queuedAt)를 늘 적는다(모든 팀을 합친 상한). */
+type OutboxEntry = TeamEventOutboxEntry;
 
 function lineKey(source: WatchedSource, sourceId: string): string {
   return `${source}:${sourceId}`;
@@ -185,45 +174,6 @@ function remoteDesktopDetails(host: HostRecord | undefined): string | null {
   return 'port' in host && host.port
     ? `${host.hostname} · ${host.port}`
     : host.hostname;
-}
-
-function byteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
-}
-
-/**
- * 줄 하나가 저장한 대기열(JSON)에서 차지하는 바이트 — 줄 사이 쉼표까지. 팀 키 등 줄 밖의 몫은 팀마다 수십 바이트라
- * 세지 않는다.
- */
-function storedEntryBytes(entry: OutboxEntry): number {
-  return byteLength(JSON.stringify(entry)) + 1;
-}
-
-/** 본문이 너무 크면 메타데이터의 큰 값을 줄인다(긴 오류 문구 등) — 데스크톱 boundedBody 와 같다. */
-function boundedBody(body: TeamActivityBody): TeamActivityBody {
-  if (byteLength(JSON.stringify(body)) <= MAX_BODY_BYTES) {
-    return body;
-  }
-  const metadata: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(body.record.metadata ?? {})) {
-    if (typeof value === 'string') {
-      metadata[key] = value.length > 300 ? `${value.slice(0, 300)}…` : value;
-    } else if (
-      typeof value === 'number' ||
-      typeof value === 'boolean' ||
-      value === null
-    ) {
-      metadata[key] = value;
-    }
-  }
-  const message =
-    body.record.message.length > 500
-      ? `${body.record.message.slice(0, 500)}…`
-      : body.record.message;
-  return {
-    ...body,
-    record: { ...body.record, message, metadata, messageParams: null },
-  };
 }
 
 function durationBetween(
@@ -305,23 +255,11 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
   let loading: Promise<void> = Promise.resolve();
   /** 다 버릴 때마다 오른다 — 늦게 끝난 읽기·보내기가 그 뒤의 것을 건드리지 않게. */
   let epoch = 0;
-  let outbox: Record<string, OutboxEntry[]> = {};
   const openLines = new Map<string, OpenLine>();
-  let timer: { cancel(): void } | null = null;
-  let timerDueAt = 0;
-  let flushing: Promise<void> | null = null;
-  let flushAgain = false;
-  let retryDelayMs = FLUSH_DELAY_MS;
-  // 올리기 묶음 하나의 본문 크기 상한 — 줄 수(서버 한도 100)로만 묶으면 긴 줄이 모인 묶음이 앞단 본문 한도(nginx 기본
-  // 1MB)를 넘었다. 413 이면 반으로 줄이고, 계정·서버가 바뀔 때(purge·resetRuntime)까지 기억한다.
-  let eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
   // 저장은 줄을 세운다 — 늦게 끝난 옛 쓰기가 새 것을 덮지 않게.
   let writes: Promise<void> = Promise.resolve();
 
   const nowIso = () => new Date().toISOString();
-
-  const hasPending = () =>
-    Object.values(outbox).some(entries => entries.length > 0);
 
   const save = (key: string, value: string | null) => {
     writes = writes
@@ -339,13 +277,30 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
       });
   };
 
-  const saveOutbox = () =>
-    save(
-      OUTBOX_KEY,
-      hasPending()
-        ? JSON.stringify({ version: FILE_VERSION, teams: outbox })
-        : null,
-    );
+  // 올리기 대기열 — 데스크톱과 같은 공용 대기열이다. 저장은 앱 저장소의 한 값, 보내기는 팀 동기화(sendTeamEvents).
+  // 상한은 모든 팀을 합쳐 줄 수와 크기다 — 안드로이드는 2MB 넘는 값을 읽지 못한다.
+  const events = createTeamEventOutbox({
+    send: (teamId, batch) =>
+      deps.send(
+        teamId,
+        batch.map(entry => ({
+          id: entry.eventId,
+          createdAt: entry.createdAt,
+          body: entry.body,
+        })),
+      ),
+    save: teams =>
+      save(
+        OUTBOX_KEY,
+        Object.values(teams).some(entries => entries.length > 0)
+          ? JSON.stringify({ version: FILE_VERSION, teams })
+          : null,
+      ),
+    limits: { total: MAX_QUEUED_EVENTS, totalBytes: MAX_QUEUED_BYTES },
+    // 앞선 실행이 남긴 대기열을 다 읽은 뒤에 보낸다.
+    ready: () => loading,
+    setTimer,
+  });
 
   const saveOpenLines = () =>
     save(
@@ -358,66 +313,17 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
         : null,
     );
 
-  /**
-   * 모든 팀 합쳐 줄 수나 크기가 상한을 넘으면 먼저 넣은 줄부터 버린다. 팀마다 넣은 차례대로 놓여 있으니 팀들의 맨 앞만
-   * 견준다(줄의 시각은 차례가 아니다 — 끝 줄은 끝난 때다).
-   */
-  const trimOutbox = () => {
-    let total = 0;
-    let bytes = 0;
-    for (const entries of Object.values(outbox)) {
-      total += entries.length;
-      for (const entry of entries) {
-        bytes += storedEntryBytes(entry);
-      }
-    }
-    while (total > MAX_QUEUED_EVENTS || bytes > MAX_QUEUED_BYTES) {
-      let oldest: string | null = null;
-      for (const [teamId, entries] of Object.entries(outbox)) {
-        if (
-          entries.length > 0 &&
-          (oldest === null ||
-            (entries[0].queuedAt ?? 0) < (outbox[oldest][0].queuedAt ?? 0))
-        ) {
-          oldest = teamId;
-        }
-      }
-      if (oldest === null) {
-        return;
-      }
-      bytes -= storedEntryBytes(outbox[oldest][0]);
-      outbox[oldest].shift();
-      if (outbox[oldest].length === 0) {
-        delete outbox[oldest];
-      }
-      total -= 1;
-    }
-  };
-
-  const scheduleFlush = (delayMs: number) => {
-    const dueAt = Date.now() + delayMs;
-    if (timer && timerDueAt <= dueAt) {
-      return;
-    }
-    timer?.cancel();
-    timerDueAt = dueAt;
-    timer = setTimer(() => {
-      timer = null;
-      void flush();
-    }, delayMs);
-  };
-
-  /** 줄 하나를 대기열에 넣는다. 저장은 부르는 쪽이 모아서 한다(saveOutbox). */
+  /** 줄 하나를 대기열에 넣는다(상한을 넘으면 먼저 넣은 줄부터 버린다). 저장·보내기 예약은 부르는 쪽이 모아서 한다(queued). */
   const queue = (
     teamId: string,
     phase: 'start' | 'end',
     record: ActivityLogRecord,
   ) => {
-    (outbox[teamId] ??= []).push({
+    events.enqueue(teamId, {
       eventId: createId(),
       createdAt: record.updatedAt ?? record.createdAt,
       queuedAt: Date.now(),
-      body: boundedBody({
+      body: boundTeamEventBody({
         v: TEAM_HISTORY_FORMAT_VERSION,
         phase,
         client: 'mobile',
@@ -427,9 +333,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
   };
 
   const queued = () => {
-    trimOutbox();
-    saveOutbox();
-    scheduleFlush(FLUSH_DELAY_MS);
+    events.commit();
   };
 
   /** 줄을 닫는 끝 줄. 끝 시각을 모르면(앱이 꺼져 끊김) 비운다 — 모르는 시각을 지어내지 않는다(데스크톱과 같다). */
@@ -740,14 +644,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
     if (epoch !== current) {
       return;
     }
-    for (const [teamId, entries] of Object.entries(parseOutbox(storedOutbox))) {
-      const fresh = outbox[teamId] ?? [];
-      const known = new Set(fresh.map(entry => entry.eventId));
-      outbox[teamId] = [
-        ...entries.filter(entry => !known.has(entry.eventId)),
-        ...fresh,
-      ];
-    }
+    events.restore(parseOutbox(storedOutbox));
     // 저장해 둔 열린 줄은 앞선 실행이 끝을 못 적은 것이다(강제 종료·멈춤·전원) — 이번 실행의 쓰기는 이 읽기를
     // 기다리므로(start) 여기 섞이지 않는다.
     const reason = t('teamHistory.interruptedByAppExit');
@@ -756,118 +653,10 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
         queue(line.teamId, 'end', endRecord(line, 'closed', reason, null));
       }
     }
-    trimOutbox();
-    saveOutbox();
+    events.persist();
     saveOpenLines();
-    if (hasPending()) {
-      scheduleFlush(FLUSH_DELAY_MS);
-    }
+    events.schedule();
   };
-
-  /** 그 팀의 대기열을 100줄씩 보낸다. 지금 열 수 없으면 남긴다(팀 목록을 다시 읽으면 kick 이 깨운다). */
-  const flushTeam = async (teamId: string, current: number) => {
-    for (;;) {
-      const entries = outbox[teamId];
-      if (!entries || entries.length === 0) {
-        return;
-      }
-      const batch = takeTeamEventBatch(entries, eventBatchBytes);
-      const outcome = await deps.send(
-        teamId,
-        batch.map(entry => ({
-          id: entry.eventId,
-          createdAt: entry.createdAt,
-          body: entry.body,
-        })),
-      );
-      if (epoch !== current || outcome === 'not-open') {
-        return;
-      }
-      if (outcome === 'gone' || outcome === 'unsupported') {
-        // 팀에서 빠졌거나 팀 기록을 모르는 서버 — 쌓아 두지 않는다.
-        dropTeam(teamId);
-        return;
-      }
-      if (outcome === 'too-large' && batch.length > 1) {
-        // 앞단(또는 서버)의 본문 한도가 이 묶음보다 작다 — 반으로 줄여 다시 묶는다.
-        eventBatchBytes = shrinkTeamEventBatchBytes(batch);
-        continue;
-      }
-      if (outcome === 'too-large') {
-        // 한 줄만으로도 너무 크다 — 다시 보내도 같으니 버리고 다음으로 간다(뒤의 줄을 막지 않게).
-        console.warn(
-          '[team-history] a line of team activity was too large to send',
-        );
-      }
-      if (outcome === 'rejected') {
-        console.warn(
-          '[team-history] the server rejected a batch of team activity',
-        );
-      }
-      const sent = new Set(batch.map(entry => entry.eventId));
-      const rest = (outbox[teamId] ?? []).filter(
-        entry => !sent.has(entry.eventId),
-      );
-      if (rest.length > 0) {
-        outbox[teamId] = rest;
-      } else {
-        delete outbox[teamId];
-      }
-      saveOutbox();
-    }
-  };
-
-  const runFlush = async () => {
-    const current = epoch;
-    await loading;
-    let failed = false;
-    for (const teamId of Object.keys(outbox)) {
-      if (epoch !== current) {
-        return;
-      }
-      try {
-        await flushTeam(teamId, current);
-      } catch (error) {
-        failed = true;
-        console.warn(
-          '[team-history] kept team activity for the next upload',
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
-    if (epoch !== current) {
-      return;
-    }
-    if (failed) {
-      retryDelayMs = Math.min(MAX_RETRY_DELAY_MS, retryDelayMs * 2);
-      scheduleFlush(retryDelayMs);
-    } else {
-      retryDelayMs = FLUSH_DELAY_MS;
-    }
-  };
-
-  /** 대기열을 팀마다 보낸다. 이미 보내는 중이면 끝난 뒤 한 번 더 돈다. */
-  function flush(): Promise<void> {
-    if (flushing) {
-      flushAgain = true;
-      return flushing;
-    }
-    flushing = runFlush().finally(() => {
-      flushing = null;
-      if (flushAgain) {
-        flushAgain = false;
-        void flush();
-      }
-    });
-    return flushing;
-  }
-
-  function dropTeam(teamId: string) {
-    if (outbox[teamId]) {
-      delete outbox[teamId];
-      saveOutbox();
-    }
-  }
 
   /** 하이드레이트 뒤에 부른다 — 저장해 둔 세션은 그때 이미 '끊김'으로 내려와 있어 시작 줄을 만들지 않는다. */
   function start(): void {
@@ -895,10 +684,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
   }
 
   function kick(): void {
-    if (hasPending()) {
-      retryDelayMs = FLUSH_DELAY_MS;
-      scheduleFlush(0);
-    }
+    events.kick();
   }
 
   function countSftp(sftpSessionId: string, counts: SftpCounts): void {
@@ -920,7 +706,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
     if (closed) {
       saveOpenLines();
     }
-    dropTeam(teamId);
+    events.forgetTeam(teamId);
   }
 
   async function finishBeforeLogout(timeoutMs: number): Promise<void> {
@@ -929,34 +715,17 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
       for (const line of [...openLines.values()]) {
         endLine(line, 'closed', null, endedAt);
       }
-      trimOutbox();
-      saveOutbox();
+      events.persist();
       saveOpenLines();
     }
-    timer?.cancel();
-    timer = null;
-    if (!hasPending()) {
-      return;
-    }
-    let timeout: { cancel(): void } | undefined;
-    await Promise.race([
-      flush(),
-      new Promise<void>(resolve => {
-        timeout = setTimer(resolve, timeoutMs);
-      }),
-    ]);
-    timeout?.cancel();
+    await events.flushWithin(timeoutMs);
   }
 
   async function purge(): Promise<void> {
     epoch += 1;
-    timer?.cancel();
-    timer = null;
-    outbox = {};
+    // 다음 계정·서버는 다른 앞단일 수 있다 — 대기열은 줄인 묶음 크기까지 잊는다.
+    events.reset();
     openLines.clear();
-    retryDelayMs = FLUSH_DELAY_MS;
-    // 다음 계정·서버는 다른 앞단일 수 있다.
-    eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
     save(OUTBOX_KEY, null);
     save(OPEN_LINES_KEY, null);
     await writes;
@@ -966,12 +735,8 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
     unsubscribe?.();
     unsubscribe = null;
     epoch += 1;
-    timer?.cancel();
-    timer = null;
-    outbox = {};
+    events.reset();
     openLines.clear();
-    retryDelayMs = FLUSH_DELAY_MS;
-    eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
     loading = Promise.resolve();
   }
 

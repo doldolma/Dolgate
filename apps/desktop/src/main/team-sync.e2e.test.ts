@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ActivityLogRecord, SessionReplaySegment, SyncWatchLoopOptions } from "@shared";
+import type { ActivityLogRecord, SessionReplaySegment } from "@shared";
+import { attachTeamSyncLoop } from "./team-sync.test-support";
 
 /*
  * 팀 볼트를 실제 서버(services/sync-api)에 붙여 처음부터 끝까지 돌린다.
@@ -95,6 +96,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   let secretRef = "";
   /** 앞단이 멈춘 것처럼 — 참이면 서버로 가는 요청이 닿지 않는다(fetch 가 undici 처럼 던진다). */
   let unreachable = false;
+  /** 기기마다 띄운 동기화 루프 — 끝에 멈춘다(서버를 내리기 전에). */
+  const liveLoops: Array<{ stop(): void }> = [];
 
   async function api(
     token: string | null,
@@ -190,9 +193,6 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       getAccessToken: () => context.accessToken,
       getClientIdentificationHeaders: () => ({ ...CLIENT_HEADERS }),
     };
-    const loops: Array<{ options: SyncWatchLoopOptions; stopped: boolean }> = [];
-    /** 실패한 맞추기를 다시 할 예약 — 시험이 깨운다(fireRetries). */
-    const retries: Array<{ callback: () => void; cancelled: boolean; fired: boolean }> = [];
     const secretStore = new SecretStore();
     // 팀을 잃으면 그 팀의 기록 대기열·녹화 올리기·녹화 캐시를 지운다(main.ts 의 연결 그대로).
     let forgetTeamHistory: (teamId: string) => void = () => undefined;
@@ -200,27 +200,15 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       auth,
       secretStore,
       onTeamForgotten: (forgotten) => forgetTeamHistory(forgotten),
-      // 감시 루프는 시험이 한 바퀴씩 돌린다 — 바뀐 것이 없을 때 돌리면 서버가 25초 안팎 붙들고 있다.
-      startWatchLoop: (options) => {
-        const entry = { options, stopped: false };
-        loops.push(entry);
-        return {
-          stop: () => {
-            entry.stopped = true;
-          },
-          retryNow: () => undefined,
-        };
-      },
-      setTimer: (callback) => {
-        const entry = { callback, cancelled: false, fired: false };
-        retries.push(entry);
-        return {
-          cancel: () => {
-            entry.cancelled = true;
-          },
-        };
-      },
     });
+    // 앱처럼 동기화 루프 하나가 이 기기의 팀 볼트를 맞추고 실제 서버의 감시를 기다린다. 다시 하기는 짧게(시험 시간).
+    const { loop, activeLoops } = attachTeamSyncLoop(service, auth, baseUrl, {
+      retryMs: [100, 200, 400, 800],
+      watchTimeoutMs: 60_000,
+      quickAnswerMs: 0,
+      noWatchPollMs: 1_000,
+    });
+    liveLoops.push(loop);
     const teams = new TeamService({ auth, teamSync: service });
     const catalog = vaultCatalog.createVaultCatalog(
       vaultCatalog.pickVaultRepositories(
@@ -284,15 +272,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       uploads.forgetTeam(forgotten);
       viewer.forgetTeam(forgotten);
     };
-    /** 살아 있는 감시 루프를 한 바퀴씩. 바뀐 것이 있을 때만 부른다. */
-    const tick = async () => {
-      for (const entry of loops.filter((candidate) => !candidate.stopped)) {
-        const outcome = await entry.options.watch(new AbortController().signal);
-        if (outcome === "changed" && !entry.stopped) {
-          await entry.options.onChange();
-        }
-      }
-    };
+    /** 팀 목록과 모든 볼트를 지금 맞춘다(감시가 알려 받는 것을 기다리지 않고). */
+    const tick = () => service.refreshTeams();
     return {
       name,
       account,
@@ -305,15 +286,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       database,
       vaultRoot,
       tick,
-      activeLoops: () => loops.filter((entry) => !entry.stopped).length,
-      pendingRetries: () => retries.filter((entry) => !entry.cancelled && !entry.fired),
-      /** 걸려 있는 예약을 깨운다 — 그것이 연 올리기는 기다리지 않는다. */
-      fireRetries: () => {
-        for (const entry of retries.filter((candidate) => !candidate.cancelled && !candidate.fired)) {
-          entry.fired = true;
-          entry.callback();
-        }
-      },
+      activeLoops,
       history,
       uploads,
       viewer,
@@ -479,6 +452,9 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   }, 300_000);
 
   afterAll(() => {
+    for (const loop of liveLoops) {
+      loop.stop();
+    }
     vi.unstubAllGlobals();
     server?.kill("SIGTERM");
     delete process.env.DOLSSH_USER_DATA_DIR;
@@ -566,10 +542,10 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   }, 60_000);
 
   it("A's rename reaches B by waking B's waiting watch", async () => {
-    const started = Date.now();
-    // B 는 바뀐 것이 없으니 서버가 붙들고 있다. A 가 올리면 그 자리에서 깨어나야 한다.
-    const waking = deviceB.tick();
+    // B 의 루프는 바뀐 것이 없으니 서버의 감시에 붙들려 있다. A 가 올리면 B 를 부르지 않아도 그 자리에서 깨어 받아야 한다.
+    await deviceB.tick();
     await new Promise((resolve) => setTimeout(resolve, 500));
+    const started = Date.now();
     deviceA1.catalog.updateHost("team-host", {
       kind: "ssh",
       label: "prod-renamed",
@@ -581,10 +557,12 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       terminalThemeId: "night-owl",
     }, secretRef);
     await deviceA1.service.pushDirty();
-    await waking;
 
+    await vi.waitFor(() => expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "prod-renamed" }), {
+      timeout: 10_000,
+      interval: 50,
+    });
     expect(Date.now() - started).toBeLessThan(10_000);
-    expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "prod-renamed" });
   }, 60_000);
 
   it("keeps each member's favorite with that member, synced only across their own devices", async () => {
@@ -642,8 +620,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect(after.etag).toBe(before.etag);
   }, 60_000);
 
-  // 서버에 닿지 않는 동안 고친 것이, 다시 닿은 뒤에도 서버가 그대로인 한 올라가지 않았다 —
-  // 실패한 올리기를 다시 할 예약이 없었다. 앞단을 멈추는 대신 요청이 닿지 않게 한다.
+  // 서버에 닿지 않는 동안 고친 것이, 다시 닿은 뒤에도 서버가 그대로인 한 올라가지 않았다 — 실패한 올리기를 다시 할 길이
+  // 없었다. 지금은 루프가 기다렸다 스스로 다시 한다. 앞단을 멈추는 대신 요청이 닿지 않게 한다.
   it("A's edit made while the server is unreachable goes up on A's own retry once it is back, and wakes B", async () => {
     const draft = (label: string) => ({
       kind: "ssh" as const,
@@ -653,6 +631,14 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       username: "ubuntu",
       authType: "password" as const,
     });
+    const serverLabel = async () => {
+      const { unwrapTeamDek } = await import("@shared");
+      const wrapped = deviceA1.storage.getTeamState(teamId)!.info.wrappedTeamDek!;
+      const teamKey = Buffer.from(unwrapTeamDek(wrapped, Buffer.from(accountA.dekBase64, "base64"), teamId)).toString("base64");
+      const snapshot = await api(accountA.accessToken, "GET", `/teams/${teamId}/sync`);
+      const host = (snapshot.body.hosts as Array<{ id: string; encrypted_payload: string }>).find((record) => record.id === "team-host")!;
+      return decrypt<{ label: string }>(host.encrypted_payload, teamKey).label;
+    };
     unreachable = true;
     try {
       deviceA1.catalog.updateHost("team-host", draft("edited-offline"), secretRef);
@@ -660,18 +646,10 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     } finally {
       unreachable = false;
     }
-    expect(deviceA1.service.listStatuses()[teamId]).toMatchObject({ state: "error" });
-    expect(deviceA1.pendingRetries()).toHaveLength(1);
+    expect(await serverLabel()).not.toBe("edited-offline");
 
-    // 다시 닿는다 — 다른 부름 없이 A 의 예약이 올린다.
-    deviceA1.fireRetries();
-    await vi.waitFor(
-      () => {
-        expect(deviceA1.service.listStatuses()[teamId]).toEqual({ state: "ready", errorMessage: null });
-        expect(deviceA1.pendingRetries()).toEqual([]);
-      },
-      { timeout: 10_000 },
-    );
+    // 다시 닿는다 — 다른 부름 없이 A 의 루프가 다시 해 올린다.
+    await vi.waitFor(async () => expect(await serverLabel()).toBe("edited-offline"), { timeout: 10_000, interval: 200 });
     await deviceB.tick();
     expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "edited-offline" });
 
@@ -1181,7 +1159,10 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       getAccessToken: () => context.accessToken,
       refreshSession: async () => ({ status: "authenticated" }),
       handleVaultDekRejected: async () => undefined,
+      forceUnauthenticated: async () => undefined,
       noteServerVaultSupport: () => undefined,
+      noteServerWebauthnSupport: () => undefined,
+      noteServerDataFloorSupport: () => undefined,
     };
     const { database } = device;
     const sync = new SyncService(
@@ -1216,13 +1197,14 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     // 옛 메인이 쓴 모양 그대로 — 지움 기록의 id 자리에 배열.
     const poisoned = { kind: "secrets", recordId: ["secret:a", "secret:b"] as unknown as string, deletedAt: new Date().toISOString() };
 
+    // 올리고 받기를 기다린다(pushDirty 는 루프를 깨우기만 한다).
     device.catalog.createHost("personal", "p-first", draft("first"), null);
-    await expect(sync.pushDirty()).resolves.toMatchObject({ status: "ready" });
+    await expect(sync.bootstrap()).resolves.toMatchObject({ status: "ready" });
     device.storage.updateState((state) => {
       state.data.syncOutbox.push(poisoned as never);
     });
     device.catalog.createHost("personal", "p-second", draft("second"), null);
-    await expect(sync.pushDirty()).resolves.toMatchObject({ status: "ready", errorMessage: null });
+    await expect(sync.bootstrap()).resolves.toMatchObject({ status: "ready", errorMessage: null });
     expect(liveIds((await api(account.accessToken, "GET", "/sync")).body, "hosts")).toEqual(["p-first", "p-second"]);
     expect(device.storage.getState().data.syncOutbox).toEqual([]);
 
@@ -1234,6 +1216,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     await device.service.pushDirty();
     expect(liveIds((await api(account.accessToken, "GET", `/teams/${team.id}/sync`)).body, "hosts")).toEqual(["p-team-host"]);
     expect(device.storage.getTeamState(team.id)!.data.syncOutbox).toEqual([]);
+    sync.pause();
   }, 60_000);
 
   // 다른 기기(다른 멤버의 기기도 같다)의 시계가 빠르면 그 기기가 고친 레코드의 시각이 내 '지금'보다 뒤다. 예전에는 그 레코드를

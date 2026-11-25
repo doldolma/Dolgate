@@ -189,7 +189,7 @@ function resetStore(): void {
     pendingCredentialRetry: null,
     pendingInteractiveAuthPrompt: null,
     syncOutbox: [],
-    syncOutboxFailure: null,
+    syncPosition: null,
   });
 }
 

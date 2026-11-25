@@ -123,10 +123,36 @@ type serverInfoSyncCapabilities struct {
 	DataFloor bool `json:"dataFloor"`
 	// watch: 변경 대기(GET /sync/watch, 롱폴링)를 지원하는가. 없으면 클라이언트는 30초 폴링으로
 	// 물러선다.
+	//
+	// 바뀐 것만 받기(?since=)와 팀까지 함께 기다리기(?teams=)는 표시가 없다 — 옛 길에 얹은 선택 값이라, 그 값을
+	// 모르는 옛 서버는 무시하고 예전 답(통째·개인만)을 준다. 앱은 답의 모양으로 안다.
 	Watch bool `json:"watch"`
-	// watchAll: 합친 감시(POST /sync/watch/all — 개인과 내 팀들을 한 요청으로)를 지원하는가. 없으면 앱은 개인
-	// 감시와 팀마다 감시를 따로 붙잡는다(옛 서버).
-	WatchAll bool `json:"watchAll"`
+}
+
+// syncChangesResponse 는 바뀐 것만 받기(GET /sync?since=, GET /teams/:id/sync?since=)의 답이다(개인·팀 같은
+// 모양). 리비전을 ETag 만이 아니라 본문에도 싣는다 — 앞단이 ETag 를 지워도 앱이 다음 since 를 안다.
+type syncChangesResponse struct {
+	Revision int64             `json:"revision"`
+	Full     bool              `json:"full"`
+	Records  syncmodel.Payload `json:"records"`
+}
+
+func newSyncChangesResponse(changes storepkg.SyncChanges) syncChangesResponse {
+	records := changes.Payload
+	if records == nil {
+		records = syncmodel.Payload{}
+	}
+	return syncChangesResponse{Revision: changes.Revision, Full: changes.Full, Records: records}
+}
+
+// parseRevisionQuery 는 since·epoch 같은 리비전 쿼리 값이다. 없거나 숫자가 아니면 nil — 받는 쪽은 그때 통째로 준다
+// (틀린 값을 400 으로 막기보다 맞는 답을 주는 편이 낫다).
+func parseRevisionQuery(value string) *int64 {
+	parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &parsed
 }
 
 type serverInfoVaultCapabilities struct {
@@ -419,8 +445,8 @@ func highestKnownSyncDataFloor() int {
 	return highest
 }
 
-// 게이트가 읽어 둔 리비전을 GET /sync 의 304 판정에 넘기는 gin 컨텍스트 키.
-const syncGateRevisionContextKey = "dolgate.syncGateRevision"
+// 게이트가 읽어 둔 값(store.SyncGate)을 GET /sync 의 304 판정과 감시에 넘기는 gin 컨텍스트 키.
+const syncGateContextKey = "dolgate.syncGate"
 
 // syncRevisionETag 는 리비전을 GET /sync 의 ETag 로 만든다. 304 판정과 200 응답이 같은 모양을
 // 써야 한다 — 어긋나면 304 가 영영 안 나고 폴링마다 전체를 받는다.
@@ -641,7 +667,6 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 					AWSProfiles: true,
 					DataFloor:   true,
 					Watch:       true,
-					WatchAll:    true,
 				},
 				Sessions: serverInfoSessionCapabilities{
 					AWSSsm:            config.AwsSsmRuntime.Enabled,
@@ -1142,17 +1167,15 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 	// 다른 기기는 다음 토큰 갱신(401)에서 로그아웃된다.
 	router.DELETE("/auth/account", authMiddleware(authService), func(ctx *gin.Context) {
 		userID := ctx.GetString("userId")
-		// 탈퇴는 그 사람을 모든 팀에서 뺀다. 남은 멤버들을 바로 깨울 수 있게 팀 목록을 먼저 읽어 둔다.
-		teamIDs := teamIDsForWake(ctx, store, userID)
+		// 탈퇴는 그 사람을 모든 팀에서 뺀다. 같은 팀 사람들의 팀 목록(멤버 수·잇는 소유자)이 바뀌므로 먼저 읽어 둔다.
+		mates := teamMatesForTouch(ctx, store, userID)
 		if err := authService.DeleteAccount(ctx.Request.Context(), userID); err != nil {
 			logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
 			return
 		}
 		// 기다리던 다른 기기를 깨워 401 을 받게 한다 — 그래야 바로 로그아웃된다.
 		syncWatch.notify(userID)
-		for _, teamID := range teamIDs {
-			syncWatch.notifyTeam(teamID)
-		}
+		touchTeams(ctx, store, syncWatch, mates...)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -1626,8 +1649,8 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": "볼트 세대 정보가 누락되었습니다. 앱을 최신 버전으로 업데이트해 주세요."})
 			return
 		}
-		// 초기화는 그 사람을 모든 팀에서 뺀다. 남은 멤버들을 바로 깨울 수 있게 팀 목록을 먼저 읽어 둔다.
-		teamIDs := teamIDsForWake(ctx, store, userID)
+		// 초기화는 그 사람을 모든 팀에서 뺀다. 같은 팀 사람들의 팀 목록(멤버 수·잇는 소유자)이 바뀌므로 먼저 읽어 둔다.
+		mates := teamMatesForTouch(ctx, store, userID)
 		epoch, err := store.ResetUserVault(ctx.Request.Context(), userID, *request.ExpectedEpoch)
 		if err != nil {
 			if errors.Is(err, storepkg.ErrVaultEpochMismatch) {
@@ -1638,9 +1661,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			return
 		}
 		syncWatch.notify(userID)
-		for _, teamID := range teamIDs {
-			syncWatch.notifyTeam(teamID)
-		}
+		touchTeams(ctx, store, syncWatch, mates...)
 		ctx.JSON(http.StatusOK, gin.H{"epoch": epoch})
 	})
 
@@ -1689,7 +1710,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		if rejectOutdatedClientForFloor(ctx, gate.DataFloor) {
 			return
 		}
-		ctx.Set(syncGateRevisionContextKey, gate.Revision)
+		ctx.Set(syncGateContextKey, gate)
 		ctx.Next()
 	})
 	syncGroup.GET("", func(ctx *gin.Context) {
@@ -1700,10 +1721,24 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		// 견줘 버렸다 — 응답만 가볍고 서버 일은 그대로였다. 리비전은 게이트가 같은 users 행에서
 		// 이미 읽어 왔다(GetSyncGate 주석 참고).
 		// (구버전 클라는 If-None-Match 를 안 보내므로 항상 200 전체를 받는다.)
-		gateETag := syncRevisionETag(ctx.GetInt64(syncGateRevisionContextKey))
+		gateETag := syncRevisionETag(ctx.MustGet(syncGateContextKey).(storepkg.SyncGate).Revision)
 		if matchesSyncETag(ctx.GetHeader("If-None-Match"), gateETag) {
 			ctx.Header("ETag", gateETag)
 			ctx.Status(http.StatusNotModified)
+			return
+		}
+
+		// 바뀐 것만 받기. 새 앱은 마지막으로 받은 리비전(since)과 아는 볼트 세대(epoch)를 준다 — 그 뒤에 바뀐
+		// 레코드(지운 표시 포함)만 오고, 바뀐 것만 줄 수 없으면 통째로 오며 full 로 알린다(GetSyncChanges 주석).
+		// since 가 비어 있어도(처음 받기) 이 모양이다. 옛 앱은 since 를 보내지 않으므로 아래 예전 답을 받는다.
+		if since, ok := ctx.GetQuery("since"); ok {
+			changes, err := store.GetSyncChanges(ctx.Request.Context(), userID, parseRevisionQuery(since), parseRevisionQuery(ctx.Query("epoch")))
+			if err != nil {
+				logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
+				return
+			}
+			ctx.Header("ETag", syncRevisionETag(changes.Revision))
+			ctx.JSON(http.StatusOK, newSyncChangesResponse(changes))
 			return
 		}
 
@@ -1720,61 +1755,10 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		// (모든 레거시 kind 가 빈 배열로라도 존재)을 유지한다 — WithLegacyWireKinds 주석 참고.
 		ctx.JSON(http.StatusOK, payload.WithLegacyWireKinds())
 	})
-	// 변경 대기(롱폴링). 클라이언트는 마지막으로 적용한 리비전을 If-None-Match 로 보내고, 그것이
-	// 바뀌는 순간 {revision} 을 받는다. 바뀐 것이 없으면 대기 시간(25초 안팎)이 지나 304 로
-	// 끝나고, 클라이언트는 바로 다시 붙는다.
-	//
-	// 데이터는 주지 않는다 — 바뀌었다는 것만 알리고 실제 동기화는 GET /sync 가 한다. 그래야
-	// ETag·스냅샷 규칙이 한 곳에만 있다. 기다리는 동안 DB 연결도 잡지 않는다 — 리비전은 게이트가
-	// 이미 읽어 왔고, 깨어난 뒤에만 다시 읽는다.
-	//
-	// 게이트를 읽은 뒤 대기를 걸기 전 사이에 커밋된 push 는 그 순간의 알림을 놓치지만, 묶음
-	// 확인(SyncWatchHub)이 몇 초 안에 잡는다.
+	// 변경 대기(롱폴링) 하나 — 개인과, 새 앱이면 팀 목록·팀마다 팀 칸·내 칸까지(serveSyncWatch 주석).
 	syncGroup.GET("/watch", func(ctx *gin.Context) {
-		userID := ctx.GetString("userId")
-		since := ctx.GetInt64(syncGateRevisionContextKey)
-		gateETag := syncRevisionETag(since)
-		if !matchesSyncETag(ctx.GetHeader("If-None-Match"), gateETag) {
-			respondSyncWatchChanged(ctx, since)
-			return
-		}
-
-		deadline := time.NewTimer(jitterSyncWatchHold(syncWatchHold))
-		defer deadline.Stop()
-		for {
-			changed, release := syncWatch.subscribe(userID, since)
-			woke := false
-			select {
-			case <-changed:
-				woke = true
-			case <-deadline.C:
-			case <-syncWatch.done():
-			case <-ctx.Request.Context().Done():
-			}
-			release()
-			if !woke {
-				ctx.Header("ETag", gateETag)
-				ctx.Status(http.StatusNotModified)
-				return
-			}
-
-			gate, err := store.GetSyncGate(ctx.Request.Context(), userID)
-			if err != nil {
-				logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
-				return
-			}
-			if !gate.Exists {
-				ctx.JSON(http.StatusUnauthorized, gin.H{"error": "로그인이 필요합니다."})
-				return
-			}
-			if gate.Revision != since {
-				respondSyncWatchChanged(ctx, gate.Revision)
-				return
-			}
-			// 이 기기는 이미 그 리비전이다(다른 기기 몫의 신호). 남은 시간 동안 다시 기다린다.
-		}
+		serveSyncWatch(ctx, store, syncWatch, syncWatchHold)
 	})
-	registerSyncWatchAllRoute(syncGroup, store, syncWatch, syncWatchHold)
 	syncGroup.POST("", func(ctx *gin.Context) {
 		userID := ctx.GetString("userId")
 		// 클라이언트가 "이 데이터는 이 수준이 필요하다" 고 알려 주면 계정 하한을 올린다.

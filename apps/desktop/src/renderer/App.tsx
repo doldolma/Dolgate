@@ -5,7 +5,6 @@ import type {
   DesktopWindowState,
   UpdateState,
 } from '@shared';
-import { startSyncWatchLoop } from '@shared';
 import { AuthBootstrapBridge } from './bridges/AuthBootstrapBridge';
 import { DesktopEventBridge } from './bridges/DesktopEventBridge';
 import { NetworkBridge } from './bridges/NetworkBridge';
@@ -21,7 +20,6 @@ import {
   bootstrapSync,
   consumeWindowLaunchIntent,
   getAuthState,
-  watchSync,
 } from './services/desktop/auth-window-updater';
 import {
   useAiChatViewModel,
@@ -368,7 +366,9 @@ export function App() {
         return false;
       }
     };
-    // 포커스와 대기 루프가 동시에 당기면 진행 중인 것을 함께 기다린다.
+    // 변경 기다리기는 메인의 동기화 루프가 한다 — 받은 것은 workspaceChanged 로 알린다. 처음 맞추기는 하이드레이션이 한다.
+    // 여기서는 창이 앞으로 올 때와 네트워크가 돌아올 때 루프를 깨운다 — 끊긴 동안 늘어난 다시 하기 간격(최대 60초)을 기다리지
+    // 않고 바로 다시 붙게. 겹치면 진행 중인 것을 함께 기다린다.
     let pullInFlight: Promise<boolean> | null = null;
     const pull = () => {
       pullInFlight ??= runPull().finally(() => {
@@ -376,28 +376,14 @@ export function App() {
       });
       return pullInFlight;
     };
-    // 서버가 실제로 기다려 주는가(롱폴링). 아니면 창 포커스 때 당긴다(예전 동작).
-    let live = false;
-    const loop = startSyncWatchLoop({
-      watch: async () => {
-        const result = await watchSync();
-        live = result.live;
-        return result.outcome;
-      },
-      onChange: pull,
-    });
-    const onFocus = () => {
-      if (live) {
-        // 이미 변경을 기다리고 있다. 실패로 물러나 있었다면 바로 다시 붙는다.
-        loop.retryNow();
-        return;
-      }
+    const wake = () => {
       void pull();
     };
-    window.addEventListener('focus', onFocus);
+    window.addEventListener('focus', wake);
+    window.addEventListener('online', wake);
     return () => {
-      loop.stop();
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', wake);
+      window.removeEventListener('online', wake);
     };
   }, [pollableUserId, refreshSyncedWorkspaceData]);
 

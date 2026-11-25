@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { TeamActivityItem, TeamReplayStatus } from '@shared';
+import { isTeamReplaySettled, type TeamActivityItem, type TeamReplayStatus } from '@shared';
 import { getTeamReplayStatuses, listTeamActivity } from '../services/desktop/team-history';
+import { usePageVisible } from './usePageVisible';
 
 /** 한 번에 받는 줄 수. */
 export const TEAM_ACTIVITY_PAGE_SIZE = 100;
@@ -19,11 +20,6 @@ const CATCH_UP_PAGES = 10;
 const NO_ITEMS: TeamActivityItem[] = [];
 const NO_STATUSES: ReadonlyMap<string, TeamReplayStatus> = new Map();
 const NO_IDS: ReadonlySet<string> = new Set();
-
-/** 다시 물어도 바뀌지 않는 녹화 상태(끝났거나 지워짐). 진행 중이거나 아직 없는 녹화는 새로 받을 때마다 다시 묻는다. */
-function isSettled(status: TeamReplayStatus | undefined): boolean {
-  return status !== undefined && status.state !== 'live';
-}
 
 /** 접속 줄의 녹화 ID. 접속 줄이 아니거나 녹화가 없으면 null. */
 export function recordingIdOf(item: TeamActivityItem): string | null {
@@ -74,10 +70,13 @@ export interface TeamActivityState {
 }
 
 /**
- * 팀 하나의 기록(서버). 처음에 최신 한 쪽을 받고, 내려가면 더 받고, 열려 있는 동안 30초마다 새 줄만 받는다(처음 쪽을
- * 못 받았으면 30초마다 그것부터 다시 받는다). 접속 줄의 녹화가 서버에 있는지도 묻는다. teamId 가 null 이면 아무것도 하지 않는다.
+ * 팀 하나의 기록(서버). 처음에 최신 한 쪽을 받고, 내려가면 더 받고, 보이는 동안 30초마다 새 줄만 받는다(처음 쪽을 못
+ * 받았으면 30초마다 그것부터 다시 받는다). 그 화면이 안 보이거나(live 가 아님) 창이 숨으면 쉬고, 다시 보이면 바로 한 번
+ * 받는다. 접속 줄의 녹화가 서버에 있는지도 묻는다. teamId 가 null 이면 아무것도 하지 않는다.
  */
-export function useTeamActivity(teamId: string | null): TeamActivityState {
+export function useTeamActivity(teamId: string | null, options: { live?: boolean } = {}): TeamActivityState {
+  const pageVisible = usePageVisible();
+  const live = (options.live ?? true) && pageVisible;
   const [items, setItems] = useState<TeamActivityItem[]>(NO_ITEMS);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -100,13 +99,15 @@ export function useTeamActivity(teamId: string | null): TeamActivityState {
   const firstPageStateRef = useRef<'loading' | 'loaded' | 'failed'>('loading');
   const moreRef = useRef<Promise<void>>(Promise.resolve());
   const [loadingOlder, setLoadingOlder] = useState(false);
+  // 처음 쪽 받기 — 30초 받기(아래 효과)가 처음 쪽을 못 받았으면 다시 부른다.
+  const loadFirstPageRef = useRef<(() => void) | null>(null);
 
   const checkReplays = useCallback(
     async (generation: number, team: string, candidates: TeamActivityItem[], recheck: boolean) => {
       const ids = new Set<string>();
       for (const item of candidates) {
         const recordingId = recordingIdOf(item);
-        if (recordingId && (recheck ? !isSettled(statusesRef.current.get(recordingId)) : !statusesRef.current.has(recordingId))) {
+        if (recordingId && (recheck ? !isTeamReplaySettled(statusesRef.current.get(recordingId)) : !statusesRef.current.has(recordingId))) {
           ids.add(recordingId);
         }
       }
@@ -146,6 +147,7 @@ export function useTeamActivity(teamId: string | null): TeamActivityState {
     setLoadingOlder(false);
     if (!teamId) {
       setLoading(false);
+      loadFirstPageRef.current = null;
       return undefined;
     }
     setLoading(true);
@@ -179,13 +181,25 @@ export function useTeamActivity(teamId: string | null): TeamActivityState {
           }
         });
     };
+    loadFirstPageRef.current = loadFirstPage;
     loadFirstPage();
+    return undefined;
+  }, [checkReplays, teamId]);
 
-    // 새 줄만 받는다. 새로 고침 단추는 두지 않는다. 처음 쪽을 받는 중이면 이 차례는 건너뛴다.
-    const timer = window.setInterval(() => {
+  // 새 줄만 받는다 — 보이는 동안 30초마다. 다시 보이면 바로 한 번(그동안의 줄을 따라잡는다). 새로 고침 단추는 두지 않는다.
+  // 처음 쪽을 받는 중이면 이 차례는 건너뛴다.
+  useEffect(() => {
+    if (!teamId || !live) {
+      return undefined;
+    }
+    const generation = generationRef.current;
+    const tick = () => {
+      if (generation !== generationRef.current) {
+        return;
+      }
       if (firstPageStateRef.current !== 'loaded') {
         if (firstPageStateRef.current === 'failed') {
-          loadFirstPage();
+          loadFirstPageRef.current?.();
         }
         return;
       }
@@ -216,11 +230,13 @@ export function useTeamActivity(teamId: string | null): TeamActivityState {
         // 진행 중이거나 아직 올라오지 않은 녹화는 다시 묻는다.
         await checkReplays(generation, teamId, [...fresh, ...itemsRef.current], true);
       })();
-    }, TEAM_ACTIVITY_POLL_MS);
+    };
+    tick();
+    const timer = window.setInterval(tick, TEAM_ACTIVITY_POLL_MS);
     return () => {
       window.clearInterval(timer);
     };
-  }, [checkReplays, teamId]);
+  }, [checkReplays, teamId, live]);
 
   const loadMore = useCallback(() => {
     const oldest = itemsRef.current[itemsRef.current.length - 1];

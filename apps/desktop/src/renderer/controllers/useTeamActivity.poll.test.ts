@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../services/desktop/team-history', () => mocks);
 
 import { TEAM_ACTIVITY_POLL_MS, useTeamActivity } from './useTeamActivity';
+import { noteWindowVisible } from './usePageVisible';
 
 const HOUR = 3_600_000;
 const ORIGIN = Date.UTC(2026, 9, 1);
@@ -110,6 +111,68 @@ describe('useTeamActivity — new rows every 30 seconds', () => {
   }
 
   const seqs = (hook: ReturnType<typeof open>) => hook.result.current.items.map((entry) => entry.seq);
+
+  /** 창이 숨었다/보인다 — 문서의 보임 상태를 바꾸고 알린다. */
+  function setPageVisibility(state: 'visible' | 'hidden') {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+  }
+
+  it('does not ask for new rows while the screen is not seen, and asks right away when it is seen again', async () => {
+    server.count = 5000;
+    const hook = renderHook(({ live }) => useTeamActivity('team-1', { live }), { initialProps: { live: false } });
+    // 처음 쪽은 받는다(기록 화면을 열었다) — 30초 받기만 쉰다.
+    await waitFor(() => expect(hook.result.current.items).toHaveLength(100));
+    expect(timers.poll).toBeNull();
+
+    server.count = 5002;
+    hook.rerender({ live: true });
+    await waitFor(() => expect(hook.result.current.items).toHaveLength(102));
+    expect(afterQueries()).toEqual([{ after: 5000, limit: 100 }]);
+    expect(timers.poll).not.toBeNull();
+    hook.unmount();
+  });
+
+  it('stops while the window is hidden and catches up as soon as it shows again', async () => {
+    server.count = 5000;
+    const cleared = vi.spyOn(window, 'clearInterval');
+    const hook = open();
+    await waitFor(() => expect(hook.result.current.items).toHaveLength(100));
+    try {
+      setPageVisibility('hidden');
+      expect(cleared).toHaveBeenCalledWith(9999);
+
+      server.count = 5001;
+      setPageVisibility('visible');
+      await waitFor(() => expect(hook.result.current.items).toHaveLength(101));
+      expect(afterQueries()).toEqual([{ after: 5000, limit: 100 }]);
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+      hook.unmount();
+    }
+  });
+
+  // 메인 창은 내려도 페이지가 '보임'이다 — 메인이 알려 준 창 상태로 쉰다.
+  it('stops while the window is minimized and catches up as soon as it is restored', async () => {
+    server.count = 5000;
+    const cleared = vi.spyOn(window, 'clearInterval');
+    const hook = open();
+    await waitFor(() => expect(hook.result.current.items).toHaveLength(100));
+    try {
+      act(() => noteWindowVisible(false));
+      expect(cleared).toHaveBeenCalledWith(9999);
+
+      server.count = 5001;
+      act(() => noteWindowVisible(true));
+      await waitFor(() => expect(hook.result.current.items).toHaveLength(101));
+      expect(afterQueries()).toEqual([{ after: 5000, limit: 100 }]);
+    } finally {
+      act(() => noteWindowVisible(true));
+      hook.unmount();
+    }
+  });
 
   it('asks only for rows after the newest one once the first page is in', async () => {
     server.count = 5000;

@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent } from 'react';
 import type { DesktopWindowState, UpdateState } from '@shared';
 import { desktopApi } from '../store/appStore';
+import { noteWindowVisible } from '../controllers/usePageVisible';
 
 interface DesktopStateBridgeProps {
   loadSettings: () => Promise<void>;
@@ -56,6 +57,7 @@ export function DesktopStateBridge({
     const resync = () => {
       void desktopApi.window.getState().then((state) => {
         if (isMounted) {
+          noteWindowVisible(state.isVisible !== false);
           handleWindowState(state);
         }
       });
@@ -64,6 +66,8 @@ export function DesktopStateBridge({
     resync();
 
     const offWindowState = desktopApi.window.onStateChanged((state) => {
+      // 창이 보이는지는 주기적으로 서버에 묻는 화면들이 본다(usePageVisible) — 창을 내리면 쉬고 되살리면 바로 받는다.
+      noteWindowVisible(state.isVisible !== false);
       handleWindowState(state);
     });
 

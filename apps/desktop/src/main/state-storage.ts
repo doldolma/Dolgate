@@ -77,7 +77,7 @@ import {
   type LocalHistoryOwner
 } from './local-history-scope';
 import { assertTeamVaultEditable, PERSONAL_VAULT_ID, TeamVaultNotFoundError } from './vault-root';
-import { beginTeamWrites, endTeamWrites, writeTimeAfter } from './team-write-times';
+import { beginVaultWrites, endVaultWrites, writeTimeAfter } from './vault-write-times';
 
 const STORAGE_DIRNAME = 'storage';
 const STATE_FILE_NAME = 'state.json';
@@ -156,6 +156,24 @@ export interface TeamMemberPrefsSnapshot extends Record<TeamPrivateSecretKind, T
 }
 
 /**
+ * 동기화 루프가 볼트마다 기억하는 것(shared-core sync-loop). cursor 는 마지막으로 적용한 서버 리비전(개인은 그 볼트 세대와
+ * 함께), serverAt 은 '서버에 있는 시각' 표다 — `종류\0id` → 그 레코드가 서버에 있는 시각(ms, 지운 표시도). 로컬 레코드의
+ * 시각이 이 표와 다르면 아직 올리지 못한 변경이다(올릴 것을 편집하는 곳마다 적지 않고 이 표로 센다). 받은 것을 적용할 때와
+ * 서버가 올린 것을 받았을 때 고친다 — 받은 데이터와 같은 쓰기에서.
+ */
+export interface DesktopVaultSyncPosition {
+  cursor: { revision: number; epoch: number | null } | null;
+  serverAt: Record<string, number>;
+}
+
+/** 동기화 위치를 가리키는 볼트(shared-core SyncVault 와 같은 모양). */
+export type SyncPositionVault = { kind: 'personal' } | { kind: 'team'; teamId: string } | { kind: 'teamMine'; teamId: string };
+
+export function emptySyncPosition(): DesktopVaultSyncPosition {
+  return { cursor: null, serverAt: {} };
+}
+
+/**
  * 팀 볼트 하나의 로컬 사본. 원본은 서버에 있어서, 지워져도(팀에서 빠짐·옛 버전으로 되돌림) 다시 받는다.
  *
  * 레코드(data)와 비밀값(secure)을 개인 것과 **따로** 둔다. 개인 pull 은 `data` 와 `secure` 의 비밀값
@@ -184,10 +202,10 @@ export interface DesktopTeamState {
     tailnetLoginNameById: Record<string, string>;
   };
   sync: {
-    /** 올리지 못한 팀 레코드 변경이 있다(오프라인 등). 다음에 붙으면 올린다. */
-    pendingPush: boolean;
-    /** 올리지 못한 개인 칸 변경이 있다. */
-    privatePendingPush: boolean;
+    /** 팀 레코드(팀 칸)의 동기화 위치. */
+    records: DesktopVaultSyncPosition;
+    /** 내 칸의 동기화 위치. */
+    mine: DesktopVaultSyncPosition;
     updatedAt: string;
   };
 }
@@ -278,6 +296,8 @@ export interface DesktopStateFile {
     dataFloorServerUrl: string | null;
     ownerUserId: string | null;
     ownerServerUrl: string | null;
+    /** 개인 볼트의 동기화 위치. */
+    position: DesktopVaultSyncPosition;
     updatedAt: string;
   };
   data: {
@@ -778,6 +798,7 @@ function createDefaultStateFile(): DesktopStateFile {
       dataFloorServerUrl: null,
       ownerUserId: null,
       ownerServerUrl: null,
+      position: emptySyncPosition(),
       updatedAt: timestamp
     },
     data: createEmptyVaultData(),
@@ -828,8 +849,26 @@ export function createTeamState(info: DesktopTeamState['info']): DesktopTeamStat
       syncOutbox: []
     },
     local: { terminalThemeByHostId: {}, tailnetLoginNameById: {} },
-    sync: { pendingPush: false, privatePendingPush: false, updatedAt: timestamp }
+    sync: { records: emptySyncPosition(), mine: emptySyncPosition(), updatedAt: timestamp }
   };
+}
+
+function normalizeSyncPosition(value: unknown): DesktopVaultSyncPosition {
+  if (!isObject(value)) {
+    return emptySyncPosition();
+  }
+  const cursor = isObject(value.cursor) ? value.cursor : null;
+  const revision = cursor && typeof cursor.revision === 'number' && Number.isFinite(cursor.revision) ? cursor.revision : null;
+  const epoch = cursor && typeof cursor.epoch === 'number' && Number.isFinite(cursor.epoch) ? cursor.epoch : null;
+  const serverAt: Record<string, number> = {};
+  if (isObject(value.serverAt)) {
+    for (const [key, at] of Object.entries(value.serverAt)) {
+      if (typeof at === 'number' && Number.isFinite(at)) {
+        serverAt[key] = at;
+      }
+    }
+  }
+  return { cursor: revision === null ? null : { revision, epoch }, serverAt };
 }
 
 type KeyedRecord = { id?: string; secretRef?: string };
@@ -1613,6 +1652,7 @@ function normalizeStateFile(value: unknown): DesktopStateFile {
       dataFloorServerUrl: typeof sync.dataFloorServerUrl === 'string' ? sync.dataFloorServerUrl : null,
       ownerUserId: typeof sync.ownerUserId === 'string' ? sync.ownerUserId : null,
       ownerServerUrl: typeof sync.ownerServerUrl === 'string' ? sync.ownerServerUrl : null,
+      position: normalizeSyncPosition(sync.position),
       updatedAt: typeof sync.updatedAt === 'string' ? sync.updatedAt : fallback.sync.updatedAt
     },
     data: normalizeVaultData(data),
@@ -1766,8 +1806,8 @@ function normalizeTeamState(value: unknown): DesktopTeamState | null {
     },
     local: { terminalThemeByHostId: themes, tailnetLoginNameById: tailnetLoginNames },
     sync: {
-      pendingPush: sync.pendingPush === true,
-      privatePendingPush: sync.privatePendingPush === true,
+      records: normalizeSyncPosition(sync.records),
+      mine: normalizeSyncPosition(sync.mine),
       updatedAt: typeof sync.updatedAt === 'string' ? sync.updatedAt : fallbackTimestamp
     }
   };
@@ -1902,15 +1942,16 @@ class DesktopStateStorage {
 
   updateState(mutator: (draft: DesktopStateFile) => void): DesktopStateFile {
     this.ensureLoaded();
-    // 팀 볼트를 고친 쓰기는 끝날 때 그 레코드의 시각을 맞춘다(team-write-times.ts). 팀을 안 고치면 아무 일도 없다.
-    beginTeamWrites();
+    // 볼트를 고친 쓰기는 끝날 때 그 레코드의 시각을 맞춘다(vault-write-times.ts). 볼트 뿌리의 edit 를 거치지 않은 쓰기
+    // (받은 데이터를 담는 길 등)는 아무 일도 없다.
+    beginVaultWrites();
     try {
       mutator(this.state);
     } catch (error) {
-      endTeamWrites(null);
+      endVaultWrites(null);
       throw error;
     }
-    endTeamWrites((teamId) => this.state.teams[teamId]?.data);
+    endVaultWrites((vaultId) => (vaultId === PERSONAL_VAULT_ID ? this.state.data : this.state.teams[vaultId]?.data));
     this.persistState();
     return deepClone(this.state);
   }
@@ -2302,7 +2343,6 @@ class DesktopStateStorage {
         ...team.private.syncOutbox.filter((entry) => !(entry.kind === kind && entry.recordId === recordId)),
         { kind, recordId, deletedAt: writtenAt }
       ];
-      team.sync.privatePendingPush = true;
     });
   }
 
@@ -2405,42 +2445,88 @@ class DesktopStateStorage {
    * 팀 레코드를 받아 그 팀 볼트의 레코드와 비밀값을 한 번에 갈아 끼운다. 삭제 대기열은 그대로 둔다 —
    * 아직 올리지 못한 지움이 거기 있다.
    */
-  replaceTeamVault(teamId: string, records: Omit<DesktopVaultData, 'syncOutbox'>, secure: DesktopVaultSecure): void {
+  replaceTeamVault(
+    teamId: string,
+    records: Omit<DesktopVaultData, 'syncOutbox'>,
+    secure: DesktopVaultSecure,
+    update?: { position?: DesktopVaultSyncPosition; clearDeletions?: ReadonlyArray<SyncDeletionRecord> }
+  ): void {
     this.updateState((draft) => {
       const team = this.requireTeam(teamId, draft);
-      team.data = { ...records, syncOutbox: team.data.syncOutbox };
+      const cleared = new Set(
+        (update?.clearDeletions ?? []).map((entry) => `${entry.kind}\u0000${entry.recordId}\u0000${entry.deletedAt}`)
+      );
+      team.data = {
+        ...records,
+        syncOutbox: team.data.syncOutbox.filter(
+          (entry) => !cleared.has(`${entry.kind}\u0000${entry.recordId}\u0000${entry.deletedAt}`)
+        )
+      };
       team.secure = {
         managedSecretsByRef: { ...secure.managedSecretsByRef },
         managedAwsProfilesById: { ...secure.managedAwsProfilesById },
         tailnetAuthKeysById: { ...secure.tailnetAuthKeysById }
       };
+      if (update?.position) {
+        team.sync.records = deepClone(update.position);
+        team.sync.updatedAt = nowIso();
+      }
     });
   }
 
   /**
-   * 그 팀 볼트의 레코드·비밀값을 한 문자열로. 받은 것을 담기 직전에 다시 견주어, 그 사이 로컬에서
-   * 고친 것을 덮지 않게 한다. 삭제 대기열은 빼고 본다 — 동기화가 스스로 비우는 칸이다.
+   * 받은 팀 레코드를 그 팀 볼트에 얹는다 — 한 번의 쓰기에서(mutate 가 지금 사본을 고친다). 동기화 위치와, 받은 것이 이겨
+   * 거둘 지움도 같은 쓰기에서 적는다. 받은 시각을 그대로 담는다(볼트 뿌리의 edit 를 거치지 않는다).
    */
-  teamVaultFingerprint(teamId: string): string | null {
-    this.ensureLoaded();
-    const team = this.state.teams[teamId];
-    if (!team) {
-      return null;
-    }
-    return JSON.stringify([{ ...team.data, syncOutbox: null }, team.secure]);
+  patchTeamVault(
+    teamId: string,
+    mutate: (vault: { data: DesktopVaultData; secure: DesktopVaultSecure }) => void,
+    update: { position: DesktopVaultSyncPosition; clearDeletions?: ReadonlyArray<SyncDeletionRecord> }
+  ): void {
+    this.updateState((draft) => {
+      const team = this.requireTeam(teamId, draft);
+      mutate({ data: team.data, secure: team.secure });
+      const cleared = new Set(
+        (update.clearDeletions ?? []).map((entry) => `${entry.kind}\u0000${entry.recordId}\u0000${entry.deletedAt}`)
+      );
+      if (cleared.size > 0) {
+        team.data.syncOutbox = team.data.syncOutbox.filter(
+          (entry) => !cleared.has(`${entry.kind}\u0000${entry.recordId}\u0000${entry.deletedAt}`)
+        );
+      }
+      team.sync.records = deepClone(update.position);
+      team.sync.updatedAt = nowIso();
+    });
   }
 
-  /**
-   * 팀 동기화가 올릴 것이 남았는지 가르는 지금 모습 — 팀 볼트는 삭제 대기열까지, 내 개인 칸은 그 대기열까지.
-   * 마지막으로 서버와 맞춘 때의 값과 같으면 올릴 것이 없다.
-   */
-  teamSyncSignatures(teamId: string): { records: string; private: string } | null {
+  /** 동기화 위치(개인 또는 팀의 팀 칸·내 칸). 모르는 팀이면 빈 위치. */
+  getSyncPosition(vault: SyncPositionVault): DesktopVaultSyncPosition {
     this.ensureLoaded();
-    const team = this.state.teams[teamId];
-    if (!team) {
-      return null;
+    if (vault.kind === 'personal') {
+      return deepClone(this.state.sync.position);
     }
-    return { records: JSON.stringify([team.data, team.secure]), private: JSON.stringify(team.private) };
+    const team = this.state.teams[vault.teamId];
+    if (!team) {
+      return emptySyncPosition();
+    }
+    return deepClone(vault.kind === 'team' ? team.sync.records : team.sync.mine);
+  }
+
+  /** 동기화 위치를 고친다(서버가 올린 것을 받았을 때). 모르는 팀이면 아무것도 하지 않는다. */
+  updateSyncPosition(vault: SyncPositionVault, update: (position: DesktopVaultSyncPosition) => void): void {
+    this.ensureLoaded();
+    if (vault.kind !== 'personal' && !this.state.teams[vault.teamId]) {
+      return;
+    }
+    this.updateState((draft) => {
+      if (vault.kind === 'personal') {
+        update(draft.sync.position);
+        return;
+      }
+      const team = this.requireTeam(vault.teamId, draft);
+      update(vault.kind === 'team' ? team.sync.records : team.sync.mine);
+      team.sync.updatedAt = nowIso();
+    });
   }
 
   /** 그 팀 말고 다른 볼트(개인·다른 팀)에 있는 레코드 ID. 팀 레코드를 받을 때 겹치는 것을 버리는 데 쓴다. */
@@ -2482,10 +2568,21 @@ class DesktopStateStorage {
       hostPrefs: TeamHostPrefsRecord[];
       workspacePrefs: TeamWorkspacePrefsRecord[];
     },
-    deletions: ReadonlyArray<TeamPrivateDeletionRecord> = []
+    deletions: ReadonlyArray<TeamPrivateDeletionRecord> = [],
+    update?: { position?: DesktopVaultSyncPosition; clearDeletions?: ReadonlyArray<TeamPrivateDeletionRecord> }
   ): void {
     this.updateState((draft) => {
       const team = this.requireTeam(teamId, draft);
+      if (update?.clearDeletions?.length) {
+        const cleared = new Set(update.clearDeletions.map((entry) => teamPrivateRecordKey(entry.kind, entry.recordId)));
+        team.private.syncOutbox = team.private.syncOutbox.filter(
+          (entry) => !cleared.has(teamPrivateRecordKey(entry.kind, entry.recordId))
+        );
+      }
+      if (update?.position) {
+        team.sync.mine = deepClone(update.position);
+        team.sync.updatedAt = nowIso();
+      }
       team.private.hostPrefs = prefs.hostPrefs.map((record) => ({ ...record }));
       team.private.workspacePrefs = prefs.workspacePrefs.map((record) => ({ ...record }));
       for (const kind of TEAM_PRIVATE_SECRET_KINDS) {
@@ -2555,7 +2652,6 @@ class DesktopStateStorage {
           ),
           ...tombstones
         ];
-        target.sync.privatePendingPush = true;
       }
     });
     return true;
@@ -2578,19 +2674,18 @@ class DesktopStateStorage {
             (sent) => sent.kind === entry.kind && sent.recordId === entry.recordId && sent.deletedAt === entry.deletedAt
           )
       );
-      team.sync.privatePendingPush = team.private.syncOutbox.length > 0;
     });
     // 대기열에서는 거뒀지만 서버에는 있다(또는 서버가 더 나중 것을 갖고 있다) — 다시 쓸 때 그보다 뒤로.
     this.noteTeamPrivateDeletions(teamId, sentDeletions);
   }
 
   /**
-   * 내 칸 레코드에 쓸 시각 — 지금, 단 이 기기가 아는 그 칸의 마지막 시각보다 뒤(team-write-times 의 writeTimeAfter). 마지막
+   * 내 칸 레코드에 쓸 시각 — 지금, 단 이 기기가 아는 그 칸의 마지막 시각보다 뒤(vault-write-times 의 writeTimeAfter). 마지막
    * 시각은 이 기기에 있는 판(받은 것 포함), 아직 못 올린 지움, 서버에 있다고 아는 지움 가운데 가장 늦은 것이다.
    *
    * 올리기는 서버 사본보다 늦은 것만 보내고 서버도 늦은 것만 받는다. 내 다른 기기의 시계가 빠르면 그 기기가 쓴 판의 시각이
    * 내 '지금'보다 뒤라, 지금으로만 적으면 받은 뒤 고친 것·지운 것이 올라가지 않고 다음 받기에 덮였다. 팀
-   * 레코드(team-write-times)·모바일 내 칸(nextUpdatedAt)과 같은 규칙이다.
+   * 레코드(vault-write-times)·모바일 내 칸(nextUpdatedAt)과 같은 규칙이다.
    */
   private teamPrivateWriteTime(teamId: string, team: DesktopTeamState, kind: TeamPrivateKind, recordId: string): string {
     const records: ReadonlyArray<{ id: string; updatedAt: string }> = team.private[kind];
@@ -2634,7 +2729,6 @@ class DesktopStateStorage {
     team.private.syncOutbox = team.private.syncOutbox.filter(
       (entry) => !(entry.kind === kind && entry.recordId === recordId)
     );
-    team.sync.privatePendingPush = true;
   }
 
   updateAuthStatus(status: DesktopStateFile['auth']['status']): void {

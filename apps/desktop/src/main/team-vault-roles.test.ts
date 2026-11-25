@@ -7,6 +7,13 @@ import type { KnownHostTrustInput, ManagedAwsProfilePayload, TeamRole } from "@s
 // 읽기 전용 멤버는 팀 레코드를 고치지 못한다(서버도 거절한다). 메인은 저장소의 쓰기 관문에서 먼저 막고, 접속하며
 // 생기는 신뢰(호스트 키·RDP 인증서)와 이 기기의 키(AWS 정적 키·tailnet auth key)는 팀 레코드 밖에 둔다.
 
+
+/** 그 팀 볼트의 레코드·비밀값을 한 문자열로(지움 대기열은 뺀다) — 바뀌지 않았는지 볼 때 쓴다. */
+function teamVaultFingerprint(storage: { getTeamState(teamId: string): { data: object; secure: object } | null }): string | null {
+  const team = storage.getTeamState(TEAM_ID);
+  return team ? JSON.stringify([{ ...team.data, syncOutbox: null }, team.secure]) : null;
+}
+
 let tempDir = "";
 
 vi.mock("electron", () => ({
@@ -183,7 +190,6 @@ describe("what a read-only member trusts while connecting", () => {
     const team = storage.getState().teams[TEAM_ID];
     expect(team.data.knownHosts).toEqual([]);
     expect(team.private.hostPrefs.find((prefs) => prefs.id === "team-host")?.knownHosts).toEqual([trusted]);
-    expect(team.sync.privatePendingPush).toBe(true);
     // 다음 접속은 팀 것과 함께 찾는다. 팀에 올리는 목록에는 섞이지 않는다.
     const next = createCatalog().scopeOfHost("team-host").knownHosts;
     expect(next.getByHostPortAlgorithm(KEY.host, KEY.port, KEY.algorithm)).toEqual(trusted);
@@ -247,12 +253,12 @@ describe("what a read-only member trusts while connecting", () => {
     addTeam("member");
     new database.HostRepository(vaultRoot.teamVaultRoot(TEAM_ID)).create("team-host", sshDraft("shared"));
     setRole("viewer");
-    const before = storage.teamVaultFingerprint(TEAM_ID);
+    const before = teamVaultFingerprint(storage);
 
     const host = createCatalog().setHostDetectedOs("team-host", { family: "linux", distro: "ubuntu" } as never);
 
     expect(host).toMatchObject({ id: "team-host" });
-    expect(storage.teamVaultFingerprint(TEAM_ID)).toBe(before);
+    expect(teamVaultFingerprint(storage)).toBe(before);
     expect(createCatalog().canEditVault(TEAM_ID)).toBe(false);
     expect(createCatalog().canEditVault("personal")).toBe(true);
   });

@@ -935,11 +935,12 @@ describe("HomeScreen group browsing", () => {
   // 동기화는 **사용자가 신경 쓸 일이 아니다.** 대기 건수도, 실패 이유도 홈에 띄우지
   // 않는다 — 알아서 올라가고, 안 되면 설정의 동기화 상태 한 줄이 말해 준다.
   it("never shows a sync queue banner", async () => {
+    const syncStatusBefore = useMobileAppStore.getState().syncStatus;
     act(() => {
-      useMobileAppStore.setState({
-        syncOutbox: [{ kind: "hosts", id: "h1", op: "upsert" }],
-        syncOutboxFailure: { count: 5, message: "볼트 잠금을 풀어야 합니다." },
-      });
+      useMobileAppStore.setState(state => ({
+        syncOutbox: [{ kind: "hosts", id: "h1", op: "delete", deletedAt: "2026-11-20T00:00:00.000Z" }],
+        syncStatus: { ...state.syncStatus, pendingPush: true },
+      }));
     });
 
     let tree: renderer.ReactTestRenderer;
@@ -952,12 +953,9 @@ describe("HomeScreen group browsing", () => {
       .map((node) => node.props.children)
       .filter((child) => typeof child === "string") as string[];
     expect(text.some((line) => line.includes("동기화 대기"))).toBe(false);
-    expect(
-      text.some((line) => line.includes("볼트 잠금을 풀어야 합니다.")),
-    ).toBe(false);
 
     act(() => {
-      useMobileAppStore.setState({ syncOutbox: [], syncOutboxFailure: null });
+      useMobileAppStore.setState({ syncOutbox: [], syncStatus: syncStatusBefore });
     });
   });
 

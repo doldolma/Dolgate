@@ -1277,6 +1277,7 @@ export function HomeShell({
 
               {homeViewModel.homeSection === "logs" ? (
                 <LogsPanel
+                  active={active}
                   logs={settingsViewModel.activityLogs}
                   onClear={settingsViewModel.clearLogs}
                   onOpenReplay={openSessionReplay}

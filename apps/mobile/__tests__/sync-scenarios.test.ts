@@ -14,6 +14,7 @@ import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
 } from '../src/lib/mobile';
+import { installFakeSync, type FakeSync } from '../test-support/fake-sync';
 import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
@@ -79,126 +80,74 @@ const SYNC_KINDS = [
 type SyncKind = (typeof SYNC_KINDS)[number];
 
 /**
- * 서버를 실제 규약대로 흉내 낸다 — 레코드 단위 upsert, 계정 단위 리비전, 조건부 GET.
- *
- * 암호화된 본문은 **그대로 보관했다 그대로 돌려준다**. 클라이언트가 민 것을 서버가 읽을
- * 이유가 없고(E2EE), 그래야 테스트가 키 관리에 끌려다니지 않는다.
+ * 서버 — 공통 가짜 동기화 서버(services/sync-api 규칙 흉내)를 이 시험이 쓰던 모양으로 감싼다. 레코드 단위로 나중 시각이 이기고,
+ * 계정 단위 리비전과 조건부 GET 을 그대로 따른다. 암호문은 그대로 보관했다 그대로 돌려준다(E2EE).
  */
-class FakeSyncServer {
-  revision = 0;
-  private records = new Map<string, SyncRecord>();
-
-  push(payload: SyncPayloadV2): number {
-    let written = 0;
+let fake: FakeSync;
+const server = {
+  get revision(): number {
+    return fake.server.users.get('user-1')!.revision;
+  },
+  push(payload: Partial<SyncPayloadV2>): number {
     for (const kind of SYNC_KINDS) {
       for (const record of payload[kind] ?? []) {
-        const key = `${kind}:${record.id}`;
-        const current = this.records.get(key);
-        if (
-          current &&
-          current.updated_at === record.updated_at &&
-          current.encrypted_payload === record.encrypted_payload &&
-          (current.deleted_at ?? null) === (record.deleted_at ?? null)
-        ) {
-          continue;
-        }
-        this.records.set(key, { ...record });
-        written += 1;
+        fake.server.writePersonal('user-1', kind, { ...record });
       }
     }
-    if (written > 0) {
-      this.revision += 1;
-    }
     return this.revision;
-  }
-
+  },
   snapshot(): SyncPayloadV2 {
     const payload = Object.fromEntries(
       SYNC_KINDS.map(kind => [kind, [] as SyncRecord[]]),
     ) as unknown as SyncPayloadV2;
-    for (const [key, record] of this.records) {
-      const kind = key.slice(0, key.indexOf(':')) as SyncKind;
-      payload[kind].push(record);
+    for (const [key, stored] of fake.server.users.get('user-1')!.records) {
+      const kind = key.slice(0, key.indexOf('\u0000')) as SyncKind;
+      payload[kind]?.push({ ...stored.record });
     }
     return payload;
-  }
-
+  },
   liveIds(kind: SyncKind): string[] {
-    return [...this.records.entries()]
-      .filter(
-        ([key, record]) => key.startsWith(`${kind}:`) && !record.deleted_at,
-      )
-      .map(([, record]) => record.id)
+    return [...fake.server.users.get('user-1')!.records.entries()]
+      .filter(([key, stored]) => key.startsWith(`${kind}\u0000`) && !stored.record.deleted_at)
+      .map(([, stored]) => stored.record.id)
       .sort();
-  }
-
-  /** 다른 기기가 지운 것처럼 tombstone 을 심는다. */
+  },
+  /** 다른 기기가 지운 것처럼 지움 표시를 심는다. */
   deleteRecord(kind: SyncKind, id: string, deletedAt: string): void {
-    this.records.set(`${kind}:${id}`, {
+    fake.server.writePersonal('user-1', kind, {
       id,
       encrypted_payload: '',
       updated_at: deletedAt,
       deleted_at: deletedAt,
     });
-    this.revision += 1;
-  }
-}
+  },
+};
 
-let server: FakeSyncServer;
 let pushBlocked = false;
 let pullBlocked = false;
-const pushedPayloads: SyncPayloadV2[] = [];
 
-function jsonResponse(body: unknown, status = 200, etag?: string): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: {
-      get: (name: string) =>
-        name.toLowerCase() === 'etag' ? (etag ?? null) : null,
+/** 서버를 새로 띄운다(빈 서버). 앱의 fetch 는 그 서버로 간다. */
+function startServer(): void {
+  fake = installFakeSync({
+    routes: (url, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      // 당기기가 막히면 끊긴 것이다(서버에 닿지 않는다). 밀기만 막히면 올리기만 실패한다.
+      if (pullBlocked || (pushBlocked && method === 'POST' && url.pathname === '/sync')) {
+        throw new TypeError('Network request failed');
+      }
+      return undefined;
     },
-    json: async () => body,
-    text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
-  } as unknown as Response;
+  });
 }
 
-const fetchMock = jest.fn<Promise<Response>, [RequestInfo | URL, RequestInit?]>(
-  async (input, init) => {
-    const path = new URL(String(input)).pathname;
-    if (path === '/api/info') {
-      return jsonResponse({
-        serverVersion: 'test',
-        capabilities: {
-          sync: { awsProfiles: true },
-          sessions: { awsSsm: true },
-          vault: { e2ee: true },
-        },
-      });
-    }
-    if (path !== '/sync') {
-      throw new Error(`unexpected fetch path: ${path}`);
-    }
-    if (init?.method === 'POST') {
-      if (pushBlocked) {
-        throw new Error('network request failed');
-      }
-      const payload = JSON.parse(String(init.body)) as SyncPayloadV2;
-      pushedPayloads.push(payload);
-      return jsonResponse({ revision: server.push(payload) }, 202);
-    }
-    if (pullBlocked) {
-      throw new Error('network request failed');
-    }
-    const etag = `"${server.revision}"`;
-    const ifNoneMatch = (init?.headers as Record<string, string> | undefined)?.[
-      'If-None-Match'
-    ];
-    if (ifNoneMatch && ifNoneMatch === etag) {
-      return jsonResponse(null, 304, etag);
-    }
-    return jsonResponse(server.snapshot(), 200, etag);
+/** 앱이 서버에 올린 본문(POST /sync). */
+const pushedPayloads = {
+  every(check: (payload: SyncPayloadV2) => boolean): boolean {
+    return fake.requests
+      .filter(request => request.method === 'POST' && request.path === '/sync')
+      .every(request => check(request.body as SyncPayloadV2));
   },
-);
+};
 
 /** 다른 기기가 올린 레코드를 흉내 낸다 — 본문까지 만들어야 병합이 시각을 제대로 읽는다. */
 function remoteRecord<T>(id: string, value: T, updatedAt: string): SyncRecord {
@@ -253,6 +202,7 @@ function bootApp(persisted?: {
   groups?: ReturnType<typeof useMobileAppStore.getState>['groups'];
   knownHosts?: ReturnType<typeof useMobileAppStore.getState>['knownHosts'];
   syncOutbox?: ReturnType<typeof useMobileAppStore.getState>['syncOutbox'];
+  syncPosition?: ReturnType<typeof useMobileAppStore.getState>['syncPosition'];
 }): void {
   resetMobileStoreRuntimeForTests();
   useMobileAppStore.setState({
@@ -280,7 +230,7 @@ function bootApp(persisted?: {
     activeConnectionTab: null,
     secretsByRef: {},
     syncOutbox: persisted?.syncOutbox ?? [],
-    syncOutboxFailure: null,
+    syncPosition: persisted?.syncPosition ?? null,
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
@@ -296,6 +246,7 @@ function restartApp(): void {
     groups: state.groups,
     knownHosts: state.knownHosts,
     syncOutbox: state.syncOutbox,
+    syncPosition: state.syncPosition,
   });
 }
 
@@ -315,13 +266,14 @@ async function sync(): Promise<void> {
   });
 }
 
-/** 네트워크가 살아 있으면 큐가 빌 때까지 몇 회차 돌려 본다(폴링을 대신한다). */
+/** 네트워크가 살아 있으면 올릴 것이 없어질 때까지 몇 회차 돌려 본다. */
 async function settle(rounds = 4): Promise<void> {
   for (let index = 0; index < rounds; index += 1) {
-    if (useMobileAppStore.getState().syncOutbox.length === 0) {
+    await sync();
+    const state = useMobileAppStore.getState();
+    if (!state.syncStatus.pendingPush && state.syncOutbox.length === 0) {
       break;
     }
-    await sync();
   }
 }
 
@@ -364,20 +316,15 @@ async function addHostWithPassword(
 describe('sync survives the awkward orders', () => {
   const originalFetch = globalThis.fetch;
 
-  beforeAll(() => {
-    globalThis.fetch = fetchMock as typeof globalThis.fetch;
-  });
-
   afterAll(() => {
     globalThis.fetch = originalFetch;
     resetMobileStoreRuntimeForTests();
   });
 
   beforeEach(async () => {
-    server = new FakeSyncServer();
     pushBlocked = false;
     pullBlocked = false;
-    pushedPayloads.length = 0;
+    startServer();
     mockKeychainStore.clear();
     mockKeychainFlags.readFails = false;
     jest.clearAllMocks();
@@ -536,9 +483,9 @@ describe('sync survives the awkward orders', () => {
     await settle();
 
     expect(server.liveIds('workspaces')).toEqual(['workspace-desktop-1']);
-    expect(server.snapshot().workspaces).toEqual([workspaceRecord]);
+    expect(server.snapshot().workspaces).toEqual([{ ...workspaceRecord, deleted_at: null }]);
     expect(
-      pushedPayloads.every(payload => payload.workspaces.length === 0),
+      pushedPayloads.every(payload => (payload.workspaces ?? []).length === 0),
     ).toBe(true);
   });
 
@@ -574,7 +521,7 @@ describe('sync survives the awkward orders', () => {
     expect(server.liveIds('secrets')).toEqual([secretRef]);
 
     // 서버가 통째로 비워졌다(초기화/유실). 클라이언트는 로컬로 복구해야 한다.
-    server = new FakeSyncServer();
+    startServer();
     restartApp();
     await restoreSecrets();
     await sync();
@@ -806,15 +753,20 @@ describe('sync survives the awkward orders', () => {
     // 계정 경계가 바뀌면 로컬 데이터도 큐도 비운다. 큐만 남기면 다음에 **다른 계정**으로
     // 로그인했을 때 그 계정으로 밀려 나간다 — 삭제 항목은 로컬 레코드 없이도 스스로 밀린다.
     // 대신 아직 안 올린 변경은 함께 사라진다. 로컬 데이터를 비우는 것과 같은 대가다.
+    const { hostId } = await addHostWithPassword('doomed', 'pw');
+    await settle();
     pushBlocked = true;
-    await addHostWithPassword('doomed', 'pw');
-    expect(useMobileAppStore.getState().syncOutbox).toHaveLength(2);
+    await act(async () => {
+      await useMobileAppStore.getState().deleteHost(hostId);
+    });
+    expect(useMobileAppStore.getState().syncOutbox).toHaveLength(1);
 
     await act(async () => {
       await useMobileAppStore.getState().logout();
     });
 
     expect(useMobileAppStore.getState().syncOutbox).toEqual([]);
+    expect(useMobileAppStore.getState().syncPosition).toBeNull();
     expect(useMobileAppStore.getState().hosts).toEqual([]);
   });
 
@@ -872,8 +824,12 @@ describe('sync survives the awkward orders', () => {
   it('서버를 바꾸면 큐도 함께 비운다', async () => {
     // 로그아웃과 같은 계정 경계다. 큐만 남기면 **새 서버**로 옛 서버의 변경이 밀려 나간다 —
     // 삭제 항목은 로컬 레코드 없이도 스스로 밀리므로 남의 서버에 툼스톤을 쓴다.
+    const { hostId } = await addHostWithPassword('old-server', 'pw');
+    await settle();
     pushBlocked = true;
-    await addHostWithPassword('old-server', 'pw');
+    await act(async () => {
+      await useMobileAppStore.getState().deleteHost(hostId);
+    });
     expect(useMobileAppStore.getState().syncOutbox.length).toBeGreaterThan(0);
 
     await act(async () => {
@@ -884,6 +840,7 @@ describe('sync survives the awkward orders', () => {
 
     expect(useMobileAppStore.getState().hosts).toEqual([]);
     expect(useMobileAppStore.getState().syncOutbox).toEqual([]);
+    expect(useMobileAppStore.getState().syncPosition).toBeNull();
   });
   it('서버에 더 최신 값이 있으면 큐에 남은 옛 값이 그것을 되돌리지 않는다', async () => {
     // 서버 upsert 는 타임스탬프를 비교하지 않고 덮어쓴다. 그래서 밀기가 실패해 큐에 남은
@@ -924,28 +881,25 @@ describe('sync survives the awkward orders', () => {
     });
     const remoteRevision = server.revision;
 
-    // 당기기만 되는 상태에서 적용한다.
+    // 올리기가 막힌 동안은 그 판을 다시 할 뿐이다(받기도 다음 판으로 미뤄진다) — 서버는 그대로다.
     await sync();
-
-    // 서버 레코드가 옛 값으로 되돌아가지 않았다.
     const afterPull = server
       .snapshot()
       .hosts.find(record => record.id === hostId)!;
     expect(afterPull.updated_at).toBe('2099-01-01T00:00:00.000Z');
     expect(server.revision).toBe(remoteRevision);
-    // 로컬도 서버의 최신을 따랐다.
-    expect(
-      useMobileAppStore.getState().hosts.find(record => record.id === hostId)
-        ?.label,
-    ).toBe('desktop newer');
 
-    // 밀기가 살아나도 마찬가지다 — 로컬은 이미 서버의 최신을 따랐다.
+    // 밀기가 살아나면 옛 값을 올려 보지만 서버는 나중 시각을 지키고, 로컬은 서버의 최신을 따른다.
     pushBlocked = false;
     await settle();
     const settled = server
       .snapshot()
       .hosts.find(record => record.id === hostId)!;
     expect(settled.updated_at).toBe('2099-01-01T00:00:00.000Z');
+    expect(
+      useMobileAppStore.getState().hosts.find(record => record.id === hostId)
+        ?.label,
+    ).toBe('desktop newer');
     expect(useMobileAppStore.getState().syncOutbox).toEqual([]);
   });
 });

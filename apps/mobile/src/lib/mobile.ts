@@ -12,18 +12,13 @@ import type {
   AwsSsoMobileHandoffResponse,
   AwsSsoMobileLoginStartRequest,
   AwsSsoMobileLoginStartResponse,
-  AwsEc2HostRecord,
   ManagedAwsProfilePayload,
-  GroupRecord,
   HostRecord,
   KnownHostRecord,
   LoadedManagedSecretPayload,
-  ManagedSecretPayload,
   SecretMetadataRecord,
-  SnippetRecord,
   SshHostRecord,
   SyncPayloadV2,
-  SyncPushEntry,
   SyncRecord,
   SyncStatus,
   TailnetPayload,
@@ -34,21 +29,13 @@ import type {
   VaultCacheOwner,
 } from '@dolssh/shared-core';
 import {
-  formatSyncRevisionEtag,
-  isAwsEc2HostRecord,
-  isRdpHostRecord,
   isSshHostRecord,
-  isVncHostRecord,
   LEGACY_TOLERATED_HOST_KINDS,
   normalizeServerUrl,
-  normalizeSyncRevisionEtag,
   parseVaultCacheRecord,
   projectSecretMetadata,
-  pushSyncRecordsInBatches,
-  SYNC_DATA_FLOOR_HEADER,
   SYNC_DATA_FLOOR_LEGACY_INTOLERANT_KINDS,
-  SYNC_WATCH_CLIENT_TIMEOUT_MS,
-  VAULT_EPOCH_HEADER,
+  writeTimeAfter,
   type HostSecretInput,
   type MobileSettings,
 } from '@dolssh/shared-core';
@@ -1007,226 +994,12 @@ export async function changeRemoteAccountPassword(
   );
 }
 
-// 조건부 GET 결과(판별 유니온). notModified=true 면 서버 데이터가 마지막 동기화 이후
-// 그대로라 payload 가 없고, 폴링이 적용을 건너뛴다. 200 이면 payload 가 항상 있어
-// 호출부의 도달 불가능한 null 가드가 필요 없다.
-export type SyncSnapshotResult =
-  | { notModified: true; payload: null; etag: null }
-  | { notModified: false; payload: SyncPayloadV2; etag: string | null };
-
-// 서버는 레코드가 0개인 kind 를 키째로 뺀다 — "없는 배열은 빈 배열로 다룬다" 가 응답
-// 계약이다(sync-api listAllSyncRecordsTx). 디코드 쪽에서 kind 마다 막으면 하나 빠뜨리는
-// 순간 `undefined.filter` 가 던지는데, 그 예외는 복호화 실패와 구분되지 않아 "데이터가
-// 손상됐다"로 뜬다(그룹이나 AWS 프로필을 한 번도 안 만든 계정이 그렇게 깨졌다). 그래서
-// 경계에서 한 번만 메꾼다 — 데스크톱 normalizeSyncPayload 와 같은 규칙이다.
-//
-// 모르는 kind 는 그대로 둔다. 우리가 안 읽을 뿐이고, 떨어뜨릴 이유가 없다.
-export function normalizeSyncPayload(
-  payload: Partial<SyncPayloadV2> | null | undefined,
-): SyncPayloadV2 {
-  const empty = buildEmptySyncPayload();
-  const normalized: SyncPayloadV2 = { ...empty, ...(payload ?? {}) };
-  for (const kind of Object.keys(empty) as Array<keyof SyncPayloadV2>) {
-    if (!Array.isArray(normalized[kind])) {
-      normalized[kind] = [];
-    }
-  }
-  return normalized;
-}
-
-export async function fetchSyncSnapshot(
-  serverUrl: string,
-  accessToken: string,
-  ifNoneMatch?: string | null,
-): Promise<SyncSnapshotResult> {
-  const headers: Record<string, string> = {
-    authorization: `Bearer ${accessToken}`,
-    // 안드로이드 기본 HTTP 캐시(OkHttp)를 건너뛴다. 서버가 no-store 를 붙이기 전(v1.9.4 전)에 저장된
-    // 응답이 남아 있으면, 앱이 If-None-Match 를 안 보낸 첫 당기기에 캐시가 그 ETag 를 대신 붙이고 304 를
-    // 받아 옛 본문(계정을 바꿨다면 다른 계정 것)을 200 인 척 넘긴다.
-    'Cache-Control': 'no-cache',
-    ...(await buildClientIdentificationHeaders()),
-  };
-  if (ifNoneMatch) {
-    headers['If-None-Match'] = ifNoneMatch;
-  }
-  const response = await fetchWithOptions(
-    new URL('/sync', normalizeServerUrl(serverUrl)).toString(),
-    { headers },
-  );
-  if (response.status === 304) {
-    // 304 의 ETag 는 보낸 If-None-Match 와 같으므로 소비할 정보가 없다 — null 로 둔다.
-    return { notModified: true, payload: null, etag: null };
-  }
-  if (!response.ok) {
-    throw await toApiError(response);
-  }
-  const payload = normalizeSyncPayload(
-    (await response.json()) as Partial<SyncPayloadV2>,
-  );
-  return {
-    notModified: false,
-    payload,
-    etag: normalizeSyncRevisionEtag(response.headers.get('etag')),
-  };
-}
-
-/**
- * 다른 기기의 변경을 기다린다(서버 GET /sync/watch, 롱폴링). 서버는 20~30초 안에 답한다 —
- * 리비전이 바뀌면 그 순간 changed, 아니면 대기가 끝나 304(unchanged).
- *
- * 그보다 한참(45초) 늦으면 연결이 조용히 죽은 것으로 보고 끊는다. signal 이 abort 되면(앱이
- * 백그라운드로 가는 등) 바로 끊는다. fetchWithOptions 는 타임아웃을 걸면 호출자의 signal 을
- * 덮어써 이 둘을 같이 못 하므로 직접 묶는다.
- */
-export async function watchSyncChanges(
-  serverUrl: string,
-  accessToken: string,
-  ifNoneMatch: string | null,
-  signal: AbortSignal,
-): Promise<{ changed: boolean; etag: string | null }> {
-  const headers: Record<string, string> = {
-    authorization: `Bearer ${accessToken}`,
-    ...(await buildClientIdentificationHeaders()),
-  };
-  if (ifNoneMatch) {
-    headers['If-None-Match'] = ifNoneMatch;
-  }
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  if (signal.aborted) {
-    abort();
-  } else {
-    signal.addEventListener('abort', abort);
-  }
-  const timer = setTimeout(abort, SYNC_WATCH_CLIENT_TIMEOUT_MS);
-  try {
-    const response = await fetch(
-      new URL('/sync/watch', normalizeServerUrl(serverUrl)).toString(),
-      { headers, signal: controller.signal },
-    );
-    if (response.status === 304) {
-      return { changed: false, etag: ifNoneMatch };
-    }
-    if (!response.ok) {
-      throw await toApiError(response);
-    }
-    return {
-      changed: true,
-      etag: normalizeSyncRevisionEtag(response.headers.get('etag')),
-    };
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', abort);
-  }
-}
-
 export async function fetchServerInfo(
   serverUrl: string,
 ): Promise<ServerInfoResponse> {
   return fetchJson<ServerInfoResponse>(
     new URL('/api/info', normalizeServerUrl(serverUrl)).toString(),
   );
-}
-
-export async function postSyncSnapshot(
-  serverUrl: string,
-  accessToken: string,
-  payload: SyncPayloadV2,
-  // 암호화에 쓴 DEK 의 세대(epoch) — 서버가 트랜잭션 안에서 fence 로 대조해, 다른
-  // 기기의 초기화/재설정과 겹친 push 를 커밋 시점에 거부한다(409).
-  vaultEpoch?: number | null,
-  /**
-   * 이 기기가 올리는 데이터가 요구하는 클라이언트 수준. 생략하면 0(요구 없음)이다.
-   *
-   * 모바일도 RDP/VNC 호스트를 보존하므로 호출자는 전체 로컬 호스트에서 계산한 수준을 넘긴다.
-   * 부분 mutation payload 만 보면 계정의 다른 호스트 종류를 놓칠 수 있어 payload 자체로 추론하지
-   * 않는다. 헤더를 안 보내거나 0 으로 보내면 서버 초기화 후 자연 복구가 옛 데스크톱에 새 종류를
-   * 노출할 수 있다.
-   */
-  syncDataFloor?: number | null,
-): Promise<string | null> {
-  const headers: Record<string, string> = {
-    authorization: `Bearer ${accessToken}`,
-    'content-type': 'application/json',
-    ...(await buildClientIdentificationHeaders()),
-  };
-  if (typeof vaultEpoch === 'number' && Number.isSafeInteger(vaultEpoch)) {
-    headers[VAULT_EPOCH_HEADER] = String(vaultEpoch);
-  }
-  // 항상 보낸다. 서버는 헤더가 없으면 0 으로 보지만, 모든 클라이언트가 자기 수준을 선언하는
-  // 편이 규칙이 단순하다 — "안 보낸 것" 과 "0" 을 구분할 일이 없어진다.
-  headers[SYNC_DATA_FLOOR_HEADER] = String(
-    typeof syncDataFloor === 'number' && Number.isSafeInteger(syncDataFloor) && syncDataFloor > 0
-      ? syncDataFloor
-      : 0,
-  );
-  const response = await fetchWithOptions(
-    new URL('/sync', normalizeServerUrl(serverUrl)).toString(),
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    },
-  );
-  if (!response.ok) {
-    throw await toApiError(response);
-  }
-  // 새 리비전을 ETag 형태("<n>")로 돌려줘, 다음 폴링이 내 push 를 다시 당기지 않게 한다.
-  try {
-    const body = (await response.json()) as { revision?: number };
-    if (typeof body.revision === 'number') {
-      return formatSyncRevisionEtag(body.revision);
-    }
-  } catch {
-    // 구버전 서버는 본문이 없을 수 있다 — 다음 폴링이 전체를 한 번 당긴다(무해).
-  }
-  return null;
-}
-
-/**
- * 동기화 올리기를 묶음으로 나눠 보낸다(④, 2026-11-13).
- *
- * 서버 앞의 리버스 프록시는 본문이 크면(nginx 기본 1MB) 서버에 닿기도 전에 413 을 준다. 대기열이 클 때(오프라인에서
- * 많이 고쳤을 때)와 초기화 뒤 통째로 다시 올릴 때 넘는다. 서버는 받은 레코드만 넣거나 고치므로 나눠도 결과가 같다.
- *
- * 묶음 하나가 들어갈 때마다 onSent 로 그 리비전과 실은 레코드를 알린다. 그것만으로 한도를 넘는 레코드는 빼고
- * 돌려준다(나머지는 다 보냈다). 그 밖의 실패는 던진다 — 그때까지 들어간 묶음은 이미 알렸다.
- */
-export async function postSyncSnapshotInBatches(
-  serverUrl: string,
-  accessToken: string,
-  payload: SyncPayloadV2,
-  vaultEpoch?: number | null,
-  syncDataFloor?: number | null,
-  onSent?: (revision: string | null, entries: SyncPushEntry[]) => void,
-): Promise<SyncPushEntry[]> {
-  let revision: string | null = null;
-  const result = await pushSyncRecordsInBatches(
-    payload as unknown as Record<string, SyncRecord[]>,
-    {
-      serverKey: normalizeServerUrl(serverUrl),
-      send: async batch => {
-        try {
-          revision = await postSyncSnapshot(
-            serverUrl,
-            accessToken,
-            batch as unknown as SyncPayloadV2,
-            vaultEpoch,
-            syncDataFloor,
-          );
-          return 'sent';
-        } catch (error) {
-          if (error instanceof ApiError && error.status === 413) {
-            return 'too-large';
-          }
-          throw error;
-        }
-      },
-      onSent: entries => onSent?.(revision, entries),
-    },
-  );
-  return result.tooLarge;
 }
 
 /** 너무 커서 못 올린 레코드를 알리는 문구 — 첫 레코드의 이름과 크기, 더 있으면 그 수. */
@@ -1243,61 +1016,19 @@ export function describeOversizedSyncRecords(
     : t('store.syncRecordsTooLarge', { name: first.label, size, count: rest.length });
 }
 
-/**
- * 레코드를 여는 쪽. 키(base64)를 주면 레코드마다 푼다. 함수를 주면 그것이 연다 — 팀 받기는 앞서 푼 값을 다시
- * 쓰려고 이것을 준다(store/team-sync.ts).
- */
-export type SyncRecordKey = string | ((record: SyncRecord) => unknown);
-
 /** 레코드 하나를 푼다(동기화 봉투, AES-GCM). */
 export function openSyncRecord<T>(record: SyncRecord, keyBase64: string): T {
   return decodeEncryptedPayload<T>(record.encrypted_payload, keyBase64);
 }
 
+/** 레코드들을 푼다 — 지운 표시는 뺀다. */
 export function decodeSyncRecords<T>(
   records: SyncRecord[],
-  key: SyncRecordKey,
-): T[] {
-  const open =
-    typeof key === 'string'
-      ? (record: SyncRecord) =>
-          decodeEncryptedPayload<T>(record.encrypted_payload, key)
-      : (record: SyncRecord) => key(record) as T;
-  return records.filter(record => !record.deleted_at).map(open);
-}
-
-/**
- * 서버가 알려 준 삭제(tombstone). `decodeSyncRecords` 가 이것을 걸러 내므로, 병합이
- * "서버에 없다 = 지워졌다" 와 "서버에 없다 = 아직 안 올렸다" 를 구분하려면 따로 꺼내야 한다.
- */
-export function decodeSyncTombstones(
-  records: SyncRecord[],
-): Array<{ id: string; deletedAt: string }> {
-  return records
-    .filter(record => Boolean(record.deleted_at))
-    .map(record => ({ id: record.id, deletedAt: record.deleted_at as string }));
-}
-
-export function decodeSshHosts(
-  payload: SyncPayloadV2,
   keyBase64: string,
-): SshHostRecord[] {
-  return decodeSyncRecords<HostRecord>(payload.hosts, keyBase64).filter(
-    isSshHostRecord,
-  );
-}
-
-export function decodeSupportedHosts(
-  payload: SyncPayloadV2,
-  key: SyncRecordKey,
-): HostRecord[] {
-  return decodeSyncRecords<HostRecord>(payload.hosts, key).filter(
-    host =>
-      isSshHostRecord(host) ||
-      isAwsEc2HostRecord(host) ||
-      isRdpHostRecord(host) ||
-      isVncHostRecord(host),
-  );
+): T[] {
+  return records
+    .filter(record => !record.deleted_at)
+    .map(record => openSyncRecord<T>(record, keyBase64));
 }
 
 export function resolveMobileSyncDataFloor(
@@ -1306,190 +1037,6 @@ export function resolveMobileSyncDataFloor(
   return hosts.some(host => !LEGACY_TOLERATED_HOST_KINDS.has(host.kind))
     ? SYNC_DATA_FLOOR_LEGACY_INTOLERANT_KINDS
     : 0;
-}
-
-export function decodeGroups(
-  payload: SyncPayloadV2,
-  key: SyncRecordKey,
-): GroupRecord[] {
-  return decodeSyncRecords<GroupRecord>(payload.groups, key);
-}
-
-export function decodeKnownHosts(
-  payload: SyncPayloadV2,
-  key: SyncRecordKey,
-): KnownHostRecord[] {
-  return decodeSyncRecords<KnownHostRecord>(payload.knownHosts, key);
-}
-
-export function decodeManagedSecrets(
-  payload: SyncPayloadV2,
-  key: SyncRecordKey,
-): ManagedSecretsMap {
-  const next: ManagedSecretsMap = {};
-  for (const record of decodeSyncRecords<ManagedSecretPayload>(
-    payload.secrets,
-    key,
-  )) {
-    next[record.secretRef] = record;
-  }
-  return next;
-}
-
-export function decodeAwsProfiles(
-  payload: SyncPayloadV2,
-  key: SyncRecordKey,
-): ManagedAwsProfilePayload[] {
-  return decodeSyncRecords<ManagedAwsProfilePayload>(
-    payload.awsProfiles,
-    key,
-  ).sort((left, right) => compareText(left.name, right.name));
-}
-
-export function decodeTailnets(
-  payload: SyncPayloadV2,
-  key: SyncRecordKey,
-): TailnetPayload[] {
-  // 구버전 서버는 tailnets 필드 자체를 모른다.
-  return decodeSyncRecords<TailnetPayload>(payload.tailnets ?? [], key)
-    .filter(
-      tailnet => typeof tailnet.id === 'string' && tailnet.id.trim().length > 0,
-    )
-    .sort((left, right) => compareText(left.label, right.label));
-}
-
-export function decodeSnippets(
-  payload: SyncPayloadV2,
-  key: SyncRecordKey,
-): SnippetRecord[] {
-  // 구버전 서버는 snippets 필드 자체를 모른다.
-  return decodeSyncRecords<SnippetRecord>(payload.snippets ?? [], key).sort(
-    (left, right) => compareText(left.label, right.label),
-  );
-}
-
-export function buildKnownHostsSyncPayload(
-  knownHosts: KnownHostRecord[],
-  keyBase64: string,
-): SyncPayloadV2 {
-  return {
-    ...buildEmptySyncPayload(),
-    knownHosts: knownHosts.map(record => ({
-      id: record.id,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-  };
-}
-
-// 호스트 생성·수정·삭제를 서버로 push 할 때 쓰는 부분 스냅샷.
-// POST /sync 는 레코드 단위 업서트(last-write-wins)라 담은 레코드만 반영된다.
-// 삭제는 tombstone(빈 payload + deleted_at) — 서버·데스크톱과 같은 규약이다.
-// 자격증명(secrets)은 secretRef 를 레코드 id 로 쓴다(데스크톱 sync-service 와 동일).
-export function buildHostMutationSyncPayload(
-  input: {
-    hosts?: HostRecord[];
-    secrets?: ManagedSecretPayload[];
-    deletedHosts?: Array<{ id: string; deletedAt: string }>;
-    /**
-     * 바뀐 그룹. 그룹 이름을 바꾸면 그 아래 호스트의 `groupName`(경로 문자열)도 함께
-     * 바뀌므로, 보통 `hosts` 와 같이 넘어온다.
-     */
-    groups?: GroupRecord[];
-    deletedGroups?: Array<{ id: string; deletedAt: string }>;
-    /** 바뀐 것만 보낸다. 예전에는 신뢰할 때마다 전체 목록을 밀었다. */
-    knownHosts?: KnownHostRecord[];
-  },
-  keyBase64: string,
-): SyncPayloadV2 {
-  return {
-    ...buildEmptySyncPayload(),
-    groups: [
-      ...(input.groups ?? []).map(record => ({
-        id: record.id,
-        encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-        updated_at: record.updatedAt,
-      })),
-      ...(input.deletedGroups ?? []).map(record => ({
-        id: record.id,
-        encrypted_payload: '',
-        updated_at: record.deletedAt,
-        deleted_at: record.deletedAt,
-      })),
-    ],
-    hosts: [
-      ...(input.hosts ?? []).map(record => ({
-        id: record.id,
-        encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-        updated_at: record.updatedAt,
-      })),
-      ...(input.deletedHosts ?? []).map(record => ({
-        id: record.id,
-        encrypted_payload: '',
-        updated_at: record.deletedAt,
-        deleted_at: record.deletedAt,
-      })),
-    ],
-    secrets: (input.secrets ?? []).map(record => ({
-      id: record.secretRef,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-    knownHosts: (input.knownHosts ?? []).map(record => ({
-      id: record.id,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-  };
-}
-
-// 초기화(reset) 후 재설정의 자연 복구 경로: 이 기기에 남아 있는(아직 복호화돼 있는)
-// 로컬 데이터를 새 DEK 로 재암호화해 통째로 올린다 — 데스크톱의 "로컬 보존 → 첫 push
-// 재업로드"와 같은 시맨틱. 첫 pull 이 빈 서버 스냅샷으로 로컬을 비우기 전에 실행해야 한다.
-export function buildLocalStateSyncPayload(
-  input: {
-    hosts: HostRecord[];
-    groups: GroupRecord[];
-    knownHosts: KnownHostRecord[];
-    secrets: ManagedSecretPayload[];
-    awsProfiles: ManagedAwsProfilePayload[];
-    tailnets: TailnetPayload[];
-  },
-  keyBase64: string,
-): SyncPayloadV2 {
-  return {
-    ...buildEmptySyncPayload(),
-    hosts: input.hosts.map(record => ({
-      id: record.id,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-    groups: input.groups.map(record => ({
-      id: record.id,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-    knownHosts: input.knownHosts.map(record => ({
-      id: record.id,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-    secrets: input.secrets.map(record => ({
-      id: record.secretRef,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-    awsProfiles: input.awsProfiles.map(record => ({
-      id: record.id,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-    tailnets: input.tailnets.map(record => ({
-      id: record.id,
-      encrypted_payload: encodeEncryptedPayload(record, keyBase64),
-      updated_at: record.updatedAt,
-    })),
-  };
 }
 
 export function buildKnownHostRecord(
@@ -1509,7 +1056,8 @@ export function buildKnownHostRecord(
     fingerprintSha256: info.fingerprintSha256,
     createdAt: existing?.createdAt ?? now,
     lastSeenAt: now,
-    updatedAt: now,
+    // 다시 믿는 것이면 그 레코드의 앞선 시각보다 뒤로(시계가 빠른 다른 기기가 쓴 레코드에 지지 않게).
+    updatedAt: writeTimeAfter(now, existing?.updatedAt),
   };
 }
 
@@ -1546,7 +1094,7 @@ export function mergePromptedSecrets(
     passphrase: prompt.passphrase ?? previous?.passphrase,
     privateKeyPem: prompt.privateKeyPem ?? previous?.privateKeyPem,
     certificateText: prompt.certificateText ?? previous?.certificateText,
-    updatedAt: now,
+    updatedAt: writeTimeAfter(now, previous?.updatedAt),
   };
 }
 

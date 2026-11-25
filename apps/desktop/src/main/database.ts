@@ -121,7 +121,7 @@ import {
 import type { LocalHistoryOwner } from './local-history-scope';
 import { PERSONAL_VAULT_ROOT, type VaultRoot } from './vault-root';
 import { decodeSecretFromStorage, encodeSecretForStorage } from './secret-store';
-import { takeRemovedTeamWriteTime, teamRecordWriteTime, writeTimeAfter } from './team-write-times';
+import { takeRemovedVaultWriteTime, vaultRecordWriteTime, writeTimeAfter } from './vault-write-times';
 import { getServerUrlValidationMessage } from '../common/shared-messages';
 
 function nowIso(): string {
@@ -2035,7 +2035,8 @@ export class SettingsRepository {
 
       if (input.globalTerminalThemeId) {
         state.terminal.globalThemeId = input.globalTerminalThemeId;
-        state.terminal.globalThemeUpdatedAt = nowIso();
+        // 동기화하는 설정이다 — 다른 기기 시계가 빨라도 지지 않게 있던 시각보다 뒤로(vault-write-times.ts).
+        state.terminal.globalThemeUpdatedAt = writeTimeAfter(nowIso(), state.terminal.globalThemeUpdatedAt);
       }
 
       // **`null` 과 생략을 가른다.** null 은 "전역을 따른다"(로컬 전용 팔레트 해제)이고
@@ -2999,9 +3000,9 @@ export class AwsProfileRepository {
 
   upsert(payload: ManagedAwsProfilePayload): ManagedAwsProfilePayload {
     const updatedAt = payload.updatedAt || nowIso();
-    // 팀 볼트면 시각을 있던 것보다 뒤로 — 팀에 올리는 시각은 잠근 값 안의 것이라 레코드 쪽 맞추기가 닿지 않는다
-    // (team-write-times.ts). 시각을 그대로 둔 저장은 그대로다.
-    const previous = this.root.teamId ? this.getMetadataById(payload.id)?.updatedAt : undefined;
+    // 시각을 있던 것보다 뒤로 — 올리는 시각은 잠근 값 안의 것이라 레코드 쪽 맞추기가 닿지 않는다(vault-write-times.ts).
+    // 시각을 그대로 둔 저장은 그대로다.
+    const previous = this.getMetadataById(payload.id)?.updatedAt;
     const nextPayload: ManagedAwsProfilePayload = {
       ...payload,
       name: payload.name.trim(),
@@ -3106,14 +3107,12 @@ export class SyncOutboxRepository {
         const nextRecord: SyncDeletionRecord = {
           kind,
           recordId,
-          // 팀 볼트의 지움은 그 레코드의 마지막 시각보다 뒤여야 서버가 받는다(team-write-times.ts). 같은 지움을 다시 남겨도
+          // 지움은 그 레코드의 마지막 시각보다 뒤여야 서버가 받는다(vault-write-times.ts). 같은 지움을 다시 남겨도
           // 앞당기지 않는다.
-          deletedAt: this.root.teamId
-            ? laterTime(
-                writeTimeAfter(deletedAt, this.lastTeamWriteTime(state, kind, recordId)),
-                currentIndex >= 0 ? outbox[currentIndex]!.deletedAt : null
-              )
-            : deletedAt
+          deletedAt: laterTime(
+            writeTimeAfter(deletedAt, this.lastWriteTime(state, kind, recordId)),
+            currentIndex >= 0 ? outbox[currentIndex]!.deletedAt : null
+          )
         };
         if (currentIndex >= 0) {
           outbox[currentIndex] = nextRecord;
@@ -3125,17 +3124,16 @@ export class SyncOutboxRepository {
   }
 
   /**
-   * 팀 볼트에서 지울 그 레코드의 마지막 시각 — 아직 있으면 그 레코드의 것(비밀값은 잠근 값 안의 것), 먼저 지웠으면 지울 때
+   * 볼트에서 지울 그 레코드의 마지막 시각 — 아직 있으면 그 레코드의 것(비밀값은 잠근 값 안의 것), 먼저 지웠으면 지울 때
    * 기억해 둔 것.
    */
-  private lastTeamWriteTime(state: DesktopStateFile, kind: SyncKind, recordId: string): string | null {
-    const teamId = this.root.teamId as string;
-    const removed = takeRemovedTeamWriteTime(teamId, kind, recordId);
+  private lastWriteTime(state: DesktopStateFile, kind: SyncKind, recordId: string): string | null {
+    const removed = takeRemovedVaultWriteTime(this.root.vaultId, kind, recordId);
     if (kind === 'secrets') {
       const stored = this.root.secure(state).managedSecretsByRef[recordId];
       return (stored ? readSecretUpdatedAt(stored) : null) ?? removed;
     }
-    return teamRecordWriteTime(this.root.data(state), kind, recordId) ?? removed;
+    return vaultRecordWriteTime(this.root.data(state), kind, recordId) ?? removed;
   }
 
   clear(kind: SyncKind, recordId: string): void {

@@ -6,7 +6,7 @@ import { createSyncedTeam as createSyncedTeamIn, host, open, sshDraft, TEAM_ID }
 
 // 다른 팀원 기기의 시계가 빠르면 그 사람이 막 고친 레코드의 시각이 내 '지금'보다 뒤다. 예전에는 그 레코드를 내가 고쳐도
 // 올라가지 않고(서버 사본보다 옛것) 다음 받기에서 그 사람 것으로 덮였고, 지운 것은 서버가 무시해 바로 되살아났다(2026-11-02
-// 리뷰). 지금은 팀 볼트에 쓰는 시각을 내가 본 시각보다 뒤로 적는다(team-write-times.ts).
+// 리뷰). 지금은 팀 볼트에 쓰는 시각을 내가 본 시각보다 뒤로 적는다(vault-write-times.ts).
 
 let tempDir = "";
 
@@ -78,9 +78,9 @@ describe("team records written after a teammate whose clock runs ahead", () => {
   it("pushes my edit just after their time and keeps it after the next pull", async () => {
     const theirTime = theirNow(HOUR);
     const team = await teamWithTheirRecord("hosts", "team-a", host("team-a", { label: "theirs" }), theirTime);
-    // 받은 것은 다시 올리지 않는다.
+    // 받은 것은 다시 올리지 않는다(감시는 늘 열려 있으니 뺀다).
     await team.service.pushDirty();
-    expect(team.server.requests).toEqual([]);
+    expect(team.server.requests.filter((request) => request.path !== "/sync/watch")).toEqual([]);
 
     new team.database.HostRepository(team.root).update("team-a", sshDraft("mine"));
     await team.service.pushDirty();

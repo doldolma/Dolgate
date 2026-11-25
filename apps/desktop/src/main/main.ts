@@ -10,7 +10,7 @@ import {
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import type { DesktopWindowLaunchIntent, DesktopWindowState } from '@shared';
+import type { DesktopWindowLaunchIntent } from '@shared';
 import {
   ActivityLogRepository,
   AwsProfileRepository,
@@ -37,6 +37,7 @@ import { AuthService } from './auth-service';
 import { AwsService } from './aws-service';
 import { AwsSsmTunnelService } from './aws-ssm-tunnel-service';
 import { ipcChannels } from '../common/ipc-channels';
+import { wireWindowStateEvents } from './window-state';
 import { APP_LOCALE_QUERY_PARAM } from '../common/i18n/locale';
 import { CoreManager } from './core-manager';
 import { getMainLocale, initMainI18n, onMainLocaleChanged, t } from './i18n';
@@ -53,6 +54,7 @@ import { isSecureStorageUsable, SecretStore } from './secret-store';
 import { SessionShareService } from './session-share-service';
 import { SessionReplayService } from './session-replay-service';
 import { SyncService } from './sync-service';
+import { createDesktopServerInfoReader } from './server-info';
 import { TeamSyncService } from './team-sync-service';
 import { TeamApi } from './team-api';
 import { TeamHistoryService } from './team-history-service';
@@ -343,6 +345,9 @@ if (termiusHelperArgIndex >= 0) {
     }
   };
   const authService = new AuthService(secretStore, desktopConfigService, settingsRepository, appendActivityLog);
+  // 서버 정보(/api/info)는 앱에서 한 곳이 읽는다 — 로그인과 동기화를 시작할 때 새로 읽고, 팀 동기화·팀 기록이 그 값을 함께 쓴다.
+  const serverInfo = createDesktopServerInfoReader();
+  authService.setServerInfoReader(serverInfo);
   const coreManager = new CoreManager(
     (entry) => {
       appendActivityLog(entry);
@@ -419,6 +424,7 @@ if (termiusHelperArgIndex >= 0) {
     tailnetRepository,
     savedWorkspaceRepository
   );
+  syncService.setServerInfoReader(serverInfo);
   const sessionShareService = new SessionShareService(authService, coreManager);
   const sessionReplayService = new SessionReplayService(settingsRepository, coreManager);
   // 녹화가 보존 한도로 prune되거나(또는 로그인 시 재조정) 하면, 더 이상 파일이 없는 세션 로그의
@@ -456,6 +462,7 @@ if (termiusHelperArgIndex >= 0) {
   const teamApi = new TeamApi(authService);
   const teamHistoryService = new TeamHistoryService({
     api: teamApi,
+    serverInfo,
     openTeamAccess: (teamId) => teamSyncService.openTeamAccess(teamId),
   });
   // 쓴 기록마다 — 화면에 알리고(잇따라 쓰면 모아 한 번), 팀 볼트 것이면 팀 기록에 올린다.
@@ -502,6 +509,7 @@ if (termiusHelperArgIndex >= 0) {
   const teamSyncService = new TeamSyncService({
     auth: authService,
     secretStore,
+    serverInfo,
     onTeamForgotten: (teamId, hostIds) => {
       // 팀 볼트를 지우기 직전이다 — 그 팀 호스트의 열린 연결을 닫는다(빠진 사람의 접근을 바로 끊는다). 로그아웃이면 이미
       // 다 닫혀 닫을 것이 없다.
@@ -535,6 +543,10 @@ if (termiusHelperArgIndex >= 0) {
       }
     },
   });
+
+  // 동기화 루프 하나가 개인과 팀 볼트를 함께 맞춘다(개인 동기화가 루프를 맡고, 팀 볼트는 팀 동기화가 넘긴다).
+  syncService.setTeams(teamSyncService);
+  teamSyncService.setLoop(syncService);
 
   // 브라우저의 링크 페이지가 넘긴 초대 링크 — 작업 창 하나에 알리고 앞으로 가져온다. 그 창이 가져가 참여 카드를
   // 띄운다. 여럿에 알리면 뒤에 있는 창이 먼저 가져가 카드가 안 보이는 곳에 뜰 수 있고, 재생·채팅 창은 카드를
@@ -605,20 +617,10 @@ if (termiusHelperArgIndex >= 0) {
     // 그 tailnet 을 쓰는 호스트가 "is not configured" 로 실패한다.
     coreManager.pushTailnetConfigs();
     broadcastWorkspaceChanged();
-    // 팀 목록이 바뀌면 서버가 개인 리비전을 올린다 — 개인 pull 이 적용될 때마다 팀 목록을 다시 읽는다.
-    // 앱을 켤 때와 볼트를 열 때도 첫 개인 pull 이 여기로 온다.
-    void teamSyncService.refreshTeams().catch(() => undefined);
   });
-  // 개인 동기화가 실패해도 팀 동기화는 따로 띄운다. 위의 pull 적용만 기다리면 개인 쪽 실패에 팀 볼트까지 묶인다.
-  // 팀 목록 읽기는 이미 열린 팀을 다시 열지 않는다.
-  syncService.setOnBootstrapFailed(() => {
-    void teamSyncService.refreshTeams().catch(() => undefined);
-  });
-  // 로그인 상태로 들어올 때(오프라인·서버 기다리기에서 돌아올 때 포함)도 팀 목록을 다시 읽는다. 토큰 갱신이 네트워크
-  // 끊김과 겹쳐 잠깐 offline-authenticated 가 되면 팀 감시가 그 팀을 내려놓는데, 개인 쪽에 바뀐 게 없으면 위의 개인
-  // pull 이 오지 않아 팀 받기·올리기가 다시 서지 않았다.
+  // 로그인 상태로 들어올 때(오프라인·서버 기다리기에서 돌아올 때 포함) 동기화 루프를 다시 띄운다 — 끊긴 동안 멈춰 있었다.
   authService.setOnAuthenticated(() => {
-    void teamSyncService.refreshTeams().catch(() => undefined);
+    void syncService.bootstrap().catch(() => undefined);
   });
   syncService.setOnPurgedSyncedCache(() =>
     awsService.purgeManagedProfileArtifacts()
@@ -721,51 +723,6 @@ if (termiusHelperArgIndex >= 0) {
     } catch (error) {
       await authService.forceUnauthenticated(error instanceof Error ? error.message : t('auth.browserExchangeFailed'));
     }
-  }
-
-  function buildWindowState(window: BrowserWindow): DesktopWindowState {
-    return {
-      isMaximized: window.isMaximized(),
-      isFullScreen: window.isFullScreen()
-    };
-  }
-
-  function wireWindowStateEvents(window: BrowserWindow): void {
-    // 마지막으로 보낸 상태. resize 는 드래그 한 번에 수십 번 오므로, 값이 실제로 바뀔 때만 보낸다.
-    let last: DesktopWindowState | null = null;
-    const emitState = () => {
-      if (window.isDestroyed()) {
-        return;
-      }
-      const state = buildWindowState(window);
-      if (
-        last &&
-        last.isMaximized === state.isMaximized &&
-        last.isFullScreen === state.isFullScreen
-      ) {
-        return;
-      }
-      last = state;
-      window.webContents.send(ipcChannels.window.stateChanged, state);
-    };
-
-    // 어느 이벤트 하나에 기대지 않는다.
-    //
-    // 렌더러가 들고 있는 창 상태는 거울일 뿐이라, 전이 이벤트를 한 번 놓치면 그 뒤로 계속 어긋난
-    // 채 남는다 — 전체화면인데 탭이 보이고, 창으로 돌아오면 탭이 사라지는 뒤집힘이 그것이다.
-    // Windows 의 frame:false 창에서는 전체화면 전이가 enter/leave 없이 크기 변화로만 오는 경우가
-    // 있어서(실측) 그 상황이 실제로 일어난다.
-    //
-    // 그래서 창의 기하·표시가 바뀔 수 있는 이벤트를 모두 듣는다. 위의 중복 제거가 있어 값이 실제로
-    // 바뀔 때만 한 번 나가므로, resize 처럼 자주 오는 것을 넣어도 비용이 없다.
-    window.on('maximize', emitState);
-    window.on('unmaximize', emitState);
-    window.on('enter-full-screen', emitState);
-    window.on('leave-full-screen', emitState);
-    window.on('resize', emitState);
-    window.on('restore', emitState);
-    window.on('show', emitState);
-    window.on('focus', emitState);
   }
 
   async function createWindow(
@@ -1159,7 +1116,6 @@ if (termiusHelperArgIndex >= 0) {
     // 바로 다시 붙어, 잠든 사이 다른 기기에서 바뀐 것을 곧장 받는다.
     const notifyResume = () => {
       syncService.interruptWatch();
-      teamSyncService.interruptWatches();
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) {
           window.webContents.send(ipcChannels.system.resume);

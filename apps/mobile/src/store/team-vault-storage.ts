@@ -9,6 +9,9 @@ import type { MobileTeamVault } from './team-sync';
  *
  * 그래서 팀마다 가벼운 칸(이름·역할·상태·내 칸·못 올린 변경)과 레코드(호스트·그룹 등)를 따로 둔다. 레코드는 조각으로 나눠
  * 쓰고, 바뀐 팀의 바뀐 쪽만 쓴다. 레코드는 세대를 올려 새 조각을 다 쓴 뒤 목차를 바꾼다 — 쓰다 꺼져도 앞 세대가 그대로다.
+ *
+ * 다시 켤 때 이어 갈 팀 받기의 자리(syncPosition)는 목차에 둔다 — 그 자리까지 담은 레코드 세대와 한 번에 바뀌게. 다른 칸에
+ * 두면 쓰다 꺼졌을 때 옛 레코드에 새 자리가 붙어, 다시 켠 뒤 그 사이 바뀐 것을 영영 받지 않는다.
  */
 
 /** 앱 저장소(AsyncStorage)에서 쓰는 몫. */
@@ -44,6 +47,8 @@ interface IndexEntry {
   /** 레코드 조각의 세대 — 새로 쓸 때마다 하나씩 올린다. */
   gen: number;
   chunks: number;
+  /** 다시 켤 때 이어 갈 팀 받기의 자리(MobileTeamVault.syncPosition) — 모양은 팀 동기화가 읽을 때 본다. */
+  position?: unknown;
 }
 
 interface Written extends IndexEntry {
@@ -74,7 +79,9 @@ function recordsOf(vault: MobileTeamVault): Pick<MobileTeamVault, RecordField> {
   };
 }
 
-function metaOf(vault: MobileTeamVault): Omit<MobileTeamVault, RecordField> {
+function metaOf(
+  vault: MobileTeamVault,
+): Omit<MobileTeamVault, RecordField | 'syncPosition'> {
   const {
     hosts: _hosts,
     groups: _groups,
@@ -82,6 +89,7 @@ function metaOf(vault: MobileTeamVault): Omit<MobileTeamVault, RecordField> {
     awsProfiles: _awsProfiles,
     tailnets: _tailnets,
     snippets: _snippets,
+    syncPosition: _position,
     ...meta
   } = vault;
   return meta;
@@ -100,12 +108,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** 읽은 칸을 팀 칸으로 — 모양이 틀리면 null(그 팀은 다시 받는다). */
-function toVault(meta: unknown, records: unknown): MobileTeamVault | null {
+function toVault(
+  meta: unknown,
+  records: unknown,
+  position: unknown,
+): MobileTeamVault | null {
   if (!isRecord(meta) || typeof meta.id !== 'string' || !meta.id) {
     return null;
   }
   const source = isRecord(records) ? records : {};
-  const vault = { ...meta } as Record<string, unknown>;
+  const { syncPosition: _ignored, ...rest } = meta;
+  const vault = { ...rest } as Record<string, unknown>;
+  if (position !== undefined) {
+    vault.syncPosition = position;
+  }
   for (const field of RECORD_FIELDS) {
     vault[field] = Array.isArray(source[field]) ? source[field] : [];
   }
@@ -183,6 +199,7 @@ export function createTeamVaultStore(
         const vault = toVault(
           JSON.parse(rawMeta),
           entry.chunks > 0 ? JSON.parse(parts.join('')) : {},
+          entry.position,
         );
         if (vault && vault.id === entry.id && !next.has(vault.id)) {
           vaults.push(vault);
@@ -243,24 +260,31 @@ export function createTeamVaultStore(
         chunks = parts.length;
       }
       await storage.setItem(teamVaultMetaKey(vault.id), JSON.stringify(metaOf(vault)));
-      next.set(vault.id, { id: vault.id, gen, chunks, vault });
+      next.set(vault.id, {
+        id: vault.id,
+        gen,
+        chunks,
+        ...(vault.syncPosition ? { position: vault.syncPosition } : {}),
+        vault,
+      });
     }
     for (const entry of written.values()) {
       if (!next.has(entry.id)) {
         stale.push(teamVaultMetaKey(entry.id), ...chunkKeysOf(entry));
       }
     }
-    const indexOf = (map: Map<string, Written>) =>
-      JSON.stringify(
-        [...map.values()].map(({ id, gen, chunks }) => ({ id, gen, chunks })),
-      );
+    const entriesOf = (map: Map<string, Written>) =>
+      [...map.values()].map(({ id, gen, chunks, position }) => ({
+        id,
+        gen,
+        chunks,
+        ...(position !== undefined ? { position } : {}),
+      }));
+    const indexOf = (map: Map<string, Written>) => JSON.stringify(entriesOf(map));
     if (!indexed || indexOf(written) !== indexOf(next)) {
       await storage.setItem(
         TEAM_VAULTS_INDEX_KEY,
-        JSON.stringify({
-          v: 1,
-          teams: [...next.values()].map(({ id, gen, chunks }) => ({ id, gen, chunks })),
-        }),
+        JSON.stringify({ v: 1, teams: entriesOf(next) }),
       );
       indexed = true;
     }

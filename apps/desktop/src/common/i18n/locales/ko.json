@@ -2910,7 +2910,9 @@
     "recordTooLarge": "'{{name}}' 항목이 너무 커서({{size}}) 동기화하지 못했습니다. 크기를 줄이거나 지우면 다시 동기화됩니다.",
     "recordsTooLarge": "'{{name}}' 항목({{size}}) 외 {{count}}개가 너무 커서 동기화하지 못했습니다. 크기를 줄이거나 지우면 다시 동기화됩니다.",
     "uploadFailed": "동기화 업로드에 실패했습니다.",
-    "fetchFailed": "동기화 데이터 조회에 실패했습니다."
+    "fetchFailed": "동기화 데이터 조회에 실패했습니다.",
+    "vaultKeyChanged": "다른 기기에서 동기화 암호가 바뀌었습니다. 새 동기화 암호로 잠금을 해제해 주세요.",
+    "clientOutdated": "이 데이터를 동기화하려면 앱을 업데이트해 주세요."
   },
   "teams": {
     "nameRequired": "팀 이름을 입력해 주세요.",

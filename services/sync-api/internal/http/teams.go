@@ -3,7 +3,6 @@ package http
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"regexp"
@@ -59,19 +58,6 @@ func registerTeamRoutes(
 		ctx.Next()
 	}
 
-	// touchPersonal 은 팀 목록이 바뀐 사람의 개인 리비전을 올리고 개인 감시를 깨운다 — 그 사람의 다른
-	// 기기가 GET /teams 를 다시 읽게. 팀 쪽 트랜잭션이 커밋된 뒤 따로 한다(잠금 순서 users → teams 를
-	// 거꾸로 잡지 않으려고). 실패해도 응답은 성공이다 — 다음 GET /teams 에서 맞춰진다.
-	touchPersonal := func(ctx *gin.Context, userIDs ...string) {
-		background := context.WithoutCancel(ctx.Request.Context())
-		if err := dataStore.TouchSyncRevisions(background, userIDs); err != nil {
-			log.Printf("teams: 개인 리비전 올리기 실패: %v", err)
-		}
-		for _, userID := range userIDs {
-			syncWatch.notify(userID)
-		}
-	}
-
 	teams := router.Group("/teams")
 	teams.Use(authMiddleware(authService), requireExistingUser, noStore)
 
@@ -106,12 +92,20 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		touchPersonal(ctx, userID)
+		touchTeams(ctx, dataStore, syncWatch, userID)
 		ctx.JSON(http.StatusCreated, teamSummaryJSON(team))
 	})
 
+	// 팀 목록과 그 리비전. 리비전을 목록보다 먼저 읽는다 — 팀 목록 리비전은 바뀐 것이 커밋된 뒤에 오르므로, 이 순서면
+	// 앱이 '새 리비전 + 옛 목록'을 받아 그 바뀐 것을 영영 모르는 일이 없다(옛 리비전 + 새 목록이면 다음 감시가 다시 읽게 한다).
 	teams.GET("", func(ctx *gin.Context) {
-		list, err := dataStore.ListTeamsForUser(ctx.Request.Context(), ctx.GetString("userId"))
+		userID := ctx.GetString("userId")
+		gate, err := dataStore.GetSyncGate(ctx.Request.Context(), userID)
+		if err != nil {
+			logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
+			return
+		}
+		list, err := dataStore.ListTeamsForUser(ctx.Request.Context(), userID)
 		if err != nil {
 			respondTeamError(ctx, err)
 			return
@@ -120,7 +114,7 @@ func registerTeamRoutes(
 		for _, team := range list {
 			items = append(items, teamSummaryJSON(team))
 		}
-		ctx.JSON(http.StatusOK, gin.H{"teams": items})
+		ctx.JSON(http.StatusOK, gin.H{"teams": items, "teamsRevision": gate.TeamsRevision})
 	})
 
 	team := teams.Group("/:teamId")
@@ -159,7 +153,7 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		syncWatch.notifyTeam(teamID)
+		touchTeamMembers(ctx, dataStore, syncWatch, teamID)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -170,9 +164,7 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		// 팀 감시를 기다리던 기기는 깨어나 404 를 받고, 개인 감시로는 팀 목록이 바뀐 것을 안다.
-		syncWatch.notifyTeam(teamID)
-		touchPersonal(ctx, memberIDs...)
+		touchTeams(ctx, dataStore, syncWatch, memberIDs...)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -189,7 +181,8 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		syncWatch.notifyTeam(teamID)
+		// 두 사람의 역할이 바뀌었다.
+		touchTeams(ctx, dataStore, syncWatch, ctx.GetString("userId"), request.UserID)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -230,8 +223,7 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		syncWatch.notifyTeam(teamID)
-		touchPersonal(ctx, targetID)
+		touchTeams(ctx, dataStore, syncWatch, targetID)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -242,8 +234,8 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		syncWatch.notifyTeam(teamID)
-		touchPersonal(ctx, targetID)
+		// 빠진 사람과, 멤버 수가 바뀐 남은 멤버들.
+		touchTeamMembers(ctx, dataStore, syncWatch, teamID, targetID)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -255,8 +247,8 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		syncWatch.notifyTeam(teamID)
-		touchPersonal(ctx, userID)
+		// 나간 사람과, 멤버 수가 바뀌거나 소유자를 이은 남은 멤버들.
+		touchTeamMembers(ctx, dataStore, syncWatch, teamID, userID)
 		ctx.JSON(http.StatusOK, gin.H{"teamDeleted": result.TeamDeleted})
 	})
 
@@ -279,7 +271,8 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		syncWatch.notifyTeam(teamID)
+		// 그 사람의 팀 목록에 키 사본이 생겼다 — 들어오는 순간 목록을 읽은 다른 기기는 사본이 없어 그 팀을 열지 못했다.
+		touchTeams(ctx, dataStore, syncWatch, ctx.GetString("userId"))
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -320,7 +313,6 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		syncWatch.notifyTeam(teamID)
 		ctx.JSON(http.StatusCreated, teamInviteJSON(invite))
 	})
 
@@ -343,7 +335,6 @@ func registerTeamRoutes(
 			respondTeamError(ctx, err)
 			return
 		}
-		syncWatch.notifyTeam(teamID)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -407,6 +398,17 @@ func registerTeamRoutes(
 			ctx.Status(http.StatusNotModified)
 			return
 		}
+		// 바뀐 것만 받기 — 개인 GET /sync?since= 와 같은 모양·규칙(팀은 볼트 세대를 보지 않는다). 읽기 전용 멤버도 받는다.
+		if since, ok := ctx.GetQuery("since"); ok {
+			changes, err := dataStore.GetTeamSyncChanges(ctx.Request.Context(), ctx.Param("teamId"), ctx.GetString("userId"), parseRevisionQuery(since))
+			if err != nil {
+				respondTeamError(ctx, err)
+				return
+			}
+			ctx.Header("ETag", syncRevisionETag(changes.Revision))
+			ctx.JSON(http.StatusOK, newSyncChangesResponse(changes))
+			return
+		}
 		revision, payload, err := dataStore.GetTeamSyncSnapshot(ctx.Request.Context(), ctx.Param("teamId"), ctx.GetString("userId"))
 		if err != nil {
 			respondTeamError(ctx, err)
@@ -420,9 +422,14 @@ func registerTeamRoutes(
 		teamID := ctx.Param("teamId")
 		// 계정 수준과 같이, 레코드를 받기 전에 올린다 — 그 사이 붙은 옛 앱이 새 레코드를 받아 가지 않게.
 		if floor := parseTeamDataFloorHeader(ctx.GetHeader(syncDataFloorHeader)); floor > 0 {
-			if err := dataStore.RaiseTeamDataFloor(ctx.Request.Context(), teamID, floor); err != nil {
+			raised, err := dataStore.RaiseTeamDataFloor(ctx.Request.Context(), teamID, floor)
+			if err != nil {
 				logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
 				return
+			}
+			if raised {
+				// 팀 목록의 dataFloor 가 바뀌었다.
+				touchTeamMembers(ctx, dataStore, syncWatch, teamID)
 			}
 		}
 		var payload syncmodel.Payload
@@ -437,56 +444,6 @@ func registerTeamRoutes(
 		}
 		syncWatch.notifyTeam(teamID)
 		ctx.JSON(http.StatusAccepted, gin.H{"revision": revision})
-	})
-
-	// 팀 변경 대기(롱폴링). 개인 /sync/watch 와 같은 방식인데, 팀 레코드·팀 정보·내 개인 칸 셋을 함께
-	// 본다. 무엇이 바뀌었는지 응답에 실어 앱이 그것만 다시 받게 한다. If-None-Match 가 없거나 지금과
-	// 다르면 바로 답한다 — 앱은 첫 요청으로 지금 값을 받는다.
-	data.GET("/sync/watch", func(ctx *gin.Context) {
-		teamID := ctx.Param("teamId")
-		userID := ctx.GetString("userId")
-		gate := ctx.MustGet(teamGateContextKey).(storepkg.TeamGate)
-		gateETag := teamWatchETag(gate)
-		if !matchesSyncETag(ctx.GetHeader("If-None-Match"), gateETag) {
-			respondTeamWatchChanged(ctx, gate)
-			return
-		}
-		since := gate.WatchValue()
-
-		deadline := time.NewTimer(jitterSyncWatchHold(syncWatchHold))
-		defer deadline.Stop()
-		for {
-			changed, release := syncWatch.subscribeTeam(teamID, userID, since)
-			woke := false
-			select {
-			case <-changed:
-				woke = true
-			case <-deadline.C:
-			case <-syncWatch.done():
-			case <-ctx.Request.Context().Done():
-			}
-			release()
-			if !woke {
-				ctx.Header("ETag", gateETag)
-				ctx.Status(http.StatusNotModified)
-				return
-			}
-			current, err := dataStore.GetTeamGate(ctx.Request.Context(), teamID, userID)
-			if err != nil {
-				logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
-				return
-			}
-			if !current.Member {
-				// 빠졌거나 팀이 지워졌다 — 앱은 그 팀의 로컬 데이터를 지운다.
-				respondTeamError(ctx, storepkg.ErrTeamNotFound)
-				return
-			}
-			if current.WatchValue() != since {
-				respondTeamWatchChanged(ctx, current)
-				return
-			}
-			// 이 기기는 이미 그 값이다(다른 멤버 몫의 신호 등). 남은 시간 동안 다시 기다린다.
-		}
 	})
 
 	// 이전 판 목록(관리자 이상) — 암호문 그대로. 앱이 풀어 "한 번에 바뀐 묶음"으로 보이고, 되살리기는 그 판을
@@ -582,8 +539,8 @@ func registerTeamRoutes(
 			return
 		}
 		if !result.Rejoined {
-			syncWatch.notifyTeam(result.TeamID)
-			touchPersonal(ctx, userID)
+			// 들어온 사람과, 멤버 수가 바뀐 기존 멤버들.
+			touchTeamMembers(ctx, dataStore, syncWatch, result.TeamID)
 		}
 		ctx.JSON(http.StatusOK, gin.H{
 			"teamId":    result.TeamID,
@@ -595,19 +552,39 @@ func registerTeamRoutes(
 	})
 }
 
-// teamIDsForWake 는 볼트 초기화·탈퇴 전에 그 사람이 든 팀을 읽는다 — 커밋 뒤 남은 멤버들의 팀 감시를
-// 바로 깨우려고. 읽기와 커밋 사이에 바뀐 것은 묶음 확인이 몇 초 안에 잡으니, 실패해도 막지 않는다.
-func teamIDsForWake(ctx *gin.Context, dataStore storepkg.Store, userID string) []string {
-	teams, err := dataStore.ListTeamsForUser(ctx.Request.Context(), userID)
+// touchTeams 는 팀 목록(GET /teams 의 답)이 바뀐 사람들의 팀 목록 리비전을 올리고 그 사람들의 감시를 깨운다 — 다른
+// 기기가 팀 목록을 다시 읽게. 팀 쪽 트랜잭션이 커밋된 뒤 따로 한다(잠금 순서 users → teams 를 거꾸로 잡지 않으려고).
+// 실패해도 응답은 성공이다 — 앱은 다시 붙을 때마다 팀 목록을 새로 읽는다.
+func touchTeams(ctx *gin.Context, dataStore storepkg.Store, syncWatch *SyncWatchHub, userIDs ...string) {
+	if len(userIDs) == 0 {
+		return
+	}
+	if err := dataStore.TouchTeamsRevisions(context.WithoutCancel(ctx.Request.Context()), userIDs); err != nil {
+		log.Printf("teams: 팀 목록 리비전 올리기 실패: %v", err)
+	}
+	for _, userID := range userIDs {
+		syncWatch.notify(userID)
+	}
+}
+
+// touchTeamMembers 는 그 팀의 지금 멤버 모두와 also 의 팀 목록 리비전을 올린다(이름·멤버 수·소유자·수준이 바뀐 뒤).
+func touchTeamMembers(ctx *gin.Context, dataStore storepkg.Store, syncWatch *SyncWatchHub, teamID string, also ...string) {
+	memberIDs, err := dataStore.ListTeamMemberIDs(context.WithoutCancel(ctx.Request.Context()), teamID)
 	if err != nil {
-		log.Printf("teams: 깨울 팀 목록 읽기 실패: %v", err)
-		return nil
+		log.Printf("teams: 팀 목록 리비전을 올릴 멤버 읽기 실패: %v", err)
 	}
-	teamIDs := make([]string, 0, len(teams))
-	for _, team := range teams {
-		teamIDs = append(teamIDs, team.ID)
+	touchTeams(ctx, dataStore, syncWatch, append(memberIDs, also...)...)
+}
+
+// teamMatesForTouch 는 볼트 초기화·탈퇴 전에 그 사람과 한 팀인 사람들(자신 포함)을 읽는다 — 커밋 뒤 그 사람들의 팀
+// 목록 리비전을 올리려고. 실패해도 막지 않는다(앱은 다시 붙을 때마다 팀 목록을 새로 읽는다).
+func teamMatesForTouch(ctx *gin.Context, dataStore storepkg.Store, userID string) []string {
+	mates, err := dataStore.ListTeamMateIDs(ctx.Request.Context(), userID)
+	if err != nil {
+		log.Printf("teams: 같은 팀 사람 읽기 실패: %v", err)
+		return []string{userID}
 	}
-	return teamIDs
+	return mates
 }
 
 func teamSummaryJSON(team storepkg.TeamSummary) gin.H {
@@ -661,20 +638,6 @@ func teamRecordVersionJSON(version storepkg.TeamRecordVersion) gin.H {
 		body["deletedAt"] = version.DeletedAt.UTC().Format(time.RFC3339Nano)
 	}
 	return body
-}
-
-// teamWatchETag 는 팀 감시의 ETag 다. 셋 중 무엇이 바뀌었는지 앱이 알 수 있게 셋을 다 싣는다.
-func teamWatchETag(gate storepkg.TeamGate) string {
-	return fmt.Sprintf("\"t%d.i%d.p%d\"", gate.Revision, gate.InfoRevision, gate.PrivateRevision)
-}
-
-func respondTeamWatchChanged(ctx *gin.Context, gate storepkg.TeamGate) {
-	ctx.Header("ETag", teamWatchETag(gate))
-	ctx.JSON(http.StatusOK, gin.H{
-		"revision":        gate.Revision,
-		"infoRevision":    gate.InfoRevision,
-		"privateRevision": gate.PrivateRevision,
-	})
 }
 
 // respondTeamError 는 저장소 오류를 상태 코드로 바꾼다. code 는 앱이 상황을 구분하는 데 쓴다.
@@ -808,8 +771,7 @@ func rejectOutdatedClientForTeamFloor(ctx *gin.Context, floor int) bool {
 	return true
 }
 
-// clientOutdatedForTeamFloor 는 이 클라이언트가 그 팀 데이터 수준을 못 다루는가다(답은 하지 않는다 — 합친 감시가
-// 팀마다 표시만 한다).
+// clientOutdatedForTeamFloor 는 이 클라이언트가 그 팀 데이터 수준을 못 다루는가다.
 func clientOutdatedForTeamFloor(ctx *gin.Context, floor int) bool {
 	if floor <= 0 {
 		return false

@@ -5,9 +5,17 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord, ManagedAwsProfilePayload } from "@shared";
 import type { AuthSyncContext } from "./auth-service";
+import { FakeSyncServer, fetchViaFakeServer } from "./sync-loop-server.test-support";
 
 // 팀 볼트는 개인 볼트와 같은 저장소 클래스를 뿌리만 바꿔 쓴다. 개인 동기화는 개인 data·secure 를
 // 통째로 갈아 끼우므로, 팀 것이 거기로 새거나 개인 pull 에 지워지면 안 된다.
+
+
+/** 그 팀 볼트의 레코드·비밀값을 한 문자열로(지움 대기열은 뺀다) — 바뀌지 않았는지 볼 때 쓴다. */
+function teamVaultFingerprint(storage: { getTeamState(teamId: string): { data: object; secure: object } | null }): string | null {
+  const team = storage.getTeamState(TEAM_ID);
+  return team ? JSON.stringify([{ ...team.data, syncOutbox: null }, team.secure]) : null;
+}
 
 let tempDir = "";
 
@@ -337,7 +345,6 @@ describe("values that differ per member", () => {
         updatedAt: expect.any(String),
       },
     ]);
-    expect(team.sync.privatePendingPush).toBe(true);
     // 테마는 개인 칸에도 없다 — 이 기기에만 있다.
     expect(team.local.terminalThemeByHostId).toEqual({ "team-host": "kanagawa-wave" });
     // 개인 호스트는 지금처럼 자기 레코드에 둔다.
@@ -368,9 +375,6 @@ describe("values that differ per member", () => {
     catalog.setHostFavorite("team-host", true);
     catalog.setHostTerminalTheme("team-host", "night-owl");
     const before = storage.getState().teams[TEAM_ID];
-    storage.updateState((state) => {
-      state.teams[TEAM_ID].sync.privatePendingPush = false;
-    });
 
     catalog.setHostFavorite("team-host", true);
     catalog.setHostTerminalTheme("team-host", "night-owl");
@@ -379,7 +383,6 @@ describe("values that differ per member", () => {
 
     const after = storage.getState().teams[TEAM_ID];
     expect(after.private.hostPrefs).toEqual(before.private.hostPrefs);
-    expect(after.sync.privatePendingPush).toBe(false);
   });
 
   it("keeps a team workspace's favorite and last opened time in my own place", async () => {
@@ -675,7 +678,6 @@ describe("writes that follow the host's vault", () => {
       expect.objectContaining({ id: "team-host", value: expect.objectContaining({ encrypted: true }) }),
     ]);
     expect(JSON.stringify(team.private)).not.toContain("PEM-OF-ALICE");
-    expect(team.sync.privatePendingPush).toBe(true);
     expect(catalog.getMyHostCredentials("team-host")).toEqual(mine);
     // 팀 레코드와 팀 비밀값에는 아무것도 들어가지 않는다.
     expect(JSON.stringify([team.data, team.secure])).not.toContain("alice");
@@ -780,7 +782,6 @@ describe("writes that follow the host's vault", () => {
     const team = storage.getState().teams[TEAM_ID];
     expect(Object.keys(team.secure.managedAwsProfilesById)).toEqual(["aws-team"]);
     expect(team.private).not.toHaveProperty("awsProfileCredentials");
-    expect(team.sync.privatePendingPush).toBe(false);
     expect(storage.getState().secure.managedAwsProfilesById).toEqual({});
     // 다시 읽어도 남는다.
     stateStorage.resetDesktopStateStorageForTests();
@@ -879,7 +880,7 @@ describe("writes that follow the host's vault", () => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-10-19T00:00:00.000Z") });
     new database.KnownHostRepository().trust({ ...key, hostId: "personal-host", hostLabel: "shared" });
     new database.KnownHostRepository(teamRoot).trust({ ...key, hostId: "team-host", hostLabel: "shared" });
-    const teamBefore = storage.teamVaultFingerprint(TEAM_ID);
+    const teamBefore = teamVaultFingerprint(storage);
     vi.setSystemTime(new Date("2026-10-19T01:00:00.000Z"));
 
     // 접속 경로처럼 호스트가 든 볼트를 찾아 확인 시각을 남긴다.
@@ -890,7 +891,7 @@ describe("writes that follow the host's vault", () => {
     const state = storage.getState();
     expect(state.data.knownHosts[0]?.lastSeenAt).toBe("2026-10-19T01:00:00.000Z");
     expect(state.teams[TEAM_ID].data.knownHosts[0]?.lastSeenAt).toBe("2026-10-19T00:00:00.000Z");
-    expect(storage.teamVaultFingerprint(TEAM_ID)).toBe(teamBefore);
+    expect(teamVaultFingerprint(storage)).toBe(teamBefore);
   });
 });
 
@@ -911,7 +912,7 @@ describe("personal pull", () => {
     };
   }
 
-  it("replaces the personal vault and leaves every team's records and secrets alone", async () => {
+  it("applies a personal pull and leaves every team's records and secrets alone", async () => {
     const { storage, database, vaultRoot, teamVaultScope, addTeam } = await load();
     const context: AuthSyncContext = {
       userId: "user-1",
@@ -953,25 +954,16 @@ describe("personal pull", () => {
       awsProfiles: [],
       tailnets: [],
     };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: URL) => {
-        if (new URL(String(url)).pathname === "/api/info") {
-          return new Response(
-            JSON.stringify({ capabilities: { sync: { awsProfiles: true }, vault: { e2ee: true } } }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          );
-        }
-        return new Response(JSON.stringify(payload), {
-          status: 200,
-          headers: { "content-type": "application/json", etag: '"2"' },
-        });
-      }),
-    );
+    // 서버(동기화 루프가 묻는 실제 모양 — sync-loop-server.test-support)에 개인 레코드 둘이 있다.
+    const server = new FakeSyncServer();
+    server.addUser(context.userId);
+    server.writePersonal(context.userId, "hosts", payload.hosts[0]);
+    server.writePersonal(context.userId, "secrets", payload.secrets[0]);
+    vi.stubGlobal("fetch", fetchViaFakeServer(server, context.userId));
 
     const { SyncService } = await import("./sync-service");
     const authService = {
-      captureSyncContext: vi.fn(() => ({ ...context })),
+      captureSyncContext: vi.fn(() => context),
       isSyncContextCurrent: vi.fn(() => true),
       getState: vi.fn(() => ({ status: "authenticated" })),
       isVaultReadyForSync: vi.fn(() => true),
@@ -979,10 +971,13 @@ describe("personal pull", () => {
       getAccessToken: vi.fn(() => context.accessToken),
       refreshSession: vi.fn(),
       handleVaultDekRejected: vi.fn(),
+      forceUnauthenticated: vi.fn(),
       getVaultStatus: vi.fn(() => "unlocked"),
       noteServerVaultSupport: vi.fn(),
+      noteServerWebauthnSupport: vi.fn(),
+      noteServerDataFloorSupport: vi.fn(),
     };
-    // pull 은 상태 파일에 바로 쓴다. 나머지는 push 쪽에서만 쓰여 빈 목으로 둔다.
+    // 받기는 상태 파일에 바로 얹는다. 올리기가 보는 로컬 목록은 빈 목으로 둔다(이 시험은 팀을 건드리지 않는지만 본다).
     const emptyRepository = { list: vi.fn(() => []), listPayloads: vi.fn(() => []), replaceAll: vi.fn() };
     const service = new SyncService(
       authService as never,
@@ -1003,16 +998,19 @@ describe("personal pull", () => {
         clearSyncedTerminalPreferences: vi.fn(),
       } as never,
       { load: vi.fn(), remove: vi.fn() } as never,
-      { list: vi.fn(() => []), clearMany: vi.fn(), clearAll: vi.fn() } as never,
+      { list: vi.fn(() => []), clearMany: vi.fn(), clearAll: vi.fn(), upsertDeletions: vi.fn() } as never,
       emptyRepository as never,
       emptyRepository as never,
     );
 
     await service.bootstrap();
+    service.pause();
 
     const state = storage.getState();
-    expect(state.data.hosts.map((host) => host.id)).toEqual(["pulled-host"]);
+    // 받은 것은 로컬에 얹는다 — 서버에 없던 로컬 호스트는 그대로 둔다(지우는 것은 서버의 지운 표시뿐이다).
+    expect(state.data.hosts.map((host) => host.id).sort()).toEqual(["pulled-host", "stale-personal"]);
     expect(Object.keys(state.secure.managedSecretsByRef)).toEqual(["secret:pulled"]);
+    expect(state.sync.position.cursor?.epoch).toBe(1);
     expect(state.teams[TEAM_ID]).toEqual(teamBefore);
     expect(state.teams[TEAM_ID].data.hosts.map((host) => host.id)).toEqual(["team-host"]);
     expect(Object.keys(state.teams[TEAM_ID].secure.managedSecretsByRef)).toEqual(["secret:team"]);

@@ -1,7 +1,7 @@
 import { canEditTeamVault } from '@shared';
 import { t } from './i18n';
 import type { DesktopStateFile, DesktopVaultData, DesktopVaultSecure } from './state-storage';
-import { noteTeamWrite } from './team-write-times';
+import { noteVaultWrite } from './vault-write-times';
 
 export const PERSONAL_VAULT_ID = 'personal';
 
@@ -59,7 +59,11 @@ export const PERSONAL_VAULT_ROOT: VaultRoot = {
   vaultId: PERSONAL_VAULT_ID,
   teamId: null,
   data: (state) => state.data,
-  edit: (state) => state.data,
+  edit: (state) => {
+    // 쓰기가 끝날 때 고친 레코드의 시각을 내가 본 시각보다 뒤로 맞춘다(vault-write-times.ts).
+    noteVaultWrite(PERSONAL_VAULT_ID, state.data);
+    return state.data;
+  },
   secure: (state) => state.secure,
 };
 
@@ -79,8 +83,8 @@ export function teamVaultRoot(teamId: string): VaultRoot {
     edit: (state) => {
       assertTeamVaultEditable(state, teamId);
       const data = team(state).data;
-      // 쓰기가 끝날 때 고친 레코드의 시각을 내가 본 시각보다 뒤로 맞춘다(team-write-times.ts).
-      noteTeamWrite(teamId, data);
+      // 쓰기가 끝날 때 고친 레코드의 시각을 내가 본 시각보다 뒤로 맞춘다(vault-write-times.ts).
+      noteVaultWrite(teamId, data);
       return data;
     },
     secure: (state) => team(state).secure,

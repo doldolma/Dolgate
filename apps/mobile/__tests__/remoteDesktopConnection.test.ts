@@ -1033,6 +1033,40 @@ describe('mobile remote desktop connection paths', () => {
 
   // 팀 RDP 호스트(작업 8-4) — 내 자격 증명(사용자 이름·도메인·비밀번호)이 먼저고, 신뢰한 인증서는 내 개인 칸에
   // 둔다. 팀 레코드와 개인 볼트는 그대로다.
+
+  it("pins the certificate after the host's last time when another device's clock ran ahead", async () => {
+    // 시계가 빠른 다른 기기가 막 고친 호스트 — 그 시각보다 뒤로 적어야 서버가 고정한 인증서를 받는다.
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const host = createRdpHost({ updatedAt: future });
+    const secret = createRdpSecret();
+    resetStore({
+      hosts: [host],
+      secretsByRef: { [secret.secretRef]: secret },
+    });
+
+    let sessionId: string | null = null;
+    await act(async () => {
+      sessionId = await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+    await act(async () => {
+      emitSessionEvent({
+        sessionId: requireSessionId(sessionId),
+        type: 'certificate',
+        fingerprint: 'aa-bb',
+        subject: 'CN=windows.internal',
+        issuer: 'CN=windows.internal',
+      });
+      await flushAsyncWork();
+    });
+    await act(async () => {
+      await useMobileAppStore.getState().acceptRdpCertificatePrompt();
+    });
+
+    const pinned = useMobileAppStore.getState().hosts[0] as RdpHostRecord;
+    expect(pinned.certificateFingerprint).toBe('AA-BB');
+    expect(Date.parse(pinned.updatedAt)).toBeGreaterThan(Date.parse(future));
+  });
   it('connects a team RDP host with my credentials and keeps the trusted certificate in my private slot', async () => {
     const host = createRdpHost({ certificateFingerprint: null });
     resetStore({ hosts: [], secretsByRef: {} });

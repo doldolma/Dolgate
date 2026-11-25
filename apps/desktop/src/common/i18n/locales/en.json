@@ -2910,7 +2910,9 @@
     "recordTooLarge": "\"{{name}}\" is too large to sync ({{size}}). Make it smaller or delete it to resume syncing.",
     "recordsTooLarge": "\"{{name}}\" ({{size}}) and {{count}} more are too large to sync. Make them smaller or delete them to resume syncing.",
     "uploadFailed": "The sync upload failed.",
-    "fetchFailed": "Fetching the sync data failed."
+    "fetchFailed": "Fetching the sync data failed.",
+    "vaultKeyChanged": "The sync passphrase was changed on another device. Unlock with the new passphrase.",
+    "clientOutdated": "Update the app to sync this data."
   },
   "teams": {
     "nameRequired": "Enter a team name.",

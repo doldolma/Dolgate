@@ -5,15 +5,20 @@ import {
   canEditTeamVault,
   canManageTeam,
   canRemoveTeamMember,
+  createSyncLoop,
   createTeamDek,
   hashTeamInviteJoinToken,
+  PERSONAL_VAULT,
   wrapTeamDek,
   type HostRecord,
-  type SyncWatchLoopOptions,
+  type SyncCursor,
   type TeamAssignableRole,
   type TeamInviteRole,
   type TeamRole,
 } from "@shared";
+import type { AuthSyncContext } from "./auth-service";
+import type { TeamVaultSyncPorts } from "./sync-service";
+import type { TeamSyncService, TeamSyncServiceOptions } from "./team-sync-service";
 
 /*
  * 시험용: 팀 API 를 흉내 내는 가짜 서버와, 그것에 붙인 팀 동기화·팀 관리 묶음.
@@ -98,6 +103,11 @@ export interface FakeTeam {
   updatedBy: Map<string, string>;
   /** 덮어쓰이거나 지워진 판(내용이 있던 것만) — 서버의 team_record_history. */
   versions: FakeVersion[];
+  /** 줄마다 마지막으로 쓴 리비전(`종류:id`) — 서버의 team_sync_records.change_revision. 옛 서버가 쓴 줄은 옛 값 그대로다. */
+  changeRevisions: Map<string, number>;
+  /** 바뀐 것만 받기의 두 기준 — 서버의 teams.changes_revision·changes_floor. */
+  changesRevision: number;
+  changesFloor: number;
 }
 
 export interface FakeVersion {
@@ -131,6 +141,8 @@ interface FakeInvite {
 export interface RecordedRequest {
   method: string;
   path: string;
+  /** 주소의 물음표 뒤(`?since=3` 등). 없으면 빈 칸. */
+  search?: string;
   headers: Headers;
   body: Record<string, Row[]> & Record<string, unknown>;
 }
@@ -147,6 +159,7 @@ function upsert(
   rows: Rows,
   payload: Record<string, Row[]>,
   onReplace?: (kind: string, current: Row, next: Row) => void,
+  onWrite?: (kind: string, next: Row) => void,
 ): number {
   let written = 0;
   for (const [kind, records] of Object.entries(payload)) {
@@ -169,6 +182,7 @@ function upsert(
         onReplace?.(kind, current, record);
       }
       byId.set(record.id, { ...record });
+      onWrite?.(kind, record);
       written += 1;
     }
   }
@@ -212,6 +226,15 @@ export class FakeTeamServer {
    */
   failWhen: ((method: string, path: string) => boolean) | null = null;
   readonly unreachable: Array<{ method: string; path: string }> = [];
+  /** 내 개인 동기화의 리비전 — 감시가 본다. 다른 기기가 개인 볼트를 고친 것은 bumpPersonal. */
+  personalRevision = 1;
+  /** 서버에서 기다리는 감시(GET /sync/watch) — 바뀌면 wakeWatchers 가 답한다. */
+  private readonly held: Array<{
+    path: string;
+    check: () => Response | null;
+    resolve: (response: Response) => void;
+    state: "waiting" | "answered" | "aborted";
+  }> = [];
   private lastChangedAtMs = 0;
 
   addTeam(id: string, name: string, wrapped: string | null): FakeTeam {
@@ -224,6 +247,9 @@ export class FakeTeamServer {
       members: new Map(),
       updatedBy: new Map(),
       versions: [],
+      changeRevisions: new Map(),
+      changesRevision: 0,
+      changesFloor: 0,
     };
     if (wrapped !== null) {
       team.members.set(this.userId, this.newMember("owner", wrapped));
@@ -281,6 +307,13 @@ export class FakeTeamServer {
     // 한 묶음으로 보이지 않게 1ms 씩 민다.
     this.lastChangedAtMs = Math.max(Date.now(), this.lastChangedAtMs + 1);
     const changedAt = new Date(this.lastChangedAtMs).toISOString();
+    // 이 서버 모르게 리비전이 움직였으면 지금을 새 출발점으로 삼는다(서버 ApplyTeamPushRecords). 쓰는 줄에는 이 올리기가
+    // 만들 리비전을 찍는다.
+    if (team.changesRevision !== team.revision) {
+      team.changesFloor = team.revision;
+      team.changesRevision = team.revision;
+    }
+    const next = team.revision + 1;
     const written = upsert(team.records, payload, (kind, current, next) => {
       if (current.encrypted_payload) {
         team.versions.push({
@@ -296,16 +329,28 @@ export class FakeTeamServer {
           deleted: Boolean(next.deleted_at),
         });
       }
-    });
+    }, (kind, record) => team.changeRevisions.set(`${kind}:${record.id}`, next));
     for (const [kind, records] of Object.entries(payload)) {
       for (const record of records) {
         team.updatedBy.set(`${kind}:${record.id}`, by);
       }
     }
     if (written > 0) {
-      team.revision += 1;
+      team.revision = next;
+      team.changesRevision = next;
     }
     return written;
+  }
+
+  /**
+   * 바뀐 것만 받기를 모르는 옛 서버가 쓴 것처럼 레코드를 둔다 — 리비전은 오르지만 줄의 바뀐 리비전과 팀의 맞춰 둔 리비전은
+   * 그대로다. 새 서버는 다음 올리기 전까지 통째로 답한다.
+   */
+  putRecordAsOldServer(teamId: string, kind: string, id: string, value: unknown, keyBase64: string, updatedAt: string): void {
+    const team = this.teams.get(teamId)!;
+    if (upsert(team.records, { [kind]: [{ id, encrypted_payload: seal(value, keyBase64), updated_at: updatedAt }] }) > 0) {
+      team.revision += 1;
+    }
   }
 
   putPrivate(teamId: string, kind: string, id: string, value: unknown, updatedAt: string): void {
@@ -331,6 +376,109 @@ export class FakeTeamServer {
   }
 
   async handle(input: URL | string, init?: RequestInit): Promise<Response> {
+    const response = await this.route(input, init);
+    if ((init?.method ?? "GET").toUpperCase() !== "GET") {
+      // 올리기·키 올리기 등이 리비전을 올렸을 수 있다 — 실제 서버처럼 기다리는 감시를 깨운다(답을 보낸 뒤).
+      setTimeout(() => this.wakeWatchers(), 0);
+    }
+    return response;
+  }
+
+  /** 다른 기기가 내 개인 볼트를 고친 것처럼 개인 리비전을 올리고 기다리는 감시를 깨운다. */
+  bumpPersonal(): void {
+    this.personalRevision += 1;
+    this.wakeWatchers();
+  }
+
+  /** 기다리는 감시마다 지금 값을 다시 본다 — 다르면 답한다(실제 서버의 깨움). 서버를 직접 고친 시험이 부른다. */
+  wakeWatchers(): void {
+    for (const entry of this.held) {
+      if (entry.state !== "waiting") {
+        continue;
+      }
+      const answer = entry.check();
+      if (answer) {
+        entry.state = "answered";
+        entry.resolve(answer);
+      }
+    }
+  }
+
+  /** 기다림 시간(20~30초)이 지났다 — 기다리는 감시에 304 로 답한다. */
+  expireWatchers(): void {
+    for (const entry of this.held) {
+      if (entry.state === "waiting") {
+        entry.state = "answered";
+        entry.resolve(new Response(null, { status: 304 }));
+      }
+    }
+  }
+
+  /** 지금 서버에서 기다리는 감시의 경로. */
+  heldWatches(): string[] {
+    return this.held.filter((entry) => entry.state === "waiting").map((entry) => entry.path);
+  }
+
+  private hold(path: string, check: () => Response | null, signal: AbortSignal | null | undefined): Promise<Response> {
+    return new Promise<Response>((resolve, reject) => {
+      const entry = { path, check, resolve, state: "waiting" as "waiting" | "answered" | "aborted" };
+      this.held.push(entry);
+      const abort = () => {
+        if (entry.state === "waiting") {
+          entry.state = "aborted";
+          reject(new DOMException("This operation was aborted", "AbortError"));
+        }
+      };
+      if (signal?.aborted) {
+        abort();
+      } else {
+        signal?.addEventListener("abort", abort, { once: true });
+      }
+    });
+  }
+
+  /**
+   * 팀 목록 리비전 — 그 사람의 GET /teams 답이 바뀌면 바뀐다(실제 서버의 users.teams_revision 이 오르는 곳과 같다). 여기서는
+   * 답 자체를 줄여 수로 만든다.
+   */
+  teamsRevision(): number {
+    let hash = 0;
+    for (const char of JSON.stringify(this.teamSummaries())) {
+      hash = (hash * 31 + char.charCodeAt(0)) | 0;
+    }
+    return Math.abs(hash);
+  }
+
+  /** 감시의 지금 값 — 개인 리비전, 팀 목록 리비전, 든 팀마다 팀 칸·내 칸 리비전과 그것을 줄인 표. */
+  private watchState() {
+    const teams: Record<string, { revision: number; privateRevision: number }> = {};
+    const parts = [String(this.teamsRevision())];
+    for (const team of [...this.teams.values()].sort((left, right) => left.id.localeCompare(right.id))) {
+      const member = team.members.get(this.userId);
+      if (member) {
+        teams[team.id] = { revision: team.revision, privateRevision: member.privateRevision };
+        parts.push(`${team.id}:${team.revision}:${member.privateRevision}`);
+      }
+    }
+    return { revision: this.personalRevision, teamsRevision: this.teamsRevision(), teams, teamsState: parts.join("|") };
+  }
+
+  /** GET /sync/watch?teams= — 실제 서버의 규칙: 아는 값(개인 리비전·팀 쪽 표)이 하나라도 다르면 바로, 같으면 바뀔 때까지 기다린다. */
+  private watch(url: URL, ifNoneMatch: string | null, signal: AbortSignal | null | undefined): Response | Promise<Response> {
+    const withTeams = url.searchParams.has("teams");
+    const knownTeams = url.searchParams.get("teams") ?? "";
+    const check = () => {
+      const state = this.watchState();
+      const personalSame = (ifNoneMatch ?? "").trim().replace(/^W\//, "") === `"${state.revision}"`;
+      if (personalSame && (!withTeams || knownTeams === state.teamsState)) {
+        return null;
+      }
+      return json(withTeams ? state : { revision: state.revision }, 200, { etag: `"${state.revision}"` });
+    };
+    return check() ?? this.hold("/sync/watch", check, signal);
+  }
+
+  private async route(input: URL | string, init?: RequestInit): Promise<Response> {
     const url = new URL(String(input));
     const method = (init?.method ?? "GET").toUpperCase();
     if (this.failWhen?.(method, url.pathname)) {
@@ -346,11 +494,22 @@ export class FakeTeamServer {
     }
     const headers = new Headers(init?.headers ?? {});
     const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
-    this.requests.push({ method, path: url.pathname, headers, body });
+    this.requests.push({ method, path: url.pathname, search: url.search, headers, body });
     const parts = url.pathname.split("/").filter(Boolean);
 
     if (url.pathname === "/api/info") {
-      return json({ capabilities: { teams: { enabled: true } } });
+      return json({ capabilities: { teams: { enabled: true }, sync: { watch: true } } });
+    }
+    if (url.pathname === "/sync/watch" && method === "GET") {
+      return this.watch(url, headers.get("if-none-match"), init?.signal);
+    }
+    if (url.pathname === "/sync" && method === "GET") {
+      // 개인 볼트는 이 시험 도구에서 비어 있다 — 리비전만 따라간다.
+      const etag = `"${this.personalRevision}"`;
+      if ((headers.get("if-none-match") ?? "").replace(/^W\//, "") === etag) {
+        return new Response(null, { status: 304, headers: { etag } });
+      }
+      return json({ revision: this.personalRevision, full: !url.searchParams.get("since"), records: {} }, 200, { etag });
     }
     if (url.pathname === "/teams") {
       return method === "POST" ? this.createTeam(headers, body) : this.listTeams();
@@ -393,9 +552,11 @@ export class FakeTeamServer {
       this.failNextList = false;
       return json({ error: "서버 오류가 발생했습니다." }, 500);
     }
-    return json({
-      teams: [...this.teams.values()].filter((team) => team.members.has(this.userId)).map((team) => this.summary(team)),
-    });
+    return json({ teams: this.teamSummaries(), teamsRevision: this.teamsRevision() });
+  }
+
+  private teamSummaries() {
+    return [...this.teams.values()].filter((team) => team.members.has(this.userId)).map((team) => this.summary(team));
   }
 
   private summary(team: FakeTeam) {
@@ -627,13 +788,31 @@ export class FakeTeamServer {
         });
       case "GET sync": {
         const etag = `"${team.revision}"`;
-        if (ifNoneMatch === etag) {
+        if ((ifNoneMatch ?? "").replace(/^W\//, "") === etag) {
           return new Response(null, { status: 304, headers: { etag } });
         }
         const hook = this.beforeRecordsResponse;
         this.beforeRecordsResponse = null;
         hook?.();
-        return json(snapshot(team.records), 200, { etag });
+        if (!query.has("since")) {
+          return json(snapshot(team.records), 200, { etag });
+        }
+        // 서버 GetTeamSyncChanges·changesNeedFull 과 같은 규칙.
+        const raw = query.get("since");
+        const since = raw ? Number(raw) : null;
+        const full =
+          since === null || since > team.revision || team.changesRevision !== team.revision || since < team.changesFloor;
+        const records: Record<string, Row[]> = {};
+        if (full || since !== team.revision) {
+          for (const [kind, byId] of team.records) {
+            for (const row of byId.values()) {
+              if (full || (team.changeRevisions.get(`${kind}:${row.id}`) ?? 0) > since!) {
+                (records[kind] ??= []).push({ ...row });
+              }
+            }
+          }
+        }
+        return json({ revision: team.revision, full, records }, 200, { etag });
       }
       case "POST sync":
         if (!canEditTeamVault(member.role)) {
@@ -670,17 +849,6 @@ export class FakeTeamServer {
         member.wrapped = String(body.wrappedTeamDek);
         team.infoRevision += 1;
         return noContent();
-      case "GET sync/watch": {
-        const etag = `"t${team.revision}.i${team.infoRevision}.p${member.privateRevision}"`;
-        if (ifNoneMatch === etag) {
-          return new Response(null, { status: 304, headers: { etag } });
-        }
-        return json(
-          { revision: team.revision, infoRevision: team.infoRevision, privateRevision: member.privateRevision },
-          200,
-          { etag },
-        );
-      }
     }
     return json({ error: "not found" }, 404);
   }
@@ -703,8 +871,136 @@ export class FakeTeamServer {
   }
 }
 
+/** 시험용 루프 간격 — 다시 하기를 짧게. */
+const TEST_LOOP_TIMING = { retryMs: [5, 10, 20], watchTimeoutMs: 60_000, quickAnswerMs: 0, noWatchPollMs: 1_000 };
+
+/** 루프에 붙일 팀 동기화 — TeamSyncService 의 포트와 루프 연결. */
+type LoopTeamSync = TeamVaultSyncPorts & Pick<TeamSyncService, "setLoop" | "refreshTeams" | "noteLoopStopped">;
+
+/** 루프가 요청에 쓰는 인증 — 계정·볼트가 바뀌었는지(시험이 context 를 고침)도 본다. */
+interface LoopAuth {
+  captureSyncContext(): AuthSyncContext;
+  isSyncContextCurrent(context: AuthSyncContext): boolean;
+  getAccessToken(): string;
+  getClientIdentificationHeaders(): Record<string, string>;
+}
+
+/**
+ * 팀 동기화에 동기화 루프를 붙인다 — 앱에서는 개인 동기화(SyncService)가 맡는 일. 개인 볼트는 비워 두고(커서만 적는다) 팀
+ * 볼트만 맞춘다. 요청은 전역 fetch 로 serverUrl 에 보낸다(가짜 서버든 실제 서버든). 띄운 루프는 다음 도구를 만들 때 멈춘다.
+ */
+export function attachTeamSyncLoop(
+  service: LoopTeamSync,
+  auth: LoopAuth,
+  serverUrl: string,
+  timing: Partial<typeof TEST_LOOP_TIMING> = TEST_LOOP_TIMING,
+) {
+  let personalCursor: SyncCursor | null = null;
+  let loopContext = auth.captureSyncContext();
+  const loop = createSyncLoop({
+    serverKey: serverUrl,
+    timing,
+    send: async (request) => {
+      const response = await fetch(new URL(request.path, serverUrl), {
+        method: request.method,
+        headers: {
+          ...auth.getClientIdentificationHeaders(),
+          Authorization: `Bearer ${auth.getAccessToken()}`,
+          ...(request.body === undefined ? {} : { "Content-Type": "application/json" }),
+          ...request.headers,
+        },
+        body: request.body === undefined ? undefined : JSON.stringify(request.body),
+        signal: request.signal,
+      });
+      const text = response.status === 304 ? "" : await response.text();
+      let body: unknown = null;
+      try {
+        body = text ? JSON.parse(text) : null;
+      } catch {
+        body = null;
+      }
+      return { status: response.status, etag: response.headers.get("etag"), body };
+    },
+    personalEpoch: () => loopContext.vaultEpoch,
+    cursor: async (target) => (target.kind === "personal" ? personalCursor : service.cursor(target)),
+    outbox: async (target) => (target.kind === "personal" ? [] : service.outbox(target)),
+    build: async (target, kind, id) => (target.kind === "personal" ? null : service.build(target, kind, id)),
+    markSent: async (target, sent) => {
+      if (target.kind !== "personal") {
+        await service.markSent(target, sent);
+      }
+    },
+    applyRemote: async (target, answer, writable) => {
+      if (target.kind === "personal") {
+        personalCursor = answer.cursor;
+        return false;
+      }
+      return service.applyRemote(target, answer, writable);
+    },
+    applyTeams: (teams) => service.applyTeams(teams, loopContext),
+    pushHeaders: (target) => (target.kind === "personal" ? {} : service.pushHeaders(target)),
+    onChanged: (target) => {
+      if (target.kind !== "personal") {
+        service.noteChanged(target);
+      }
+    },
+    onStopped: (stop) => {
+      if (stop.reason === "outdated" && stop.vault.kind !== "personal") {
+        service.noteStopped(stop.vault, stop);
+      }
+    },
+    onError: (error, target) => {
+      if (target && target.kind !== "personal") {
+        service.noteError(target, error);
+      }
+    },
+  });
+  liveLoops.add(loop);
+  /** 계정·볼트가 바뀌었으면(시험이 context 를 고침) 루프를 새로 연다 — 앱의 SyncService 가 하는 일. */
+  const ensureLoop = () => {
+    if (!auth.isSyncContextCurrent(loopContext)) {
+      loop.stop();
+      service.noteLoopStopped();
+      loopContext = auth.captureSyncContext();
+      personalCursor = null;
+    }
+    loop.start();
+  };
+  service.setLoop({
+    refreshTeams: async () => {
+      ensureLoop();
+      loop.wake("reconnect");
+      await loop.settled();
+    },
+    pushDirty: async () => {
+      ensureLoop();
+      loop.wake("localEdit", PERSONAL_VAULT);
+      for (const target of service.openVaults()) {
+        loop.wake("localEdit", target);
+      }
+      await loop.settled();
+    },
+  });
+  return {
+    loop,
+    /** 진행 중인 맞추기가 끝나기를 기다린다. */
+    settle: () => loop.settled(),
+    /** 팀 목록과 모든 볼트를 한 번 맞춘다(감시가 알려 받는 것과 같다). */
+    tickLoops: () => service.refreshTeams(),
+    /** 지금 열린 팀 수. */
+    activeLoops: () => service.openVaults().length / 2,
+  };
+}
+
 /** 실제 상태 파일(dataDir)·가짜 서버 위에 팀 동기화와 팀 관리를 세운다. 감시 루프는 시험이 돌린다. */
-export async function createTeamHarness(dataDir: string) {
+/** 앞 시험이 띄운 루프 — 새 도구를 만들 때 멈춘다. fetch 흉내가 전역이라, 살아 있으면 다음 시험의 서버에 요청한다. */
+const liveLoops = new Set<{ stop(): void }>();
+
+export async function createTeamHarness(dataDir: string, teamSyncOptions: Partial<TeamSyncServiceOptions> = {}) {
+  for (const live of liveLoops) {
+    live.stop();
+  }
+  liveLoops.clear();
   process.env.DOLSSH_USER_DATA_DIR = dataDir;
   vi.resetModules();
   const stateStorage = await import("./state-storage");
@@ -743,9 +1039,6 @@ export async function createTeamHarness(dataDir: string) {
     getAccessToken: () => context.accessToken,
     getClientIdentificationHeaders: () => ({ "X-Dolgate-Client": "desktop" }),
   };
-  const loops: Array<{ options: SyncWatchLoopOptions; stopped: boolean }> = [];
-  /** 실패한 맞추기를 다시 할 예약 — 시험이 fireTimers 로 깨운다. */
-  const timers: Array<{ callback: () => void; delayMs: number; cancelled: boolean; fired: boolean }> = [];
   const onChanged = vi.fn();
   /** 팀을 잊을 때마다 — 받은 그 팀 호스트의 id 와, 그때 팀 볼트가 아직 있었는지(지우기 직전이어야 한다). */
   const forgotten: Array<{ teamId: string; hostIds: string[]; stillStored: boolean }> = [];
@@ -761,53 +1054,10 @@ export async function createTeamHarness(dataDir: string) {
         stillStored: stateStorage.getDesktopStateStorage().getTeamState(teamId) !== null,
       });
     },
-    startWatchLoop: (options) => {
-      const entry = { options, stopped: false };
-      loops.push(entry);
-      return {
-        stop: () => {
-          entry.stopped = true;
-        },
-        retryNow: () => undefined,
-      };
-    },
-    setTimer: (callback, delayMs) => {
-      const entry = { callback, delayMs, cancelled: false, fired: false };
-      timers.push(entry);
-      return {
-        cancel: () => {
-          entry.cancelled = true;
-        },
-      };
-    },
+    ...teamSyncOptions,
   });
+  const { loop, settle, tickLoops, activeLoops } = attachTeamSyncLoop(service, auth, SERVER);
   const teams = new TeamService({ auth, teamSync: service });
-  /** 걸려 있는(아직 안 깨웠고 지우지 않은) 예약. */
-  const pendingTimers = () => timers.filter((entry) => !entry.cancelled && !entry.fired);
-  /** 걸려 있는 예약을 깨우고, 그것이 연 차례가 끝날 때까지 기다린다. */
-  const fireTimers = async () => {
-    for (const entry of pendingTimers()) {
-      entry.fired = true;
-      entry.callback();
-    }
-    await settle();
-  };
-  /** 기다리지 않고 연 차례(예약·감시가 연 올리기)가 끝나기를 기다린다 — 가짜 서버는 바로 답한다. */
-  const settle = async () => {
-    for (let i = 0; i < 20; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-  };
-  /** 살아 있는 감시 루프를 한 바퀴씩 돌린다. */
-  const tickLoops = async () => {
-    for (const entry of loops.filter((candidate) => !candidate.stopped)) {
-      const outcome = await entry.options.watch(new AbortController().signal);
-      if (outcome === "changed" && !entry.stopped) {
-        await entry.options.onChange();
-      }
-    }
-  };
-  const activeLoops = () => loops.filter((entry) => !entry.stopped).length;
   /** main 이 만드는 것과 같은 카탈로그 — 개인 저장소들과 상태 파일의 팀들. */
   const catalog = () =>
     vaultCatalog.createVaultCatalog(
@@ -839,12 +1089,9 @@ export async function createTeamHarness(dataDir: string) {
     auth,
     context,
     vault,
-    loops,
+    loop,
     tickLoops,
     activeLoops,
-    timers,
-    pendingTimers,
-    fireTimers,
     settle,
     onChanged,
     forgotten,
@@ -864,7 +1111,6 @@ export async function createSyncedTeam(dataDir: string, hosts: HostRecord[] = [h
     harness.server.putRecord(TEAM_ID, "hosts", record.id, record, teamKey);
   }
   await harness.service.refreshTeams();
-  await harness.tickLoops();
   harness.server.requests.length = 0;
   harness.onChanged.mockClear();
   return { ...harness, teamDek, teamKey };

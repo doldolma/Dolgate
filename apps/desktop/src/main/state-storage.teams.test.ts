@@ -72,7 +72,7 @@ describe("team vault local state", () => {
       });
       team.private.workspacePrefs.push({ id: "ws-1", favorite: false, lastOpenedAt: "2026-10-19T01:00:00.000Z", updatedAt: "2026-10-19T00:00:00.000Z" });
       team.local.terminalThemeByHostId["team-host"] = "dolssh-dark";
-      team.sync.pendingPush = true;
+      team.sync.records = { cursor: { revision: 7, epoch: null }, serverAt: { "hosts\u0000team-host": 1760832000000 } };
       state.teams["team-1"] = team;
     });
 
@@ -96,7 +96,8 @@ describe("team vault local state", () => {
     ]);
     expect(team?.private.workspacePrefs[0]?.lastOpenedAt).toBe("2026-10-19T01:00:00.000Z");
     expect(team?.local.terminalThemeByHostId).toEqual({ "team-host": "dolssh-dark" });
-    expect(team?.sync.pendingPush).toBe(true);
+    expect(team?.sync.records).toEqual({ cursor: { revision: 7, epoch: null }, serverAt: { "hosts\u0000team-host": 1760832000000 } });
+    expect(team?.sync.mine).toEqual({ cursor: null, serverAt: {} });
     // 팀 것은 개인 쪽에 섞이지 않는다.
     expect(reloaded.getState().data.hosts).toEqual([]);
     expect(reloaded.getState().secure.managedSecretsByRef).toEqual({});

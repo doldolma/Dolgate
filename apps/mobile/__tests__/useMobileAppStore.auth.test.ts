@@ -33,7 +33,6 @@ import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
   createUnauthenticatedState,
-  decodeSupportedHosts,
   resolveMobileSyncDataFloor,
 } from "../src/lib/mobile";
 import {
@@ -443,6 +442,53 @@ function createEncryptedRecord<T>(
   };
 }
 
+
+/**
+ * 동기화 루프가 새로 묻는 길(팀 목록·변경 감시)에 옛 서버처럼 답한다 — 이 시험들은 로그인·볼트를 보며, 각 시험의 fetch 흉내는
+ * 그 길을 모른다. 흉내가 답하지 못하면(던지면) 팀 목록은 404(팀을 모르는 서버), 감시는 끊을 때까지 기다린다.
+ */
+/** 앱이 보낸 요청의 경로 — 감시(롱폴)는 뺀다: 언제 걸리는지는 이 시험들이 보는 것이 아니다. */
+function requestPaths(mock: { mock: { calls: Array<[RequestInfo | URL, RequestInit?]> } }): string[] {
+  return mock.mock.calls
+    .map(([input]) => new URL(String(input)).pathname)
+    .filter(path => path !== "/sync/watch");
+}
+
+function withLoopDefaults(
+  inner: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+): typeof globalThis.fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const fallback = (): Promise<Response> | null => {
+      if (url.pathname === '/teams' && method === 'GET') {
+        return Promise.resolve(new Response('{"error":"not found"}', { status: 404 }));
+      }
+      if (url.pathname === '/sync/watch') {
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          if (signal?.aborted) {
+            abort();
+          } else {
+            signal?.addEventListener('abort', abort);
+          }
+        });
+      }
+      return null;
+    };
+    try {
+      return await inner(input, init);
+    } catch (error) {
+      const answer = fallback();
+      if (answer) {
+        return answer;
+      }
+      throw error;
+    }
+  }) as typeof globalThis.fetch;
+}
+
 describe("useMobileAppStore auth and sync flows", () => {
   const originalFetch = globalThis.fetch;
   const fetchMock = jest.fn<
@@ -451,7 +497,7 @@ describe("useMobileAppStore auth and sync flows", () => {
   >();
 
   beforeAll(() => {
-    globalThis.fetch = fetchMock as typeof globalThis.fetch;
+    globalThis.fetch = withLoopDefaults(fetchMock);
   });
 
   afterAll(() => {
@@ -877,8 +923,8 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(state.pendingBrowserLoginState).toBeNull();
     expect(state.syncStatus.status).toBe("ready");
     expect(
-      fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-    ).toEqual(["/auth/exchange", "/api/info", "/sync"]);
+      requestPaths(fetchMock),
+    ).toEqual(["/auth/exchange", "/api/info", "/teams", "/sync"]);
     // 로그인이 성공했어도 시트는 네이티브에 그대로 떠 있다 — 딥링크가 앱을 앞으로 끌어올릴
     // 뿐이라, 닫아주지 않으면 로그인 페이지가 홈 화면을 덮은 채 남는다.
     expect(inAppBrowserNative.closeBrowser).toHaveBeenCalled();
@@ -938,8 +984,8 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(state.auth.session?.tokens.accessToken).toBe("fresh-access-token");
     expect(state.syncStatus.status).toBe("ready");
     expect(
-      fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-    ).toEqual(["/api/info", "/sync", "/auth/refresh", "/sync"]);
+      requestPaths(fetchMock),
+    ).toEqual(["/api/info", "/teams", "/sync", "/auth/refresh", "/sync"]);
   });
 
   it("changes the account password and persists the updated password state", async () => {
@@ -1328,8 +1374,8 @@ describe("useMobileAppStore auth and sync flows", () => {
       "fresh-access-token",
     );
     expect(
-      fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-    ).toEqual(["/auth/refresh", "/api/info", "/sync"]);
+      requestPaths(fetchMock),
+    ).toEqual(["/auth/refresh", "/api/info", "/teams", "/sync"]);
 
     await act(async () => {
       resolveSyncSnapshot?.(createJsonResponse(buildEmptySyncPayload()));
@@ -1520,8 +1566,8 @@ describe("useMobileAppStore auth and sync flows", () => {
       expect(state.syncStatus.status).toBe("ready");
       expect(state.syncStatus.errorMessage).toBeNull();
       expect(
-        fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-      ).toEqual(["/auth/refresh", "/auth/refresh", "/api/info", "/sync"]);
+        requestPaths(fetchMock),
+      ).toEqual(["/auth/refresh", "/auth/refresh", "/api/info", "/teams", "/sync"]);
     } finally {
       jest.useRealTimers();
     }
@@ -1621,12 +1667,13 @@ describe("useMobileAppStore auth and sync flows", () => {
       expect(state.auth.session?.tokens.accessToken).toBe("fresh-access-token");
       expect(state.syncStatus.status).toBe("ready");
       expect(
-        fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
+        requestPaths(fetchMock),
       ).toEqual([
         "/auth/refresh",
         "/auth/refresh",
         "/auth/refresh",
         "/api/info",
+        "/teams",
         "/sync",
       ]);
     } finally {
@@ -1675,7 +1722,8 @@ describe("useMobileAppStore auth and sync flows", () => {
       if (path === "/sync") {
         syncAttempt += 1;
         if (syncAttempt === 1) {
-          throw new Error("Network request failed");
+          // RN 의 fetch 는 끊기면 TypeError('Network request failed') 를 던진다.
+          throw new TypeError("Network request failed");
         }
         return createJsonResponse(buildEmptySyncPayload());
       }
@@ -1704,9 +1752,10 @@ describe("useMobileAppStore auth and sync flows", () => {
       expect(state.auth.status).toBe("authenticated");
       expect(state.auth.session?.tokens.accessToken).toBe("fresh-access-token");
       expect(state.syncStatus.status).toBe("ready");
+      // 다시 이어 동기화를 시작하면 서버 정보를 새로 한 번 읽는다(그사이 서버를 올렸을 수 있다).
       expect(
-        fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-      ).toEqual(["/api/info", "/sync", "/auth/refresh", "/api/info", "/sync"]);
+        requestPaths(fetchMock),
+      ).toEqual(["/api/info", "/teams", "/sync", "/auth/refresh", "/api/info", "/teams", "/sync"]);
     } finally {
       jest.useRealTimers();
     }
@@ -2876,13 +2925,8 @@ describe("useMobileAppStore auth and sync flows", () => {
         createEncryptedRecord(host.id, host, keyBase64),
       ),
     };
-
-    const decodedHosts = decodeSupportedHosts(payload, keyBase64);
-    expect(decodedHosts.map(host => [host.kind, host.label])).toEqual([
-      ["rdp", "Office Windows"],
-      ["vnc", "Lab Console"],
-    ]);
-    expect(resolveMobileSyncDataFloor(decodedHosts)).toBe(1);
+    // 옛 앱이 모르는 호스트 종류다 — 올릴 때 데이터 수준을 높여 단다.
+    expect(resolveMobileSyncDataFloor(remoteHosts)).toBe(1);
 
     fetchMock.mockImplementation(async input => {
       const requestPath = new URL(String(input)).pathname;
@@ -4643,13 +4687,52 @@ describe("useMobileAppStore auth and sync flows", () => {
       username: "other",
       password: "typed",
     });
-    expect(state.teamVaults[0].privateOutbox).toEqual([
-      expect.objectContaining({ kind: "hostCredentials", id: host.id }),
-    ]);
+    // 내 칸에 올릴 것으로 남는다 — 쓴 시각을 적어 두면 루프가 서버에 있는 시각과 견줘 올린다.
+    expect(
+      Date.parse(state.teamVaults[0].credentialsUpdatedAt?.[host.id] ?? ""),
+    ).not.toBeNaN();
     // 개인 볼트에는 아무것도 안 남는다.
     expect(state.hosts).toEqual([]);
     expect(state.secretsByRef).toEqual({});
     expect(state.syncOutbox).toEqual([]);
+  });
+
+  it("saves a password asked for on a personal host after the host's last time when another device's clock ran ahead", async () => {
+    // 시계가 빠른 다른 기기가 막 고친 개인 호스트 — 붙은 뒤 자격 증명을 붙이며 호스트를 고칠 때 그 시각보다 뒤로 적어야
+    // 서버가 받는다(그대로 '지금'이면 자격 증명이 달린 호스트가 올라가지 않는다).
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const host: SshHostRecord = {
+      ...teamSshHost({ id: "personal-host-1", secretRef: null }),
+      updatedAt: future,
+    };
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(),
+        hosts: [host],
+        knownHosts: [known],
+      });
+    });
+
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    expect(useMobileAppStore.getState().pendingCredentialPrompt).toEqual(
+      expect.objectContaining({ hostId: host.id }),
+    );
+    await act(async () => {
+      await useMobileAppStore
+        .getState()
+        .submitCredentialPrompt({ username: "ops", password: "typed" });
+      await flushAsyncWorkDeep();
+    });
+
+    const state = useMobileAppStore.getState();
+    const saved = state.hosts.find(item => item.id === host.id) as SshHostRecord;
+    expect(saved.secretRef).toBeTruthy();
+    expect(state.secretsByRef[saved.secretRef as string]?.password).toBe("typed");
+    expect(Date.parse(saved.updatedAt)).toBeGreaterThan(Date.parse(future));
   });
 
   it("keeps only what I typed as my credentials, not the team values the prompt was filled with", async () => {
@@ -4995,7 +5078,8 @@ describe("useMobileAppStore auth and sync flows", () => {
     });
     expect(state.awsProfiles).toEqual([]);
     expect(state.syncOutbox).toEqual([]);
-    expect(state.teamVaults[0].privateOutbox ?? []).toEqual([]);
+    // 내 칸에 올릴 자격 증명도 없다(쓴 시각을 적지 않았다).
+    expect(state.teamVaults[0].credentialsUpdatedAt ?? {}).toEqual({});
 
     // 다시 붙으면 넣은 키로 AWS 를 부른다(관리 대상 확인에서 멈추게 둔다).
     mockSsmDirect.assertSsmManagedInstance.mockRejectedValueOnce(
@@ -5198,7 +5282,8 @@ describe("useMobileAppStore auth and sync flows", () => {
       secretAccessKey: "",
     });
     expect(state.syncOutbox).toEqual([]);
-    expect(state.teamVaults[0].privateOutbox ?? []).toEqual([]);
+    // 내 칸에 올릴 자격 증명도 없다(쓴 시각을 적지 않았다).
+    expect(state.teamVaults[0].credentialsUpdatedAt ?? {}).toEqual({});
 
     // 넣을 자리가 없으면(키가 있고 거절되지 않았다) 아무것도 하지 않는다 — AWS 도 부르지 않는다.
     const stsClients = (STSClient as unknown as jest.Mock).mock.calls.length;

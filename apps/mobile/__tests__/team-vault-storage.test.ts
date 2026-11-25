@@ -88,13 +88,16 @@ function vault(id: string, hostCount: number, extra: Partial<MobileTeamVault> = 
 describe('team vault storage', () => {
   it('팀마다 나눠 쓰고 그대로 다시 읽는다 — 레코드는 정한 크기 조각으로', async () => {
     const storage = androidLikeStorage();
-    // 내 칸의 시각들(받은 지움 포함)도 가벼운 칸에 함께 남는다.
+    // 내 칸의 시각들과 위치('서버에 있는 시각' 표 — 받은 지움 포함)도 가벼운 칸에 함께 남는다.
     const vaults = [
       vault('a', 40),
       vault('b', 3, {
         credentialsUpdatedAt: { 'b-h1': '2026-11-17T00:00:00.000Z' },
-        privateDeletedAt: {
-          'hostCredentials:b-h2': '2099-01-01T00:00:00.000Z',
+        privatePosition: {
+          owner: 'user-1@https://sync.example.com',
+          appVersion: '1.0.0',
+          cursor: { epoch: null, revision: 2 },
+          serverAt: { 'hostCredentials\u0000b-h2': Date.parse('2099-01-01T00:00:00.000Z') },
         },
       }),
     ];
@@ -147,7 +150,16 @@ describe('team vault storage', () => {
     // 별표처럼 내 칸만 바뀐 것 — 호스트 배열은 그대로다.
     const starred: MobileTeamVault = {
       ...first,
-      privateOutbox: [{ kind: 'hostPrefs', id: 'a-h1', updatedAt: '2026-11-16T00:00:00.000Z' }],
+      hostPrefs: [
+        {
+          id: 'a-h1',
+          favorite: true,
+          agentForwarding: null,
+          rdpCertificateFingerprint: null,
+          knownHosts: [],
+          updatedAt: '2026-11-16T00:00:00.000Z',
+        },
+      ],
     };
     await store.save([starred]);
     expect(storage.ops).toEqual([`set ${teamVaultMetaKey('a')}`]);
@@ -194,6 +206,46 @@ describe('team vault storage', () => {
     expect(await createTeamVaultStore(storage).load()).toEqual([first]);
     // 쓰다 남은 새 세대 조각은 읽을 때 치운다.
     expect([...storage.data.keys()].some(key => key.includes(':records:2:'))).toBe(false);
+  });
+
+  // 다시 켤 때 이어 갈 팀 받기의 자리는 목차에 둔다 — 그 자리까지 담은 레코드 세대와 한 번에 바뀌게.
+  it('팀 받기의 자리는 목차에 두고 다시 읽는다 — 자리만 바뀌면 레코드 조각은 다시 쓰지 않는다', async () => {
+    const storage = androidLikeStorage();
+    const store = createTeamVaultStore(storage, { chunkChars: 1000 });
+    const position = { owner: 'user-1@https://sync.example.com', appVersion: '1.0.0', cursor: { epoch: null, revision: 7 } };
+    const first = vault('a', 10, { syncPosition: position });
+    await store.save([first]);
+    const index = JSON.parse(storage.data.get(TEAM_VAULTS_INDEX_KEY) ?? '{}');
+    expect(index.teams[0].position).toEqual(position);
+    expect(storage.data.get(teamVaultMetaKey('a'))).not.toContain('syncPosition');
+    expect(await createTeamVaultStore(storage).load()).toEqual([first]);
+
+    storage.ops.length = 0;
+    const moved = { ...first, syncPosition: { ...position, cursor: { epoch: null, revision: 8 } } };
+    await store.save([moved]);
+    expect(storage.ops).toEqual([`set ${teamVaultMetaKey('a')}`, `set ${TEAM_VAULTS_INDEX_KEY}`]);
+    expect(await createTeamVaultStore(storage).load()).toEqual([moved]);
+  });
+
+  it('새 레코드를 쓰다 목차 전에 꺼지면, 옛 레코드와 옛 자리가 함께 읽힌다', async () => {
+    let failIndex = false;
+    const storage = androidLikeStorage({ failSetOn: key => failIndex && key === TEAM_VAULTS_INDEX_KEY });
+    const store = createTeamVaultStore(storage, { chunkChars: 1000 });
+    const old = vault('a', 5, {
+      syncPosition: { owner: 'user-1@https://sync.example.com', appVersion: '1.0.0', cursor: { epoch: null, revision: 3 } },
+    });
+    await store.save([old]);
+
+    failIndex = true;
+    const next = {
+      ...vault('a', 9),
+      syncPosition: { owner: 'user-1@https://sync.example.com', appVersion: '1.0.0', cursor: { epoch: null, revision: 4 } },
+    };
+    await expect(store.save([next])).rejects.toThrow('disk full');
+
+    const [reread] = (await createTeamVaultStore(storage).load()) ?? [];
+    expect(reread.hosts).toHaveLength(5);
+    expect(reread.syncPosition).toEqual(old.syncPosition);
   });
 
   it('빠진 팀은 목차에서 빼고 그 키를 지운다', async () => {

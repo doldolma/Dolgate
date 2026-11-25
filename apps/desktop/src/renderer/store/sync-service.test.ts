@@ -4,15 +4,12 @@ import path from "node:path";
 import { createCipheriv } from "node:crypto";
 import type { SyncPayloadV2 } from "@shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  SyncAuthenticationError,
-  SyncService,
-  isSyncAuthenticationError,
-} from "../../main/sync-service";
+import { SyncService } from "../../main/sync-service";
 import {
   getDesktopStateStorage,
   resetDesktopStateStorageForTests,
 } from "../../main/state-storage";
+import { FakeSyncServer, fetchViaFakeServer } from "../../main/sync-loop-server.test-support";
 
 let tempDir = "";
 
@@ -47,85 +44,6 @@ function encodeEncryptedPayload(plaintext: string, keyBase64: string): string {
     tag: tag.toString("base64"),
     ciphertext: ciphertext.toString("base64"),
   });
-}
-
-function createRemoteSnapshotWithPreferences(keyBase64: string): SyncPayloadV2 {
-  return {
-    groups: [],
-    hosts: [],
-    secrets: [],
-    knownHosts: [],
-    portForwards: [],
-    dnsOverrides: [],
-    snippets: [],
-    awsProfiles: [],
-    tailnets: [],
-    workspaces: [],
-    preferences: [
-      {
-        id: "global-terminal",
-        encrypted_payload: encodeEncryptedPayload(
-          JSON.stringify({
-            id: "global-terminal",
-            globalTerminalThemeId: "dolssh-dark",
-            updatedAt: "2026-03-22T00:00:00.000Z",
-          }),
-          keyBase64,
-        ),
-        updated_at: "2026-03-22T00:00:00.000Z",
-      },
-    ],
-  };
-}
-
-/** 빈 서버 사본(GET /sync 200). 기준이 없으면 올리기 전에 한 번 받는다(④). */
-function createEmptySnapshotResponse(): Response {
-  const empty: SyncPayloadV2 = {
-    groups: [],
-    hosts: [],
-    secrets: [],
-    knownHosts: [],
-    portForwards: [],
-    dnsOverrides: [],
-    preferences: [],
-    awsProfiles: [],
-    snippets: [],
-    workspaces: [],
-    tailnets: [],
-  };
-  return new Response(JSON.stringify(empty), {
-    status: 200,
-    headers: { "content-type": "application/json", etag: '"0"' },
-  });
-}
-
-/** fetch 가짜의 부름 가운데 올리기(POST)만. */
-function postCalls(fetchMock: { mock: { calls: unknown[][] } }): Array<RequestInit | undefined> {
-  return fetchMock.mock.calls
-    .map((call) => call[1] as RequestInit | undefined)
-    .filter((init) => init?.method === "POST");
-}
-
-function createServerInfoResponse(
-  awsProfiles = true,
-  version = "2026.04.07-test",
-) {
-  return new Response(
-    JSON.stringify({
-      serverVersion: version,
-      capabilities: {
-        sync: {
-          awsProfiles,
-        },
-      },
-    }),
-    {
-      status: 200,
-      headers: {
-        "content-type": "application/json",
-      },
-    },
-  );
 }
 
 function createRemoteSnapshotWithManagedSecrets(
@@ -209,6 +127,27 @@ function createRemoteSnapshotWithManagedSecrets(
   };
 }
 
+/** 가짜 서버(실제 동기화 규칙)로 잇는다. info 를 주면 /api/info 를 그것으로, null 이면 404(옛 서버)로 답한다. */
+function connectFakeServer(info?: Record<string, unknown> | null) {
+  const server = new FakeSyncServer();
+  server.addUser("user-1");
+  const posts: Array<Record<string, Array<{ id: string; deleted_at?: string | null }>>> = [];
+  const fetchFake = fetchViaFakeServer(
+    server,
+    "user-1",
+    ({ path, method, body }) => {
+      if (method === "POST" && path === "/sync") {
+        posts.push(body as Record<string, Array<{ id: string; deleted_at?: string | null }>>);
+      }
+    },
+    info,
+  );
+  return { server, posts, fetchFake };
+}
+
+// 받은 것을 얹는 쓰기는 한 번이다. 나머지는 상태 표시·커서처럼 레코드 수와 상관없는 몇 번.
+const UPDATE_STATE_BOUND = 8;
+
 function createSyncService() {
   const authService = {
     getState: vi.fn().mockReturnValue({
@@ -221,13 +160,14 @@ function createSyncService() {
       .mockReturnValue(Buffer.alloc(32, 1).toString("base64")),
     // E2EE 볼트 게이트 — 테스트 기본값은 잠금해제 상태(레거시 동작과 동일).
     isVaultReadyForSync: vi.fn().mockReturnValue(true),
-    getVaultEpoch: vi.fn().mockReturnValue(null),
+    getVaultEpoch: vi.fn().mockReturnValue(1),
     getVaultStatus: vi.fn().mockReturnValue("unlocked"),
     getClientIdentificationHeaders: vi.fn().mockReturnValue({
       "X-Dolgate-Client": "desktop",
       "X-Dolgate-Client-Version": "1.8.0",
     }),
     handleVaultDekRejected: vi.fn().mockResolvedValue(undefined),
+    forceUnauthenticated: vi.fn().mockResolvedValue(undefined),
     noteServerVaultSupport: vi.fn(),
     noteServerWebauthnSupport: vi.fn(),
     // 서버가 계정 데이터 수준을 저장할 수 있는지 알려 주는 자리. 목이 이걸 빠뜨리면 /api/info
@@ -508,115 +448,6 @@ describe("SyncService", () => {
     });
   });
 
-  it("refreshes the access token and retries sync when /sync returns expired token", async () => {
-    const { service, authService } = createSyncService();
-    authService.getAccessToken
-      .mockReturnValueOnce("expired-access-token")
-      .mockReturnValueOnce("fresh-access-token");
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockResolvedValueOnce(createServerInfoResponse())
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              error: "token has invalid claims: token is expired",
-            }),
-            {
-              status: 401,
-              headers: {
-                "content-type": "application/json",
-              },
-            },
-          ),
-        )
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              groups: [],
-              hosts: [],
-              secrets: [],
-              knownHosts: [],
-              portForwards: [],
-              dnsOverrides: [],
-              preferences: [],
-            }),
-            {
-              status: 200,
-              headers: {
-                "content-type": "application/json",
-              },
-            },
-          ),
-        )
-        .mockResolvedValueOnce(
-          new Response(null, {
-            status: 202,
-            headers: {
-              "content-type": "application/json",
-            },
-          }),
-        )
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify(
-              createRemoteSnapshotWithPreferences(
-                authService.getVaultKeyBase64(),
-              ),
-            ),
-            {
-              status: 200,
-              headers: {
-                "content-type": "application/json",
-              },
-            },
-          ),
-        ),
-    );
-
-    const state = await service.bootstrap();
-
-    expect(authService.refreshSession).toHaveBeenCalledTimes(1);
-    expect(state.status).toBe("ready");
-  });
-
-  it("treats sync as auth failure when refresh cannot restore the session", async () => {
-    const { service, authService } = createSyncService();
-    authService.refreshSession.mockResolvedValue({
-      status: "unauthenticated",
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            error: "token has invalid claims: token is expired",
-          }),
-          {
-            status: 401,
-            headers: {
-              "content-type": "application/json",
-            },
-          },
-        ),
-      ),
-    );
-
-    let thrown: unknown;
-    try {
-      await service.bootstrap();
-    } catch (error) {
-      thrown = error;
-    }
-
-    expect(thrown).toBeInstanceOf(SyncAuthenticationError);
-    expect(isSyncAuthenticationError(thrown)).toBe(true);
-    expect((thrown as Error).message).toBe(
-      "세션이 만료되었거나 로그인 정보가 유효하지 않습니다. 다시 로그인해 주세요.",
-    );
-  });
-
   it("pauses remote sync while offline-authenticated and preserves pending work", async () => {
     const { service, authService, outbox } = createSyncService();
     authService.getState.mockReturnValue({
@@ -649,405 +480,182 @@ describe("SyncService", () => {
     expect(getDesktopStateStorage().getState().sync.pendingPush).toBe(true);
   });
 
-  it("pushes pending local data before fetching the remote snapshot after restart", async () => {
-    const { service } = createSyncService();
-    getDesktopStateStorage().updateSyncState({
-      pendingPush: true,
-      lastSuccessfulSyncAt: "2026-03-22T00:00:00.000Z",
-      errorMessage: null,
+  it("refreshes the access token and retries when the server says it expired", async () => {
+    const { service, authService } = createSyncService();
+    let token = "expired-access-token";
+    authService.getAccessToken.mockImplementation(() => token);
+    authService.refreshSession.mockImplementation(async () => {
+      token = "fresh-access-token";
+      return { status: "authenticated" };
     });
-
-    // 기준(서버 사본)이 없으니 먼저 받아 만들고(적용은 안 함), 다른 것을 올린 뒤 다시 받아 적용한다(④).
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(createServerInfoResponse())
-      .mockResolvedValueOnce(createEmptySnapshotResponse())
-      .mockResolvedValueOnce(
-        new Response(null, {
-          status: 202,
-          headers: {
-            "content-type": "application/json",
-          },
-        }),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify(
-            createRemoteSnapshotWithPreferences(
-              Buffer.alloc(32, 1).toString("base64"),
-            ),
-          ),
-          {
-            status: 200,
-            headers: {
-              "content-type": "application/json",
-            },
-          },
-        ),
-      );
-    vi.stubGlobal("fetch", fetchMock);
+    const { fetchFake, posts } = connectFakeServer();
+    vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+      const expired = new Headers(init?.headers).get("Authorization") === "Bearer expired-access-token";
+      if (expired && new URL(String(input)).pathname !== "/api/info") {
+        return new Response(JSON.stringify({ error: "token has invalid claims: token is expired" }), { status: 401 });
+      }
+      return fetchFake(input, init);
+    });
 
     const state = await service.bootstrap();
+    service.pause();
 
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/info");
-    expect(fetchMock.mock.calls[1]?.[1]?.method).toBeUndefined();
-    expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({
-      method: "POST",
-    });
-    // 받아서 적용하는 것은 올린 뒤다.
-    expect(fetchMock.mock.calls[3]?.[1]?.method).toBeUndefined();
+    expect(authService.refreshSession).toHaveBeenCalledTimes(1);
     expect(state.status).toBe("ready");
-    expect(state.pendingPush).toBe(false);
-    expect(state.awsProfilesServerSupport).toBe("supported");
+    expect(posts).toHaveLength(1);
   });
 
-  it("applies remote snapshots with many managed secrets in a bounded number of state writes", async () => {
-    process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
+  it("sends the user back to login when the session cannot be refreshed", async () => {
     const { service, authService } = createSyncService();
-    const stateStorage = getDesktopStateStorage();
-    stateStorage.updateState((state) => {
-      state.data.secretMetadata = [
-        {
-          secretRef: "secret:local",
-          label: "Local Secret",
-          hasPassword: true,
-          hasPassphrase: false,
-          hasManagedPrivateKey: false,
-          hasCertificate: false,
-          linkedHostCount: 0,
-          updatedAt: "2026-03-21T00:00:00.000Z",
-        },
-        {
-          secretRef: "secret:server-stale",
-          label: "Old Server Secret",
-          hasPassword: true,
-          hasPassphrase: false,
-          hasManagedPrivateKey: false,
-          hasCertificate: false,
-          linkedHostCount: 0,
-          updatedAt: "2026-03-21T00:00:00.000Z",
-        },
-      ];
-      state.secure.managedSecretsByRef["secret:local"] = {
-        encrypted: false,
-        value: Buffer.from(
-          '{"secretRef":"secret:local","label":"Local Secret","password":"local","updatedAt":"2026-03-21T00:00:00.000Z"}',
-          "utf8",
-        ).toString("base64"),
-      };
-      state.secure.managedSecretsByRef["secret:server-stale"] = {
-        encrypted: false,
-        value: Buffer.from(
-          '{"secretRef":"secret:server-stale","label":"Old Server Secret","password":"stale","updatedAt":"2026-03-21T00:00:00.000Z"}',
-          "utf8",
-        ).toString("base64"),
-      };
-    });
-    const updateStateSpy = vi.spyOn(stateStorage, "updateState");
+    authService.refreshSession.mockResolvedValue({ status: "unauthenticated" });
     vi.stubGlobal(
       "fetch",
-      vi
-        .fn()
-        .mockResolvedValueOnce(createServerInfoResponse())
-        .mockResolvedValueOnce(
-          new Response(
-            JSON.stringify(
-              createRemoteSnapshotWithManagedSecrets(
-                authService.getVaultKeyBase64(),
-              ),
-            ),
-            {
-              status: 200,
-              headers: {
-                "content-type": "application/json",
-              },
-            },
-          ),
-        ),
+      vi.fn(async (input: URL | string) =>
+        new URL(String(input)).pathname === "/api/info"
+          ? new Response("not found", { status: 404 })
+          : new Response(JSON.stringify({ error: "token has invalid claims: token is expired" }), { status: 401 }),
+      ),
     );
 
     const state = await service.bootstrap();
-    const persistedState = stateStorage.getState();
+
+    expect(authService.forceUnauthenticated).toHaveBeenCalledTimes(1);
+    expect(state.status).toBe("paused");
+  });
+
+  it("applies a large pull (220 hosts with secrets) in a bounded number of state writes", async () => {
+    process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
+    const { service, authService, secretMetadata } = createSyncService();
+    secretMetadata.list.mockReturnValue([]);
+    const { server, fetchFake } = connectFakeServer();
+    const snapshot = createRemoteSnapshotWithManagedSecrets(authService.getVaultKeyBase64());
+    for (const [kind, records] of Object.entries(snapshot)) {
+      for (const record of records ?? []) {
+        server.writePersonal("user-1", kind, record);
+      }
+    }
+    vi.stubGlobal("fetch", fetchFake);
+    const stateStorage = getDesktopStateStorage();
+    const updateStateSpy = vi.spyOn(stateStorage, "updateState");
+
+    const state = await service.bootstrap();
+    service.pause();
+
+    const persisted = stateStorage.getState();
     expect(state.status).toBe("ready");
-    expect(updateStateSpy).toHaveBeenCalledTimes(4);
-    expect(persistedState.data.secretMetadata).toHaveLength(220);
-    expect(
-      persistedState.data.secretMetadata.some(
-        (record) => record.secretRef === "secret:local",
-      ),
-    ).toBe(false);
-    expect(
-      persistedState.data.secretMetadata.some(
-        (record) => record.secretRef === "secret:server-stale",
-      ),
-    ).toBe(false);
-    expect(
-      persistedState.secure.managedSecretsByRef["secret:local"],
-    ).toBeUndefined();
-    expect(
-      persistedState.secure.managedSecretsByRef["secret:server-stale"],
-    ).toBeUndefined();
-    expect(Object.keys(persistedState.secure.managedSecretsByRef)).toHaveLength(
-      220,
-    );
-    expect(persistedState.data.hosts).toHaveLength(220);
-    expect(persistedState.data.groups).toHaveLength(1);
-    expect(persistedState.data.dnsOverrides).toHaveLength(0);
-    expect(persistedState.terminal.globalThemeId).toBe("kanagawa-wave");
+    // 레코드 수와 상관없이 몇 번만 쓴다(받은 것은 한 번에 얹는다).
+    expect(updateStateSpy.mock.calls.length).toBeLessThanOrEqual(UPDATE_STATE_BOUND);
+    expect(persisted.data.hosts).toHaveLength(220);
+    expect(persisted.data.secretMetadata).toHaveLength(220);
+    expect(Object.keys(persisted.secure.managedSecretsByRef)).toHaveLength(220);
+    expect(persisted.data.groups).toHaveLength(1);
   });
 
   it("keeps tombstones added during an in-flight push and sends them in a follow-up push", async () => {
     const { service, outbox } = createSyncService();
-    outbox.records.push({
-      kind: "hosts",
-      recordId: "host-1",
-      deletedAt: "2026-03-22T00:00:00.000Z",
-    });
+    outbox.records.push({ kind: "hosts", recordId: "host-1", deletedAt: "2026-03-22T00:00:00.000Z" });
+    const { server, fetchFake, posts } = connectFakeServer();
+    let releaseFirstPush: (() => void) | null = null;
+    server.beforeWrite = () =>
+      posts.length === 1
+        ? new Promise<void>((resolve) => {
+            releaseFirstPush = resolve;
+          })
+        : Promise.resolve();
+    vi.stubGlobal("fetch", fetchFake);
 
-    let resolveFirstPush: ((value: Response) => void) | null = null;
-    // 기준용 받기(GET /sync)는 바로 답하고, 첫 올리기만 붙잡는다.
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(createEmptySnapshotResponse())
-      .mockImplementationOnce(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolveFirstPush = resolve;
-          }),
-      )
-      .mockResolvedValueOnce(
-        new Response(null, {
-          status: 202,
-          headers: {
-            "content-type": "application/json",
-          },
-        }),
-      );
-    vi.stubGlobal("fetch", fetchMock);
-
-    const firstPushPromise = service.pushDirty();
-
-    await vi.waitFor(() => {
-      expect(postCalls(fetchMock)).toHaveLength(1);
-    });
-
-    outbox.records.push({
-      kind: "hosts",
-      recordId: "host-2",
-      deletedAt: "2026-03-22T00:00:01.000Z",
-    });
-    outbox.records.push({
-      kind: "hosts",
-      recordId: "host-3",
-      deletedAt: "2026-03-22T00:00:02.000Z",
-    });
-
-    const secondPushPromise = service.pushDirty();
-
-    await expect(
-      Promise.race([secondPushPromise, Promise.resolve("still-pending")]),
-    ).resolves.toBe("still-pending");
-    expect(resolveFirstPush).not.toBeNull();
-    if (!resolveFirstPush) {
-      throw new Error("Expected first push resolver to be available");
-    }
-    const releaseFirstPush: (value: Response) => void = resolveFirstPush;
-    releaseFirstPush(
-      new Response(null, {
-        status: 202,
-        headers: {
-          "content-type": "application/json",
-        },
-      }),
-    );
-
-    const state = await firstPushPromise;
+    const first = service.bootstrap();
+    await vi.waitFor(() => expect(releaseFirstPush).not.toBeNull());
+    outbox.records.push({ kind: "hosts", recordId: "host-2", deletedAt: "2026-03-22T00:00:01.000Z" });
+    outbox.records.push({ kind: "hosts", recordId: "host-3", deletedAt: "2026-03-22T00:00:02.000Z" });
+    void service.pushDirty();
+    releaseFirstPush!();
+    const state = await first;
+    service.pause();
 
     expect(state.status).toBe("ready");
     expect(state.pendingPush).toBe(false);
-    expect(postCalls(fetchMock)).toHaveLength(2);
-    expect(outbox.clearMany).toHaveBeenCalledTimes(2);
-    expect(outbox.clearMany).toHaveBeenNthCalledWith(1, [
-      {
-        kind: "hosts",
-        recordId: "host-1",
-        deletedAt: "2026-03-22T00:00:00.000Z",
-      },
-    ]);
-    expect(outbox.clearMany).toHaveBeenNthCalledWith(2, [
-      {
-        kind: "hosts",
-        recordId: "host-2",
-        deletedAt: "2026-03-22T00:00:01.000Z",
-      },
-      {
-        kind: "hosts",
-        recordId: "host-3",
-        deletedAt: "2026-03-22T00:00:02.000Z",
-      },
-    ]);
+    expect(posts).toHaveLength(2);
+    const deleted = (index: number) =>
+      (posts[index]?.hosts ?? []).filter((record) => record.deleted_at).map((record) => record.id);
+    expect(deleted(0)).toEqual(["host-1"]);
+    expect(deleted(1)).toEqual(["host-2", "host-3"]);
     expect(outbox.records).toEqual([]);
-
-    const firstPayload = JSON.parse(
-      String(postCalls(fetchMock)[0]?.body),
-    ) as { hosts: Array<{ id: string; deleted_at?: string }> };
-    const secondPayload = JSON.parse(
-      String(postCalls(fetchMock)[1]?.body),
-    ) as { hosts: Array<{ id: string; deleted_at?: string }> };
-
-    expect(
-      firstPayload.hosts
-        .filter((record) => record.deleted_at)
-        .map((record) => record.id),
-    ).toEqual(["host-1"]);
-    expect(
-      secondPayload.hosts
-        .filter((record) => record.deleted_at)
-        .map((record) => record.id),
-    ).toEqual(["host-2", "host-3"]);
   });
 
   it("does not clear tombstones when the push fails", async () => {
     const { service, outbox } = createSyncService();
-    outbox.records.push({
-      kind: "hosts",
-      recordId: "host-1",
-      deletedAt: "2026-03-22T00:00:00.000Z",
+    outbox.records.push({ kind: "hosts", recordId: "host-1", deletedAt: "2026-03-22T00:00:00.000Z" });
+    const { fetchFake } = connectFakeServer();
+    vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        throw new Error("sync failed");
+      }
+      return fetchFake(input, init);
     });
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("sync failed")));
 
-    const state = await service.pushDirty();
+    const state = await service.bootstrap();
+    service.pause();
 
     expect(state.status).toBe("error");
     expect(state.pendingPush).toBe(true);
     expect(outbox.clearMany).not.toHaveBeenCalled();
-    expect(outbox.records).toEqual([
-      {
-        kind: "hosts",
-        recordId: "host-1",
-        deletedAt: "2026-03-22T00:00:00.000Z",
-      },
-    ]);
+    expect(outbox.records).toEqual([{ kind: "hosts", recordId: "host-1", deletedAt: "2026-03-22T00:00:00.000Z" }]);
   });
 
-  it("skips awsProfiles payload and tombstones while the server is unsupported", async () => {
-    getDesktopStateStorage().updateSyncState({
-      pendingPush: false,
-      errorMessage: null,
-      awsProfilesServerSupport: "unsupported",
-    });
+  it("leaves aws profiles and their tombstones out while the server does not support them", async () => {
     const { service, outbox } = createSyncService();
-    outbox.records.push({
-      kind: "awsProfiles",
-      recordId: "profile-1",
-      deletedAt: "2026-04-07T00:00:00.000Z",
+    outbox.records.push({ kind: "awsProfiles", recordId: "profile-1", deletedAt: "2026-04-07T00:00:00.000Z" });
+    const { fetchFake, posts } = connectFakeServer({
+      capabilities: { sync: { awsProfiles: false, watch: true }, vault: { e2ee: true } },
     });
-    const fetchMock = vi.fn(async (_url: URL, init?: RequestInit) =>
-      init?.method === "POST"
-        ? new Response(null, {
-            status: 202,
-            headers: {
-              "content-type": "application/json",
-            },
-          })
-        : createEmptySnapshotResponse(),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
-    const state = await service.pushDirty();
-    const payload = JSON.parse(String(postCalls(fetchMock)[0]?.body)) as {
-      awsProfiles: Array<{ id: string; deleted_at?: string }>;
-    };
-
-    expect(state.status).toBe("ready");
-    expect(payload.awsProfiles).toEqual([]);
-    expect(outbox.records).toEqual([
-      {
-        kind: "awsProfiles",
-        recordId: "profile-1",
-        deletedAt: "2026-04-07T00:00:00.000Z",
-      },
-    ]);
-  });
-
-  it("treats missing /api/info support as unsupported and keeps local aws profiles untouched", async () => {
-    const { service, awsProfiles } = createSyncService();
-    const stateStorage = getDesktopStateStorage();
-    stateStorage.updateState((state) => {
-      state.data.awsProfiles = [
-        {
-          id: "profile-1",
-          name: "default",
-          kind: "sso",
-          updatedAt: "2026-04-07T00:00:00.000Z",
-        },
-      ];
-      state.secure.managedAwsProfilesById["profile-1"] = {
-        encrypted: false,
-        value: Buffer.from(
-          JSON.stringify({
-            id: "profile-1",
-            name: "default",
-            kind: "sso",
-            region: "ap-southeast-1",
-            updatedAt: "2026-04-07T00:00:00.000Z",
-            ssoStartUrl: "https://example.awsapps.com/start",
-            ssoRegion: "ap-northeast-2",
-            ssoAccountId: "123456789012",
-            ssoRoleName: "developer",
-          }),
-          "utf8",
-        ).toString("base64"),
-      };
-    });
-    const remoteSnapshot = createRemoteSnapshotWithPreferences(
-      Buffer.alloc(32, 1).toString("base64"),
-    );
-    remoteSnapshot.awsProfiles = [
-      {
-        id: "remote-profile",
-        encrypted_payload: encodeEncryptedPayload(
-          JSON.stringify({
-            id: "remote-profile",
-            name: "remote-default",
-            kind: "static",
-            region: "us-east-1",
-            updatedAt: "2026-04-07T01:00:00.000Z",
-            accessKeyId: "AKIAREMOTE",
-            secretAccessKey: "secret",
-          }),
-          Buffer.alloc(32, 1).toString("base64"),
-        ),
-        updated_at: "2026-04-07T01:00:00.000Z",
-      },
-    ];
-    vi.stubGlobal(
-      "fetch",
-      vi
-        .fn()
-        .mockResolvedValueOnce(new Response("not found", { status: 404 }))
-        .mockResolvedValueOnce(
-          new Response(JSON.stringify(remoteSnapshot), {
-            status: 200,
-            headers: {
-              "content-type": "application/json",
-            },
-          }),
-        ),
-    );
+    vi.stubGlobal("fetch", fetchFake);
 
     const state = await service.bootstrap();
+    service.pause();
+
+    expect(state.status).toBe("ready");
+    expect(state.awsProfilesServerSupport).toBe("unsupported");
+    expect(posts.length).toBeGreaterThan(0);
+    expect(posts.every((body) => (body.awsProfiles ?? []).length === 0)).toBe(true);
+    expect(outbox.records).toEqual([{ kind: "awsProfiles", recordId: "profile-1", deletedAt: "2026-04-07T00:00:00.000Z" }]);
+  });
+
+  it("treats a server without /api/info as not supporting aws profiles and leaves local ones alone", async () => {
+    const { service } = createSyncService();
+    const stateStorage = getDesktopStateStorage();
+    const localProfile = { id: "profile-1", name: "default", kind: "sso", updatedAt: "2026-04-07T00:00:00.000Z" };
+    stateStorage.updateState((state) => {
+      state.data.awsProfiles = [localProfile] as never;
+    });
+    const { server, fetchFake } = connectFakeServer(null);
+    // 서버 정보가 늦게 와도 — 그것을 읽기 전에는 맞추지 않는다(먼저 맞추면 모르는 서버에 AWS 프로필을 주고받는다).
+    const slowInfo = async (input: URL | string, init?: RequestInit) => {
+      if (new URL(String(input)).pathname === "/api/info") {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      return fetchFake(input, init);
+    };
+    server.writePersonal("user-1", "awsProfiles", {
+      id: "remote-profile",
+      encrypted_payload: encodeEncryptedPayload(
+        JSON.stringify({
+          id: "remote-profile",
+          name: "remote-default",
+          kind: "static",
+          region: "us-east-1",
+          updatedAt: "2026-04-07T01:00:00.000Z",
+        }),
+        Buffer.alloc(32, 1).toString("base64"),
+      ),
+      updated_at: "2026-04-07T01:00:00.000Z",
+    });
+    vi.stubGlobal("fetch", slowInfo);
+
+    const state = await service.bootstrap();
+    service.pause();
 
     expect(state.awsProfilesServerSupport).toBe("unsupported");
-    expect(stateStorage.getState().data.awsProfiles).toEqual([
-      {
-        id: "profile-1",
-        name: "default",
-        kind: "sso",
-        updatedAt: "2026-04-07T00:00:00.000Z",
-      },
-    ]);
-    expect(awsProfiles.replaceAll).not.toHaveBeenCalled();
+    expect(stateStorage.getState().data.awsProfiles).toEqual([localProfile]);
   });
 });

@@ -103,7 +103,7 @@ describe("TeamApi", () => {
     const api = new TeamApi(auth);
 
     vi.stubGlobal("fetch", vi.fn(async () => json({ error: "팀을 찾을 수 없습니다.", code: "team_not_found" }, 404)));
-    const notFound = await api.getRecords(lease(), "t1", null).catch((error: unknown) => error);
+    const notFound = await api.listMembers(lease(), "t1").catch((error: unknown) => error);
     expect(notFound).toBeInstanceOf(TeamApiError);
     expect(notFound).toMatchObject({ status: 404, code: "team_not_found", message: "팀을 찾을 수 없습니다." });
 
@@ -115,9 +115,8 @@ describe("TeamApi", () => {
         return json({ error: "동기화 암호가 초기화되었습니다.", code: "vault_dek_mismatch" }, 409);
       }),
     );
-    // 빈 칸은 보내지 않는다(나눠 보내기, ④) — 레코드 하나를 싣는다.
-    const onePref = { hostPrefs: [{ id: "h1", encrypted_payload: "{}", updated_at: "2026-11-13T00:00:00.000Z" }] };
-    await expect(api.putPrivate(lease(), "t1", onePref)).rejects.toBeInstanceOf(SyncVaultDekMismatchError);
+    // 내 개인 DEK 로 감싼 팀 키 사본을 올릴 때 볼트 세대를 단다.
+    await expect(api.putTeamKey(lease(), "t1", "wrapped-team-dek")).rejects.toBeInstanceOf(SyncVaultDekMismatchError);
     expect(epochHeader).toBe("5");
     expect(auth.refreshSession).not.toHaveBeenCalled();
   });
@@ -131,19 +130,19 @@ describe("TeamApi", () => {
     const failWith = (body: unknown, status: number) => vi.stubGlobal("fetch", vi.fn(async () => json(body, status)));
 
     failWith({ error: "transfer first", code: "team_owner_must_transfer" }, 409);
-    await expect(api.getRecords(lease(), "t1", null)).rejects.toMatchObject({
+    await expect(api.listMembers(lease(), "t1")).rejects.toMatchObject({
       code: "team_owner_must_transfer",
       message: "다른 멤버가 남아 있으면 소유권을 넘긴 뒤에 나갈 수 있습니다.",
     });
 
     // 더 새 서버의 code 나 code 없는 실패는 서버가 쓴 글 그대로다.
     failWith({ error: "새 서버의 규칙입니다.", code: "team_future_rule" }, 409);
-    await expect(api.getRecords(lease(), "t1", null)).rejects.toMatchObject({
+    await expect(api.listMembers(lease(), "t1")).rejects.toMatchObject({
       code: "team_future_rule",
       message: "새 서버의 규칙입니다.",
     });
     failWith({ error: "code 없는 실패입니다." }, 400);
-    await expect(api.getRecords(lease(), "t1", null)).rejects.toMatchObject({ code: null, message: "code 없는 실패입니다." });
+    await expect(api.listMembers(lease(), "t1")).rejects.toMatchObject({ code: null, message: "code 없는 실패입니다." });
   });
 
   // 서버 앞의 리버스 프록시는 본문이 크면 서버에 닿기 전에 HTML 413 을 준다 — code 가 없다. 그것도 '요청이 너무
@@ -178,30 +177,5 @@ describe("TeamApi", () => {
     // 다른 상태의 code 없는 실패는 그대로 code 가 없다.
     vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>bad gateway</html>", { status: 502 })));
     await expect(api.appendTeamEvents(lease(), "t1", [event])).rejects.toMatchObject({ status: 502, code: null });
-  });
-
-  // 압축 프록시(nginx gzip·Cloudflare)는 ETag 를 W/ 로 약하게 바꾼다. 서버가 낸 모양으로 되돌려 둬야 다음 요청에
-  // 그대로 돌려줘도 옛 서버까지 같은 값으로 본다.
-  it("reads a proxy-weakened ETag in the form the server sent", async () => {
-    const api = new TeamApi({
-      refreshSession: vi.fn(),
-      getAccessToken: () => "access-old",
-      getClientIdentificationHeaders: () => ({}),
-    });
-    const weak = (body: unknown, etag: string) =>
-      new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json", etag } });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: URL) =>
-        new URL(String(url)).pathname.endsWith("/sync/watch")
-          ? weak({ revision: 4, infoRevision: 2, privateRevision: 7 }, 'W/"t4.i2.p7"')
-          : weak({ hosts: [] }, 'W/"3"'),
-      ),
-    );
-
-    await expect(api.getRecords(lease(), "t1", null)).resolves.toMatchObject({ etag: '"3"' });
-    await expect(api.watch(lease(), "t1", null, new AbortController().signal)).resolves.toMatchObject({
-      etag: '"t4.i2.p7"',
-    });
   });
 });

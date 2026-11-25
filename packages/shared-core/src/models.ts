@@ -1960,6 +1960,11 @@ export interface DesktopWindowState {
    * 다시 내려오게 한다 — 원격 화면이나 터미널이 화면을 온전히 쓰게 하기 위해서다.
    */
   isFullScreen: boolean;
+  /**
+   * 창이 보이는지 — 내리거나(최소화) 숨기면 false. 메인 창은 숨어도 페이지가 늘 '보임'이라(backgroundThrottling 끔)
+   * 주기적으로 서버에 묻는 화면은 이것을 보고 쉰다. 없으면(모르면) 보이는 것으로 본다 — 모를 때 쉬면 화면이 멈춘다.
+   */
+  isVisible?: boolean;
 }
 
 export interface TerminalThemePreset {

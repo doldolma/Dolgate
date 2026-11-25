@@ -25,19 +25,19 @@ const (
 
 // syncRevisionReader 는 묶음 확인이 쓰는 저장소 기능이다.
 type syncRevisionReader interface {
-	GetSyncRevisions(ctx context.Context, userIDs []string) (map[string]int64, error)
-	GetTeamWatchRevisions(ctx context.Context, teamIDs []string) (map[store.TeamWatchKey]int64, error)
+	GetSyncWatchValues(ctx context.Context, userIDs []string) (map[string]int64, error)
+	GetTeamWatchValues(ctx context.Context, teamIDs []string) (map[store.TeamWatchKey]int64, error)
 }
 
-// syncWatchKey 는 대기자 묶음 하나다. 개인 볼트는 teamID 가 비어 있고, 팀 볼트는 (팀, 기다리는 멤버)다 —
-// 팀을 멤버마다 따로 묶어야 개인 칸이 바뀌었을 때 그 멤버의 기기만 깨울 수 있다.
+// syncWatchKey 는 대기자 묶음 하나다. 사용자 묶음(개인 리비전·팀 목록 리비전)은 teamID 가 비어 있고, 팀 묶음은
+// (팀, 기다리는 멤버)다 — 팀을 멤버마다 따로 묶어야 내 칸이 바뀌었을 때 그 멤버의 기기만 깨울 수 있다.
 type syncWatchKey struct {
 	teamID string
 	userID string
 }
 
-// SyncWatchHub 는 동기화 롱폴링(GET /sync/watch, GET /teams/:id/sync/watch)의 대기자를 볼트별로 묶어
-// 깨운다. 개인 볼트는 사용자별, 팀 볼트는 (팀, 멤버)별이다.
+// SyncWatchHub 는 동기화 롱폴링(GET /sync/watch)의 대기자를 묶음별로 깨운다. 사용자 묶음은 사용자별, 팀 묶음은
+// (팀, 멤버)별이다. 감시 하나가 사용자 묶음과 그 사람이 든 팀 묶음들을 함께 기다린다(subscribeAll).
 //
 // 깨우는 길은 둘이다.
 //   - notify: 이 서버로 들어온 push 등이 커밋된 뒤 핸들러가 바로 부른다(즉시).
@@ -82,26 +82,16 @@ func NewSyncWatchHub(revisions syncRevisionReader, checkInterval time.Duration) 
 	}
 }
 
-// subscribe 는 userID 개인 볼트의 다음 변경 신호를 기다릴 채널을 준다. 기다림을 마치면(신호를 받았든
-// 아니든) 반드시 release 를 불러야 한다.
-func (h *SyncWatchHub) subscribe(userID string, since int64) (<-chan struct{}, func()) {
-	return h.subscribeKey(syncWatchKey{userID: userID}, since)
-}
-
-// subscribeTeam 은 팀 볼트를 기다리는 그 멤버의 다음 변경 신호를 준다. since 는 팀 감시 값
-// (store.TeamGate.WatchValue)이다.
-func (h *SyncWatchHub) subscribeTeam(teamID string, userID string, since int64) (<-chan struct{}, func()) {
-	return h.subscribeKey(syncWatchKey{teamID: teamID, userID: userID}, since)
-}
-
-// syncWatchSubscription 은 합친 감시(POST /sync/watch/all)가 함께 기다리는 묶음 하나와 그 기준 값이다.
+// syncWatchSubscription 은 감시가 함께 기다리는 묶음 하나와 그 기준 값이다. 사용자 묶음의 기준은
+// store.SyncGate.WatchValue, 팀 묶음의 기준은 store.TeamGate.WatchValue 다 — 묶음 확인이 같은 값을 읽어 견준다.
 type syncWatchSubscription struct {
 	key   syncWatchKey
 	since int64
 }
 
-// subscribeAll 은 여러 묶음(개인·팀들)을 한꺼번에 기다릴 채널을 준다 — 어느 하나라도 깨워지면 닫힌다. 기다림을
-// 마치면 반드시 release 를 불러야 한다. 묶음마다는 subscribeKey 와 같다(묶음 확인·notify 가 그대로 깨운다).
+// subscribeAll 은 여러 묶음(사용자·팀들)을 한꺼번에 기다릴 채널을 준다 — 어느 하나라도 깨워지면 닫힌다. 기다림을
+// 마치면(신호를 받았든 아니든) 반드시 release 를 불러야 한다. 묶음마다는 subscribeKey 와 같다(묶음 확인·notify 가
+// 그대로 깨운다).
 func (h *SyncWatchHub) subscribeAll(subscriptions []syncWatchSubscription) (<-chan struct{}, func()) {
 	merged := make(chan struct{})
 	stop := make(chan struct{})
@@ -157,15 +147,15 @@ func (h *SyncWatchHub) release(key syncWatchKey, entry *syncWatchEntry) {
 	}
 }
 
-// notify 는 userID 개인 볼트의 대기자를 모두 깨운다. 리비전이 커밋된 **뒤에** 불러야 한다 — 먼저
-// 부르면 깨어난 대기자가 옛 리비전을 읽고 도로 잠든다.
+// notify 는 userID 사용자 묶음(개인 볼트·팀 목록)의 대기자를 모두 깨운다. 리비전이 커밋된 **뒤에** 불러야 한다 —
+// 먼저 부르면 깨어난 대기자가 옛 리비전을 읽고 도로 잠든다.
 func (h *SyncWatchHub) notify(userID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.wakeLocked(syncWatchKey{userID: userID})
 }
 
-// notifyTeam 은 그 팀을 기다리는 모든 멤버를 깨운다(팀 레코드·팀 정보가 바뀐 뒤).
+// notifyTeam 은 그 팀을 기다리는 모든 멤버를 깨운다(팀 레코드가 바뀐 뒤).
 func (h *SyncWatchHub) notifyTeam(teamID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -176,7 +166,7 @@ func (h *SyncWatchHub) notifyTeam(teamID string) {
 	}
 }
 
-// notifyTeamMember 는 그 팀을 기다리는 그 멤버의 기기만 깨운다(개인 칸이 바뀐 뒤).
+// notifyTeamMember 는 그 팀을 기다리는 그 멤버의 기기만 깨운다(내 칸이 바뀐 뒤).
 func (h *SyncWatchHub) notifyTeamMember(teamID string, userID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -270,7 +260,7 @@ func (h *SyncWatchHub) checkOnce(waiting map[syncWatchKey]int64) {
 }
 
 func (h *SyncWatchHub) checkUsers(ctx context.Context, waiting map[syncWatchKey]int64, userIDs []string) {
-	current, err := h.revisions.GetSyncRevisions(ctx, userIDs)
+	current, err := h.revisions.GetSyncWatchValues(ctx, userIDs)
 	if err != nil {
 		log.Printf("sync watch: revision check failed: %v", err)
 		return
@@ -287,7 +277,7 @@ func (h *SyncWatchHub) checkUsers(ctx context.Context, waiting map[syncWatchKey]
 }
 
 func (h *SyncWatchHub) checkTeams(ctx context.Context, waiting map[syncWatchKey]int64, teamIDs []string) {
-	current, err := h.revisions.GetTeamWatchRevisions(ctx, teamIDs)
+	current, err := h.revisions.GetTeamWatchValues(ctx, teamIDs)
 	if err != nil {
 		log.Printf("sync watch: team revision check failed: %v", err)
 		return
@@ -296,7 +286,7 @@ func (h *SyncWatchHub) checkTeams(ctx context.Context, waiting map[syncWatchKey]
 		if key.teamID == "" {
 			continue
 		}
-		// 값이 없으면 멤버가 아니게 됐거나 팀이 사라진 것이다 — 깨워서 404 를 받게 한다.
+		// 값이 없으면 멤버가 아니게 됐거나 팀이 사라진 것이다 — 깨워서 지금 값을 받게 한다.
 		if value, ok := current[store.TeamWatchKey{TeamID: key.teamID, UserID: key.userID}]; !ok || value != since {
 			h.mu.Lock()
 			h.wakeLocked(key)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -823,7 +825,7 @@ func TestTeamPrivateSlotsBelongToTheirOwner(t *testing.T) {
 	}
 }
 
-func TestTeamWatchValuesFollowRecordsInfoAndPrivateSlots(t *testing.T) {
+func TestTeamWatchValuesFollowRecordsAndPrivateSlots(t *testing.T) {
 	for _, testCase := range storeTestCases() {
 		t.Run(testCase.name, func(t *testing.T) {
 			store := testCase.open(t)
@@ -835,9 +837,9 @@ func TestTeamWatchValuesFollowRecordsInfoAndPrivateSlots(t *testing.T) {
 
 			read := func() map[TeamWatchKey]int64 {
 				t.Helper()
-				values, err := store.GetTeamWatchRevisions(ctx, []string{teamID})
+				values, err := store.GetTeamWatchValues(ctx, []string{teamID})
 				if err != nil {
-					t.Fatalf("GetTeamWatchRevisions() error = %v", err)
+					t.Fatalf("GetTeamWatchValues() error = %v", err)
 				}
 				return values
 			}
@@ -868,12 +870,19 @@ func TestTeamWatchValuesFollowRecordsInfoAndPrivateSlots(t *testing.T) {
 				t.Fatalf("someone else's private push moved the member's watch value")
 			}
 
+			// 감시의 답(ListTeamWatchStates)도 같은 값이다 — 묶음 확인과 답이 다른 값을 보면 쉬지 않고 깨어난다.
+			states, err := store.ListTeamWatchStates(ctx, owner.ID)
+			if err != nil || len(states) != 1 || states[0].TeamID != teamID ||
+				(TeamGate{Revision: states[0].Revision, PrivateRevision: states[0].PrivateRevision}).WatchValue() != afterPrivate[ownerKey] {
+				t.Fatalf("watch states = %#v, %v, want the watch value %d", states, err, afterPrivate[ownerKey])
+			}
+
+			// 이름은 팀 칸이 아니다 — 팀 목록 리비전(라우트가 커밋 뒤 올린다)으로 알린다.
 			if err := store.RenameTeam(ctx, teamID, owner.ID, "Renamed"); err != nil {
 				t.Fatalf("rename error = %v", err)
 			}
-			afterRename := read()
-			if afterRename[memberKey] == afterPrivate[memberKey] {
-				t.Fatalf("team info change did not move the member's watch value")
+			if read()[memberKey] != afterPrivate[memberKey] {
+				t.Fatalf("a rename moved the member's team watch value")
 			}
 
 			if err := store.RemoveTeamMember(ctx, teamID, owner.ID, member.ID); err != nil {
@@ -893,9 +902,13 @@ func TestTeamDataFloorOnlyRises(t *testing.T) {
 			ctx := context.Background()
 			owner := createTeamTestUser(t, store, "floor-owner@example.com", true)
 			teamID := createTestTeam(t, store, owner, "Acme")
-			for _, floor := range []int{1, 0, -3} {
-				if err := store.RaiseTeamDataFloor(ctx, teamID, floor); err != nil {
-					t.Fatalf("RaiseTeamDataFloor(%d) error = %v", floor, err)
+			for _, step := range []struct {
+				floor  int
+				raised bool
+			}{{1, true}, {1, false}, {0, false}, {-3, false}} {
+				raised, err := store.RaiseTeamDataFloor(ctx, teamID, step.floor)
+				if err != nil || raised != step.raised {
+					t.Fatalf("RaiseTeamDataFloor(%d) = %v, %v, want raised %v", step.floor, raised, err, step.raised)
 				}
 			}
 			gate, err := store.GetTeamGate(ctx, teamID, owner.ID)
@@ -906,19 +919,76 @@ func TestTeamDataFloorOnlyRises(t *testing.T) {
 	}
 }
 
-func TestTouchSyncRevisionsBumpsEachUser(t *testing.T) {
+// 팀 목록 리비전은 사람마다 한 번 오르고, 개인 리비전은 그대로다. 감시 값(개인 + 팀 목록)에는 실린다.
+func TestTouchTeamsRevisionsBumpsEachUserOnce(t *testing.T) {
 	for _, testCase := range storeTestCases() {
 		t.Run(testCase.name, func(t *testing.T) {
 			store := testCase.open(t)
 			ctx := context.Background()
 			alice := createTeamTestUser(t, store, "touch-alice@example.com", false)
 			bob := createTeamTestUser(t, store, "touch-bob@example.com", false)
-			if err := store.TouchSyncRevisions(ctx, []string{alice.ID, bob.ID, alice.ID}); err != nil {
-				t.Fatalf("TouchSyncRevisions() error = %v", err)
+			if err := store.TouchTeamsRevisions(ctx, []string{alice.ID, bob.ID, alice.ID, ""}); err != nil {
+				t.Fatalf("TouchTeamsRevisions() error = %v", err)
 			}
-			revisions, err := store.GetSyncRevisions(ctx, []string{alice.ID, bob.ID})
-			if err != nil || revisions[alice.ID] != 2 || revisions[bob.ID] != 1 {
-				t.Fatalf("revisions = %#v, %v", revisions, err)
+			if err := store.TouchTeamsRevisions(ctx, []string{bob.ID}); err != nil {
+				t.Fatalf("TouchTeamsRevisions() error = %v", err)
+			}
+			for _, want := range []struct {
+				user  teamTestUser
+				teams int64
+			}{{alice, 1}, {bob, 2}} {
+				gate, err := store.GetSyncGate(ctx, want.user.ID)
+				if err != nil || gate.TeamsRevision != want.teams || gate.Revision != 0 {
+					t.Fatalf("%s gate = %#v, %v, want teams revision %d and personal 0", want.user.Email, gate, err, want.teams)
+				}
+			}
+			values, err := store.GetSyncWatchValues(ctx, []string{alice.ID, bob.ID})
+			if err != nil || values[alice.ID] != 1 || values[bob.ID] != 2 {
+				t.Fatalf("watch values = %#v, %v", values, err)
+			}
+		})
+	}
+}
+
+// 팀 목록 리비전을 올릴 사람들 — 그 팀의 멤버, 그리고 한 팀이라도 같이 든 사람(자신 포함).
+func TestTeamMemberAndMateIDs(t *testing.T) {
+	for _, testCase := range storeTestCases() {
+		t.Run(testCase.name, func(t *testing.T) {
+			store := testCase.open(t)
+			ctx := context.Background()
+			alice := createTeamTestUser(t, store, "mates-alice@example.com", true)
+			bob := createTeamTestUser(t, store, "mates-bob@example.com", true)
+			carol := createTeamTestUser(t, store, "mates-carol@example.com", true)
+			dave := createTeamTestUser(t, store, "mates-dave@example.com", true)
+			first := createTestTeam(t, store, alice, "First")
+			second := createTestTeam(t, store, alice, "Second")
+			createTestTeam(t, store, dave, "Other")
+			inviteTestMember(t, store, first, alice, bob)
+			inviteTestMember(t, store, second, alice, carol)
+			inviteTestMember(t, store, second, alice, bob)
+
+			sorted := func(ids ...string) []string {
+				sort.Strings(ids)
+				return ids
+			}
+			members, err := store.ListTeamMemberIDs(ctx, second)
+			if err != nil || !reflect.DeepEqual(members, sorted(alice.ID, bob.ID, carol.ID)) {
+				t.Fatalf("second members = %v, %v", members, err)
+			}
+			mates, err := store.ListTeamMateIDs(ctx, bob.ID)
+			if err != nil || !reflect.DeepEqual(mates, sorted(alice.ID, bob.ID, carol.ID)) {
+				t.Fatalf("bob's mates = %v, %v", mates, err)
+			}
+			mates, err = store.ListTeamMateIDs(ctx, dave.ID)
+			if err != nil || !reflect.DeepEqual(mates, []string{dave.ID}) {
+				t.Fatalf("dave's mates = %v, %v", mates, err)
+			}
+			nobody := createTeamTestUser(t, store, "mates-nobody@example.com", false)
+			if mates, err = store.ListTeamMateIDs(ctx, nobody.ID); err != nil || len(mates) != 0 {
+				t.Fatalf("a user without teams has mates %v, %v", mates, err)
+			}
+			if members, err = store.ListTeamMemberIDs(ctx, "missing-team"); err != nil || len(members) != 0 {
+				t.Fatalf("a missing team has members %v, %v", members, err)
 			}
 		})
 	}

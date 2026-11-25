@@ -134,6 +134,11 @@ export interface ServerInfoResponse {
        * 개인 감시와 팀마다 감시를 따로 붙잡는다.
        */
       watchAll?: boolean;
+      /**
+       * 바뀐 것만 받기(GET /sync/changes, GET /teams/:id/sync/changes)를 지원하는가. 없으면(옛 서버) 볼트를 통째로
+       * 받는다.
+       */
+      changes?: boolean;
     };
     sessions: {
       awsSsm: boolean;

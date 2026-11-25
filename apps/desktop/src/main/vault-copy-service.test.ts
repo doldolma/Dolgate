@@ -90,7 +90,8 @@ describe("VaultCopyService", () => {
     expect(team.private.hostPrefs).toEqual([
       expect.objectContaining({ id: result.hostIds.web, favorite: true }),
     ]);
-    expect(team.sync.privatePendingPush).toBe(true);
+    // 내 칸에 올릴 것이 생겼다('서버에 있는 시각' 표와 다르다).
+    expect(await harness.service.outbox({ kind: "teamMine", teamId: TEAM_ID })).not.toHaveLength(0);
     expect(onCopied).toHaveBeenCalledWith(
       expect.objectContaining({ counts: expect.objectContaining({ hosts: 2, dependencyHosts: 1, secrets: 1 }) }),
     );

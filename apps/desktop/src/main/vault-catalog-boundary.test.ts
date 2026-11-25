@@ -19,6 +19,8 @@ const STATE_READ_ALLOWED = new Set([
   "database.ts",
   "state-storage.ts",
   "sync-service.ts",
+  // 팀 동기화: 받은 팀 레코드를 그 팀 볼트 사본에 한 번의 쓰기로 얹는다 — 상태 저장소가 넘긴 그 팀 볼트의 초안만 본다.
+  "team-sync-service.ts",
   // 호스트 가져오기·내보내기: 볼트 하나를 통째로 다루는 일괄 작업이다. 모으기는 볼트 내용 하나를
   // 받는다(내보내기는 개인, 볼트 사이 복사는 원본 볼트).
   "host-transfer-service.ts",

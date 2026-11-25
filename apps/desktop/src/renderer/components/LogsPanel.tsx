@@ -60,6 +60,8 @@ interface LogsPanelProps {
   teams?: ReadonlyArray<{ id: string; name: string; role?: TeamRole }>;
   /** 팀 멤버 — Person 에 기록을 아직 안 남긴 멤버도 보이게. 없으면 받은 기록의 사람만. */
   onListMembers?: (teamId: string) => Promise<TeamMember[]>;
+  /** 홈이 보이는가 — 다른 탭을 보는 동안에는 팀 기록의 새 줄을 묻지 않는다. 없으면 보이는 것으로 본다. */
+  active?: boolean;
 }
 
 const PERSONAL_VAULT = 'personal';
@@ -807,7 +809,7 @@ export function buildLogsCsv(rows: readonly LogRow[], team: boolean, translate: 
   );
 }
 
-export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembers }: LogsPanelProps) {
+export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembers, active }: LogsPanelProps) {
   const { t: translate } = useTranslation();
   const [category, setCategory] = useState<'all' | ActivityLogCategory>('all');
   const [level, setLevel] = useState<'all' | ActivityLogLevel>('all');
@@ -831,7 +833,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
   const [exportNote, setExportNote] = useState<{ tone: 'saved' | 'failed'; text: string; view: string } | null>(null);
   const [members, setMembers] = useState<{ teamId: string; emails: string[] } | null>(null);
   const showChanges = canRestore && view === 'changes';
-  const teamActivity = useTeamActivity(teamId);
+  const teamActivity = useTeamActivity(teamId, { live: active });
   const teamRows = useMemo(
     () => (teamId ? buildTeamRows(teamActivity.items, translate) : null),
     [teamActivity.items, teamId, translate]

@@ -118,9 +118,9 @@ type teamRow struct {
 	Name string `gorm:"column:name;not null;type:varchar(255)"`
 	// revision 은 팀 레코드가 바뀔 때마다 +1 이다. GET /teams/:id/sync 의 ETag 다.
 	Revision int64 `gorm:"column:revision;not null;default:0"`
-	// info_revision 은 레코드가 아닌 팀 정보(이름·멤버·역할·사본·초대 링크)가 바뀔 때마다 +1 이다.
-	// 팀 감시가 이것도 보므로 멤버 변화가 기다리던 기기에 바로 전해진다.
-	InfoRevision int64 `gorm:"column:info_revision;not null;default:0"`
+	// 바뀐 것만 받기의 두 기준 — users 의 sync_changes_revision·sync_changes_floor 와 같은 뜻이다(그쪽 주석).
+	ChangesRevision int64 `gorm:"column:changes_revision;not null;default:0"`
+	ChangesFloor    int64 `gorm:"column:changes_floor;not null;default:0"`
 	// data_floor 는 이 팀 데이터를 다루려면 앱이 갖춰야 하는 수준이다. 계정의 sync_data_floor 와 같은
 	// 방식(push 헤더로 올리기만 한다)인데 팀 단위라, 못 따라오는 앱은 그 팀만 막힌다.
 	DataFloor int `gorm:"column:data_floor;not null;default:0"`
@@ -152,7 +152,7 @@ type teamMemberRow struct {
 	AddedBy string `gorm:"column:added_by;not null;type:varchar(191)"`
 	// added_at 은 소유자가 빠질 때 누가 이을지 정한다 — 역할이 같으면 먼저 들어온 사람이 잇는다(teamSuccessorOrder).
 	AddedAt time.Time `gorm:"column:added_at;not null"`
-	// private_revision 은 이 멤버의 개인 칸이 바뀔 때마다 +1 이다. 팀 감시가 그 멤버의 기기만 깨운다.
+	// private_revision 은 이 멤버의 개인 칸(내 칸)이 바뀔 때마다 +1 이다. 감시가 그 멤버의 기기만 깨운다.
 	PrivateRevision int64 `gorm:"column:private_revision;not null;default:0"`
 }
 
@@ -204,13 +204,16 @@ func (teamMemberPrivateRow) TableName() string {
 // teamSyncRecordRow 는 팀 레코드 하나다. 개인 sync_records 와 같은 모양에 올린 사람을 더했다 —
 // 서버가 원래 아는 값이고, "누가 바꿨는지"(제품 2단계)가 여기서 나온다.
 type teamSyncRecordRow struct {
-	TeamID           string     `gorm:"column:team_id;primaryKey;type:varchar(191)"`
+	TeamID           string     `gorm:"column:team_id;primaryKey;index:idx_team_sync_records_team_change,priority:1;type:varchar(191)"`
 	Kind             string     `gorm:"column:kind;primaryKey;type:varchar(64)"`
 	ID               string     `gorm:"column:id;primaryKey;type:varchar(191)"`
 	EncryptedPayload string     `gorm:"column:encrypted_payload;not null;type:text"`
 	UpdatedAt        time.Time  `gorm:"column:updated_at;not null;autoUpdateTime:false"`
 	DeletedAt        *time.Time `gorm:"column:deleted_at"`
 	UpdatedBy        string     `gorm:"column:updated_by;not null;type:varchar(191)"`
+	// change_revision 은 이 줄을 마지막으로 쓴 올리기의 팀 리비전이다. 개인 sync_records 의 같은 칸과
+	// 같은 규칙이다(맞지 않을 수 있는 줄은 teams 의 changes_revision·changes_floor 가 가린다).
+	ChangeRevision int64 `gorm:"column:change_revision;not null;default:0;index:idx_team_sync_records_team_change,priority:2"`
 }
 
 func (teamSyncRecordRow) TableName() string {
@@ -331,13 +334,20 @@ type TeamGate struct {
 	Role            string
 	DataFloor       int
 	Revision        int64
-	InfoRevision    int64
 	PrivateRevision int64
 }
 
-// WatchValue 는 팀 감시가 견주는 값이다. 세 리비전은 오르기만 하므로 합이 바뀌면 무언가 바뀐 것이다.
+// WatchValue 는 감시 묶음 확인이 (팀, 멤버)마다 견주는 값이다. 두 리비전(팀 칸·내 칸)은 오르기만 하므로 합이 바뀌면
+// 둘 중 하나가 바뀐 것이다.
 func (g TeamGate) WatchValue() int64 {
-	return g.Revision + g.InfoRevision + g.PrivateRevision
+	return g.Revision + g.PrivateRevision
+}
+
+// TeamWatchState 는 감시가 답에 싣는 팀 하나의 지금 값이다 — 팀 칸 리비전과 그 멤버의 내 칸 리비전.
+type TeamWatchState struct {
+	TeamID          string
+	Revision        int64
+	PrivateRevision int64
 }
 
 type TeamLeaveResult struct {
@@ -345,7 +355,7 @@ type TeamLeaveResult struct {
 	TeamDeleted bool
 }
 
-// TeamWatchKey 는 팀 감시 대기자 하나(그 팀, 기다리는 멤버)다.
+// TeamWatchKey 는 감시의 팀 묶음 하나(그 팀, 기다리는 멤버)다.
 type TeamWatchKey struct {
 	TeamID string
 	UserID string
@@ -384,7 +394,7 @@ type TeamRecordVersionQuery struct {
 // 잠금 순서 전역 규칙: users → teams → 팀 하위 표. 개인 DEK 로 잠근 것을 올리는 길(팀 만들기·
 // 사본·개인 칸)과 참여는 사용자 행을 먼저 잠그고(볼트 세대 확인), 볼트 초기화·탈퇴도 사용자 행을
 // 먼저 잠근다. 팀만 바꾸는 쓰기는 팀 행만 잠그고 users 행은 잡지 않는다 — 그래서 반대 순서로 잡아
-// 교착하는 길이 없다. 팀 목록이 바뀐 사람의 개인 리비전은 커밋 뒤 TouchSyncRevisions 로 따로 올린다.
+// 교착하는 길이 없다. 팀 목록이 바뀐 사람의 팀 목록 리비전은 커밋 뒤 TouchTeamsRevisions 로 따로 올린다.
 type TeamStore interface {
 	CreateTeam(ctx context.Context, input CreateTeamInput) (TeamSummary, error)
 	ListTeamsForUser(ctx context.Context, userID string) ([]TeamSummary, error)
@@ -408,20 +418,30 @@ type TeamStore interface {
 	JoinTeam(ctx context.Context, code string, joinToken string, userID string) (TeamJoinResult, error)
 
 	GetTeamGate(ctx context.Context, teamID string, userID string) (TeamGate, error)
+	// ListTeamMemberIDs 는 그 팀의 지금 멤버 ID 다(팀 목록 리비전을 올릴 사람들). 팀이 없으면 빈 목록이다.
+	ListTeamMemberIDs(ctx context.Context, teamID string) ([]string, error)
+	// ListTeamMateIDs 는 그 사람과 한 팀이라도 같이 든 사람 모두다(자신 포함). 볼트 초기화·탈퇴 전에 읽어, 커밋 뒤
+	// 그 사람들의 팀 목록 리비전을 올린다(멤버 수·소유자 잇기가 바뀐다).
+	ListTeamMateIDs(ctx context.Context, userID string) ([]string, error)
+	// ListTeamWatchStates 는 그 사람이 든 팀마다 팀 칸·내 칸 리비전이다 — 감시의 답.
+	ListTeamWatchStates(ctx context.Context, userID string) ([]TeamWatchState, error)
 	GetTeamSyncSnapshot(ctx context.Context, teamID string, userID string) (int64, syncmodel.Payload, error)
+	// GetTeamSyncChanges 는 since 뒤에 바뀐 팀 레코드만 준다. 바뀐 것만 줄 수 없으면 통째로 주고 Full 로 알린다.
+	GetTeamSyncChanges(ctx context.Context, teamID string, userID string, since *int64) (SyncChanges, error)
 	ApplyTeamPushRecords(ctx context.Context, teamID string, userID string, payload syncmodel.Payload) (int64, error)
-	RaiseTeamDataFloor(ctx context.Context, teamID string, floor int) error
+	// RaiseTeamDataFloor 는 팀 수준을 올리기만 한다. 실제로 올렸으면 true 다(팀 목록의 dataFloor 가 바뀐다).
+	RaiseTeamDataFloor(ctx context.Context, teamID string, floor int) (bool, error)
 	GetTeamPrivateSnapshot(ctx context.Context, teamID string, userID string) (int64, syncmodel.Payload, error)
 	ApplyTeamPrivateRecords(ctx context.Context, teamID string, userID string, payload syncmodel.Payload, vaultEpoch int64) (int64, error)
 	// ListTeamRecordVersions 는 이전 판 목록이다(관리자 이상). 되살리기는 앱이 그 판을 보통 올리기로 다시 쓴다.
 	ListTeamRecordVersions(ctx context.Context, teamID string, actorID string, query TeamRecordVersionQuery) ([]TeamRecordVersion, error)
 
-	// GetTeamWatchRevisions 는 팀 감시 묶음 확인용이다 — 그 팀들의 멤버마다 감시 값을 준다. 멤버가
+	// GetTeamWatchValues 는 감시 묶음 확인용이다 — 그 팀들의 멤버마다 감시 값(TeamGate.WatchValue)을 준다. 멤버가
 	// 아니게 된 키는 결과에 없다.
-	GetTeamWatchRevisions(ctx context.Context, teamIDs []string) (map[TeamWatchKey]int64, error)
-	// TouchSyncRevisions 는 팀 목록이 바뀐 사람들의 개인 리비전을 +1 해 그 사람의 다른 기기를
-	// 깨운다. 사람마다 따로 커밋한다(users 행을 한꺼번에 잡지 않는다).
-	TouchSyncRevisions(ctx context.Context, userIDs []string) error
+	GetTeamWatchValues(ctx context.Context, teamIDs []string) (map[TeamWatchKey]int64, error)
+	// TouchTeamsRevisions 는 팀 목록이 바뀐 사람들의 팀 목록 리비전을 +1 한다. 사람마다 따로 커밋한다(users 행을
+	// 한꺼번에 잡지 않는다). 개인 리비전은 건드리지 않는다.
+	TouchTeamsRevisions(ctx context.Context, userIDs []string) error
 }
 
 // SetTeamHistoryRetention 은 이전 판을 남겨 두는 기간이다. 0 이하면 기본값(90일)이다.
@@ -535,14 +555,6 @@ func (s *GormStore) requireTeamVaultTx(tx *gorm.DB, userID string, vaultEpoch *i
 	return nil
 }
 
-func bumpTeamInfoRevisionTx(tx *gorm.DB, teamID string, extra map[string]any) error {
-	updates := map[string]any{"info_revision": gorm.Expr("info_revision + 1")}
-	for key, value := range extra {
-		updates[key] = value
-	}
-	return tx.Model(&teamRow{}).Where("id = ?", teamID).Updates(updates).Error
-}
-
 // revokeTeamInvitesTx 는 그 팀의 링크를 모두 쓸 수 없게 하고 상자를 지운다. 멤버가 빠질 때 부른다 —
 // 뺀 사람이 아는 링크로 되돌아오지 못하게.
 func revokeTeamInvitesTx(tx *gorm.DB, teamID string, now time.Time) error {
@@ -567,10 +579,7 @@ func removeTeamMemberTx(tx *gorm.DB, teamID string, userID string, now time.Time
 		UpdateColumns(map[string]any{"state": TeamReplayCut, "ended_at": now}).Error; err != nil {
 		return err
 	}
-	if err := revokeTeamInvitesTx(tx, teamID, now); err != nil {
-		return err
-	}
-	return bumpTeamInfoRevisionTx(tx, teamID, nil)
+	return revokeTeamInvitesTx(tx, teamID, now)
 }
 
 // deleteTeamDataTx 는 팀과 그 팀의 모든 행을 지운다. 호출자가 팀 행을 잠근 뒤 부른다. 녹화는 "지워짐"으로만
@@ -674,12 +683,11 @@ func (s *GormStore) CreateTeam(ctx context.Context, input CreateTeamInput) (Team
 			return ErrTeamExists
 		}
 		team := teamRow{
-			ID:           input.TeamID,
-			Name:         input.Name,
-			InfoRevision: 1,
-			CreatedBy:    input.OwnerID,
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:        input.TeamID,
+			Name:      input.Name,
+			CreatedBy: input.OwnerID,
+			CreatedAt: now,
+			UpdatedAt: now,
 		}
 		if err := tx.Create(&team).Error; err != nil {
 			if isDuplicateKeyError(err) {
@@ -810,7 +818,7 @@ func (s *GormStore) RenameTeam(ctx context.Context, teamID string, actorID strin
 		if err := s.requireTeamOwnerTx(tx, teamID, actorID); err != nil {
 			return err
 		}
-		return bumpTeamInfoRevisionTx(tx, teamID, map[string]any{"name": name})
+		return tx.Model(&teamRow{}).Where("id = ?", teamID).Update("name", name).Error
 	})
 }
 
@@ -845,7 +853,7 @@ func (s *GormStore) TransferTeamOwnership(ctx context.Context, teamID string, ac
 		}, time.Now().UTC()); err != nil {
 			return err
 		}
-		return bumpTeamInfoRevisionTx(tx, teamID, nil)
+		return nil
 	})
 }
 
@@ -978,7 +986,7 @@ func (s *GormStore) SetTeamMemberRole(ctx context.Context, teamID string, actorI
 		}, time.Now().UTC()); err != nil {
 			return err
 		}
-		return bumpTeamInfoRevisionTx(tx, teamID, nil)
+		return nil
 	})
 }
 
@@ -1034,7 +1042,7 @@ func (s *GormStore) PutTeamMemberKey(ctx context.Context, teamID string, userID 
 			Update("wrapped_team_dek", wrappedTeamDek).Error; err != nil {
 			return err
 		}
-		return bumpTeamInfoRevisionTx(tx, teamID, nil)
+		return nil
 	})
 }
 
@@ -1084,7 +1092,7 @@ func (s *GormStore) CreateTeamInvite(ctx context.Context, input CreateTeamInvite
 		if invite.Active {
 			invite.SealedSecret = input.SealedSecret
 		}
-		return bumpTeamInfoRevisionTx(tx, input.TeamID, nil)
+		return nil
 	})
 	if err != nil {
 		return TeamInvite{}, err
@@ -1170,7 +1178,7 @@ func (s *GormStore) RevokeTeamInvite(ctx context.Context, teamID string, actorID
 			Updates(map[string]any{"invite_box": nil, "sealed_secret": nil, "revoked_at": time.Now().UTC()}).Error; err != nil {
 			return err
 		}
-		return bumpTeamInfoRevisionTx(tx, teamID, nil)
+		return nil
 	})
 }
 
@@ -1336,7 +1344,7 @@ func (s *GormStore) JoinTeam(ctx context.Context, code string, joinToken string,
 		}, now); err != nil {
 			return err
 		}
-		return bumpTeamInfoRevisionTx(tx, team.ID, nil)
+		return nil
 	})
 	if err != nil {
 		return TeamJoinResult{}, err
@@ -1350,13 +1358,12 @@ func (s *GormStore) GetTeamGate(ctx context.Context, teamID string, userID strin
 		Role            string
 		DataFloor       int
 		Revision        int64
-		InfoRevision    int64
 		PrivateRevision int64
 	}
 	var rows []gateRow
 	if err := s.db.WithContext(ctx).
 		Table("team_members").
-		Select("team_members.role AS role, teams.data_floor AS data_floor, teams.revision AS revision, teams.info_revision AS info_revision, team_members.private_revision AS private_revision").
+		Select("team_members.role AS role, teams.data_floor AS data_floor, teams.revision AS revision, team_members.private_revision AS private_revision").
 		Joins("JOIN teams ON teams.id = team_members.team_id").
 		Where("team_members.team_id = ? AND team_members.user_id = ?", teamID, userID).
 		Limit(1).
@@ -1372,9 +1379,39 @@ func (s *GormStore) GetTeamGate(ctx context.Context, teamID string, userID strin
 		Role:            row.Role,
 		DataFloor:       row.DataFloor,
 		Revision:        row.Revision,
-		InfoRevision:    row.InfoRevision,
 		PrivateRevision: row.PrivateRevision,
 	}, nil
+}
+
+func (s *GormStore) ListTeamMemberIDs(ctx context.Context, teamID string) ([]string, error) {
+	userIDs := []string{}
+	err := s.db.WithContext(ctx).Model(&teamMemberRow{}).
+		Where("team_id = ?", teamID).
+		Order("user_id").
+		Pluck("user_id", &userIDs).Error
+	return userIDs, err
+}
+
+func (s *GormStore) ListTeamMateIDs(ctx context.Context, userID string) ([]string, error) {
+	userIDs := []string{}
+	err := s.db.WithContext(ctx).Model(&teamMemberRow{}).
+		Distinct("user_id").
+		Where("team_id IN (?)", s.db.Model(&teamMemberRow{}).Select("team_id").Where("user_id = ?", userID)).
+		Order("user_id").
+		Pluck("user_id", &userIDs).Error
+	return userIDs, err
+}
+
+func (s *GormStore) ListTeamWatchStates(ctx context.Context, userID string) ([]TeamWatchState, error) {
+	states := []TeamWatchState{}
+	err := s.db.WithContext(ctx).
+		Table("team_members").
+		Select("team_members.team_id AS team_id, teams.revision AS revision, team_members.private_revision AS private_revision").
+		Joins("JOIN teams ON teams.id = team_members.team_id").
+		Where("team_members.user_id = ?", userID).
+		Order("team_members.team_id").
+		Scan(&states).Error
+	return states, err
 }
 
 // readTeamTx 는 스냅숏을 읽는 트랜잭션을 연다. 개인 GetSyncSnapshot 과 같이, 리비전과 레코드를 한
@@ -1425,6 +1462,53 @@ func (s *GormStore) GetTeamSyncSnapshot(ctx context.Context, teamID string, user
 	return revision, payload, nil
 }
 
+// GetTeamSyncChanges 는 since(앱이 마지막으로 받은 팀 리비전) 뒤에 쓴 팀 레코드만 준다. changesNeedFull 이면
+// 통째로 준다(GetSyncChanges 와 같은 규칙 — 팀에는 초기화가 없어 키 세대는 보지 않는다. 팀을 지우면 멤버가
+// 아니게 되어 받지 못한다). since 가 지금 리비전과 같으면 빈 답이다. 읽기 전용 멤버도 받는다.
+func (s *GormStore) GetTeamSyncChanges(ctx context.Context, teamID string, userID string, since *int64) (SyncChanges, error) {
+	result := SyncChanges{Payload: make(syncmodel.Payload)}
+	err := s.readTeamTx(ctx, func(tx *gorm.DB) error {
+		if _, err := getTeamMemberTx(tx, teamID, userID); err != nil {
+			return err
+		}
+		var team teamRow
+		if err := tx.Select("revision", "changes_revision", "changes_floor").Where("id = ?", teamID).Take(&team).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrTeamNotFound
+			}
+			return err
+		}
+		result.Revision = team.Revision
+		full := changesNeedFull(since, team.Revision, team.ChangesRevision, team.ChangesFloor)
+		result.Full = full
+		if !full && *since == team.Revision {
+			return nil
+		}
+		query := tx.Where("team_id = ?", teamID)
+		if !full {
+			query = query.Where("change_revision > ?", *since)
+		}
+		var rows []teamSyncRecordRow
+		if err := query.Order("updated_at DESC").Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			kind := syncmodel.Kind(row.Kind)
+			result.Payload[kind] = append(result.Payload[kind], toSyncRecord(syncRecordRow{
+				ID:               row.ID,
+				EncryptedPayload: row.EncryptedPayload,
+				UpdatedAt:        row.UpdatedAt,
+				DeletedAt:        row.DeletedAt,
+			}))
+		}
+		return nil
+	})
+	if err != nil {
+		return SyncChanges{}, err
+	}
+	return result, nil
+}
+
 // ApplyTeamPushRecords 는 팀 레코드를 개인 push 와 같은 규칙(레코드 단위로 나중에 쓴 쪽, 같은 내용의
 // 재-push 는 변경 아님)으로 반영하고 팀 리비전을 돌려준다. 덮어쓰거나 지우기 직전의 판은 이전 판
 // 표로 옮긴다 — 개인 쪽은 지우면 빈 암호문으로 덮여 내용이 사라지지만, 팀은 관리자가 되살릴 수 있어야
@@ -1448,9 +1532,20 @@ func (s *GormStore) ApplyTeamPushRecords(ctx context.Context, teamID string, use
 		if !teamRoleAtLeast(member.Role, TeamRoleMember) {
 			return ErrTeamReadOnly
 		}
+		// 이 서버 모르게 리비전이 움직였으면 지금을 새 출발점으로 삼는다(개인 ApplyPushRecords 와 같다).
+		if team.ChangesRevision != team.Revision {
+			if err := tx.Model(&teamRow{}).Where("id = ?", teamID).UpdateColumns(map[string]any{
+				"changes_floor":    gorm.Expr("revision"),
+				"changes_revision": gorm.Expr("revision"),
+			}).Error; err != nil {
+				return err
+			}
+		}
+		// 팀 행을 잠근 읽기의 리비전 + 1 이 이 올리기가 만들 리비전이다. 쓰는 줄에 찍는다(개인 올리기와 같다).
+		next := team.Revision + 1
 		total := 0
 		for _, kind := range kinds {
-			written, err := upsertTeamRecordsTx(tx, teamID, userID, kind, payload[kind], now)
+			written, err := upsertTeamRecordsTx(tx, teamID, userID, kind, payload[kind], now, next)
 			if err != nil {
 				return err
 			}
@@ -1468,6 +1563,13 @@ func (s *GormStore) ApplyTeamPushRecords(ctx context.Context, teamID string, use
 		if err := tx.Select("revision").Where("id = ?", teamID).Take(&updated).Error; err != nil {
 			return err
 		}
+		if updated.Revision != next {
+			return fmt.Errorf("team revision moved during push: got %d, want %d", updated.Revision, next)
+		}
+		// 이번에 쓴 줄은 모두 next 로 찍었다 — 기준도 같이 올린다.
+		if err := tx.Model(&teamRow{}).Where("id = ?", teamID).UpdateColumn("changes_revision", next).Error; err != nil {
+			return err
+		}
 		revision = updated.Revision
 		return nil
 	})
@@ -1478,7 +1580,8 @@ func (s *GormStore) ApplyTeamPushRecords(ctx context.Context, teamID string, use
 	return revision, nil
 }
 
-func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmodel.Kind, records []syncmodel.Record, now time.Time) (int, error) {
+// changeRevision 은 실제로 쓴 줄에 찍을 팀 리비전이다(upsertSyncRecordsTx 와 같다).
+func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmodel.Kind, records []syncmodel.Record, now time.Time, changeRevision int64) (int, error) {
 	written := 0
 	for _, record := range records {
 		// 시각 해석은 개인 레코드와 같은 규칙을 쓴다.
@@ -1494,6 +1597,7 @@ func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmod
 			UpdatedAt:        parsed.UpdatedAt,
 			DeletedAt:        parsed.DeletedAt,
 			UpdatedBy:        userID,
+			ChangeRevision:   changeRevision,
 		}
 
 		var current teamSyncRecordRow
@@ -1542,6 +1646,7 @@ func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmod
 					"updated_at",
 					"deleted_at",
 					"updated_by",
+					"change_revision",
 				}),
 			}).
 			Create(&row).Error; err != nil {
@@ -1553,13 +1658,14 @@ func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmod
 }
 
 // RaiseTeamDataFloor 는 팀 수준을 올리기만 한다(RaiseSyncDataFloor 와 같은 이유로 내리는 길이 없다).
-func (s *GormStore) RaiseTeamDataFloor(ctx context.Context, teamID string, floor int) error {
+func (s *GormStore) RaiseTeamDataFloor(ctx context.Context, teamID string, floor int) (bool, error) {
 	if floor <= 0 {
-		return nil
+		return false, nil
 	}
-	return s.db.WithContext(ctx).Model(&teamRow{}).
+	result := s.db.WithContext(ctx).Model(&teamRow{}).
 		Where("id = ? AND data_floor < ?", teamID, floor).
-		Update("data_floor", floor).Error
+		Update("data_floor", floor)
+	return result.RowsAffected > 0, result.Error
 }
 
 func (s *GormStore) GetTeamPrivateSnapshot(ctx context.Context, teamID string, userID string) (int64, syncmodel.Payload, error) {
@@ -1696,16 +1802,15 @@ func upsertTeamPrivateRecordsTx(reader *gorm.DB, tx *gorm.DB, teamID string, use
 	return written, nil
 }
 
-// teamWatchBatchSize 는 GetTeamWatchRevisions 가 IN 목록 하나에 담는 팀 수다(syncRevisionBatchSize 와 같은 이유).
+// teamWatchBatchSize 는 GetTeamWatchValues 가 IN 목록 하나에 담는 팀 수다(syncRevisionBatchSize 와 같은 이유).
 const teamWatchBatchSize = 500
 
-func (s *GormStore) GetTeamWatchRevisions(ctx context.Context, teamIDs []string) (map[TeamWatchKey]int64, error) {
+func (s *GormStore) GetTeamWatchValues(ctx context.Context, teamIDs []string) (map[TeamWatchKey]int64, error) {
 	values := make(map[TeamWatchKey]int64)
 	type watchRow struct {
 		TeamID          string
 		UserID          string
 		Revision        int64
-		InfoRevision    int64
 		PrivateRevision int64
 	}
 	for start := 0; start < len(teamIDs); start += teamWatchBatchSize {
@@ -1713,29 +1818,31 @@ func (s *GormStore) GetTeamWatchRevisions(ctx context.Context, teamIDs []string)
 		var rows []watchRow
 		if err := s.db.WithContext(ctx).
 			Table("team_members").
-			Select("team_members.team_id AS team_id, team_members.user_id AS user_id, teams.revision AS revision, teams.info_revision AS info_revision, team_members.private_revision AS private_revision").
+			Select("team_members.team_id AS team_id, team_members.user_id AS user_id, teams.revision AS revision, team_members.private_revision AS private_revision").
 			Joins("JOIN teams ON teams.id = team_members.team_id").
 			Where("team_members.team_id IN ?", teamIDs[start:end]).
 			Scan(&rows).Error; err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
-			gate := TeamGate{Revision: row.Revision, InfoRevision: row.InfoRevision, PrivateRevision: row.PrivateRevision}
+			gate := TeamGate{Revision: row.Revision, PrivateRevision: row.PrivateRevision}
 			values[TeamWatchKey{TeamID: row.TeamID, UserID: row.UserID}] = gate.WatchValue()
 		}
 	}
 	return values, nil
 }
 
-func (s *GormStore) TouchSyncRevisions(ctx context.Context, userIDs []string) error {
+func (s *GormStore) TouchTeamsRevisions(ctx context.Context, userIDs []string) error {
 	var firstErr error
+	seen := make(map[string]struct{}, len(userIDs))
 	for _, userID := range userIDs {
-		if userID == "" {
+		if _, done := seen[userID]; done || userID == "" {
 			continue
 		}
+		seen[userID] = struct{}{}
 		if err := s.db.WithContext(ctx).Model(&userRow{}).
 			Where("id = ?", userID).
-			Update("sync_revision", gorm.Expr("sync_revision + 1")).Error; err != nil && firstErr == nil {
+			UpdateColumn("teams_revision", gorm.Expr("teams_revision + 1")).Error; err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

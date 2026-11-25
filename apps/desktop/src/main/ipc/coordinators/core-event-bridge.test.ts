@@ -54,6 +54,13 @@ function createBridge() {
 }
 
 describe("core event bridge", () => {
+  // 렌더러가 창 상태를 물을 때(window:get-state)도 밀어 보낼 때와 같은 값이다 — 창이 보이는지까지.
+  it("answers the window state the same way it is pushed, whether the window is shown included", () => {
+    const { bridge } = createBridge();
+    const window = { isMaximized: () => false, isFullScreen: () => true, isVisible: () => true, isMinimized: () => true };
+    expect(bridge.buildWindowState(window as never)).toEqual({ isMaximized: false, isFullScreen: true, isVisible: false });
+  });
+
   it("routes SFTP connection progress through the endpoint owner", () => {
     const { deps, bridge } = createBridge();
     deps.coreManager.sendSftpConnectionProgressToOwner = vi.fn(() => true);

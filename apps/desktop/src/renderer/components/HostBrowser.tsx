@@ -436,7 +436,7 @@ export function HostBrowser({
                 readOnly={hb.isReadOnlyAsset(`workspace:${selectedWorkspace.id}`)}
               />
             ) : (
-              <HostDetailPanel hb={hb} tmuxPrefixKey={tmuxPrefixKey} />
+              <HostDetailPanel hb={hb} tmuxPrefixKey={tmuxPrefixKey} active={props.active} />
             ))}
           </ErrorBoundary>
         }

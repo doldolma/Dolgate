@@ -1149,6 +1149,43 @@ describe('team history — 대기열', () => {
     expect(lines[0]?.record.id).not.toBe(lines[2]?.record.id);
     expect(storage.data.has(OUTBOX_KEY)).toBe(false);
   });
+
+  it('앞선 실행이 남긴 줄을 다 읽기 전에는 보내지 않는다 — 읽기가 늦어도 남긴 줄이 먼저 간다', async () => {
+    const storage = memoryStorage();
+    const first = harness({ storage, send: async () => 'not-open' });
+    await settle();
+    connectTimes(first.store, 1);
+    await first.timers.fire();
+    first.history.resetRuntime();
+    const left = (storedOutbox(storage)['team-acme'] ?? []).map(
+      line => line.body.record.id,
+    );
+    expect(left).toHaveLength(2);
+
+    // 새 실행 — 남긴 것을 읽는 동안 새 접속이 줄을 만들고 보낼 때가 된다.
+    let releaseRead!: () => void;
+    const held = new Promise<void>(resolve => {
+      releaseRead = resolve;
+    });
+    const slowStorage = {
+      ...storage,
+      getItem: async (key: string) => {
+        await held;
+        return storage.getItem(key);
+      },
+    };
+    const second = harness({ storage: slowStorage as typeof storage });
+    connectTimes(second.store, 1, 'acme-app', 5);
+    await second.timers.fire();
+    expect(second.sent).toEqual([]);
+
+    releaseRead();
+    await settle();
+    await second.timers.fire();
+    const sentIds = bodies(second.sent).map(body => body.record.id);
+    expect(sentIds).toHaveLength(4);
+    expect(sentIds.slice(0, 2)).toEqual(left);
+  });
 });
 
 describe('team history — 앱이 꺼져 남은 줄', () => {

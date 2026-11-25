@@ -1,10 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   bytesToBase64,
+  createServerInfoReader,
   createTeamDek,
   openTeamEventBody,
   sealTeamEventBody,
@@ -13,7 +14,7 @@ import {
 } from "@shared";
 import { deriveTeamEventId, resolveLogTeamId, TeamHistoryService } from "./team-history-service";
 import { closeInterruptedSessions } from "./interrupted-sessions";
-import { TeamApiError, type RawTeamEvent, type RawTeamReplay } from "./team-api";
+import { TeamApi, TeamApiError, type RawTeamEvent, type RawTeamReplay } from "./team-api";
 
 const TEAM = "6f0b6a6e-6b0c-4f43-9a55-2c9b9a2f1e01";
 const OTHER_TEAM = "1d3b6c3a-7f0c-4c43-8a55-2c9b9a2f1e02";
@@ -273,6 +274,55 @@ describe("TeamHistoryService mirroring", () => {
     expect(sentBodies()).toHaveLength(1);
   });
 
+  // 서버 정보를 잠깐 못 읽었다(서버를 다시 띄우는 동안 앞단이 502). 그것을 '팀 기록을 모르는 서버'로 보면 그동안 쌓인
+  // 팀 기록을 버린다.
+  it("keeps the queue when the server info briefly fails behind the proxy and sends it once the server answers", async () => {
+    const harness = createHarness();
+    let infoStatus = 502;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: URL | string) => {
+        if (new URL(String(input)).pathname !== "/api/info") {
+          throw new Error(`unexpected request ${String(input)}`);
+        }
+        return infoStatus === 200
+          ? Response.json({ capabilities: { teams: { enabled: true, history: HISTORY } } })
+          : new Response("<html>502 Bad Gateway</html>", { status: infoStatus });
+      }),
+    );
+    try {
+      const realApi = new TeamApi({} as never);
+      harness.api.getServerInfo.mockImplementation(((lease: never) => realApi.getServerInfo(lease)) as never);
+      harness.service.activate(tempScope());
+      harness.service.mirror(auditRecord("3e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b", { hostId: "team-host" }));
+      await harness.runTimers();
+      expect(harness.server.events.size).toBe(0);
+
+      infoStatus = 200;
+      await harness.runTimers();
+      await harness.service.flush();
+      expect(harness.sentBodies()).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("takes the server's history limits from the app's server-info reader instead of reading the server itself", async () => {
+    const fetchInfo = vi.fn(async () => ({ kind: "info" as const, info: { capabilities: { teams: { enabled: true, history: HISTORY } } } }));
+    const api = { getServerInfo: vi.fn(), appendTeamEvents: vi.fn(), listTeamEvents: vi.fn(), listTeamReplays: vi.fn() };
+    const service = new TeamHistoryService({
+      api: api as never,
+      serverInfo: createServerInfoReader({ fetchInfo: fetchInfo as never }),
+      openTeamAccess: () => null,
+    });
+    const lease = { serverUrl: "https://sync.example.com/", accessToken: "t", vaultEpoch: 1, signal: new AbortController().signal, isActive: () => true };
+
+    await expect(service.getHistoryLimits(lease)).resolves.toEqual(HISTORY);
+    await expect(service.getHistoryLimits(lease)).resolves.toEqual(HISTORY);
+    expect(fetchInfo).toHaveBeenCalledTimes(1);
+    expect(api.getServerInfo).not.toHaveBeenCalled();
+  });
+
   it("drops the queue when the server no longer has the member or does not know team history", async () => {
     const removed = createHarness();
     removed.service.activate(tempScope());
@@ -283,12 +333,88 @@ describe("TeamHistoryService mirroring", () => {
     await removed.service.flush();
     expect(removed.server.events.size).toBe(0);
 
+    const scope = tempScope();
     const oldServer = createHarness();
     oldServer.server.history = null;
-    oldServer.service.activate(tempScope());
+    oldServer.service.activate(scope);
     oldServer.service.mirror(auditRecord("4e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b", { hostId: "team-host" }));
     await oldServer.runTimers();
     expect(oldServer.api.appendTeamEvents).not.toHaveBeenCalled();
+    // 쌓아 두지 않았다 — 서버를 올린 뒤 다시 켜도 그 줄은 가지 않는다.
+    const upgraded = createHarness();
+    upgraded.service.activate(scope);
+    await upgraded.runTimers();
+    expect(upgraded.server.events.size).toBe(0);
+  });
+
+  it("drops a batch the server cannot take without trying it again, and sends the next line", async () => {
+    const { service, server, runTimers, timers, sentBodies } = createHarness();
+    service.activate(tempScope());
+    server.fail = new TeamApiError(400, "invalid_request", "bad batch");
+    service.mirror(auditRecord("2e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b", { hostId: "team-host" }));
+    await runTimers();
+    // 다시 보내도 같은 답이다 — 늦춰 다시 보내지 않는다.
+    expect(timers.filter((timer) => !timer.cancelled)).toEqual([]);
+
+    server.fail = null;
+    service.mirror(auditRecord("1e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b", { hostId: "team-host" }));
+    await runTimers();
+    expect(sentBodies().map((body) => body.record.id)).toEqual(["1e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b"]);
+  });
+
+  it("keeps at most 10,000 lines a team, dropping that team's earliest first", () => {
+    const scope = tempScope();
+    const stored = Array.from({ length: 10_000 }, () => {
+      const id = randomUUID();
+      return { eventId: id, createdAt: "2026-10-21T01:00:00.000Z", body: { v: 1, record: auditRecord(id, { hostId: "team-host" }) } };
+    });
+    const outboxPath = path.join(scope, "team-history", "events-outbox.json");
+    mkdirSync(path.dirname(outboxPath), { recursive: true });
+    writeFileSync(outboxPath, JSON.stringify({ version: 1, teams: { [TEAM]: stored } }));
+    const { service } = createHarness({ open: () => false });
+    service.activate(scope);
+    const fresh = randomUUID();
+    service.mirror(auditRecord(fresh, { hostId: "team-host" }));
+
+    const kept = (JSON.parse(readFileSync(outboxPath, "utf8")) as { teams: Record<string, Array<{ eventId: string }>> }).teams[TEAM]!;
+    expect(kept).toHaveLength(10_000);
+    expect(kept[0]!.eventId).toBe(stored[1]!.eventId);
+    expect(kept.at(-1)!.eventId).toBe(fresh);
+  });
+
+  it("keeps the recording a waiting start line picked up when the app quits before sending it", async () => {
+    const scope = tempScope();
+    const first = createHarness({ open: () => false });
+    first.service.activate(scope);
+    first.service.mirror(
+      sessionRecord("connected", {
+        metadata: { sessionId: "s1", hostId: "team-host", hostLabel: "web-1", status: "connected", recordingId: null, hasReplay: false },
+      }),
+    );
+    first.service.mirror(sessionRecord("connected", { updatedAt: "2026-10-21T01:00:00.050Z" }));
+
+    // 보내기 전에 앱이 꺼졌다 — 다시 켜면 녹화가 붙은 줄이 간다.
+    const second = createHarness();
+    second.service.activate(scope);
+    await second.runTimers();
+    const bodies = second.sentBodies();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]!.record.metadata).toMatchObject({ recordingId: "rec-1", hasReplay: true });
+  });
+
+  it("plans a send on its own when it opens and finds lines left from the last run", async () => {
+    const scope = tempScope();
+    const first = createHarness({ open: () => false });
+    first.service.activate(scope);
+    first.service.mirror(auditRecord("0e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b", { hostId: "team-host" }));
+
+    const second = createHarness();
+    second.service.activate(scope);
+    const planned = second.timers.filter((timer) => !timer.cancelled);
+    expect(planned.map((timer) => timer.delayMs)).toEqual([1000]);
+    planned[0]!.callback();
+    await second.service.flush();
+    expect(second.sentBodies().map((body) => body.record.id)).toEqual(["0e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b"]);
   });
 
   it("drops a forgotten team's queue and sends what is left before quitting", async () => {
@@ -419,6 +545,23 @@ describe("TeamHistoryService reading", () => {
     expect(items[1]).toMatchObject({ activity: null, unreadable: "unsupported-version" });
     expect(items[2].memberChange).toEqual({ type: "member_joined", userId: "u2", email: "b@example.com" });
     expect(items[3]).toMatchObject({ activity: null, unreadable: "broken" });
+  });
+
+  // 기억하지 않는다 — 화면이 보이는 동안 새 줄만(after) 묻고, 녹화 상태도 물을 때마다 서버에 묻는다(역할이 바뀌면 볼 수 있는지도 바뀐다).
+  it("passes the screen's place straight to the server and asks again every time", async () => {
+    const { service, api } = createHarness();
+    api.listTeamEvents.mockResolvedValue([]);
+    api.listTeamReplays.mockResolvedValue([]);
+    const recording = "6f0b6a6e-6b0c-4f43-9a55-2c9b9a2f1e09";
+
+    await service.listActivity(TEAM, { after: 5, limit: 100 });
+    await service.listActivity(TEAM, { after: 5, limit: 100 });
+    await service.getReplayStatuses(TEAM, [recording]);
+    await service.getReplayStatuses(TEAM, [recording]);
+
+    expect(api.listTeamEvents).toHaveBeenCalledTimes(2);
+    expect(api.listTeamEvents).toHaveBeenLastCalledWith(expect.anything(), TEAM, { before: undefined, after: 5, limit: 100 });
+    expect(api.listTeamReplays).toHaveBeenCalledTimes(2);
   });
 
   it("asks the server about the recordings shown on screen", async () => {

@@ -1,19 +1,13 @@
 import {
+  isServerInfoMissing,
   isVaultEpochRejectionCode,
-  normalizeSyncRevisionEtag,
   normalizeTeamInviteRole,
   normalizeTeamRole,
-  pushSyncRecordsInBatches,
-  SYNC_DATA_FLOOR_HEADER,
   toTeamSummary,
   VAULT_EPOCH_HEADER,
   type RawTeamSummary,
   type ServerInfoResponse,
-  type SyncPushEntry,
   type TeamSummary,
-  type TeamSyncPayload,
-  type TeamWatchResult,
-  type TeamWatchRevisions,
   type TeamAssignableRole,
   type TeamInvite,
   type TeamInviteInfo,
@@ -100,7 +94,7 @@ export interface TeamJoinResult {
 }
 
 // 팀 목록·레코드·감시의 응답 모양은 모바일도 같은 것으로 읽으므로 shared-core 에 있다(team-api-types.ts).
-export type { TeamSummary, TeamSyncPayload, TeamWatchResult, TeamWatchRevisions } from "@shared";
+export type { TeamSummary, TeamSyncPayload } from "@shared";
 
 /** 팀 기록 한 줄(서버 모양). payload 는 앱 기록이면 팀 키로 잠근 것, 서버 기록(멤버 변화)이면 평문 JSON 이다. */
 export interface RawTeamEvent {
@@ -168,13 +162,19 @@ export interface TeamReplayFrame {
 export class TeamApi {
   constructor(private readonly auth: TeamApiAuth) {}
 
-  /** 서버 정보. 로그인 없이 읽는 공개 경로라 토큰을 싣지 않는다. 없거나 못 읽으면 null. */
+  /**
+   * 서버 정보. 로그인 없이 읽는 공개 경로라 토큰을 싣지 않는다. /api/info 가 아예 없는 옛 서버(404·405·501)면 null 이다.
+   * 그 밖의 실패(5xx·앞단 오류)는 던진다 — 옛 서버로 보면 잠깐 못 읽은 동안 팀 기록을 버린다.
+   */
   async getServerInfo(lease: TeamRequestLease): Promise<Partial<ServerInfoResponse> | null> {
     const response = await fetch(new URL("/api/info", lease.serverUrl), { signal: lease.signal });
     assertActive(lease);
     if (!response.ok) {
       await response.body?.cancel();
-      return null;
+      if (isServerInfoMissing(response.status)) {
+        return null;
+      }
+      throw toError(response.status, { message: t("sync.fetchFailed"), code: null });
     }
     return (await response.json()) as Partial<ServerInfoResponse>;
   }
@@ -260,41 +260,6 @@ export class TeamApi {
       headers: { "X-Dolgate-Invite-Token": token },
     });
     return { ...body, rejoined: body.rejoined === true, role: body.role ? normalizeTeamRole(body.role) : null };
-  }
-
-  /** 팀 레코드. etag 가 지금과 같으면 payload 는 null 이다(304). */
-  async getRecords(
-    lease: TeamRequestLease,
-    teamId: string,
-    etag: string | null,
-  ): Promise<{ payload: TeamSyncPayload | null; etag: string | null }> {
-    return this.getSnapshot(lease, `${teamPath(teamId)}/sync`, etag);
-  }
-
-  /** 팀 레코드를 올린다. 그것만으로 앞단 본문 한도를 넘어 못 올린 레코드를 돌려준다(나머지는 다 올렸다). */
-  async pushRecords(
-    lease: TeamRequestLease,
-    teamId: string,
-    payload: TeamSyncPayload,
-    dataFloor: number,
-  ): Promise<SyncPushEntry[]> {
-    return this.pushInBatches(lease, "POST", `${teamPath(teamId)}/sync`, payload, {
-      headers: { [SYNC_DATA_FLOOR_HEADER]: String(dataFloor) },
-    });
-  }
-
-  /** 내 개인 칸. 내 개인 DEK 로 잠근 것이라 나만 연다. */
-  async getPrivate(
-    lease: TeamRequestLease,
-    teamId: string,
-    etag: string | null,
-  ): Promise<{ payload: TeamSyncPayload | null; etag: string | null }> {
-    return this.getSnapshot(lease, `${teamPath(teamId)}/me`, etag);
-  }
-
-  /** 내 개인 칸을 올린다. 못 올린 레코드는 pushRecords 와 같이 돌려준다. */
-  async putPrivate(lease: TeamRequestLease, teamId: string, payload: TeamSyncPayload): Promise<SyncPushEntry[]> {
-    return this.pushInBatches(lease, "PUT", `${teamPath(teamId)}/me`, payload, { vaultEpoch: true });
   }
 
   /** 앱 활동 기록을 올린다(여러 줄 한 번에). 이미 받은 기록 ID 는 서버가 건너뛴다 — 받은 줄 수를 돌려준다. */
@@ -451,99 +416,6 @@ export class TeamApi {
     const body = new Uint8Array(await response.arrayBuffer());
     assertActive(lease);
     return decodeTeamReplayFrames(body);
-  }
-
-  /**
-   * 팀 변경을 기다린다(롱폴링). 팀 레코드·팀 정보·내 개인 칸 가운데 무엇이 바뀌었는지 리비전 셋으로
-   * 돌려준다. etag 가 지금과 다르면 서버가 바로 답한다.
-   */
-  async watch(
-    lease: TeamRequestLease,
-    teamId: string,
-    etag: string | null,
-    signal: AbortSignal,
-  ): Promise<TeamWatchResult> {
-    const response = await this.request(lease, "GET", `${teamPath(teamId)}/sync/watch`, {
-      headers: etag ? { "If-None-Match": etag } : {},
-      signal,
-    });
-    if (response.status === 304) {
-      await response.body?.cancel();
-      return { changed: false };
-    }
-    const body = (await response.json()) as Partial<TeamWatchRevisions>;
-    assertActive(lease);
-    return {
-      changed: true,
-      etag: normalizeSyncRevisionEtag(response.headers.get("etag")),
-      revisions: {
-        revision: Number(body.revision ?? 0),
-        infoRevision: Number(body.infoRevision ?? 0),
-        privateRevision: Number(body.privateRevision ?? 0),
-      },
-    };
-  }
-
-  private async getSnapshot(
-    lease: TeamRequestLease,
-    path: string,
-    etag: string | null,
-  ): Promise<{ payload: TeamSyncPayload | null; etag: string | null }> {
-    const response = await this.request(lease, "GET", path, {
-      headers: etag ? { "If-None-Match": etag } : {},
-      fallback: t("sync.fetchFailed"),
-    });
-    if (response.status === 304) {
-      await response.body?.cancel();
-      return { payload: null, etag };
-    }
-    const nextEtag = normalizeSyncRevisionEtag(response.headers.get("etag"));
-    const payload = (await response.json()) as TeamSyncPayload | null;
-    assertActive(lease);
-    return { payload: payload ?? {}, etag: nextEtag };
-  }
-
-  /**
-   * 레코드를 묶음으로 나눠 올린다. 서버 앞의 리버스 프록시는 본문이 크면(nginx 기본 1MB) 서버에 닿기 전에 413 을 준다 —
-   * 팀으로 가져오기·AWS 가져오기로 수백 대를 넣으면 넘는다. 서버는 받은 레코드만 넣거나 고치므로 나눠도 결과가 같다.
-   */
-  private async pushInBatches(
-    lease: TeamRequestLease,
-    method: "POST" | "PUT",
-    path: string,
-    payload: TeamSyncPayload,
-    options: { headers?: Record<string, string>; vaultEpoch?: boolean },
-  ): Promise<SyncPushEntry[]> {
-    const result = await pushSyncRecordsInBatches(payload, {
-      serverKey: lease.serverUrl,
-      send: async (batch) => {
-        try {
-          await this.pushSnapshot(lease, method, path, batch, options);
-          return "sent";
-        } catch (error) {
-          if (error instanceof TeamApiError && error.status === 413) {
-            return "too-large";
-          }
-          throw error;
-        }
-      },
-    });
-    return result.tooLarge;
-  }
-
-  private async pushSnapshot(
-    lease: TeamRequestLease,
-    method: "POST" | "PUT",
-    path: string,
-    payload: TeamSyncPayload,
-    options: { headers?: Record<string, string>; vaultEpoch?: boolean },
-  ): Promise<number | null> {
-    const body = await this.json<{ revision?: unknown }>(lease, method, path, {
-      ...options,
-      body: payload,
-      fallback: t("sync.uploadFailed"),
-    });
-    return typeof body.revision === "number" ? body.revision : null;
   }
 
   private async json<T>(lease: TeamRequestLease, method: string, path: string, options: RequestOptions = {}): Promise<T> {

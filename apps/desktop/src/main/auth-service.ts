@@ -7,6 +7,8 @@ import { LOCAL_ONLY_HISTORY_OWNER, type LocalHistoryOwner } from "./local-histor
 import type { AuthState } from "@shared";
 import type { PasskeyCredential } from "@shared";
 import type { VaultMutationResponse } from "@shared";
+import type { ServerInfoReader } from "@shared";
+import { createDesktopServerInfoReader } from "./server-info";
 import {
   computeVaultDekVerifier,
   createVaultDek,
@@ -537,6 +539,8 @@ export class AuthService {
   private serverDataFloorSupported: boolean | null = null;
   private serverDataFloorSupportServerUrl: string | null = null;
   private refreshTimer: NodeJS.Timeout | null = null;
+  // 서버 정보(/api/info) 읽기. 앱에서는 개인 동기화·팀 동기화·팀 기록과 하나를 함께 쓴다(main 이 붙인다).
+  private serverInfo: ServerInfoReader = createDesktopServerInfoReader();
   private offlineRetryTimer: NodeJS.Timeout | null = null;
   private offlineLeaseExpiryTimer: NodeJS.Timeout | null = null;
   private offlineRetryDelayMs = OFFLINE_RETRY_INITIAL_DELAY_MS;
@@ -840,28 +844,24 @@ export class AuthService {
    * 오인하면 멀쩡한 계정에 못 들어간다. 그 경우는 로그인이 어차피 실패한다.
    */
   private async assertServerCanHoldAccount(): Promise<void> {
-    let response: Response;
+    const serverUrl = normalizeServerUrl(this.getServerUrl());
+    // 로그인은 새로 본다 — 서버를 올렸거나 바꿨을 수 있다. 읽은 것은 동기화들도 함께 쓴다.
+    this.serverInfo.invalidate(serverUrl);
+    let read: Awaited<ReturnType<ServerInfoReader["read"]>>;
     try {
-      response = await fetch(new URL("/api/info", this.getServerUrl()));
+      read = await this.serverInfo.read(serverUrl);
     } catch {
       return;
     }
-    if (!response.ok) {
-      // info 자체가 없는 서버는 확실한 구버전이다(sync-service 의 판정과 같은 코드들).
-      if ([404, 405, 501].includes(response.status)) {
-        throw new Error(t("auth.serverTooOld"));
-      }
-      return;
-    }
-    let payload: { capabilities?: { sync?: { dataFloor?: boolean } } };
-    try {
-      payload = (await response.json()) as typeof payload;
-    } catch {
-      return;
-    }
-    if (payload.capabilities?.sync?.dataFloor !== true) {
+    // info 자체가 없는 서버는 확실한 구버전이다(sync-service 의 판정과 같은 코드들).
+    if (read.kind === "none" || read.info.capabilities?.sync?.dataFloor !== true) {
       throw new Error(t("auth.serverTooOld"));
     }
+  }
+
+  /** 서버 정보 읽기를 앱의 것 하나로 바꾼다(main). */
+  setServerInfoReader(reader: ServerInfoReader): void {
+    this.serverInfo = reader;
   }
 
   /**

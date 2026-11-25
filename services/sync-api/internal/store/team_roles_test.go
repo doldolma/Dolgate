@@ -219,14 +219,6 @@ func TestTeamRoleChangesFollowTheRanks(t *testing.T) {
 			set := func(actor teamTestUser, target teamTestUser, role string) error {
 				return store.SetTeamMemberRole(ctx, team.id, actor.ID, target.ID, role)
 			}
-			infoRevision := func() int64 {
-				t.Helper()
-				gate, err := store.GetTeamGate(ctx, team.id, team.owner.ID)
-				if err != nil {
-					t.Fatalf("GetTeamGate: %v", err)
-				}
-				return gate.InfoRevision
-			}
 
 			for _, lower := range []teamTestUser{team.member, team.viewer} {
 				if err := set(lower, team.viewer, TeamRoleMember); !errors.Is(err, ErrTeamAdminOnly) {
@@ -246,14 +238,10 @@ func TestTeamRoleChangesFollowTheRanks(t *testing.T) {
 			if err := set(team.admin, team.owner, TeamRoleMember); !errors.Is(err, ErrTeamRoleInvalid) {
 				t.Fatalf("admin changing the owner = %v, want ErrTeamRoleInvalid", err)
 			}
-			before := infoRevision()
 			if err := set(team.admin, team.viewer, TeamRoleMember); err != nil {
 				t.Fatalf("admin viewer→member: %v", err)
 			}
 			requireTeamRole(t, store, team.id, team.viewer.ID, TeamRoleMember)
-			if infoRevision() <= before {
-				t.Fatal("role change did not bump the team info revision")
-			}
 			if err := set(team.admin, team.viewer, TeamRoleViewer); err != nil {
 				t.Fatalf("admin member→viewer: %v", err)
 			}
@@ -279,13 +267,12 @@ func TestTeamRoleChangesFollowTheRanks(t *testing.T) {
 			requireTeamRole(t, store, team.id, team.member.ID, TeamRoleAdmin)
 			requireTeamRole(t, store, team.id, team.admin.ID, TeamRoleViewer)
 
-			// 같은 역할로 바꾸면 아무것도 남기지 않는다.
-			before = infoRevision()
+			// 같은 역할로 바꾸면 기록을 남기지 않는다.
 			eventsBefore := len(readServerTeamEvents(t, store, team.id, team.owner))
 			if err := set(team.owner, team.member, TeamRoleAdmin); err != nil {
 				t.Fatalf("same role: %v", err)
 			}
-			if infoRevision() != before || len(readServerTeamEvents(t, store, team.id, team.owner)) != eventsBefore {
+			if len(readServerTeamEvents(t, store, team.id, team.owner)) != eventsBefore {
 				t.Fatal("a no-op role change left a trace")
 			}
 

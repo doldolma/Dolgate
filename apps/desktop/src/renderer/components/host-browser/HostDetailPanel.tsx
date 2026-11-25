@@ -81,6 +81,11 @@ interface HostDetailPanelProps {
   hb: HostBrowserModel;
   /** 단축키 안내에 실제 설정된 tmux 프리픽스를 보여주기 위해 전달받는다. */
   tmuxPrefixKey?: string;
+  /**
+   * 홈이 보이는가. 다른 탭(터미널·SFTP 등)을 보는 동안에도 홈은 붙어 있다 — 그동안 팀 기록을 서버에 묻지 않는다.
+   * 없으면 보이는 것으로 본다.
+   */
+  active?: boolean;
 }
 
 type DetailTab = 'overview' | 'connection';
@@ -1189,9 +1194,11 @@ function HostStackArt({ className }: { className?: string }) {
 function EmptyDetail({
   hb,
   tmuxPrefixKey,
+  active,
 }: {
   hb: HostBrowserModel;
   tmuxPrefixKey?: string;
+  active?: boolean;
 }) {
   const { t: translate } = useTranslation();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -1228,7 +1235,7 @@ function EmptyDetail({
       vault?.kind === 'team' && vault.blocked !== 'needs-rejoin' ? [vault.id] : [],
     );
   }, [hb.currentVault, hb.vaultTrees]);
-  const teamActivity = useTeamsRecentActivity(scopeTeamIds);
+  const teamActivity = useTeamsRecentActivity(scopeTeamIds, { live: active });
 
   const recentLogs = useMemo(
     () =>
@@ -1419,7 +1426,7 @@ function EmptyDetail({
   );
 }
 
-export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
+export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelProps) {
   // 공유 폴더는 기기 로컬 설정이다 — 어느 폴더가 원격에 열려 있는지는 이 기기 기준으로 말해야
   // 한다. 레코드 값을 그대로 보여주면 연결이 실제로 붙이는 것과 갈린다.
   const localDrivesByHostId = useAppStore(
@@ -1495,7 +1502,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
 
   // 팀 호스트면 그 팀의 기록(서버)도 받는다 — 다른 멤버의 접속과 녹화. 개인 호스트면 아무것도 하지 않는다.
   const hostTeamIds = useMemo(() => (hostTeamId ? [hostTeamId] : []), [hostTeamId]);
-  const teamActivity = useTeamsRecentActivity(hostTeamIds);
+  const teamActivity = useTeamsRecentActivity(hostTeamIds, { live: active });
   const hostActivity = useMemo(
     () =>
       host
@@ -1510,7 +1517,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
   );
 
   if (!host) {
-    return <EmptyDetail hb={hb} tmuxPrefixKey={tmuxPrefixKey} />;
+    return <EmptyDetail hb={hb} tmuxPrefixKey={tmuxPrefixKey} active={active} />;
   }
 
   const isFavorite = favoriteHostIdSet.has(host.id);

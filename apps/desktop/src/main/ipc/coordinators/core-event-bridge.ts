@@ -1,6 +1,6 @@
 import { BrowserWindow } from "electron";
 import { ipcChannels } from "../../../common/ipc-channels";
-import type { HostSecretInput } from "@shared";
+import type { DesktopWindowState, HostSecretInput } from "@shared";
 import type { CoreManager } from "../../core-manager";
 import type { PortForwardLifecycleLogger } from "../../port-forward-lifecycle-logger";
 import type { SessionReplayService } from "../../session-replay-service";
@@ -10,6 +10,8 @@ import type { SecretCoordinator } from "./secret-coordinator";
 import type { TunnelRegistry } from "./tunnel-registry";
 import type { AwsConnectionProgressEmitter, PendingHopSecret } from "../context";
 import { t } from '../../i18n';
+// 창 상태는 밀어 보낼 때(main.ts)와 물을 때(window:get-state)가 같은 값이어야 한다 — 한 곳에서 만든다.
+import { buildWindowState } from '../../window-state';
 
 export interface CoreEventBridge {
   pendingSessionSecrets: Map<
@@ -27,10 +29,7 @@ export interface CoreEventBridge {
   emitSftpConnectionProgress: AwsConnectionProgressEmitter;
   emitContainersConnectionProgress: AwsConnectionProgressEmitter;
   resolveWindowFromSender: (sender: Electron.WebContents) => BrowserWindow;
-  buildWindowState: (window: BrowserWindow) => {
-    isMaximized: boolean;
-    isFullScreen: boolean;
-  };
+  buildWindowState: (window: BrowserWindow) => DesktopWindowState;
   emitWorkspaceChanged: (sender?: Electron.WebContents) => void;
 }
 
@@ -105,11 +104,6 @@ export function createCoreEventBridge(deps: {
     }
     return window;
   };
-
-  const buildWindowState = (window: BrowserWindow) => ({
-    isFullScreen: window.isFullScreen(),
-    isMaximized: window.isMaximized(),
-  });
 
   const emitWorkspaceChanged = (sender?: Electron.WebContents) => {
     for (const window of BrowserWindow.getAllWindows()) {
