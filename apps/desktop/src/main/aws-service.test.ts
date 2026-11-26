@@ -2928,6 +2928,29 @@ describe('AwsService team profile management', () => {
     expect(status.missingKey).toBeUndefined();
   });
 
+  it('calls a team static profile without this device key static in the details, with the key slot to fill', async () => {
+    const { service, scope, vault } = await createTeamService();
+    scope.awsProfiles.upsert(
+      managedStaticProfile('keyless', { id: 'team:keyless', accessKeyId: '', secretAccessKey: '', region: 'us-east-1' }),
+    );
+    scope.awsProfiles.upsert(managedRoleProfile('ops', 'team:keyless', { id: 'team:ops' }));
+    await service.materializeManagedProfiles();
+    const sts = service as unknown as { stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn> };
+    sts.stsGetCallerIdentityFromRoot = vi.fn().mockRejectedValue(new Error('should not ask AWS'));
+    const missingKey = { teamId: TEAM_ID, profileId: 'team:keyless', profileName: 'keyless' };
+
+    // 키는 기기마다라 펼친 설정 파일에 키 줄이 없다 — 종류는 팀 기록에서 읽는다(설정 화면의 키 넣기 단추가 이것을 본다).
+    await expect(service.getProfileDetails('keyless', vault)).resolves.toMatchObject({
+      profileName: 'keyless',
+      kind: 'static',
+      hasSecretAccessKey: false,
+      missingKey,
+    });
+    // assume role 은 제 종류 그대로이고, 키를 넣을 곳은 그 원본이다.
+    await expect(service.getProfileDetails('ops', vault)).resolves.toMatchObject({ kind: 'role', missingKey });
+    expect(sts.stsGetCallerIdentityFromRoot).not.toHaveBeenCalled();
+  });
+
   it('gives the key slot again when AWS rejects the key this device put in a team static profile, for the profile and for a role on it', async () => {
     const { service, scope, vault } = await createTeamService([managedStaticProfile('mine')]);
     scope.awsProfiles.upsert(

@@ -11,7 +11,7 @@ import type {
 } from "@shared";
 import type { DesktopVaultContents } from "./state-storage";
 import type { TeamHostCredentials, TeamMemberPrefs } from "./team-member-prefs";
-import { assertNoOutsideReferences, planVaultCopy, type VaultCopyOptions } from "./vault-copy";
+import { assertNoOutsideReferences, planVaultCopy, planVaultExport, type VaultCopyOptions } from "./vault-copy";
 
 // 볼트 사이 복사 계획. 비밀값은 OS 암호화 저장소에 들어가는데 시험에는 그것이 없으므로 평문 폴백을 연다.
 process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
@@ -676,5 +676,76 @@ describe("planVaultCopy", () => {
     expect(() =>
       planVaultCopy(emptyVault(), emptyVault(), { kind: "workspaces", workspaceIds: ["nope"] }, { targetGroupPath: null, targetIsTeam: true }),
     ).toThrow(/workspace/);
+  });
+});
+
+// 써 보는 점검 13번: 팀 것 내보내기 — 개인 사본처럼 새 id 로 묶되 그룹 경로는 그대로 둔다.
+describe("planVaultExport", () => {
+  it("exports team hosts under new ids and their own group paths, with my credentials and without known hosts", () => {
+    const source = teamSource();
+    source.data.groups.push(group("Shared", 2), group("Shared/inner", 5), group("Elsewhere"));
+    source.data.hosts.push(sshHost("nouser", "Shared/inner", { username: "", secretRef: null }));
+    // 내보내기는 known hosts 를 담지 않는다 — 복사라면 따라갔을 것(tailnet 없는 nouser 의 키)도.
+    source.data.knownHosts.push(knownHost("kh-db", "db.example.com"), knownHost("kh-nouser", "nouser.example.com"));
+    let sequence = 0;
+
+    const bundle = planVaultExport(source, { hostIds: ["db", "nouser"], workspaceIds: [] }, {
+      sourceMyCredentials: myCredentials({ hosts: { nouser: { username: "alice", password: "alice-pw" } } }),
+      now: NOW,
+      newId: () => `new-${++sequence}`,
+    });
+
+    const byLabel = Object.fromEntries(bundle.hosts.map((host) => [host.label, host as unknown as Record<string, unknown>]));
+    expect(Object.keys(byLabel).sort()).toEqual(["db", "nouser"]);
+    // 팀 호스트의 id 는 파일에 없다 — 같은 팀 사람이 가져와도 팀 것과 겹치지 않는다.
+    expect(bundle.hosts.map((host) => host.id).filter((id) => teamHostIds.includes(id) || id === "nouser")).toEqual([]);
+    expect(bundle.rootHostIds).toEqual([byLabel.db.id, byLabel.nouser.id]);
+    // 그룹은 놓을 자리 없이 원본 경로 그대로, 순서도 따라간다(쓰지 않는 그룹은 오지 않는다).
+    expect(byLabel.db.groupName).toBe("Shared");
+    expect(byLabel.nouser.groupName).toBe("Shared/inner");
+    expect(bundle.groups.map((record) => [record.path, record.sortRank]).sort()).toEqual([
+      ["Shared", 2],
+      ["Shared/inner", 5],
+    ]);
+    // 팀 비밀값은 새 이름으로, 내 자격 증명은 그 호스트의 비밀값이 된다.
+    const secretOf = (label: string) => bundle.secrets.find((secret) => secret.secretRef === byLabel[label].secretRef);
+    expect(secretOf("db")).toMatchObject({ password: "team-pw" });
+    expect(byLabel.db.secretRef).not.toBe("secret:team");
+    expect(byLabel.nouser).toMatchObject({ username: "alice" });
+    expect(secretOf("nouser")).toMatchObject({ password: "alice-pw" });
+    expect(bundle.tailnets.map((tailnet) => tailnet.id)).toEqual([byLabel.db.tailnetId]);
+    expect(bundle.knownHosts).toEqual([]);
+    expect(bundle).toMatchObject({ schemaVersion: 1, scope: "hosts", exportedAt: NOW });
+  });
+
+  it("exports a team workspace and a host it uses, picked together, as one copy each, keeping the workspace's group", () => {
+    const source = emptyVault();
+    source.data.groups.push(group("Prod"), group("Ops"));
+    source.data.hosts.push(sshHost("web", "Prod"), sshHost("db", "Prod"));
+    const leaf = (hostId: string) => ({ id: `leaf-${hostId}`, kind: "leaf" as const, target: { kind: "host" as const, hostId, label: hostId } });
+    source.data.savedWorkspaces.push({
+      version: 1,
+      id: "ws-1",
+      name: "Web + DB",
+      root: { id: "split-1", kind: "split", axis: "horizontal", ratio: 0.5, first: leaf("web"), second: leaf("db") },
+      favorite: true,
+      groupName: "Ops",
+      lastOpenedAt: at,
+      createdAt: at,
+      updatedAt: at,
+    });
+
+    const bundle = planVaultExport(source, { hostIds: ["web"], workspaceIds: ["ws-1"] }, { now: NOW });
+
+    expect(bundle.hosts.map((host) => host.label).sort()).toEqual(["db", "web"]);
+    const idOf = Object.fromEntries(bundle.hosts.map((host) => [host.label, host.id]));
+    const [workspace] = bundle.workspaces ?? [];
+    expect(bundle.rootWorkspaceIds).toEqual([workspace.id]);
+    expect(workspace).toMatchObject({ name: "Web + DB", groupName: "Ops" });
+    expect(workspace.id).not.toBe("ws-1");
+    expect(JSON.stringify(workspace.root)).toContain(idOf.web);
+    expect(JSON.stringify(workspace.root)).toContain(idOf.db);
+    expect(bundle.rootHostIds).toEqual([idOf.web]);
+    expect(bundle.groups.map((record) => record.path).sort()).toEqual(["Ops", "Prod"]);
   });
 });

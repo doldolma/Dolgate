@@ -189,9 +189,11 @@ describe("SFTP host picker with team vaults", () => {
     const { picker, hostCard } = renderPicker();
 
     expect(document.querySelector('[data-vault-card="personal"]')!.textContent).toContain("Personal");
-    expect(document.querySelector('[data-vault-card="personal"]')!.textContent).toContain("2 hosts");
+    // 화면 말로(예전에는 영어 'N hosts' 가 그대로 나왔다).
+    expect(document.querySelector('[data-vault-card="personal"]')!.textContent).toContain("호스트 2개");
     expect(document.querySelector(`[data-vault-card="${TEAM}"]`)!.textContent).toContain("Acme Infra");
-    expect(document.querySelector(`[data-vault-card="${TEAM}"]`)!.textContent).toContain("2 hosts");
+    expect(document.querySelector(`[data-vault-card="${TEAM}"]`)!.textContent).toContain("호스트 2개");
+    expect(document.querySelector(`[data-vault-card="${TEAM}"]`)!.textContent).not.toContain("hosts");
     // 합쳐진 "Prod" 폴더는 없다.
     expect(picker.queryAllByText("Prod").filter((el) => el.closest("[data-group-card]"))).toHaveLength(0);
     // 맨 위의 호스트 목록은 볼트가 섞인 곳이라 팀 것에 "[팀 표시] 팀 이름 / 그룹".
@@ -214,6 +216,11 @@ describe("SFTP host picker with team vaults", () => {
     const groupCards = [...document.querySelectorAll<HTMLElement>("[data-group-card]")].map((card) => card.querySelector("strong")!.textContent);
     // 개인 그룹(Home 등)은 섞이지 않는다.
     expect(groupCards.sort()).toEqual(["Bastion", "Prod"]);
+    // 그룹 카드의 개수도 화면 말로.
+    for (const card of document.querySelectorAll<HTMLElement>("[data-group-card]")) {
+      expect(card.textContent).toMatch(/호스트 \d+개/);
+      expect(card.textContent).not.toMatch(/\d+ hosts?\b/);
+    }
     expect(picker.queryByText("my-web")).toBeNull();
     expect(picker.getByText("team-web")).toBeInTheDocument();
     // 볼트 안은 다 같은 볼트라 표시를 안 붙인다.

@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../services/desktop/team-history', () => mocks);
 
 import { LogsPanel } from './LogsPanel';
+import { appStore } from '../store/appStore';
+import { createEmptyVaultIndex } from '../store/utils';
 
 const TEAMS = [{ id: 'team-1', name: 'Platform' }];
 
@@ -145,6 +147,23 @@ describe('LogsPanel — team history', () => {
     // 세션(01:00)이 멤버 참여(00:30)보다 위다.
     const text = document.body.textContent ?? '';
     expect(text.indexOf('web-s1')).toBeLessThan(text.indexOf('c@example.com 님이'));
+  });
+
+  // 팀 표시는 볼트가 섞이는 이 기기 기록(Personal)의 것이다 — 그 팀의 기록에는 모두 그 팀 것이라 달지 않는다.
+  it('marks the team host only in this device log, not in that team’s own history', async () => {
+    appStore.setState({ vaultIndex: { ...createEmptyVaultIndex(), teamIdByHostId: { 'team-host': 'team-1' } } });
+    try {
+      mocks.listTeamActivity.mockResolvedValue([activityItem(1, sessionLog('s1'), 'start')]);
+      renderPanel();
+      const mine = screen.getByText('my-laptop').closest('article')!;
+      expect(mine.querySelector('[data-team-tag]')).toHaveTextContent('Platform');
+
+      chooseTeam();
+      const teamCard = (await screen.findByText('web-s1')).closest('article')!;
+      expect(teamCard.querySelector('[data-team-tag]')).toBeNull();
+    } finally {
+      appStore.setState(appStore.getInitialState(), true);
+    }
   });
 
   it('opens a team recording that has arrived, even while the session is on, and says why when it cannot', async () => {

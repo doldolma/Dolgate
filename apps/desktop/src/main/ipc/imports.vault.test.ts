@@ -3,14 +3,13 @@ import path from "node:path";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GroupRecord, HostDraft, HostSecretInput } from "@shared";
-import { t } from "../i18n";
 import type { OpenSshImportService } from "../openssh-import-service";
 import { buildTermiusEntityKey, type TermiusExportHost, type TermiusSnapshot } from "../termius-import-service";
 import type { XshellSnapshot, XshellSnapshotHost } from "../xshell-import-service";
 
 /**
- * 가져오기 셋(OpenSSH·Xshell·Termius)이 고른 볼트에 쓰는지 — 요청에서 저장소까지. 팀이면 그 팀에만 생기고 개인에는
- * 아무것도 없다. 공유를 켜면 팀 비밀값, 끄면 호스트마다 내 자격 증명이다.
+ * 가져오기 셋(OpenSSH·Xshell·Termius)은 개인 볼트로만 쓴다 — 요청에서 저장소까지. 팀에는 가져온 뒤 공유한다(2026-11-25
+ * 사용자 결정). 옛 앱이 팀 볼트를 실어 보내도 팀에는 아무것도 쓰지 않는다.
  */
 
 const { handlers } = vi.hoisted(() => ({
@@ -165,83 +164,30 @@ function harness({ editable = true } = {}) {
   return { ctx, personal, teamGroups, scope, vaults, services, call };
 }
 
-/** 개인 저장소에 아무것도 쓰지 않았다. */
-function expectNothingPersonal(h: ReturnType<typeof harness>) {
-  expect(h.personal.groups.create).not.toHaveBeenCalled();
-  expect(h.personal.hosts.create).not.toHaveBeenCalled();
-  expect(h.ctx.persistImportedSecret).not.toHaveBeenCalled();
-}
-
-/** 어느 볼트에도 아무것도 쓰지 않았다. */
-function expectNothingWritten(h: ReturnType<typeof harness>) {
-  expectNothingPersonal(h);
+/** 팀에는 아무것도 쓰지 않았다 — 볼트를 찾지도, 팀 비밀값·내 자격 증명을 두지도 않는다. */
+function expectNothingInTeams(h: ReturnType<typeof harness>) {
+  expect(h.vaults.getScope).not.toHaveBeenCalled();
   expect(h.teamGroups.create).not.toHaveBeenCalled();
   expect(h.vaults.createHost).not.toHaveBeenCalled();
   expect(h.vaults.setMyHostCredentials).not.toHaveBeenCalled();
   expect(h.ctx.persistSecret).not.toHaveBeenCalled();
 }
 
-const createdHosts = (h: ReturnType<typeof harness>) =>
-  h.vaults.createHost.mock.calls.map(([vaultId, , draft, secretRef]) => ({ vaultId, label: draft.label, groupName: draft.groupName, secretRef }));
-
 beforeEach(() => {
   handlers.clear();
 });
 
-describe("OpenSSH 가져오기 — 고른 볼트로", () => {
+// 옛 앱이 실어 보낼 수 있는 팀 볼트 — 이제 받는 쪽은 보지 않는다.
+const OLD_TEAM_REQUEST = { vaultId: TEAM, shareSecrets: true };
+
+describe("OpenSSH 가져오기 — 개인으로만", () => {
   const input = {
     snapshotId: "snapshot-1",
     selectedHostKeys: ["web-1", "web-2", "db"],
     groupPath: "Prod/Web",
   };
 
-  it("writes into the team only, with one team key for the two hosts that share it", async () => {
-    const h = harness();
-    const result = await h.call("openssh:import-selection", { ...input, vaultId: TEAM, shareSecrets: true });
-
-    expect(result).toMatchObject({ createdHostCount: 3, createdSecretCount: 1, skippedHostCount: 0 });
-    // 팀에 있는 Prod 는 두고, 없는 Web 만 그 아래 만든다.
-    expect(h.teamGroups.create.mock.calls.map(([, name, parent]) => [name, parent])).toEqual([["Web", "Prod"]]);
-    expect(h.ctx.persistSecret).toHaveBeenCalledTimes(1);
-    expect(h.ctx.persistSecret).toHaveBeenCalledWith("OpenSSH web-1", { privateKeyPem: KEY }, h.scope);
-    expect(createdHosts(h)).toEqual([
-      { vaultId: TEAM, label: "web-1", groupName: "Prod/Web", secretRef: "secret:team" },
-      { vaultId: TEAM, label: "web-2", groupName: "Prod/Web", secretRef: "secret:team" },
-      { vaultId: TEAM, label: "db", groupName: "Prod/Web", secretRef: null },
-    ]);
-    expect(h.vaults.setMyHostCredentials).not.toHaveBeenCalled();
-    expectNothingPersonal(h);
-    expect(h.ctx.activityLogs.append).toHaveBeenCalledWith(
-      "info",
-      "audit",
-      expect.anything(),
-      expect.objectContaining({ vaultId: TEAM, createdHostCount: 3 }),
-    );
-    expect(h.ctx.queueSync).toHaveBeenCalled();
-  });
-
-  it("puts the key in my credentials for each host using it when sharing is off", async () => {
-    const h = harness();
-    await h.call("openssh:import-selection", { ...input, vaultId: TEAM, shareSecrets: false });
-
-    expect(h.ctx.persistSecret).not.toHaveBeenCalled();
-    expect(createdHosts(h).map((host) => host.secretRef)).toEqual([null, null, null]);
-    const hostIds = h.vaults.createHost.mock.calls.map(([, id]) => id);
-    expect(h.vaults.setMyHostCredentials.mock.calls).toEqual([
-      [hostIds[0], { privateKeyPem: KEY }],
-      [hostIds[1], { privateKeyPem: KEY }],
-    ]);
-    expectNothingPersonal(h);
-  });
-
-  it("refuses a team you can only read before writing anything, and keeps the config for another try", async () => {
-    const h = harness({ editable: false });
-    await expect(h.call("openssh:import-selection", { ...input, vaultId: TEAM })).rejects.toThrow(t("teams.readOnly"));
-    expectNothingWritten(h);
-    expect(h.services.opensshImportService.discardSnapshot).not.toHaveBeenCalled();
-  });
-
-  it("writes into your own vault without a vault, as before", async () => {
+  it("writes into your own vault", async () => {
     const h = harness();
     await h.call("openssh:import-selection", input);
 
@@ -250,87 +196,46 @@ describe("OpenSSH 가져오기 — 고른 볼트로", () => {
       "secret:personal",
       null,
     ]);
-    expect(h.vaults.getScope).not.toHaveBeenCalled();
-    expect(h.vaults.createHost).not.toHaveBeenCalled();
+    expectNothingInTeams(h);
     expect(h.services.opensshImportService.discardSnapshot).toHaveBeenCalledWith("snapshot-1");
   });
+
+  it("still writes into your own vault when an older app names a team", async () => {
+    const h = harness();
+    await h.call("openssh:import-selection", { ...input, ...OLD_TEAM_REQUEST });
+
+    expect(h.personal.hosts.create).toHaveBeenCalledTimes(3);
+    expectNothingInTeams(h);
+  });
 });
 
-describe("Xshell 가져오기 — 고른 볼트로", () => {
+describe("Xshell 가져오기 — 개인으로만", () => {
   const input = { snapshotId: "snapshot-x", selectedGroupPaths: ["Servers"], selectedHostKeys: [] };
 
-  it("writes the group, team secrets and hosts into the team only", async () => {
+  it("writes the group, secrets and hosts into your own vault, even when an older app names a team", async () => {
     const h = harness();
-    const result = await h.call("xshell:import-selection", { ...input, vaultId: TEAM, shareSecrets: true });
+    await h.call("xshell:import-selection", { ...input, ...OLD_TEAM_REQUEST });
 
-    expect(result).toMatchObject({ createdGroupCount: 1, createdHostCount: 2, createdSecretCount: 2 });
-    expect(h.teamGroups.create.mock.calls.map(([, name, parent]) => [name, parent])).toEqual([["Servers", null]]);
-    expect(h.ctx.persistSecret.mock.calls).toEqual([
-      ["Xshell • db", { password: "db-pw" }, h.scope],
-      ["Xshell • web", { privateKeyPem: KEY }, h.scope],
-    ]);
-    expect(createdHosts(h)).toEqual([
-      { vaultId: TEAM, label: "db", groupName: "Servers", secretRef: "secret:team" },
-      { vaultId: TEAM, label: "web", groupName: "Servers", secretRef: "secret:team" },
-    ]);
-    expectNothingPersonal(h);
-  });
-
-  it("puts the password and key in my credentials when sharing is off", async () => {
-    const h = harness();
-    await h.call("xshell:import-selection", { ...input, vaultId: TEAM, shareSecrets: false });
-
-    expect(h.ctx.persistSecret).not.toHaveBeenCalled();
-    const hostIds = h.vaults.createHost.mock.calls.map(([, id]) => id);
-    expect(h.vaults.setMyHostCredentials.mock.calls).toEqual([
-      [hostIds[0], { password: "db-pw" }],
-      [hostIds[1], { privateKeyPem: KEY }],
-    ]);
-    expectNothingPersonal(h);
-  });
-
-  it("refuses a team you can only read before writing anything", async () => {
-    const h = harness({ editable: false });
-    await expect(h.call("xshell:import-selection", { ...input, vaultId: TEAM })).rejects.toThrow(t("teams.readOnly"));
-    expectNothingWritten(h);
-    expect(h.services.xshellImportService.discardSnapshot).not.toHaveBeenCalled();
+    expect(h.personal.groups.create).toHaveBeenCalled();
+    expect(h.personal.hosts.create.mock.calls.map(([, draft]) => (draft as HostDraft).label).sort()).toEqual(["db", "web"]);
+    expect(h.ctx.persistImportedSecret).toHaveBeenCalled();
+    expectNothingInTeams(h);
   });
 });
 
-describe("Termius 가져오기 — 고른 볼트로", () => {
+describe("Termius 가져오기 — 개인으로만", () => {
   const input = { snapshotId: "snapshot-t", selectedGroupPaths: [], selectedHostKeys: termiusKeys };
 
-  it("writes one team secret for an identity two hosts share, into the team only", async () => {
+  it("writes one secret for an identity two hosts share into your own vault, even when an older app names a team", async () => {
     const h = harness();
-    const result = await h.call("termius:import-selection", { ...input, vaultId: TEAM, shareSecrets: true });
+    const result = await h.call("termius:import-selection", { ...input, ...OLD_TEAM_REQUEST });
 
     expect(result).toMatchObject({ createdHostCount: 2, createdSecretCount: 1 });
-    expect(h.ctx.persistSecret).toHaveBeenCalledTimes(1);
-    expect(h.ctx.persistSecret.mock.calls[0]?.[2]).toBe(h.scope);
-    expect(createdHosts(h).map((host) => [host.vaultId, host.secretRef])).toEqual([
-      [TEAM, "secret:team"],
-      [TEAM, "secret:team"],
+    expect(h.ctx.persistImportedSecret).toHaveBeenCalledTimes(1);
+    expect(h.personal.hosts.create.mock.calls.map(([, , secretRef]) => secretRef)).toEqual([
+      "secret:personal",
+      "secret:personal",
     ]);
-    expectNothingPersonal(h);
-  });
-
-  it("puts the identity's key in my credentials for each host when sharing is off", async () => {
-    const h = harness();
-    await h.call("termius:import-selection", { ...input, vaultId: TEAM, shareSecrets: false });
-
-    expect(h.ctx.persistSecret).not.toHaveBeenCalled();
-    expect(h.vaults.setMyHostCredentials).toHaveBeenCalledTimes(2);
-    // Termius 는 키 글의 앞뒤 공백을 다듬는다.
-    expect(h.vaults.setMyHostCredentials.mock.calls.map(([, credentials]) => credentials)).toEqual([
-      { privateKeyPem: KEY.trim() },
-      { privateKeyPem: KEY.trim() },
-    ]);
-    expectNothingPersonal(h);
-  });
-
-  it("refuses a team you can only read before writing anything", async () => {
-    const h = harness({ editable: false });
-    await expect(h.call("termius:import-selection", { ...input, vaultId: TEAM })).rejects.toThrow(t("teams.readOnly"));
-    expectNothingWritten(h);
+    expectNothingInTeams(h);
   });
 });

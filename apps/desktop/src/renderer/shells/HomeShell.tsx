@@ -292,7 +292,7 @@ export function HomeShell({
         team: vault.kind === "team" ? { id: vault.id, name: vault.name } : null,
       }));
   }, [browserVaults, homeViewModel.hostDrawer]);
-  // 가져오기 창(OpenSSH·Termius·Xshell·Warpgate·AWS)의 Vault — 새 호스트 서랍과 같은 후보. 처음엔 지금 보고 있는 볼트,
+  // AWS 가져오기 창의 Vault — 새 호스트 서랍과 같은 후보(팀 AWS 프로필은 그 팀에 있다). 처음엔 지금 보고 있는 볼트,
   // 거기에 쓸 수 없으면 개인이다. 보고 있는 그룹은 그 볼트로 가져올 때만 따라간다.
   const importVaultChoices = useMemo(
     () =>
@@ -310,6 +310,9 @@ export function HomeShell({
     : PERSONAL_VAULT_ID;
   const importGroupPath =
     importVaultId === viewedVaultId ? homeViewModel.currentGroupPath : null;
+  // OpenSSH·Termius·Xshell·Warpgate 는 개인으로만 가져온다(팀에는 가져온 뒤 공유). 보고 있는 그룹은 개인을 볼 때만 따라간다.
+  const personalImportGroupPath =
+    viewedVaultId === PERSONAL_VAULT_ID ? homeViewModel.currentGroupPath : null;
   const groupOptions = useMemo(
     () =>
       buildGroupOptions(
@@ -1417,8 +1420,6 @@ export function HomeShell({
 
       <TermiusImportDialog
         open={isTermiusImportOpen}
-        vaultChoices={importVaultChoices}
-        defaultVaultId={importVaultId}
         onClose={() => setIsTermiusImportOpen(false)}
         onImported={async (result) => {
           await homeViewModel.refreshHostCatalog();
@@ -1441,9 +1442,7 @@ export function HomeShell({
 
       <OpenSshImportDialog
         open={isOpenSshImportOpen}
-        currentGroupPath={importGroupPath}
-        vaultChoices={importVaultChoices}
-        defaultVaultId={importVaultId}
+        currentGroupPath={personalImportGroupPath}
         onClose={() => setIsOpenSshImportOpen(false)}
         onImported={async (result) => {
           await homeViewModel.refreshHostCatalog();
@@ -1468,8 +1467,6 @@ export function HomeShell({
 
       <XshellImportDialog
         open={isXshellImportOpen}
-        vaultChoices={importVaultChoices}
-        defaultVaultId={importVaultId}
         onClose={() => setIsXshellImportOpen(false)}
         onImported={async (result) => {
           await homeViewModel.refreshHostCatalog();
@@ -1494,12 +1491,10 @@ export function HomeShell({
 
       <WarpgateImportDialog
         open={isWarpgateImportOpen}
-        currentGroupPath={importGroupPath}
-        vaultChoices={importVaultChoices}
-        defaultVaultId={importVaultId}
+        currentGroupPath={personalImportGroupPath}
         onClose={() => setIsWarpgateImportOpen(false)}
-        onImport={async (draft, vaultId) => {
-          await homeViewModel.saveHost(null, draft, undefined, vaultId);
+        onImport={async (draft) => {
+          await homeViewModel.saveHost(null, draft);
         }}
       />
       {inviteTeam ? (

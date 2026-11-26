@@ -2561,7 +2561,10 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                 onChange={commitJumpHostChain}
               />
               <span className="text-[0.82rem] text-[var(--text-soft)]">
-                {translate('hostForm.jump.description')}
+                {/* 고를 것이 없으면 왜 없는지 — 점프는 같은 볼트의 SSH 호스트만 쓴다. */}
+                {jumpHostOptions.length === 0 && jumpHostChain.length === 0
+                  ? translate('hostForm.jump.empty')
+                  : translate('hostForm.jump.description')}
               </span>
               {/* 첫 홉에 tailnet 이 걸려 있으면 접속은 그것을 탄다. 이 호스트에 따로 걸어 둔
                   설정은 쓰이지 않으므로, 그 사실을 여기서 말해 준다. */}

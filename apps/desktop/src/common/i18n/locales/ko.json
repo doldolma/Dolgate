@@ -281,6 +281,8 @@
       "diagnosticsCopyFailed": "진단 정보를 복사하지 못했습니다."
     },
     "hostPicker": {
+      "hostCount": "호스트 {{count}}개",
+      "hostCount_other": "호스트 {{count}}개",
       "emptyNoHosts": "표시할 host가 없습니다.",
       "emptySearch": "검색 결과가 없습니다.",
       "emptyGroup": "이 위치에는 아직 host가 없습니다.",
@@ -1573,6 +1575,7 @@
       "addAria": "점프 호스트 추가",
       "addPlaceholder": "점프 호스트 추가…",
       "description": "다른 SSH 호스트를 거쳐 연결합니다 (배스천). 여러 개면 위에서부터 순서대로 거칩니다 — 첫 번째가 클라이언트에서 직접 연결, 마지막이 대상 바로 앞입니다.",
+      "empty": "점프 호스트는 같은 볼트의 SSH 호스트만 쓸 수 있는데, 이 볼트에는 다른 SSH 호스트가 없습니다.",
       "tailnetOverridden": "이 호스트에 고른 Tailscale 은 쓰이지 않습니다 — 첫 홉 {{jump}} 의 {{tailnet}} 으로 연결합니다.",
       "tailnetFromEntryHop": "첫 홉 {{jump}} 의 {{tailnet}} 을 거쳐 연결합니다."
     },
@@ -1968,6 +1971,7 @@
     "switchAccount": "다른 계정으로 로그인 (로그아웃)"
   },
   "hostDetail": {
+    "missingHost": "없는 호스트",
     "ago": {
       "justNow": "방금 전",
       "minutes": "{{count}}분 전",

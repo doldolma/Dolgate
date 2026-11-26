@@ -12,12 +12,6 @@ import {
 import { useXshellImportController } from '../controllers/useImportControllers';
 import { DialogBackdrop } from './DialogBackdrop';
 import {
-  ImportVaultFields,
-  importVaultRequest,
-  useImportVault,
-  type ImportVaultProps,
-} from './ImportVaultFields';
-import {
   Button,
   CloseIcon,
   EmptyState,
@@ -37,7 +31,7 @@ import { cn } from '../lib/cn';
 import { useTranslation } from 'react-i18next';
 import { t } from "../i18n";
 
-interface XshellImportDialogProps extends ImportVaultProps {
+interface XshellImportDialogProps {
   open: boolean;
   onClose: () => void;
   onImported: (result: XshellImportResult) => Promise<void> | void;
@@ -389,17 +383,6 @@ export function countEffectiveSelectedXshellHosts(
   return collectEffectiveSelectedXshellHosts(hosts, selectedGroupPaths, selectedHostKeys).length;
 }
 
-/** 가져오면 만들 비밀번호·SSH 키 수 — 키 파일이 있는 키 호스트와 저장된 비밀번호가 있는 호스트, 호스트마다 하나(메인과 같다). */
-export function countXshellImportSecrets(
-  hosts: XshellImportHostPreview[],
-  selectedGroupPaths: string[],
-  selectedHostKeys: string[]
-): number {
-  return collectEffectiveSelectedXshellHosts(hosts, selectedGroupPaths, selectedHostKeys).filter((host) =>
-    host.authType === 'privateKey' ? Boolean(host.privateKeyPath) : host.hasPasswordHint
-  ).length;
-}
-
 export function collectEffectiveSelectedXshellGroupPaths(
   groups: XshellImportGroupPreview[],
   hosts: XshellImportHostPreview[],
@@ -676,8 +659,6 @@ function XshellTreeRenderer({
 
 export function XshellImportDialog({
   open,
-  vaultChoices = [],
-  defaultVaultId,
   onClose,
   onImported
 }: XshellImportDialogProps) {
@@ -700,7 +681,6 @@ export function XshellImportDialog({
     selectedHostKeys: []
   });
   const [error, setError] = useState<string | null>(null);
-  const { vaultId, setVaultId, shareSecrets, setShareSecrets } = useImportVault(open, defaultVaultId);
 
   useEffect(() => {
     if (!open) {
@@ -772,10 +752,6 @@ export function XshellImportDialog({
     [probe?.groups, probe?.hosts, selection.selectedGroupPaths, selection.selectedHostKeys]
   );
   const hasSavedPasswordHosts = useMemo(() => (probe?.hosts ?? []).some((host) => host.hasPasswordHint), [probe?.hosts]);
-  const secretCount = useMemo(
-    () => countXshellImportSecrets(probe?.hosts ?? [], selection.selectedGroupPaths, selection.selectedHostKeys),
-    [probe?.hosts, selection.selectedGroupPaths, selection.selectedHostKeys]
-  );
   const selectedItemCount = selection.selectedGroupPaths.length + selection.selectedHostKeys.length;
   const canImport = Boolean(probe?.snapshotId) && selectedItemCount > 0 && !isImporting;
 
@@ -811,15 +787,6 @@ export function XshellImportDialog({
             </NoticeCard>
           ) : null}
 
-          <ImportVaultFields
-            choices={vaultChoices}
-            vaultId={vaultId}
-            onVaultChange={setVaultId}
-            secretCount={secretCount}
-            shareSecrets={shareSecrets}
-            onShareSecretsChange={setShareSecrets}
-            disabled={isImporting}
-          />
 
           {probe ? renderProbeSummary(probe.sources, probe.warnings, hasSavedPasswordHosts) : null}
 
@@ -1020,8 +987,7 @@ export function XshellImportDialog({
                 const result = await importXshellSelection({
                   snapshotId: probe.snapshotId,
                   selectedGroupPaths: selection.selectedGroupPaths,
-                  selectedHostKeys: selection.selectedHostKeys,
-                  ...importVaultRequest(vaultId, shareSecrets)
+                  selectedHostKeys: selection.selectedHostKeys
                 });
                 await onImported(result);
                 onClose();

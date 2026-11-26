@@ -23,8 +23,11 @@ import {
   type VaultCopyCounts,
   type VaultCopySelection,
 } from "@shared";
-import { buildDolgateHostBundle } from "./host-transfer-service";
-import type { DesktopVaultContents } from "./state-storage";
+import type { DolgateHostBundleV1 } from "./host-transfer-format";
+import { buildDolgateHostBundle, type TeamExportSource } from "./host-transfer-service";
+import { createEmptyVaultData, getDesktopStateStorage, type DesktopVaultContents } from "./state-storage";
+import type { VaultCatalog } from "./vault-catalog";
+import { PERSONAL_VAULT_ID } from "./vault-root";
 import {
   normalizeTeamHostCredentials,
   overlayHostMemberPrefs,
@@ -38,9 +41,16 @@ import {
 // hosts·포트 포워딩·DNS 덮어쓰기·스니펫·AWS 프로필·tailnet)을 새 id 로 만들어 복사본끼리 다시 잇는다.
 // 여기서는 계획만 만든다 — 쓰기는 상태 저장소가 한 번에 한다.
 
+/** 계획이 받는 고르기 — 복사 창의 셋에 더해, 내보내기는 호스트와 워크스페이스를 함께 고른다. */
+export type VaultCopyPlanSelection =
+  | VaultCopySelection
+  | { kind: "assets"; hostIds: string[]; workspaceIds: string[] };
+
 export interface VaultCopyOptions {
   /** 대상 볼트에서 놓을 그룹 경로. 없으면 맨 위. */
   targetGroupPath: string | null;
+  /** 그룹 경로를 원본 그대로 둔다(내보내기 — 놓을 자리가 없다). 켜면 targetGroupPath 는 쓰지 않는다. */
+  keepGroupPaths?: boolean;
   /** 대상이 팀 볼트면 사람마다 다른 값을 레코드에서 빼서 따로 돌려준다(복사한 사람의 칸으로 간다). */
   targetIsTeam: boolean;
   /**
@@ -162,12 +172,13 @@ function uniqueProfileName(name: string, taken: ReadonlySet<string>): string {
 export function planVaultCopy(
   source: DesktopVaultContents,
   target: DesktopVaultContents,
-  selection: VaultCopySelection,
+  selection: VaultCopyPlanSelection,
   options: VaultCopyOptions,
 ): VaultCopyPlan {
   const now = options.now ?? new Date().toISOString();
   const newId = options.newId ?? randomUUID;
-  const targetGroupPath = normalizeGroupPath(options.targetGroupPath);
+  const keepGroupPaths = options.keepGroupPaths === true;
+  const targetGroupPath = keepGroupPaths ? null : normalizeGroupPath(options.targetGroupPath);
   const selectedGroupPaths = selection.kind === "groups" ? outermostGroupPaths(selection.groupPaths) : [];
   if (selection.kind === "groups" && selectedGroupPaths.length === 0) {
     throw new Error("vault copy needs a group path");
@@ -179,25 +190,31 @@ export function planVaultCopy(
   // 1. 고른 것과 그것이 쓰는 것. 모으기는 내보내기와 같은 것을 쓴다. 워크스페이스는 창의 호스트를 고른 것으로 본다
   //    (원본 볼트에 있는 것만 — 지워진 호스트를 가리키는 창도 있다).
   const selectedWorkspaces =
-    selection.kind === "workspaces"
+    selection.kind === "workspaces" || selection.kind === "assets"
       ? source.data.savedWorkspaces.filter((workspace) => selection.workspaceIds.includes(workspace.id))
       : [];
   if (selection.kind === "workspaces" && selectedWorkspaces.length === 0) {
     throw new Error("vault copy needs at least one workspace");
   }
   const sourceHostIds = new Set(source.data.hosts.map((host) => host.id));
+  const workspaceRootHostIds = [
+    ...new Set(selectedWorkspaces.flatMap((workspace) => workspaceHostIds(workspace.root))),
+  ].filter((id) => sourceHostIds.has(id));
   const rootHostIds =
     selection.kind === "hosts"
       ? [...new Set(selection.hostIds)]
       : selection.kind === "workspaces"
-        ? [...new Set(selectedWorkspaces.flatMap((workspace) => workspaceHostIds(workspace.root)))].filter((id) =>
-            sourceHostIds.has(id),
-          )
-        : source.data.hosts
-            .filter((host) => selectedRootOf(normalizeGroupPath(host.groupName)) !== null)
-            .map((host) => host.id);
+        ? workspaceRootHostIds
+        : selection.kind === "assets"
+          ? [...new Set([...selection.hostIds, ...workspaceRootHostIds])]
+          : source.data.hosts
+              .filter((host) => selectedRootOf(normalizeGroupPath(host.groupName)) !== null)
+              .map((host) => host.id);
   if (selection.kind === "hosts" && rootHostIds.length === 0) {
     throw new Error("vault copy needs at least one host");
+  }
+  if (selection.kind === "assets" && rootHostIds.length === 0 && selectedWorkspaces.length === 0) {
+    throw new Error("vault copy needs a host or a workspace");
   }
   const bundle =
     rootHostIds.length > 0
@@ -224,6 +241,9 @@ export function planVaultCopy(
   // 3. 자리. 고른 그룹 안의 것은 저마다 그 그룹 이름부터 놓은 자리 아래로, 나머지(고른 호스트·딸려 온 호스트)는
   //    놓은 자리에 둔다.
   const reroot = (path: string | null): string | null => {
+    if (keepGroupPaths) {
+      return normalizeGroupPath(path);
+    }
     const root = selectedRootOf(path);
     if (root && path) {
       const rootParent = getParentGroupPath(root);
@@ -414,7 +434,15 @@ export function planVaultCopy(
   for (const host of hosts) {
     addWithAncestors(host.groupName ?? null);
   }
-  if (selectedWorkspaces.length > 0) {
+  if (keepGroupPaths) {
+    // 경로를 그대로 두면 원본의 같은 경로 그룹이 그 자리다(순서도 따라간다).
+    for (const group of source.data.groups) {
+      sourceGroupByNewPath.set(group.path, group);
+    }
+    for (const workspace of selectedWorkspaces) {
+      addWithAncestors(workspace.groupName ?? null);
+    }
+  } else if (selectedWorkspaces.length > 0) {
     addWithAncestors(targetGroupPath);
   }
   const targetGroupPaths = new Set(target.data.groups.map((group) => group.path));
@@ -546,7 +574,7 @@ export function planVaultCopy(
       id: workspaceIdMap.get(workspace.id) as string,
       root: remapNode(workspace.root),
       favorite: false,
-      groupName: targetGroupPath,
+      groupName: keepGroupPaths ? normalizeGroupPath(workspace.groupName) : targetGroupPath,
       lastOpenedAt: null,
       createdAt: now,
       updatedAt: now,
@@ -595,6 +623,77 @@ export function planVaultCopy(
   };
   assertNoOutsideReferences(plan);
   return plan;
+}
+
+/**
+ * 팀 볼트에 든 호스트·워크스페이스를 내보낼 묶음으로 — '볼트로 복사'로 개인 사본을 만드는 것과 같다. 새 id 라 이 파일을
+ * 같은 팀 사람이 가져와도 팀 것과 id 가 겹치지 않고(가져오기는 있는 id 를 건너뛰고 없는 id 는 그대로 쓴다), 그 팀의
+ * 내 칸(내 자격 증명·즐겨찾기 등)이 얹혀 가져온 쪽에서 다시 묻지 않는다. 복사와 다른 점은 그룹 경로를 그대로 두는 것
+ * (놓을 자리가 없다)과 known hosts 를 담지 않는 것(내보내기 규칙 — buildDolgateHostBundle)뿐이다.
+ */
+export function planVaultExport(
+  source: DesktopVaultContents,
+  selection: { hostIds: string[]; workspaceIds: string[] },
+  options: Pick<VaultCopyOptions, "sourceMemberPrefs" | "sourceMyCredentials" | "now" | "newId"> = {},
+): DolgateHostBundleV1 {
+  const now = options.now ?? new Date().toISOString();
+  const empty: DesktopVaultContents = {
+    data: createEmptyVaultData(),
+    secure: { managedSecretsByRef: {}, managedAwsProfilesById: {}, tailnetAuthKeysById: {} },
+  };
+  const plan = planVaultCopy(
+    source,
+    empty,
+    { kind: "assets", hostIds: selection.hostIds, workspaceIds: selection.workspaceIds },
+    {
+      targetGroupPath: null,
+      keepGroupPaths: true,
+      targetIsTeam: false,
+      shareSecrets: true,
+      sourceMemberPrefs: options.sourceMemberPrefs ?? null,
+      sourceMyCredentials: options.sourceMyCredentials ?? null,
+      now,
+      newId: options.newId,
+    },
+  );
+  return {
+    schemaVersion: 1,
+    scope: "hosts",
+    exportedAt: now,
+    rootHostIds: selection.hostIds.flatMap((id) => (plan.hostIdMap[id] ? [plan.hostIdMap[id]] : [])),
+    rootWorkspaceIds: selection.workspaceIds.flatMap((id) => (plan.workspaceIdMap[id] ? [plan.workspaceIdMap[id]] : [])),
+    groups: plan.groups,
+    hosts: plan.hosts,
+    workspaces: plan.savedWorkspaces,
+    secrets: plan.secrets,
+    knownHosts: [],
+    portForwards: plan.portForwards,
+    dnsOverrides: plan.dnsOverrides,
+    awsProfiles: plan.awsProfiles,
+    snippets: plan.snippets,
+    tailnets: plan.tailnets,
+  };
+}
+
+/**
+ * 내보내기 서비스가 팀 것을 다루는 길 — 볼트는 카탈로그로 찾고, 팀 것은 그 팀 볼트를 읽어 그 팀의 내 칸을 얹어
+ * 묶는다(IPC 와 시험이 같은 것을 쓴다).
+ */
+export function createTeamExportSource(
+  vaults: Pick<VaultCatalog, "getScope" | "scopeOfHost" | "listScopes">,
+): TeamExportSource {
+  return {
+    vaultOfHost: (hostId) => vaults.scopeOfHost(hostId).id,
+    vaultOfWorkspace: (workspaceId) =>
+      vaults.listScopes().find((scope) => scope.savedWorkspaces.getById(workspaceId))?.id ?? PERSONAL_VAULT_ID,
+    exportTeamAssets: (teamId, selection) => {
+      const memberPrefs = vaults.getScope(teamId)?.memberPrefs ?? null;
+      return planVaultExport(getDesktopStateStorage().readVaultContents(teamId), selection, {
+        sourceMemberPrefs: memberPrefs?.read() ?? null,
+        sourceMyCredentials: memberPrefs,
+      });
+    },
+  };
 }
 
 /**

@@ -71,7 +71,7 @@ import { useTranslation } from 'react-i18next';
 import { getFormatLocale, t } from '../../i18n';
 import { resolveLogMessage } from '../../lib/activity-log-message';
 import { HostBadge } from './HostBadge';
-import { VaultMark } from '../teams/VaultMark';
+import { TeamNameTag } from '../teams/VaultMark';
 import { MobileMark } from '../teams/AuthorLine';
 import type { AssetTeam } from './AssetLocation';
 import { PerPersonHint } from '../teams/PerPersonHint';
@@ -374,12 +374,8 @@ function ActivityRow({
             {primary}
           </span>
           {team ? (
-            <>
-              <Tooltip label={team.name} className="shrink-0">
-                <VaultMark kind="team" size="xs" />
-              </Tooltip>
-              <span className="sr-only">{team.name}</span>
-            </>
+            // 팀 표시와 이름 — 팀이 여럿이어도 어느 팀 것인지 읽힌다. 호스트 이름이 먼저 보이게 반 넘게 차지하지 않는다.
+            <TeamNameTag name={team.name} className="max-w-[50%]" />
           ) : null}
         </span>
         {secondary && mobile ? (
@@ -1259,13 +1255,13 @@ function EmptyDetail({
             commandCount?: number | null;
           } | null;
           // 이름: 현재 호스트 목록 우선(최신 라벨), 없으면 로그 메타데이터(세션=hostLabel,
-          // 감사 로그=label, 그 외=title) 순. UUID(hostId) 노출은 최후 수단.
+          // 감사 로그=label, 그 외=title) 순. 그래도 없으면(지운 호스트의 옛 기록) id 대신 '없는 호스트'.
           const name =
             hb.hosts.find((entry) => entry.id === hostId)?.label ??
             metadata?.hostLabel ??
             metadata?.label ??
             metadata?.title ??
-            hostId;
+            translate('hostDetail.missingHost');
           // 부제: 세션 로그는 연결 타입(SSH/AWS SSM 등), 그 외는 로그 메시지(무슨 일인지).
           const detail = metadata?.connectionKind
             ? getConnectionKindLabel(metadata.connectionKind, metadata.tmux, metadata.awsTransport)

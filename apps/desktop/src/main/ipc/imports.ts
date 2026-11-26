@@ -22,6 +22,7 @@ import { createHostExportFileName } from "../host-export-filename";
 import { MAX_DOLGATE_FILE_BYTES } from "../host-transfer-format";
 import { HostTransferService } from "../host-transfer-service";
 import { resolveOpenSshIdentityImport } from "../openssh-import-service";
+import { createTeamExportSource } from "../vault-copy";
 import { importTermiusSelection } from "../termius-import-executor";
 import { buildTermiusGroupAncestorPaths } from "../termius-import-service";
 import {
@@ -33,14 +34,14 @@ import {
   resolveCurrentXshellPasswordSecurityContext,
 } from "../xshell-password-decryptor";
 import type { MainIpcContext } from "./context";
-import { resolveImportTarget, type ImportedSecret } from "./import-target";
+import { personalImportTarget, type ImportedSecret } from "./import-target";
 import { ensureExtension, writeFileAtomically } from "./save-file";
 import { t } from "../i18n";
 import { logMessage } from "../activity-log-message";
 
-const hostTransferService = new HostTransferService();
-
 export function registerImportIpcHandlers(ctx: MainIpcContext): void {
+  // 팀 것을 내보낼 때는 '볼트로 복사'처럼 개인 사본(새 id)으로 묶고 그 팀의 내 칸(내 자격 증명·즐겨찾기 등)을 얹는다.
+  const hostTransferService = new HostTransferService({ teams: createTeamExportSource(ctx.vaults) });
   ipcMain.handle(
     ipcChannels.hostTransfer.previewExport,
     async (_event, selection) => hostTransferService.previewExport(selection),
@@ -299,8 +300,8 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
       }
 
       const result = await importTermiusSelection(snapshot, input, {
-        // 고른 볼트에 쓴다(없으면 개인). 팀이면 그 팀 볼트에 바로 — 개인에는 아무것도 안 남는다.
-        target: resolveImportTarget(ctx, input),
+        // 개인 볼트에 쓴다 — 팀에는 가져온 뒤 공유한다.
+        target: personalImportTarget(ctx),
         activityLogs: ctx.activityLogs,
         queueSync: ctx.queueSync,
       });
@@ -331,9 +332,8 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
         );
       }
 
-      // 고른 볼트에 쓴다(없으면 개인). 팀이면 그 팀 볼트에 바로 — 개인에는 아무것도 안 남는다. 쓰기 전에 고를 수 있는
-      // 볼트인지부터 본다. 거절은 읽어 둔 config 를 버리지 않는다 — 다른 볼트를 골라 다시 누르면 된다.
-      const target = resolveImportTarget(ctx, input);
+      // 개인 볼트에 쓴다 — 팀에는 가져온 뒤 공유한다.
+      const target = personalImportTarget(ctx);
       try {
         const selectedHostKeys = new Set(input.selectedHostKeys);
         const selectedHosts = [...snapshot.hostsByKey.values()].filter((host) =>
@@ -462,8 +462,8 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
         );
       }
 
-      // 고른 볼트에 쓴다(없으면 개인) — OpenSSH 와 같다.
-      const target = resolveImportTarget(ctx, input);
+      // 개인 볼트에 쓴다 — OpenSSH 와 같다.
+      const target = personalImportTarget(ctx);
       try {
         const selectedHosts = collectSelectedXshellHosts(snapshot, input);
         const selectedGroupPaths = collectSelectedXshellGroupPaths(

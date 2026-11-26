@@ -2333,7 +2333,7 @@ function HostPicker({
                   badgeLabel={<VaultMark kind={vault.kind} />}
                   badgeMarker="vault"
                   title={vault.name}
-                  subtitle={`${hostCount} hosts`}
+                  subtitle={translate("sftp.hostPicker.hostCount", { count: hostCount })}
                   groupLabel={vault.kind === "team" ? "Team" : "Vault"}
                   disabled={isConnecting}
                   onDoubleClick={() => {
@@ -2376,7 +2376,7 @@ function HostPicker({
                   badgeLabel={<GroupFolderBadge />}
                   badgeMarker="folder"
                   title={group.name}
-                  subtitle={`${group.hostCount} hosts`}
+                  subtitle={translate("sftp.hostPicker.hostCount", { count: group.hostCount })}
                   groupLabel="Group"
                   disabled={isConnecting}
                   onDoubleClick={() => {

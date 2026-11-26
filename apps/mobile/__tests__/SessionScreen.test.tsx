@@ -838,6 +838,247 @@ describe('SessionScreen', () => {
     }
   });
 
+  // 써 보는 점검: 팀에서 빠진 뒤 닫힌 세션에 '재연결'이 남아, 누르면 '호스트 정보를 찾을 수 없습니다'만 떴다. 그 호스트가
+  // 이 기기에 없으면 오류 배너에도, 다시 붙을 목록에도 재연결을 내지 않는다.
+  it('offers no reconnect for a session whose host is gone from this device', async () => {
+    const gone = {
+      ...session,
+      id: 'session-gone',
+      sessionId: 'session-gone',
+      hostId: 'team-gone',
+      title: 't-nouser',
+    };
+    act(() => {
+      useMobileAppStore.setState({
+        sessions: [{ ...gone, status: 'error', errorMessage: '팀에서 빠져 이 연결을 닫았습니다.' }],
+      });
+    });
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    try {
+      expect(
+        tree!.root.findAllByProps({ accessibilityLabel: 't-nouser 세션 재연결' }),
+      ).toHaveLength(0);
+    } finally {
+      await act(async () => {
+        tree!.unmount();
+      });
+    }
+
+    // 닫힌 세션만 남았을 때의 다시 붙을 목록에서도 뺀다(있는 호스트의 것은 그대로).
+    act(() => {
+      useMobileAppStore.setState({
+        sessions: [
+          { ...gone, status: 'closed', isRestorable: true },
+          { ...session, status: 'closed', isRestorable: true },
+        ],
+      });
+    });
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    try {
+      expect(
+        tree!.root.findAllByProps({ accessibilityLabel: 't-nouser 세션 재연결' }),
+      ).toHaveLength(0);
+      expect(
+        tree!.root.findAllByProps({ accessibilityLabel: 'Synology 세션 재연결' }).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      await act(async () => {
+        tree!.unmount();
+      });
+    }
+  });
+
+  it('offers no reconnect for a remote desktop whose host is gone, and keeps it for one that is here', async () => {
+    const rdSession: MobileRemoteDesktopSessionRecord = {
+      id: 'rd-gone',
+      hostId: 'team-gone',
+      protocol: 'vnc',
+      title: 't-vnc',
+      status: 'error',
+      inputMode: 'trackpad',
+      scaleMode: 'fit',
+      errorMessage: '팀에서 빠져 이 연결을 닫았습니다.',
+      openedAt: '2024-01-01T00:00:02.000Z',
+      lastEventAt: '2024-01-01T00:00:02.000Z',
+      lastConnectedAt: null,
+      lastDisconnectedAt: null,
+    };
+    act(() => {
+      useMobileAppStore.setState({
+        remoteDesktopSessions: [rdSession, { ...rdSession, id: 'rd-here', hostId: 'host-1', title: 'My VNC' }],
+        activeConnectionTab: { kind: 'vnc', id: 'rd-gone' },
+      });
+    });
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    const surface = () =>
+      tree!.root.find(
+        node =>
+          typeof node.props.sessionId === 'string' &&
+          node.props.onDisconnect !== undefined &&
+          node.props.protocol === 'vnc',
+      );
+    try {
+      expect(surface().props.onReconnect).toBeUndefined();
+      act(() => {
+        useMobileAppStore.setState({ activeConnectionTab: { kind: 'vnc', id: 'rd-here' } });
+      });
+      expect(surface().props.onReconnect).toEqual(expect.any(Function));
+    } finally {
+      await act(async () => {
+        tree!.unmount();
+        useMobileAppStore.setState({ remoteDesktopSessions: [] });
+      });
+    }
+  });
+
+  // 써 보는 점검 뒤: 팀에서 빠져 닫힌 세션의 메뉴 'Duplicate' 는 눌러도 아무 일이 없었다(복제할 호스트가 없어 조용히
+  // 끝남). 그 호스트가 이 기기에 없으면 메뉴에서 빼고(닫기는 그대로), 있으면 예전처럼 둔다.
+  it('offers no Duplicate in the menu of a session whose host is gone, and keeps it for one that is here', async () => {
+    act(() => {
+      useMobileAppStore.setState({
+        sessions: [
+          {
+            ...session,
+            id: 'session-gone',
+            sessionId: 'session-gone',
+            hostId: 'team-gone',
+            title: 't-slow',
+            status: 'error',
+            errorMessage: '팀에서 빠져 이 연결을 닫았습니다.',
+          },
+          session,
+        ],
+        activeSessionTabId: 'session-gone',
+        activeConnectionTab: { kind: 'terminal', id: 'session-gone' },
+      });
+    });
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    const openMenu = async (title: string) => {
+      await act(async () => {
+        tree!.root
+          .findByProps({ accessibilityLabel: `${title} 세션 메뉴` })
+          .props.onPress({ stopPropagation: () => undefined });
+      });
+    };
+    try {
+      await openMenu('t-slow');
+      expect(tree!.root.findAllByProps({ accessibilityLabel: 't-slow 세션 복제' })).toHaveLength(0);
+      expect(
+        tree!.root.findAllByProps({ accessibilityLabel: 't-slow 세션 닫기' }).length,
+      ).toBeGreaterThan(0);
+
+      await openMenu('Synology');
+      expect(
+        tree!.root.findAllByProps({ accessibilityLabel: 'Synology 세션 복제' }).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      await act(async () => {
+        tree!.unmount();
+      });
+    }
+  });
+
+  // 개인 호스트만 보고 '없다'고 하면 팀 호스트의 재연결까지 사라진다 — 팀 호스트가 이 기기에 그대로면 낸다.
+  it('keeps reconnect for a team host that is still on this device', async () => {
+    const acme: MobileTeamVault = {
+      id: 'team-acme',
+      name: 'Acme Infra',
+      role: 'member',
+      wrappedTeamDek: 'wrapped',
+      state: 'ready',
+      errorMessage: null,
+      hosts: [{ ...hosts[1], id: 'team-web', label: 'prod-web-1' }],
+      groups: [],
+      knownHosts: [],
+      awsProfiles: [],
+      tailnets: [],
+      snippets: [],
+      hostPrefs: [],
+    };
+    act(() => {
+      useMobileAppStore.setState({
+        teamVaults: [acme],
+        sessions: [
+          {
+            ...session,
+            id: 'session-team',
+            sessionId: 'session-team',
+            hostId: 'team-web',
+            title: 'prod-web-1',
+            status: 'error',
+            errorMessage: '연결이 끊겼습니다.',
+          },
+        ],
+        activeSessionTabId: 'session-team',
+        activeConnectionTab: { kind: 'terminal', id: 'session-team' },
+      });
+    });
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    try {
+      expect(
+        tree!.root.findAllByProps({ accessibilityLabel: 'prod-web-1 세션 재연결' }).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      await act(async () => {
+        tree!.unmount();
+      });
+    }
+
+    act(() => {
+      useMobileAppStore.setState({
+        sessions: [],
+        remoteDesktopSessions: [
+          {
+            id: 'rd-team',
+            hostId: 'team-web',
+            protocol: 'vnc',
+            title: 't-vnc',
+            status: 'error',
+            inputMode: 'trackpad',
+            scaleMode: 'fit',
+            errorMessage: '연결이 끊겼습니다.',
+            openedAt: '2024-01-01T00:00:02.000Z',
+            lastEventAt: '2024-01-01T00:00:02.000Z',
+            lastConnectedAt: null,
+            lastDisconnectedAt: null,
+          },
+        ],
+        activeConnectionTab: { kind: 'vnc', id: 'rd-team' },
+      });
+    });
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    try {
+      const surface = tree!.root.find(
+        node =>
+          typeof node.props.sessionId === 'string' &&
+          node.props.onDisconnect !== undefined &&
+          node.props.protocol === 'vnc',
+      );
+      expect(surface.props.onReconnect).toEqual(expect.any(Function));
+    } finally {
+      await act(async () => {
+        tree!.unmount();
+        useMobileAppStore.setState({ remoteDesktopSessions: [], teamVaults: [] });
+      });
+    }
+  });
+
   // 자동 완성 스니펫은 지금 보이는 세션 호스트의 볼트 것이 먼저다(작업 8-4) — 화면이 그 호스트로 고르는지.
   it('asks the catalog for snippets of the shown session host', async () => {
     const spy = jest.spyOn(vaultCatalog, 'snippetsForSession');

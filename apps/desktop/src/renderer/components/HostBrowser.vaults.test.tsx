@@ -336,14 +336,26 @@ describe("HostBrowser vaults", () => {
     expect(card.textContent).not.toContain("Acme Infra");
   });
 
-  it("puts only the mark in the table's narrow group column, with the team name for screen readers", () => {
+  it("writes the team name before the path in the table's group column, as cards do", () => {
     renderVaults({ hostViewMode: "list" });
 
     const row = (assetKey: string) => document.querySelector<HTMLElement>(`[data-home-asset-key="${assetKey}"]`)!;
-    // 경로는 잘리지 않게 그대로, 팀 이름은 팀 표시의 툴팁(읽기 프로그램에는 글로).
-    expect(within(row("host:team-web")).getByText("Prod / web")).toBeInTheDocument();
-    expect(within(row("host:team-web")).getByText("Acme Infra")).toHaveClass("sr-only");
+    // 개인과 팀에 같은 이름·같은 그룹의 호스트가 있으면 팀 표시만으로는 어느 쪽인지 읽히지 않는다 — 카드처럼 팀 이름을 쓴다.
+    expect(within(row("host:team-web")).getByText("Acme Infra / Prod / web")).toBeInTheDocument();
+    expect(within(row("workspace:team-ws")).getByText("Acme Infra / Prod")).toBeInTheDocument();
+    expect(within(row("host:my-web")).getByText("Prod")).toBeInTheDocument();
     expect(row("host:my-web").textContent).not.toContain("Acme Infra");
+  });
+
+  // 써 보는 점검: 팀 이름('sample')으로 찾으면 그 팀 것이 하나도 안 나왔다.
+  it("finds a team's hosts and Workspaces by the team name", () => {
+    renderVaults({ searchQuery: "Acme Infra" });
+
+    const keys = [...document.querySelectorAll("[data-home-asset-key]")].map((element) =>
+      element.getAttribute("data-home-asset-key"),
+    );
+    expect(keys).toEqual(expect.arrayContaining(["host:team-api", "host:team-web", "host:team-bastion", "workspace:team-ws"]));
+    expect(keys.filter((key) => key?.startsWith("host:my-") || key === "workspace:my-ws")).toEqual([]);
   });
 
   it("says the team before the subtitle in the command palette", () => {

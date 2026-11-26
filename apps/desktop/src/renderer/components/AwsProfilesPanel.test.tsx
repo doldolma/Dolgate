@@ -955,3 +955,95 @@ describe('AwsProfilesPanel with a read-only team', () => {
     expect(screen.queryByRole('button', { name: '삭제' })).toBeNull()
   })
 })
+
+// 써 보는 점검 23번: 팀 정적 프로필에 이 기기의 키가 없으면(키는 기기마다) member 도 설정 화면에서 그 자리에 키를 넣는다.
+describe('AwsProfilesPanel with a team profile that has no key on this device', () => {
+  const TEAM = 'team-a'
+  const missingKey = { teamId: TEAM, profileId: 'team-prod', profileName: 'acme-prod' }
+  const keyless = (overrides: Partial<AwsProfileDetails>) =>
+    createProfileDetails({
+      isAuthenticated: false,
+      accountId: null,
+      arn: null,
+      maskedAccessKeyId: null,
+      hasSecretAccessKey: false,
+      errorMessage: '팀 프로필 "acme-prod" 에 이 기기의 AWS 키가 없습니다. 키는 동기화되지 않아 기기마다 넣습니다.',
+      missingKey,
+      ...overrides,
+    })
+
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    resetAwsProfilesPanelCacheForTests()
+    appStore.setState({
+      vaultIndex: {
+        ...createEmptyVaultIndex(),
+        teams: [{ id: TEAM, name: 'Acme Infra', role: 'member', syncState: 'ready', syncError: null, groups: [] }],
+      },
+    })
+  })
+
+  afterEach(() => {
+    appStore.setState(appStore.getInitialState(), true)
+  })
+
+  const section = (vaultId: string) =>
+    within(document.querySelector(`[data-vault-section="${vaultId}"]`)!.closest('section')!)
+
+  function installKeylessTeamApi() {
+    const mocked = installMockApi()
+    const personalList = mocked.api.aws.listProfiles.getMockImplementation()!
+    mocked.api.aws.listProfiles.mockImplementation(async (vaultId?: string) =>
+      vaultId === TEAM
+        ? [
+            { id: 'team-prod', name: 'acme-prod' },
+            { id: 'team-ops', name: 'acme-ops' },
+          ]
+        : personalList(),
+    )
+    const personalDetails = mocked.api.aws.getProfileDetails.getMockImplementation()!
+    mocked.api.aws.getProfileDetails.mockImplementation(async (profileName: string, vaultId?: string) =>
+      vaultId === TEAM
+        ? profileName === 'acme-prod'
+          ? keyless({ id: 'team-prod', profileName: 'acme-prod', configuredRegion: 'us-east-1' })
+          : keyless({
+              id: 'team-ops',
+              profileName: 'acme-ops',
+              kind: 'role',
+              roleArn: 'arn:aws:iam::123456789012:role/Ops',
+              sourceProfile: 'acme-prod',
+            })
+        : personalDetails(profileName),
+    )
+    return mocked
+  }
+
+  it('puts in my key for this device instead of editing, for the profile and for an assume role on it', async () => {
+    const { api } = installKeylessTeamApi()
+    render(<AwsProfilesPanel hosts={[]} />)
+    await waitFor(() => expect(section(TEAM).getByText('acme-prod')).toBeInTheDocument())
+
+    fireEvent.click(section(TEAM).getByRole('button', { name: /acme-prod/ }))
+    await screen.findByRole('heading', { name: 'acme-prod' })
+    expect(screen.queryByRole('button', { name: '수정' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '키 넣기' }))
+    const dialog = within(screen.getByRole('dialog', { name: /acme-prod/ }))
+    fireEvent.change(dialog.getByLabelText('Access Key'), { target: { value: 'AKIAMINE' } })
+    fireEvent.change(dialog.getByLabelText('Secret'), { target: { value: 'mine' } })
+    fireEvent.click(dialog.getByRole('button', { name: '저장' }))
+    await waitFor(() =>
+      expect(api.aws.updateProfile).toHaveBeenCalledWith(
+        expect.objectContaining({ profileName: 'acme-prod', accessKeyId: 'AKIAMINE', secretAccessKey: 'mine', vaultId: TEAM }),
+      ),
+    )
+    // 리전은 보내지 않는다 — 팀 설정이라 그대로다.
+    expect(vi.mocked(api.aws.updateProfile).mock.lastCall?.[0]).not.toHaveProperty('region')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /acme-prod/ })).toBeNull())
+
+    // assume role 은 정적이 아니어도 키를 넣을 곳(원본)이 있으면 그 원본의 키 창을 연다.
+    fireEvent.click(section(TEAM).getByRole('button', { name: /acme-ops/ }))
+    await screen.findByRole('heading', { name: 'acme-ops' })
+    fireEvent.click(screen.getByRole('button', { name: '키 넣기' }))
+    expect(screen.getByRole('dialog', { name: /acme-prod/ })).toBeInTheDocument()
+  })
+})

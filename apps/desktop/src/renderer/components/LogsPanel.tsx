@@ -46,6 +46,8 @@ import { LogsRangePickerDialog } from './LogsRangePickerDialog';
 import { reachedSince, useTeamActivity } from '../controllers/useTeamActivity';
 import { memberLeavesOf, withMemberLeftEnd } from './teams/team-member-left';
 import { AuthorLine } from './teams/AuthorLine';
+import { TeamNameTag } from './teams/VaultMark';
+import { useAppStore } from '../store/appStore';
 import { TeamChangesList } from './teams/TeamChangesList';
 import { TEAM_ROLE_LABELS } from './teams/team-format';
 
@@ -821,6 +823,12 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
   const teamRole = teams.find((team) => team.id === teamId)?.role;
   const canRestore = Boolean(teamId && teamRole && canManageTeam(teamRole));
   const [view, setView] = useState<'activity' | 'changes'>('activity');
+  // 이 기기 기록(개인 칸)에는 내가 팀 호스트에 붙은 줄도 섞인다 — 그 줄에는 어느 팀 것인지 표시를 단다.
+  const teamIdByHostId = useAppStore((state) => state.vaultIndex?.teamIdByHostId);
+  const teamNameOfHost = (hostId: string): string | null => {
+    const hostTeamId = teamId ? null : teamIdByHostId?.[hostId];
+    return hostTeamId ? (teams.find((team) => team.id === hostTeamId)?.name ?? null) : null;
+  };
   // 고른 사람은 그 팀에서만 — 다른 볼트로 가면 '모두'다.
   const [person, setPerson] = useState<{ teamId: string; email: string } | null>(null);
   const personValue = teamId && person?.teamId === teamId ? person.email : ALL;
@@ -1367,6 +1375,12 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                   <div className="flex flex-wrap items-center gap-[0.7rem]">
                     <div>
                       <strong>{sessionLifecycleMetadata.hostLabel}</strong>
+                      {teamNameOfHost(sessionLifecycleMetadata.hostId) ? (
+                        <TeamNameTag
+                          name={teamNameOfHost(sessionLifecycleMetadata.hostId)!}
+                          className="ml-[0.45rem] align-middle"
+                        />
+                      ) : null}
                       {getSessionLifecycleSubtitle(sessionLifecycleMetadata) ? (
                         <div className="text-[0.9rem] text-[var(--text-soft)]">{getSessionLifecycleSubtitle(sessionLifecycleMetadata)}</div>
                       ) : null}
@@ -1438,6 +1452,12 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                   <div className="flex flex-wrap items-center gap-[0.7rem]">
                     <div>
                       <strong>{sftpLifecycleMetadata.hostLabel}</strong>
+                      {teamNameOfHost(sftpLifecycleMetadata.hostId) ? (
+                        <TeamNameTag
+                          name={teamNameOfHost(sftpLifecycleMetadata.hostId)!}
+                          className="ml-[0.45rem] align-middle"
+                        />
+                      ) : null}
                       {sftpLifecycleMetadata.title.trim() && sftpLifecycleMetadata.title.trim() !== sftpLifecycleMetadata.hostLabel.trim() ? (
                         <div className="text-[0.9rem] text-[var(--text-soft)]">{sftpLifecycleMetadata.title}</div>
                       ) : null}

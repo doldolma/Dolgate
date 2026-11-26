@@ -2,7 +2,7 @@ import { Fragment, forwardRef, useCallback, useEffect, useImperativeHandle, useR
 import { LEGACY_TOLERATED_HOST_KINDS, getHostBadgeLabel } from '@shared';
 import type { HostRecord, SecretMetadataRecord, SnippetRecord } from '@shared';
 import { HostForm, type HostFormActionState, type HostFormHandle, type HostFormProps } from './HostForm';
-import { VaultSelect, type VaultChoice } from './teams/VaultMark';
+import { VaultChip, VaultSelect, type VaultChoice } from './teams/VaultMark';
 import { cn } from '../lib/cn';
 import { PERSONAL_VAULT_ID } from '../store/utils/vaults';
 import { Button, Tooltip } from '../ui';
@@ -247,6 +247,11 @@ export const HostDrawer = forwardRef<HostDrawerHandle, HostDrawerProps>(function
     }
   }
 
+  const editVault =
+    mode === 'edit' && vaultChoices.length > 1
+      ? (vaultChoices.find((choice) => choice.id === (vaultId ?? PERSONAL_VAULT_ID)) ?? null)
+      : null;
+
   // 패널에 transform(translate-x 슬라이드)을 두면 내부 fixed 다이얼로그(SSH 키 생성 등)의 기준이
   // 이 좁은 패널로 잡혀 갇히므로, 애니메이션을 빼서 다이얼로그가 앱 중앙에 뜨게 한다.
   return (
@@ -273,6 +278,13 @@ export const HostDrawer = forwardRef<HostDrawerHandle, HostDrawerProps>(function
             autoComplete="off"
             className="min-w-0 flex-1 rounded-[6px] bg-transparent px-[0.35rem] py-[0.15rem] text-[1rem] font-bold text-[var(--text)] outline-none transition-colors duration-140 placeholder:font-normal placeholder:text-[var(--text-muted)] hover:bg-[color-mix(in_srgb,var(--surface-muted)_78%,transparent_22%)] focus:bg-[color-mix(in_srgb,var(--surface-muted)_88%,transparent_12%)] focus-visible:ring-2 focus-visible:ring-[color-mix(in_srgb,var(--accent-strong)_45%,transparent)]"
           />
+          {/* 고치는 호스트가 어느 볼트 것인지 — 같은 이름 사본(개인 nas·팀 nas)을 구분한다. 팀이 있을 때만(다른 편집기들의
+              머리와 같은 칩). */}
+          {editVault ? (
+            <span className="shrink-0">
+              <VaultChip team={editVault.team} />
+            </span>
+          ) : null}
         </div>
         {/* Overview(HostDetailPanel) 상세 닫기와 동일한 고스트 스타일 X 버튼으로 맞춘다. */}
         <button

@@ -127,8 +127,10 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
           : null;
       const secretRef = createdSecretRef ?? existingSecretRef;
       if (secretRef) {
+        // 이름도 남긴다 — 호스트를 지운 뒤에도 최근 로그가 id 대신 이름을 보인다.
         ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretSaved'), {
           hostId,
+          label: draft.label,
           secretRef,
         });
       }
@@ -223,6 +225,7 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
         secretRef = await persist(ctx.describeHostLabel(draft), resolvedSecrets);
         ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretUpdated'), {
           hostId: id,
+          label: draft.label,
           secretRef,
         });
       } else if (isSshHostDraft(draft) && secrets) {
@@ -235,6 +238,7 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
         );
         ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretUpdated'), {
           hostId: id,
+          label: draft.label,
           secretRef,
         });
       }

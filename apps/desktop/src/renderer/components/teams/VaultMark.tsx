@@ -29,6 +29,19 @@ export function VaultMark({
   );
 }
 
+/** 팀 표시와 팀 이름(작게) — 볼트가 섞인 기록에서 그 줄이 어느 팀 것인지. 오른쪽 최근 로그와 Logs 가 같은 것을 쓴다. */
+export function TeamNameTag({ name, className }: { name: string; className?: string }) {
+  return (
+    <span
+      data-team-tag={name}
+      className={cn('inline-flex min-w-0 items-center gap-[0.25rem] text-[0.72rem] font-normal text-[var(--text-soft)]', className)}
+    >
+      <VaultMark kind="team" size="xs" />
+      <span className="min-w-0 truncate">{name}</span>
+    </span>
+  );
+}
+
 /** 만들 곳으로 고를 수 있는 볼트. 팀이 아니면 개인이다. */
 export interface VaultChoice {
   id: string;

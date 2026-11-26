@@ -8,7 +8,6 @@ import type {
 } from "@shared";
 import { useWarpgateImportController } from "../controllers/useImportControllers";
 import { DialogBackdrop } from "./DialogBackdrop";
-import { ImportVaultFields, useImportVault, type ImportVaultProps } from "./ImportVaultFields";
 import {
   Button,
   Card,
@@ -32,13 +31,13 @@ import {
 import { Trans, useTranslation } from "react-i18next";
 import { t } from "../i18n";
 
-interface WarpgateImportDialogProps extends ImportVaultProps {
+interface WarpgateImportDialogProps {
   open: boolean;
-  /** 처음 고른 볼트(defaultVaultId) 안에서 지금 보고 있는 그룹. 다른 볼트를 고르면 그 볼트 맨 위로 간다. */
+  /** 개인 볼트에서 지금 보고 있는 그룹 — 가져오기는 개인으로만 한다(팀에는 가져온 뒤 공유). 다른 데를 보고 있으면 null. */
   currentGroupPath: string | null;
   onClose: () => void;
-  /** 고른 볼트에 만든다(새 호스트 서랍의 Vault 와 같은 길). */
-  onImport: (draft: HostDraft, vaultId: string) => Promise<void>;
+  /** 개인 볼트에 만든다. */
+  onImport: (draft: HostDraft) => Promise<void>;
 }
 
 function normalizeBaseUrl(value: string): URL | null {
@@ -106,8 +105,6 @@ function getStatusDetail(
 export function WarpgateImportDialog({
   open,
   currentGroupPath,
-  vaultChoices = [],
-  defaultVaultId,
   onClose,
   onImport,
 }: WarpgateImportDialogProps) {
@@ -129,12 +126,7 @@ export function WarpgateImportDialog({
   const [activeAttemptId, setActiveAttemptId] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const activeAttemptIdRef = useRef<string | null>(null);
-  // Warpgate 호스트에는 비밀값이 없다 — 공유 줄 없이 Vault 만 고른다.
-  const { vaultId, setVaultId, shareSecrets, setShareSecrets, isDefaultVault } = useImportVault(
-    open,
-    defaultVaultId,
-  );
-  const groupPath = isDefaultVault ? currentGroupPath : null;
+  const groupPath = currentGroupPath;
 
   useEffect(() => {
     activeAttemptIdRef.current = activeAttemptId;
@@ -287,15 +279,6 @@ export function WarpgateImportDialog({
         </ModalHeader>
 
         <ModalBody className="grid gap-4">
-          <ImportVaultFields
-            choices={vaultChoices}
-            vaultId={vaultId}
-            onVaultChange={setVaultId}
-            secretCount={0}
-            shareSecrets={shareSecrets}
-            onShareSecretsChange={setShareSecrets}
-            disabled={Boolean(savingTargetId)}
-          />
           <FieldGroup label="Warpgate URL">
             <Input
               value={baseUrl}
@@ -454,7 +437,7 @@ export function WarpgateImportDialog({
                               warpgateTargetId: target.id,
                               warpgateTargetName: target.name,
                               warpgateUsername: resolvedUsername,
-                            }, vaultId);
+                            });
                             onClose();
                           } catch (importError) {
                             setError(

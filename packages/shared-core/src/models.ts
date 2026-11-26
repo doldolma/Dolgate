@@ -1277,16 +1277,16 @@ export interface TermiusProbeResult {
 }
 
 /**
- * 가져오기를 넣을 볼트. 없거나 개인이면 개인 볼트(지금까지와 같다), 팀이면 그 팀 볼트에 바로 쓴다 — 개인에는 아무것도
- * 안 남는다. shareSecrets 는 팀일 때 비밀번호·SSH 키를 팀에 함께 넣을지다(기본 켬). 끄면 팀에는 넣지 않고 그 호스트의 내
- * 자격 증명에 둔다 — 팀원은 처음 붙을 때 자기 것을 넣는다(볼트 사이 복사의 '함께 공유'와 같다).
+ * AWS 가져오기를 넣을 볼트(팀 AWS 프로필은 그 팀에 있어 팀으로 바로 가져온다 — 다른 가져오기는 개인으로만 한다). 없거나
+ * 개인이면 개인 볼트, 팀이면 그 팀 볼트에 바로 쓴다. shareSecrets 는 팀일 때 비밀번호·SSH 키를 팀에 함께 넣을지다(기본 켬).
+ * 끄면 팀에는 넣지 않고 그 호스트의 내 자격 증명에 둔다 — 팀원은 처음 붙을 때 자기 것을 넣는다.
  */
 export interface ImportVaultTarget {
   vaultId?: string | null;
   shareSecrets?: boolean;
 }
 
-export interface TermiusImportSelectionInput extends ImportVaultTarget {
+export interface TermiusImportSelectionInput {
   snapshotId: string;
   selectedGroupPaths: string[];
   selectedHostKeys: string[];
@@ -1342,7 +1342,7 @@ export interface OpenSshSnapshotFileInput {
   filePath: string;
 }
 
-export interface OpenSshImportSelectionInput extends ImportVaultTarget {
+export interface OpenSshImportSelectionInput {
   snapshotId: string;
   selectedHostKeys: string[];
   groupPath?: string | null;
@@ -1406,7 +1406,7 @@ export interface XshellSnapshotFolderInput {
   folderPath: string;
 }
 
-export interface XshellImportSelectionInput extends ImportVaultTarget {
+export interface XshellImportSelectionInput {
   snapshotId: string;
   selectedGroupPaths: string[];
   selectedHostKeys: string[];

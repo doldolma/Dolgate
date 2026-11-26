@@ -93,6 +93,7 @@ import {
 } from '../store/useMobileAppStore';
 import { getLiveRemoteDesktopSessions } from '../store/remoteDesktopSlice';
 import {
+  findHost,
   listHosts,
   snippetsForSession,
   teamAwsKeyToEnter,
@@ -348,10 +349,13 @@ export function SessionScreen(): React.JSX.Element {
   //
   // RDP/VNC 도 함께 보여준다. RD 는 끊을 때 기록을 지우지 않고 closed 로 남기므로(탭은 live
   // 만 본다) 여기에 걸린다 — 예전에는 지워 버려서 최근 목록에 아예 나타나지 않았다.
-  const recentConnections = useMemo(
-    () => buildRecentConnections({ sessions, remoteDesktopSessions }),
-    [remoteDesktopSessions, sessions],
-  );
+  // 팀에서 빠지는 등으로 이 기기에서 없어진 호스트는 다시 붙을 곳이 없다 — 목록에서 뺀다(`hosts` 는 모든 볼트의 호스트).
+  const recentConnections = useMemo(() => {
+    const known = new Set(hosts.map(host => host.id));
+    return buildRecentConnections({ sessions, remoteDesktopSessions }).filter(entry =>
+      known.has(entry.hostId),
+    );
+  }, [hosts, remoteDesktopSessions, sessions]);
   const liveSessions = useMemo(
     () => sessions.filter(session => isLiveSession(session.status)),
     [sessions],
@@ -467,6 +471,13 @@ export function SessionScreen(): React.JSX.Element {
     activeTab?.kind === 'rdp' || activeTab?.kind === 'vnc'
       ? (liveRdSessions.find(session => session.id === activeTab.id) ?? null)
       : null;
+  // 팀에서 빠지는 등으로 그 호스트가 이 기기에서 없어졌으면 '재연결'을 내지 않는다 — 눌러도 붙을 곳이 없다.
+  const activeSessionHostGone = useMobileAppStore(
+    state => activeSession !== null && findHost(state, activeSession.hostId) === undefined,
+  );
+  const activeRdHostGone = useMobileAppStore(
+    state => activeRdSession !== null && findHost(state, activeRdSession.hostId) === undefined,
+  );
   // 실패 화면의 '키 넣기' — 이 기기에 키가 없거나 AWS 가 이 기기의 키를 거절한 팀 정적 AWS 프로필로 붙다 실패했을
   // 때(데스크톱 M3 와 같다). 넣으면 그 세션을 다시 붙인다.
   const activeSessionNeedsAwsKey = useMobileAppStore(
@@ -1616,7 +1627,8 @@ export function SessionScreen(): React.JSX.Element {
                 },
               ]}
             >
-              {menuSession ? (
+              {/* 팀에서 빠지는 등으로 그 호스트가 이 기기에 없으면 복제할 곳이 없다 — SFTP 처럼 메뉴에서 뺀다. */}
+              {menuSession && menuHost ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={translate('session.duplicateAria', {
@@ -1745,32 +1757,34 @@ export function SessionScreen(): React.JSX.Element {
                   </Text>
                 </Pressable>
               ) : null}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={translate('session.reconnectAria', {
-                  title: activeSession.title,
-                })}
-                onPress={async () => {
-                  await resumeSession(activeSession.id);
-                  focusRequestedTerminalInput(true);
-                }}
-                style={[
-                  styles.inlineBannerButton,
-                  {
-                    backgroundColor: palette.surfaceAlt,
-                    borderColor: palette.sessionSurfaceBorder,
-                  },
-                ]}
-              >
-                <Text
+              {activeSessionHostGone ? null : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={translate('session.reconnectAria', {
+                    title: activeSession.title,
+                  })}
+                  onPress={async () => {
+                    await resumeSession(activeSession.id);
+                    focusRequestedTerminalInput(true);
+                  }}
                   style={[
-                    styles.inlineBannerButtonText,
-                    { color: palette.text },
+                    styles.inlineBannerButton,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.sessionSurfaceBorder,
+                    },
                   ]}
                 >
-                  {translate('session.reconnect')}
-                </Text>
-              </Pressable>
+                  <Text
+                    style={[
+                      styles.inlineBannerButtonText,
+                      { color: palette.text },
+                    ]}
+                  >
+                    {translate('session.reconnect')}
+                  </Text>
+                </Pressable>
+              )}
             </View>
           </View>
         ) : null}
@@ -2016,9 +2030,13 @@ export function SessionScreen(): React.JSX.Element {
                   testPattern={false}
                   isActiveTab={true}
                   errorMessage={activeRdSession.errorMessage}
-                  onReconnect={() => {
-                    void reconnectRemoteDesktopSession(activeRdSession.id);
-                  }}
+                  onReconnect={
+                    activeRdHostGone
+                      ? undefined
+                      : () => {
+                          void reconnectRemoteDesktopSession(activeRdSession.id);
+                        }
+                  }
                   onAddAwsKey={
                     activeRdNeedsAwsKey
                       ? () =>

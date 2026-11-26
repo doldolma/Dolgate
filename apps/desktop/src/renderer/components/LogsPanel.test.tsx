@@ -2,6 +2,8 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ActivityLogRecord, ContainerActionLogMetadata, ContainerLifecycleLogMetadata, PortForwardLifecycleLogMetadata, SessionLifecycleLogMetadata, SftpLifecycleLogMetadata } from '@shared';
 import { LogsPanel } from './LogsPanel';
+import { appStore } from '../store/appStore';
+import { createEmptyVaultIndex } from '../store/utils';
 
 function createLifecycleLog(
   metadata: SessionLifecycleLogMetadata,
@@ -878,3 +880,84 @@ describe('LogsPanel', () => {
     expect(screen.getByText('조건에 맞는 로그가 없습니다.')).toBeInTheDocument();
   });
 });
+
+// 써 보는 점검: Logs 의 개인 칸(이 기기 기록)에는 내가 팀 호스트에 붙은 줄도 섞이는데 어느 팀 것인지 표시가 없었다.
+describe('LogsPanel team marks in this device log', () => {
+  it('marks a session on a team host with its team, and leaves a personal host plain', () => {
+    appStore.setState({
+      vaultIndex: { ...createEmptyVaultIndex(), teamIdByHostId: { 'h-team': 'team-1' } },
+    });
+    try {
+      const session = (sessionId: string, hostId: string, hostLabel: string) =>
+        createLifecycleLog({
+          sessionId,
+          hostId,
+          hostLabel,
+          title: hostLabel,
+          connectionKind: 'ssh',
+          connectedAt: '2026-11-25T00:00:00.000Z',
+          status: 'connected',
+        });
+      render(
+        <LogsPanel
+          onClear={vi.fn()}
+          onOpenReplay={vi.fn()}
+          teams={[{ id: 'team-1', name: 'Acme Infra', role: 'member' }]}
+          logs={[session('s-team', 'h-team', 'nas'), session('s-mine', 'h-mine', 'mine-box')]}
+        />,
+      );
+      const cards = screen.getAllByTestId('logs-lifecycle-card');
+      const teamCard = cards.find((card) => card.textContent?.includes('nas'))!;
+      const mineCard = cards.find((card) => card.textContent?.includes('mine-box'))!;
+      expect(teamCard.querySelector('[data-team-tag]')).toHaveTextContent('Acme Infra');
+      expect(mineCard.querySelector('[data-team-tag]')).toBeNull();
+    } finally {
+      appStore.setState(appStore.getInitialState(), true);
+    }
+  });
+
+  it('marks an SFTP session on a team host with its team too', () => {
+    appStore.setState({
+      vaultIndex: { ...createEmptyVaultIndex(), teamIdByHostId: { 'h-team': 'team-1' } },
+    });
+    try {
+      render(
+        <LogsPanel
+          onClear={vi.fn()}
+          onOpenReplay={vi.fn()}
+          teams={[{ id: 'team-1', name: 'Acme Infra', role: 'member' }]}
+          logs={[
+            createSftpLifecycleLog({
+              endpointId: 'endpoint-team',
+              hostId: 'h-team',
+              hostLabel: 'nas',
+              title: 'nas',
+              startedAt: '2026-11-25T00:00:00.000Z',
+              connectedAt: '2026-11-25T00:00:00.000Z',
+              status: 'connected',
+              uploadedCount: 0,
+              downloadedCount: 0,
+              remoteCopyCount: 0,
+              uploadedBytes: 0,
+              downloadedBytes: 0,
+              remoteCopyBytes: 0,
+              mkdirCount: 0,
+              renameCount: 0,
+              chmodCount: 0,
+              chownCount: 0,
+              deleteCount: 0,
+              errorCount: 0,
+              visitedPathCount: 1,
+              lastPath: '/home/user',
+            }),
+          ]}
+        />,
+      );
+      const card = screen.getByText('nas').closest('article')!;
+      expect(card.querySelector('[data-team-tag]')).toHaveTextContent('Acme Infra');
+    } finally {
+      appStore.setState(appStore.getInitialState(), true);
+    }
+  });
+});
+

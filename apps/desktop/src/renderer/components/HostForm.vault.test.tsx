@@ -101,6 +101,45 @@ function sshHost(): SshHostRecord {
   } as SshHostRecord;
 }
 
+// 써 보는 점검: 그 볼트에 다른 SSH 호스트가 없으면 점프 칸에 고를 것이 없는데, 왜 없는지 말하지 않았다(사용자 sample 팀).
+describe('HostForm jump hosts with nothing to pick', () => {
+  const EMPTY = '점프 호스트는 같은 볼트의 SSH 호스트만 쓸 수 있는데, 이 볼트에는 다른 SSH 호스트가 없습니다.';
+
+  it('says why there is nothing to pick', () => {
+    render(<HostForm host={sshHost()} keychainEntries={[]} groupOptions={[{ value: null, label: 'Ungrouped' }]} jumpHostOptions={[]} onSubmit={vi.fn()} />);
+    expect(screen.getByText(EMPTY)).toBeInTheDocument();
+  });
+
+  it('keeps the usual description when there is a host to pick', () => {
+    render(
+      <HostForm
+        host={sshHost()}
+        keychainEntries={[]}
+        groupOptions={[{ value: null, label: 'Ungrouped' }]}
+        jumpHostOptions={[{ value: 'bastion-1', label: 'bastion' }]}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(EMPTY)).toBeNull();
+    expect(screen.getByText(/다른 SSH 호스트를 거쳐 연결합니다/)).toBeInTheDocument();
+  });
+
+  // 이미 걸어 둔 점프가 있으면(그 호스트가 후보에 없어도) '다른 SSH 호스트가 없다'는 사슬과 어긋난다 — 평소 설명.
+  it('keeps the usual description while a jump is already set', () => {
+    render(
+      <HostForm
+        host={{ ...sshHost(), jumpHostIds: ['bastion-1'], jumpHostId: 'bastion-1' } as SshHostRecord}
+        keychainEntries={[]}
+        groupOptions={[{ value: null, label: 'Ungrouped' }]}
+        jumpHostOptions={[]}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(EMPTY)).toBeNull();
+    expect(screen.getByText(/다른 SSH 호스트를 거쳐 연결합니다/)).toBeInTheDocument();
+  });
+});
+
 // 팀 호스트에서 사람마다 다른 칸은 자리는 그대로 두고 툴팁으로만 알린다.
 describe('HostForm per-person fields of a team host', () => {
   it('says agent forwarding is only mine and the theme only on this device', () => {

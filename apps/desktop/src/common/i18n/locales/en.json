@@ -281,6 +281,8 @@
       "diagnosticsCopyFailed": "Could not copy the diagnostics."
     },
     "hostPicker": {
+      "hostCount": "{{count}} host",
+      "hostCount_other": "{{count}} hosts",
       "emptyNoHosts": "No hosts to show.",
       "emptySearch": "No search results.",
       "emptyGroup": "No hosts here yet.",
@@ -1573,6 +1575,7 @@
       "addAria": "Add jump host",
       "addPlaceholder": "Add a jump host…",
       "description": "Connects through other SSH hosts (bastions). With several, they are traversed top to bottom — the first is reached directly from the client, the last sits right before the target.",
+      "empty": "Jump hosts must be SSH hosts in the same vault, and this vault has no other SSH host.",
       "tailnetOverridden": "The Tailscale network picked here is not used — the connection goes through {{tailnet}} on the first hop, {{jump}}.",
       "tailnetFromEntryHop": "Connects through {{tailnet}} on the first hop, {{jump}}."
     },
@@ -1968,6 +1971,7 @@
     "switchAccount": "Sign in with a different account (sign out)"
   },
   "hostDetail": {
+    "missingHost": "Missing host",
     "ago": {
       "justNow": "just now",
       "minutes": "{{count}}m ago",

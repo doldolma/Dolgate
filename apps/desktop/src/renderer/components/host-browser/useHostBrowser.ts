@@ -855,19 +855,40 @@ export function useHostBrowser(params: UseHostBrowserParams) {
     [currentGroupPath, locationHosts],
   );
 
+  // 팀 것이면 그 팀(이름은 볼트 줄과 같다). 볼트가 섞이는 목록이 팀 표시를 붙일 때 쓰고, 검색은 팀 이름으로도 찾는다
+  // — 'sample' 로 그 팀의 호스트·Workspace 가 나온다.
+  const teamByAssetKey = useMemo(() => {
+    const map = new Map<HomeAssetKey, AssetTeam>();
+    for (const vault of vaults) {
+      if (vault.kind !== "team") {
+        continue;
+      }
+      const team = { id: vault.id, name: vault.name };
+      for (const host of vault.hosts) {
+        map.set(`host:${host.id}`, team);
+      }
+      for (const workspace of vault.workspaces) {
+        map.set(`workspace:${workspace.id}`, team);
+      }
+    }
+    return map;
+  }, [vaults]);
+
   const searchableHosts = useMemo(
     () =>
       scopedHosts.map((host) => ({
         ...host,
         searchText: getHostSearchText(host).join(" "),
+        teamName: teamByAssetKey.get(`host:${host.id}`)?.name ?? "",
       })),
-    [scopedHosts],
+    [scopedHosts, teamByAssetKey],
   );
 
   const fuse = useMemo(
     () =>
       new Fuse(searchableHosts, {
-        keys: ["label", "groupName", "searchText"],
+        // 팀 이름은 따로 둔다 — 긴 검색 글 끝에 붙이면 흐린 일치의 위치 점수 때문에 안 걸린다.
+        keys: ["label", "groupName", "searchText", "teamName"],
         threshold: 0.32,
       }),
     [searchableHosts],
@@ -886,12 +907,12 @@ export function useHostBrowser(params: UseHostBrowserParams) {
             return [];
           }
           seenHostIds.add(result.item.id);
-          const { searchText: _searchText, ...host } = result.item;
+          const { searchText: _searchText, teamName: _teamName, ...host } = result.item;
           return [host];
         }),
       );
     }
-    return searchableHosts.map(({ searchText: _searchText, ...host }) => host);
+    return searchableHosts.map(({ searchText: _searchText, teamName: _teamName, ...host }) => host);
   }, [fuse, searchableHosts, searchQueries]);
 
   // 태그 집계(현재 그룹 스코프 기준).
@@ -955,11 +976,11 @@ export function useHostBrowser(params: UseHostBrowserParams) {
         (leaf) => leaf.target.label,
       );
       return matchesKeyboardLayoutQuery(
-        [workspace.name, ...labels].join(" "),
+        [workspace.name, ...labels, teamByAssetKey.get(`workspace:${workspace.id}`)?.name ?? ""].join(" "),
         query,
       );
     });
-  }, [savedWorkspaces, searchQuery]);
+  }, [savedWorkspaces, searchQuery, teamByAssetKey]);
 
   /**
    * 명령 팔레트가 쓰는 Workspace 후보. **검색어만** 적용하고 그룹 스코프·태그·즐겨찾기 필터는
@@ -1216,23 +1237,6 @@ export function useHostBrowser(params: UseHostBrowserParams) {
       ),
     [baseTrees],
   );
-  // 팀 것이면 그 팀(이름은 볼트 줄과 같다). 볼트가 섞이는 목록이 팀 표시를 붙일 때 쓴다.
-  const teamByAssetKey = useMemo(() => {
-    const map = new Map<HomeAssetKey, AssetTeam>();
-    for (const vault of vaults) {
-      if (vault.kind !== "team") {
-        continue;
-      }
-      const team = { id: vault.id, name: vault.name };
-      for (const host of vault.hosts) {
-        map.set(`host:${host.id}`, team);
-      }
-      for (const workspace of vault.workspaces) {
-        map.set(`workspace:${workspace.id}`, team);
-      }
-    }
-    return map;
-  }, [vaults]);
   const teamOfAsset = useCallback(
     (key: HomeAssetKey): AssetTeam | null => teamByAssetKey.get(key) ?? null,
     [teamByAssetKey],

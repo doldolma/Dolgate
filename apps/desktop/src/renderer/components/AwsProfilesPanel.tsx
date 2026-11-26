@@ -3,6 +3,7 @@ import {
   isAwsEc2HostRecord,
   isAwsEcsHostRecord,
   type AwsProfileDetails,
+  type AwsProfileMissingKey,
   type AwsProfileSummary,
   type AwsProfileUpdateInput,
   type HostRecord,
@@ -374,6 +375,17 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
   const selectedTeam = selectedEntry?.vaultId ? teamOfVault(vaultIndex, selectedEntry.vaultId) : null
   // 읽기 전용 팀의 프로필은 쓰기만 한다 — 이름·리전·지우기는 닫고, 정적 프로필은 내 키만 넣는다(키는 기기마다다).
   const selectedReadOnly = selectedEntry?.vaultId ? isReadOnlyVault(vaultIndex, selectedEntry.vaultId) : false
+  // 내 키를 넣을 곳 — 이 기기에 키가 없는 팀 프로필이면 역할과 상관없이(자세히 보기가 알려 준다, assume role 이면
+  // 그 원본), 읽기 전용 팀의 정적 프로필이면 그 프로필. 연결 실패 화면·가져오기 창의 키 넣기와 같은 창을 연다.
+  const selectedKeySlot: AwsProfileMissingKey | null =
+    selectedDetails?.missingKey ??
+    (selectedReadOnly && selectedEntry?.vaultId && selectedDetails?.kind === 'static'
+      ? {
+          teamId: selectedEntry.vaultId,
+          profileId: selectedEntry.profile.id ?? selectedEntry.profile.name,
+          profileName: selectedEntry.profile.name,
+        }
+      : null)
   const [myKeyOpen, setMyKeyOpen] = useState(false)
   const formTeam = profileFormVaultId ? teamOfVault(vaultIndex, profileFormVaultId) : null
   // 팀이 있으면 왼쪽 목록을 볼트별로 묶는다(4-6 과 같은 모양) — 새 프로필은 묶음 머리의 + 로 그 볼트에.
@@ -1017,7 +1029,7 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
                     </Button>
                   ) : null}
 
-                  {selectedDetails.kind === 'static' ? (
+                  {selectedKeySlot || (!selectedReadOnly && selectedDetails.kind === 'static') ? (
                     <Button
                       variant="secondary"
                       disabled={
@@ -1029,9 +1041,9 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
                         isDeleting ||
                         isLoggingIn
                       }
-                      onClick={selectedReadOnly ? () => setMyKeyOpen(true) : openEditDialog}
+                      onClick={selectedKeySlot ? () => setMyKeyOpen(true) : openEditDialog}
                     >
-                      {translate(selectedReadOnly ? 'teams.awsKey.add' : 'awsProfiles.action.edit')}
+                      {translate(selectedKeySlot ? 'teams.awsKey.add' : 'awsProfiles.action.edit')}
                     </Button>
                   ) : null}
 
@@ -1370,14 +1382,10 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
         importExternalProfiles={importExternalAwsProfiles}
       />
 
-      {/* 읽기 전용 팀의 정적 프로필 — 이 기기에 쓸 내 키만 넣는다(연결 실패 화면의 키 넣기와 같은 창). */}
-      {myKeyOpen && selectedReadOnly && selectedEntry?.vaultId ? (
+      {/* 이 기기에 쓸 내 키만 넣는다(키는 기기마다 — 연결 실패 화면의 키 넣기와 같은 창). */}
+      {myKeyOpen && selectedKeySlot && selectedEntry ? (
         <AwsKeyDialog
-          missing={{
-            teamId: selectedEntry.vaultId,
-            profileId: selectedEntry.profile.id ?? selectedEntry.profile.name,
-            profileName: selectedEntry.profile.name,
-          }}
+          missing={selectedKeySlot}
           onClose={() => setMyKeyOpen(false)}
           onSaved={() => {
             setMyKeyOpen(false)

@@ -3489,6 +3489,11 @@ export class AwsService {
     } else if (accessKeyId || secretAccessKey) {
       kind = "static";
     }
+    // 팀 정적 프로필의 키는 기기마다라, 이 기기에 키가 없으면 펼친 파일에 키 줄이 없다 — 종류는 팀 기록에서 읽는다
+    // (설정 화면이 이 종류를 보고 키 넣기 단추를 낸다).
+    if (kind === "unknown" && managedProfile) {
+      kind = managedProfile.kind;
+    }
 
     return {
       ...status,

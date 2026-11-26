@@ -326,7 +326,7 @@ describe('HomeShell vaults', () => {
     expect(appStore.getState().teamsPanelTeamId).toBe(TEAM);
   });
 
-  it('quick-connects and imports into the team you are in', async () => {
+  it('quick-connects into the team you are in, but imports into your own vault top level', async () => {
     vi.mocked(desktopApi.hosts.create).mockImplementation(
       async (draft) => ({ ...(draft as object), id: 'quick-host' }) as HostRecord,
     );
@@ -344,7 +344,7 @@ describe('HomeShell vaults', () => {
     expect(vi.mocked(desktopApi.hosts.create).mock.lastCall?.[0]).toMatchObject({ groupName: 'Prod' });
     expect(vi.mocked(desktopApi.hosts.create).mock.lastCall?.[2]).toBe(TEAM);
 
-    // 가져오기도 지금 위치로 — 서랍과 같은 Vault 칸이 그 팀을 고른 채 열리고, 보고 있는 그룹으로 들어간다.
+    // 가져오기는 개인으로만 — Vault 칸이 없고, 팀 그룹을 보고 있어도 개인 맨 위(미분류)로 들어간다. 팀에는 가져온 뒤 공유한다.
     act(() => appStore.setState({ searchQuery: '' }));
     vi.mocked(desktopApi.openssh.probeDefault).mockResolvedValue(openSshProbe());
     vi.mocked(desktopApi.openssh.importSelection).mockResolvedValue({
@@ -355,37 +355,52 @@ describe('HomeShell vaults', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Import' }));
     const dialog = within(await screen.findByRole('dialog', { name: /OpenSSH/ }));
-    expect(dialog.getByRole('button', { name: 'Vault' })).toHaveTextContent('Acme Infra');
+    expect(dialog.queryByRole('button', { name: 'Vault' })).toBeNull();
+    expect(dialog.getByText('대상 그룹').parentElement).toHaveTextContent('미분류');
+
+    fireEvent.click(await dialog.findByRole('button', { name: '보이는 항목 모두 선택' }));
+    expect(dialog.queryByRole('switch')).toBeNull();
+    fireEvent.click(dialog.getByRole('button', { name: '가져오기' }));
+    await waitFor(() =>
+      expect(desktopApi.openssh.importSelection).toHaveBeenCalledWith({
+        snapshotId: 'openssh-1',
+        selectedHostKeys: ['web-1', 'web-2'],
+        groupPath: null,
+      }),
+    );
+  });
+
+  it('imports into the personal group you are looking at, with no Vault field', async () => {
+    vi.mocked(desktopApi.openssh.probeDefault).mockResolvedValue(openSshProbe());
+    vi.mocked(desktopApi.openssh.importSelection).mockResolvedValue({
+      createdHostCount: 2,
+      createdSecretCount: 1,
+      skippedHostCount: 0,
+      warnings: [],
+    });
+    render(<Home />);
+    // 개인 Prod 로 간다.
+    fireEvent.click(prodRows()[0]!);
+    expect(appStore.getState().currentGroupPath).toBe('Prod');
+    expect(appStore.getState().currentVaultId).not.toBe(TEAM);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    const dialog = within(await screen.findByRole('dialog', { name: /OpenSSH/ }));
+    expect(dialog.queryByRole('button', { name: 'Vault' })).toBeNull();
     expect(dialog.getByText('대상 그룹').parentElement).toHaveTextContent('Prod');
 
     fireEvent.click(await dialog.findByRole('button', { name: '보이는 항목 모두 선택' }));
-    expect(dialog.getByRole('switch', { name: '비밀번호·SSH 키 1개도 함께 공유' })).toHaveAttribute('aria-checked', 'true');
     fireEvent.click(dialog.getByRole('button', { name: '가져오기' }));
     await waitFor(() =>
       expect(desktopApi.openssh.importSelection).toHaveBeenCalledWith({
         snapshotId: 'openssh-1',
         selectedHostKeys: ['web-1', 'web-2'],
         groupPath: 'Prod',
-        vaultId: TEAM,
-        shareSecrets: true,
       }),
     );
   });
 
-  it('imports into your own vault from the All view, and offers the team in the Vault field', async () => {
-    vi.mocked(desktopApi.openssh.probeDefault).mockResolvedValue(openSshProbe());
-    render(<Home />);
-    expect(appStore.getState().currentVaultId).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
-    const dialog = within(await screen.findByRole('dialog', { name: /OpenSSH/ }));
-    const picker = dialog.getByRole('button', { name: 'Vault' });
-    expect(picker).toHaveTextContent('Personal');
-    fireEvent.click(picker);
-    expect(vaultOptions()).toEqual(['Personal', 'Acme Infra']);
-  });
-
-  it('adds a Warpgate target to the team you are in through the store and IPC', async () => {
+  it('adds a Warpgate target to your own vault top level while you look inside the team', async () => {
     let emit: ((event: WarpgateImportEvent) => void) | null = null;
     vi.mocked(desktopApi.warpgate.onImportEvent).mockImplementation((listener) => {
       emit = listener;
@@ -401,7 +416,7 @@ describe('HomeShell vaults', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open import menu' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Import from Warpgate' }));
     const dialog = within(await screen.findByRole('dialog', { name: /Warpgate/ }));
-    expect(dialog.getByRole('button', { name: 'Vault' })).toHaveTextContent('Acme Infra');
+    expect(dialog.queryByRole('button', { name: 'Vault' })).toBeNull();
     fireEvent.change(dialog.getByPlaceholderText('https://warpgate.example.com'), {
       target: { value: 'https://warpgate.example.com' },
     });
@@ -419,8 +434,8 @@ describe('HomeShell vaults', () => {
     fireEvent.click(await dialog.findByRole('button', { name: 'Add host' }));
 
     await waitFor(() => expect(desktopApi.hosts.create).toHaveBeenCalled());
-    expect(vi.mocked(desktopApi.hosts.create).mock.lastCall?.[0]).toMatchObject({ kind: 'warpgate-ssh', groupName: 'Prod' });
-    expect(vi.mocked(desktopApi.hosts.create).mock.lastCall?.[2]).toBe(TEAM);
+    expect(vi.mocked(desktopApi.hosts.create).mock.lastCall?.[0]).toMatchObject({ kind: 'warpgate-ssh', groupName: '' });
+    expect(vi.mocked(desktopApi.hosts.create).mock.lastCall?.[2]).toBeUndefined();
   });
 
   describe('AWS import into the team you are in', () => {
@@ -467,6 +482,23 @@ describe('HomeShell vaults', () => {
       expect(dialog.getByRole('button', { name: 'Vault' })).toHaveTextContent('Acme Infra');
       return dialog;
     }
+
+    // 볼트를 고르는 가져오기는 이제 AWS 뿐이다(팀 AWS 프로필은 그 팀에 있다).
+    it('leaves a team you have to rejoin out of its Vault field', async () => {
+      const index = {
+        ...vaultIndex(),
+        teams: [
+          ...vaultIndex().teams,
+          { id: 'team-2', name: 'Beta Ops', role: 'member', syncState: 'needs-rejoin', syncError: null, groups: [] },
+        ],
+      } as VaultIndex;
+      vi.mocked(desktopApi.teams.getVaultIndex).mockResolvedValue(index);
+      appStore.setState({ vaultIndex: index });
+      const dialog = await openAwsImport();
+
+      fireEvent.click(dialog.getByRole('button', { name: 'Vault' }));
+      expect(vaultOptions()).toEqual(['Personal', 'Acme Infra']);
+    });
 
     it('adds an ECS cluster found with the team profile to that team, into the group there', async () => {
       vi.mocked(desktopApi.aws.listEcsClusters).mockResolvedValue([
@@ -530,7 +562,7 @@ describe('HomeShell vaults', () => {
     });
   });
 
-  it('opens the Termius import on the team you are in', async () => {
+  it('opens the Termius import with no Vault field while you look inside the team', async () => {
     vi.mocked(desktopApi.termius.probeLocal).mockResolvedValue({
       status: 'ready',
       snapshotId: 'termius-1',
@@ -545,10 +577,10 @@ describe('HomeShell vaults', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open import menu' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Import from Termius' }));
     const dialog = within(await screen.findByRole('dialog', { name: /Termius/ }));
-    expect(dialog.getByRole('button', { name: 'Vault' })).toHaveTextContent('Acme Infra');
+    expect(dialog.queryByRole('button', { name: 'Vault' })).toBeNull();
   });
 
-  it('opens the Xshell import on the team you are in, on Windows', async () => {
+  it('opens the Xshell import with no Vault field while you look inside the team, on Windows', async () => {
     vi.mocked(desktopApi.xshell.probeDefault).mockResolvedValue({
       snapshotId: 'xshell-1',
       sources: [],
@@ -564,26 +596,7 @@ describe('HomeShell vaults', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open import menu' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Import from Xshell' }));
     const dialog = within(await screen.findByRole('dialog', { name: /Xshell/ }));
-    expect(dialog.getByRole('button', { name: 'Vault' })).toHaveTextContent('Acme Infra');
-  });
-
-  it("leaves a team you have to rejoin out of the import's Vault field", async () => {
-    const index = {
-      ...vaultIndex(),
-      teams: [
-        ...vaultIndex().teams,
-        { id: 'team-2', name: 'Beta Ops', role: 'member', syncState: 'needs-rejoin', syncError: null, groups: [] },
-      ],
-    } as VaultIndex;
-    vi.mocked(desktopApi.teams.getVaultIndex).mockResolvedValue(index);
-    vi.mocked(desktopApi.openssh.probeDefault).mockResolvedValue(openSshProbe());
-    appStore.setState({ vaultIndex: index });
-    render(<Home />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
-    const dialog = within(await screen.findByRole('dialog', { name: /OpenSSH/ }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Vault' }));
-    expect(vaultOptions()).toEqual(['Personal', 'Acme Infra']);
+    expect(dialog.queryByRole('button', { name: 'Vault' })).toBeNull();
   });
 
   it("narrows the host drawer's pickers to the vault of the host being edited", async () => {

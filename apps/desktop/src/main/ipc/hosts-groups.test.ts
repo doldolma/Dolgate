@@ -199,6 +199,13 @@ describe("registerHostsGroupsIpcHandlers", () => {
     await getRegisteredHandler(ipcChannels.hosts.update)({}, "team-host", draft, { password: "new" });
     expect(ctx.persistSecret).toHaveBeenCalledWith("Test Host", expect.objectContaining({ password: "new" }), teamScope);
     expect(ctx.vaults.updateHost).toHaveBeenCalledWith("team-host", expect.any(Object), "secret:team-new");
+    // 바꾼 기록에 이름도 — 호스트를 지운 뒤에도 최근 로그가 id 대신 이름을 보인다.
+    expect(ctx.activityLogs.append).toHaveBeenCalledWith(
+      "info",
+      "audit",
+      expect.anything(),
+      expect.objectContaining({ hostId: "team-host", label: "Prod", secretRef: "secret:team-new" }),
+    );
 
     // 저장해 둔 내 자격 증명으로는 바꿀 수 없다.
     await expect(
@@ -287,6 +294,13 @@ describe("registerHostsGroupsIpcHandlers", () => {
       "secret:existing",
     );
     expect(result).toEqual(createdRecord);
+    // 비밀값 기록에 이름도 남긴다 — 호스트를 지운 뒤 최근 로그가 id 대신 이름을 보인다.
+    expect(ctx.activityLogs.append).toHaveBeenCalledWith(
+      "info",
+      "audit",
+      expect.anything(),
+      expect.objectContaining({ label: "Prod", secretRef: "secret:existing" }),
+    );
   });
 
   it("stores the whole RDP credential — account, kind and password", async () => {
@@ -401,6 +415,12 @@ describe("registerHostsGroupsIpcHandlers", () => {
       domain: "CORP",
       password: "next",
     });
+    expect(ctx.activityLogs.append).toHaveBeenCalledWith(
+      "info",
+      "audit",
+      expect.anything(),
+      expect.objectContaining({ hostId: "rdp-1", label: "Win Box", secretRef: "secret:new" }),
+    );
   });
 
   it("keeps the existing RDP secret when the password field was left blank", async () => {

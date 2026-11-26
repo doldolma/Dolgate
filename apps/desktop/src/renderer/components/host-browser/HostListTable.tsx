@@ -220,9 +220,6 @@ function WorkspaceListTableRow({
   const { t: translate } = useTranslation();
   const summary = summarizeSavedWorkspace(workspace, hosts);
   const groupPath = normalizeGroupPath(workspace.groupName);
-  const groupLabel = groupPath
-    ? groupPath.split("/").join(" / ")
-    : translate("savedWorkspace.ungrouped");
   const countLabels = [
     summary.hostCount > 0
       ? translate("savedWorkspace.hostCount", { count: summary.hostCount })
@@ -316,7 +313,8 @@ function WorkspaceListTableRow({
         team={
           hb.showsTeamMarks ? hb.teamOfAsset(`workspace:${workspace.id}`) : null
         }
-        label={groupLabel}
+        group={groupPath}
+        ungroupedLabel={translate("savedWorkspace.ungrouped")}
       />
       <span className="min-w-0 truncate text-[0.72rem] text-[var(--text-soft)]">
         {countLabels.join(" · ")}
@@ -486,10 +484,11 @@ function HostListTableRow({
         {address ?? "—"}
       </span>
 
-      {/* 그룹 — 볼트가 섞인 목록이면 팀 것에 팀 표시(팀 이름은 툴팁) */}
+      {/* 그룹 — 볼트가 섞인 목록이면 팀 것은 "[팀 표시] 팀 이름 / 그룹"(카드와 같다) */}
       <TableLocation
         team={hb.showsTeamMarks ? hb.teamOfAsset(`host:${host.id}`) : null}
-        label={group ? group.split("/").join(" / ") : "Ungrouped"}
+        group={group}
+        ungroupedLabel="Ungrouped"
       />
 
       {/* 태그 */}

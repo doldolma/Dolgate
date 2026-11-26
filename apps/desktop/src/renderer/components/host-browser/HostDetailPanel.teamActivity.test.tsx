@@ -307,6 +307,32 @@ describe('HostDetailPanel — 최근 로그의 팀 기록', () => {
     expect(screen.getByRole('tooltip')).toHaveTextContent('모바일 접속은 녹화하지 않습니다');
   });
 
+  // 써 보는 점검: 팀이 여럿이면 아이콘만으로는 어느 팀인지 몰랐고, 지운 호스트의 옛 기록은 id 로 보였다.
+  it('names the team of a team host line, and calls a gone host "없는 호스트" instead of its id', async () => {
+    vi.mocked(listTeamActivity).mockResolvedValue([]);
+    vi.mocked(getTeamReplayStatuses).mockResolvedValue([]);
+    const gone = {
+      id: 'rec-gone',
+      level: 'info',
+      category: 'audit',
+      message: '호스트 secret이 저장되었습니다.',
+      metadata: { hostId: 'h-gone-0f3a', secretRef: 'secret:gone' },
+      createdAt: '2026-10-24T07:00:00.000Z',
+    } as unknown as ActivityLogRecord;
+    renderRecent({}, [sessionRecord('rec-team', 'h-team', '2026-10-24T08:00:00.000Z', {}), gone]);
+
+    const recent = await screen.findByTestId('recent-logs');
+    const tag = await waitFor(() => {
+      const found = recent.querySelector('[data-team-tag]');
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    expect(tag).toHaveTextContent('Acme');
+    expect(tag).toBeVisible();
+    expect(recent).toHaveTextContent('없는 호스트');
+    expect(recent).not.toHaveTextContent('h-gone-0f3a');
+  });
+
   it('reads no team in the personal vault', async () => {
     renderRecent({ currentVault: personalVault }, [sessionRecord('rec-local', 'h-mine', '2026-10-24T08:00:00.000Z', {})]);
 

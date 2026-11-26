@@ -51,8 +51,22 @@ import {
   encodeSecretForStorage,
 } from "./secret-store";
 import { t } from "./i18n";
+import { PERSONAL_VAULT_ID } from "./vault-root";
 
 const SNAPSHOT_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * 내보내기가 팀 것을 다루는 길 — 볼트 찾기는 카탈로그로(팀 볼트 상태는 저장 계층만 만진다), 묶기는 vault-copy 의
+ * planVaultExport 로(개인 사본처럼 새 id 와 내 칸을 얹는다). 만들어 받는 것은 vault-copy 가 이 파일을 부르기
+ * 때문이다(서로 부르지 않게) — vault-copy 의 createTeamExportSource.
+ */
+export interface TeamExportSource {
+  /** 그 호스트가 든 볼트 id. 어느 볼트에도 없으면 개인이다(개인 묶기가 "찾을 수 없음"으로 알린다). */
+  vaultOfHost(hostId: string): string;
+  /** 그 워크스페이스가 든 볼트 id. 어느 볼트에도 없으면 개인이다. */
+  vaultOfWorkspace(workspaceId: string): string;
+  exportTeamAssets(teamId: string, selection: HostExportAssetSelection): DolgateHostBundleV1;
+}
 
 interface ImportSnapshot {
   bundle: DolgateHostBundleV1;
@@ -1255,20 +1269,126 @@ function getOpenSshRequestedHostIds(
   return [...hostIds];
 }
 
+/**
+ * 고른 호스트·워크스페이스를 그것이 든 볼트마다 나눈다 — 개인이 먼저, 팀은 처음 나온 차례로. 볼트를 찾는 길이
+ * 없거나 어느 볼트에도 없는 것은 개인 덩이로 간다(개인 묶기가 예전처럼 "찾을 수 없음"으로 알린다). 개인 것만
+ * 골랐으면 개인 한 덩이라 예전과 같은 길로 묶인다.
+ */
+export function splitExportSelectionByVault(
+  requestedSelection: HostExportAssetSelection | string[],
+  source?: Pick<TeamExportSource, "vaultOfHost" | "vaultOfWorkspace">,
+): Array<{ vaultId: string; selection: HostExportAssetSelection }> {
+  const selection = normalizeExportSelection(requestedSelection);
+  const parts = new Map<string, HostExportAssetSelection>([[PERSONAL_VAULT_ID, { hostIds: [], workspaceIds: [] }]]);
+  const partOf = (vaultId: string): HostExportAssetSelection => {
+    let part = parts.get(vaultId);
+    if (!part) {
+      part = { hostIds: [], workspaceIds: [] };
+      parts.set(vaultId, part);
+    }
+    return part;
+  };
+  for (const hostId of new Set(selection.hostIds)) {
+    partOf(source?.vaultOfHost(hostId) ?? PERSONAL_VAULT_ID).hostIds.push(hostId);
+  }
+  for (const workspaceId of new Set(selection.workspaceIds)) {
+    partOf(source?.vaultOfWorkspace(workspaceId) ?? PERSONAL_VAULT_ID).workspaceIds.push(workspaceId);
+  }
+  const filled = [...parts].filter(([, part]) => part.hostIds.length > 0 || part.workspaceIds.length > 0);
+  // 아무것도 안 골랐으면 개인 빈 덩이 — 예전처럼 개인 묶기가 "골라 주세요"로 알린다.
+  return (filled.length > 0 ? filled : [...parts]).map(([vaultId, part]) => ({ vaultId, selection: part }));
+}
+
+/** 볼트마다 묶은 것을 한 파일로. 개인·팀에 같은 경로의 그룹이 있으면 하나만 둔다(가져오기는 경로로 합친다). */
+export function mergeHostBundles(bundles: DolgateHostBundleV1[]): DolgateHostBundleV1 {
+  if (bundles.length === 1) {
+    return bundles[0]!;
+  }
+  const groupPaths = new Set<string>();
+  const groups = bundles
+    .flatMap((bundle) => bundle.groups)
+    .filter((group) => {
+      if (groupPaths.has(group.path)) {
+        return false;
+      }
+      groupPaths.add(group.path);
+      return true;
+    });
+  return {
+    schemaVersion: 1,
+    scope: "hosts",
+    exportedAt: new Date().toISOString(),
+    rootHostIds: bundles.flatMap((bundle) => bundle.rootHostIds),
+    rootWorkspaceIds: bundles.flatMap((bundle) => bundle.rootWorkspaceIds ?? []),
+    groups,
+    hosts: bundles.flatMap((bundle) => bundle.hosts),
+    workspaces: bundles.flatMap((bundle) => bundle.workspaces ?? []),
+    secrets: bundles.flatMap((bundle) => bundle.secrets),
+    knownHosts: bundles.flatMap((bundle) => bundle.knownHosts),
+    portForwards: bundles.flatMap((bundle) => bundle.portForwards),
+    dnsOverrides: bundles.flatMap((bundle) => bundle.dnsOverrides),
+    awsProfiles: bundles.flatMap((bundle) => bundle.awsProfiles),
+    snippets: bundles.flatMap((bundle) => bundle.snippets),
+    tailnets: bundles.flatMap((bundle) => bundle.tailnets),
+  };
+}
+
+/** 묶음에서 OpenSSH 로 낼 호스트 — 고른 호스트와 고른 워크스페이스의 창 호스트(getOpenSshRequestedHostIds 와 같다). */
+function openSshRootHostIds(bundle: DolgateHostBundleV1): string[] {
+  const hostIds = new Set(bundle.hosts.map((record) => record.id));
+  const roots = new Set(bundle.rootHostIds);
+  for (const workspace of bundle.workspaces ?? []) {
+    for (const hostId of getSavedWorkspaceHostIds(workspace)) {
+      if (hostIds.has(hostId)) {
+        roots.add(hostId);
+      }
+    }
+  }
+  return [...roots];
+}
+
 export class HostTransferService {
   private readonly storage = getDesktopStateStorage();
   private readonly importSnapshots = new Map<string, ImportSnapshot>();
 
+  /** teams 가 없으면 모두 개인 볼트에서 찾는다(팀 것은 예전처럼 "찾을 수 없음"). */
+  constructor(private readonly deps: { teams?: TeamExportSource } = {}) {}
+
+  /**
+   * 내보낼 것을 볼트마다 — 개인 것은 개인 볼트에서 예전 그대로, 팀 것은 개인 사본처럼(새 id·내 칸) 묶은 것을 함께 준다.
+   * 팀 묶음은 한 번만 만든다(미리보기가 Dolgate 파일과 OpenSSH 를 함께 센다).
+   */
+  private exportParts(requestedSelection: HostExportAssetSelection | string[]) {
+    const state = this.storage.getState();
+    const teams = this.deps.teams;
+    const parts = splitExportSelectionByVault(requestedSelection, teams).map(({ vaultId, selection }) => ({
+      vaultId,
+      selection,
+      teamBundle: vaultId === PERSONAL_VAULT_ID || !teams ? null : teams.exportTeamAssets(vaultId, selection),
+    }));
+    return {
+      bundle: () =>
+        mergeHostBundles(
+          parts.map((part) => part.teamBundle ?? buildDolgateHostBundle(state, part.selection)),
+        ),
+      // 개인 것은 예전 그대로 개인 호스트 전체에서 찾는다(지워진 점프를 가리켜도 경고로 넘어간다).
+      openssh: () =>
+        buildOpenSshConfig(
+          parts.flatMap((part) => part.teamBundle?.hosts ?? state.data.hosts),
+          parts.flatMap((part) =>
+            part.teamBundle ? openSshRootHostIds(part.teamBundle) : getOpenSshRequestedHostIds(state, part.selection),
+          ),
+        ),
+    };
+  }
+
   previewExport(
     requestedSelection: HostExportAssetSelection | string[],
   ): HostExportPreview {
-    const state = this.storage.getState();
     const selection = normalizeExportSelection(requestedSelection);
-    const bundle = buildDolgateHostBundle(state, selection);
-    const openssh = buildOpenSshConfig(
-      state.data.hosts,
-      getOpenSshRequestedHostIds(state, selection),
-    );
+    const parts = this.exportParts(selection);
+    const bundle = parts.bundle();
+    const openssh = parts.openssh();
     return {
       selectedHostCount: [...new Set(selection.hostIds)].length,
       selectedWorkspaceCount: [...new Set(selection.workspaceIds)].length,
@@ -1287,10 +1407,7 @@ export class HostTransferService {
     password: string,
     appVersion: string,
   ): Promise<{ bytes: Buffer; hostCount: number; workspaceCount: number }> {
-    const bundle = buildDolgateHostBundle(
-      this.storage.getState(),
-      requestedSelection,
-    );
+    const bundle = this.exportParts(requestedSelection).bundle();
     return {
       bytes: await encryptDolgateHostBundle(bundle, password, appVersion),
       hostCount: bundle.hosts.length,
@@ -1301,11 +1418,7 @@ export class HostTransferService {
   createOpenSshExport(
     requestedSelection: HostExportAssetSelection | string[],
   ): OpenSshExportBuild {
-    const state = this.storage.getState();
-    return buildOpenSshConfig(
-      state.data.hosts,
-      getOpenSshRequestedHostIds(state, requestedSelection),
-    );
+    return this.exportParts(requestedSelection).openssh();
   }
 
   async probeImport(file: Buffer, password: string): Promise<DolgateImportPreview> {
