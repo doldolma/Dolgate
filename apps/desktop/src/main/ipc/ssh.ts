@@ -20,6 +20,9 @@ import type { AwsEc2HostRecord, MainIpcContext, SshHostRecord } from "./context"
 import { probeLocalAgent, resolveLocalAgentEndpoint } from "./agent-endpoint";
 import { connectAwsEc2OverSsm } from "./aws-ec2-ssh-over-ssm";
 import { runWithIpcSessionOwner } from "./session-owner";
+import { collectHopSecretsToPersist, findHostNeedingPassword } from "./connect-credentials";
+import { HostGoneError } from "../host-gone-error";
+import { hostPresenceGuard } from "./host-presence";
 import { COMPLETION_EXIT_UNKNOWN } from "../core-manager";
 import type { AwsSessionFallback, AwsSessionTransport } from "@dolssh/shared-core";
 import { t } from '../i18n';
@@ -116,6 +119,8 @@ async function connectAwsServerProxySessionWithAuthRetry(
     shellKind?: string;
   },
 ): Promise<{ sessionId: string }> {
+  // AWS·서버를 기다리는 사이 팀에서 빠지면 탭이 아직 없어 닫기가 닿지 않는다 — 붙기 직전에 본다.
+  const ensureHostPresent = hostPresenceGuard(ctx, input.hostId);
   const envSpec = await ctx.awsService.buildServerProxySessionEnvSpec(
     input.profileName,
     input.region,
@@ -123,6 +128,7 @@ async function connectAwsServerProxySessionWithAuthRetry(
 
   const connectOnce = async (accessToken: string) => {
     await assertAwsSsmServerProxySupported(ctx, accessToken);
+    ensureHostPresent();
     return ctx.coreManager.connectAwsServerProxySession({
       ...input,
       serverUrl: ctx.authService.getServerUrl(),
@@ -136,6 +142,10 @@ async function connectAwsServerProxySessionWithAuthRetry(
   try {
     return await connectOnce(initialAccessToken);
   } catch (error) {
+    // 기다리는 사이 호스트가 사라졌다(팀에서 빠짐) — 인증 문제가 아니니 새로 고쳐 다시 붙지 않는다.
+    if (error instanceof HostGoneError) {
+      throw error;
+    }
     const refreshed = await ctx.authService.refreshSession().catch(() => null);
     if (refreshed?.status !== "authenticated") {
       throw error;
@@ -169,7 +179,7 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
     reason: string,
     remembered: boolean,
   ): AwsSessionFallback => {
-    const current = ctx.hosts.getById(host.id);
+    const current = ctx.vaults.getHost(host.id);
     const latest = current && isAwsEc2HostRecord(current) ? current : host;
     const unverified = (latest.awsSshMetadataError ?? "").trim() !== "";
     const username = (latest.awsSshUsername ?? "").trim();
@@ -184,7 +194,7 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
     ipcChannels.ssh.connect,
     async (event, input: DesktopConnectInput) =>
       runWithIpcSessionOwner(ctx, event, async () => {
-      const host = ctx.hosts.getById(input.hostId);
+      const host = ctx.vaults.getHost(input.hostId);
       if (!host) {
         throw new Error("Host not found");
       }
@@ -218,10 +228,13 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
           // 직결은 로컬 코어, 서버 프록시는 sync-api 안의 코어.
           shellKind: isWindowsInstance ? "powershell" : undefined,
         };
+        // SSH 를 해 보고 물러나는 사이·SSM 세션을 여는 사이 팀에서 빠질 수 있다 — 탭이 아직 없어 닫기가 닿지 않는다.
+        const ensureHostPresent = hostPresenceGuard(ctx, host.id);
         const connectSsmShell = async () =>
           host.awsSsmServerProxyEnabled === true
             ? connectAwsServerProxySessionWithAuthRetry(ctx, connectionInput)
             : (async () => {
+                ensureHostPresent();
                 const awsSessionEnv = ctx.awsService.buildManagedSessionEnvSpec();
                 const ssmSession = ctx.awsService.shouldUseInProcessSsm()
                   ? await ctx.awsService.startSsmShellSession(
@@ -230,6 +243,7 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
                       host.awsInstanceId,
                     )
                   : undefined;
+                ensureHostPresent();
                 return ctx.coreManager.connectAwsSession({
                   ...connectionInput,
                   env: awsSessionEnv.env,
@@ -296,10 +310,11 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
               });
               awsTransport = "ssh-over-ssm";
             } catch (error) {
-              if (isHostKeySecurityError(error)) {
+              // 호스트가 사라진 것(팀에서 빠짐)은 SSM 셸로 물러날 일이 아니다.
+              if (isHostKeySecurityError(error) || error instanceof HostGoneError) {
                 throw error;
               }
-              const latestHost = ctx.hosts.getById(host.id);
+              const latestHost = ctx.vaults.getHost(host.id);
               failedSshOverSsm = {
                 error,
                 signature:
@@ -314,7 +329,8 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
               connection = await connectSsmShell();
               awsTransport = "ssm-shell";
             } catch (fallbackError) {
-              if (failedSshOverSsm) {
+              // 물러나는 사이 호스트가 사라졌다 — 그 까닭만 말한다(SSH 실패와 합치지 않는다).
+              if (failedSshOverSsm && !(fallbackError instanceof HostGoneError)) {
                 throw combineAwsSshFallbackFailure(
                   failedSshOverSsm.error,
                   fallbackError,
@@ -358,6 +374,7 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
 
       if (isWarpgateSshHostRecord(host)) {
         const trustedHostKeysBase64 = ctx.resolveTrustedHostKeys({
+          id: host.id,
           hostname: host.warpgateSshHost,
           port: host.warpgateSshPort,
         });
@@ -388,12 +405,18 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
 
       ctx.assertSshHost(host);
       const sshHost = host as SshHostRecord;
+      // 쓸 비밀번호가 없는 홉이 있으면 코어를 부르지 않고 그 홉을 알린다 — 화면이 요청 창을 그 홉으로 띄운다
+      // (점프 호스트면 베스천부터).
+      const needsPasswordFor = await findHostNeedingPassword(ctx, sshHost, input.secrets, input.jumpSecrets);
+      if (needsPasswordFor) {
+        return { credentialsNeeded: { hostId: needsPasswordFor, reason: "missing" as const } };
+      }
       const trustedHostKeysBase64 = ctx.resolveTrustedHostKeys(sshHost);
-      const username = ctx.requireConfiguredSshUsername(sshHost);
-      const { secrets, shouldPersistHostSecret } =
-        await ctx.resolveRuntimeSshSecrets(sshHost, input.secrets);
-      await ctx.ensureCertificateAuthReady(sshHost, secrets);
-      const jump = await ctx.resolveJumpHostTarget(sshHost);
+      const { username, authType, secrets, shouldPersistHostSecret, typedUsername } =
+        await ctx.resolveSshAuth(sshHost, input.secrets);
+      await ctx.ensureCertificateAuthReady(sshHost, secrets, authType);
+      const jump = await ctx.resolveJumpHostTarget(sshHost, input.jumpSecrets);
+      const hopSecretsToPersist = await collectHopSecretsToPersist(ctx, sshHost, input.jumpSecrets);
       const title = input.title?.trim() || sshHost.label;
       const useMosh = jump ? false : sshHost.useMosh === true;
       const agentForwardingRequested =
@@ -403,12 +426,12 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
         : null;
       // authType이 "agent"면 로컬 ssh-agent 엔드포인트를 해석해 코어에 전달(서명 위임).
       const authAgentEndpoint =
-        sshHost.authType === "agent" ? await resolveLocalAgentEndpoint() : null;
+        authType === "agent" ? await resolveLocalAgentEndpoint() : null;
       const connection = await ctx.coreManager.connect({
         host: sshHost.hostname,
         port: sshHost.port,
         username,
-        authType: sshHost.authType,
+        authType,
         password: secrets.password,
         privateKeyPem: secrets.privateKeyPem,
         certificateText: secrets.certificateText,
@@ -454,11 +477,14 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
         input.rows,
       );
 
-      if (shouldPersistHostSecret) {
+      if (shouldPersistHostSecret || hopSecretsToPersist.length > 0) {
         ctx.pendingSessionSecrets.set(connection.sessionId, {
           hostId: sshHost.id,
           label: title,
-          secrets,
+          // 대상은 요청 창 값이 있을 때만 저장한다(점프 홉 값만 넣은 시도도 있다).
+          secrets: shouldPersistHostSecret ? secrets : {},
+          username: shouldPersistHostSecret ? typedUsername : null,
+          ...(hopSecretsToPersist.length > 0 ? { jumps: hopSecretsToPersist } : {}),
         });
       }
 

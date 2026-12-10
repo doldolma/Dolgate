@@ -94,10 +94,11 @@ const config = {
     prune: false,
     executableName: 'dolgate',
     name: 'dolgate',
+    // dolgate: 로그인 콜백, dolgate-invite: 팀 초대 링크 페이지의 `앱 열기`(src/main/protocol-links.ts).
     protocols: [
       {
         name: 'Dolgate',
-        schemes: ['dolgate']
+        schemes: ['dolgate', 'dolgate-invite']
       }
     ],
     icon: resolveAppIcon(),
@@ -127,6 +128,11 @@ const config = {
         {
           entry: 'src/preload/preload.ts',
           config: 'vite.preload.config.ts'
+        },
+        {
+          // 팀 녹화 훑기 작업 스레드(src/main/replay-scan-host.ts 가 띄운다).
+          entry: 'src/main/replay-scan-worker.ts',
+          config: 'vite.main.config.ts'
         }
       ],
       renderer: [

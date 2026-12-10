@@ -23,9 +23,10 @@ vi.mock('electron', () => ({
 }));
 
 import { registerKnownHostsLogsKeychainIpcHandlers } from './known-hosts-logs-keychain';
+import { withVaults } from '../vault-catalog.test-support';
 
 function createContext() {
-  return {
+  return withVaults({
     knownHosts: {
       list: vi.fn(),
       trust: vi.fn(),
@@ -46,7 +47,7 @@ function createContext() {
     resolveWindowFromSender: vi.fn(),
     secretMetadata: {
       list: vi.fn(),
-      remove: vi.fn(),
+      removeMany: vi.fn(),
       getBySecretRef: vi.fn(),
       upsert: vi.fn(),
     },
@@ -57,12 +58,13 @@ function createContext() {
     },
     inspectCertificate: vi.fn(),
     hosts: {
-      clearSecretRef: vi.fn(),
+      clearSecretRefs: vi.fn(),
       getById: vi.fn(),
       updateSecretRef: vi.fn(),
     },
     syncOutbox: {
       upsertDeletion: vi.fn(),
+      upsertDeletions: vi.fn(),
     },
     hasSecretValue: vi.fn((secrets) =>
       Boolean(
@@ -76,13 +78,39 @@ function createContext() {
     persistSecret: vi.fn(),
     describeHostLabel: vi.fn(),
     queueSync: vi.fn(),
-  } as any;
+  }) as any;
 }
 
 describe('registerKnownHostsLogsKeychainIpcHandlers', () => {
   beforeEach(() => {
     ipcHandlers.clear();
     electronMocks.clipboardWriteText.mockReset();
+  });
+
+  it('reads known hosts and saved credentials from the vault the settings screen picks', async () => {
+    const teamKnownHosts = [{ id: 'kh-team' }];
+    const teamSecrets = [{ secretRef: 'secret:team' }];
+    const ctx = withVaults(createContext(), {
+      'team-1': {
+        knownHosts: { list: vi.fn(() => teamKnownHosts) },
+        secretMetadata: { list: vi.fn(() => teamSecrets) },
+      },
+    }) as any;
+    ctx.knownHosts.list.mockReturnValue([{ id: 'kh-personal' }]);
+    ctx.secretMetadata.list.mockReturnValue([{ secretRef: 'secret:personal' }]);
+    registerKnownHostsLogsKeychainIpcHandlers(ctx);
+    const knownHosts = ipcHandlers.get(ipcChannels.knownHosts.list)!;
+    const keychain = ipcHandlers.get(ipcChannels.keychain.list)!;
+
+    // 고르지 않았거나 개인이면 지금까지와 같은 개인 저장소다.
+    await expect(knownHosts({})).resolves.toEqual([{ id: 'kh-personal' }]);
+    await expect(knownHosts({}, 'personal')).resolves.toEqual([{ id: 'kh-personal' }]);
+    await expect(keychain({})).resolves.toEqual([{ secretRef: 'secret:personal' }]);
+    await expect(knownHosts({}, 'team-1')).resolves.toBe(teamKnownHosts);
+    await expect(keychain({}, 'team-1')).resolves.toBe(teamSecrets);
+    // 막 빠진 팀을 화면이 아직 들고 있어도 깨지지 않는다.
+    await expect(knownHosts({}, 'team-gone')).resolves.toEqual([]);
+    await expect(keychain({}, 'team-gone')).resolves.toEqual([]);
   });
 
   it('includes certificate validity info when loading a certificate secret', async () => {
@@ -385,6 +413,78 @@ describe('known host trust scope', () => {
   });
 
   // 교체(호스트키 변경 수락)도 같은 경계를 지나야 한다.
+  // 팀 호스트의 키는 팀원 모두가 믿는다 — 신뢰는 그 호스트의 볼트에 둔다.
+  it("stores trust in the host's own vault", async () => {
+    ipcHandlers.clear();
+    const ctx = createContext();
+    const teamKnownHosts = { trust: vi.fn((input: unknown) => input) };
+    ctx.vaults = {
+      ...ctx.vaults,
+      getHost: vi.fn(() => ({ id: 'team-host', kind: 'ssh', hostname: 'server', port: 22 })),
+      scopeOfHost: vi.fn((hostId: string) =>
+        hostId === 'team-host' ? { id: 'team-1', knownHosts: teamKnownHosts } : ctx.vaults.personal,
+      ),
+    };
+    registerKnownHostsLogsKeychainIpcHandlers(ctx as never);
+
+    await ipcHandlers.get(ipcChannels.knownHosts.trust)!({}, {
+      hostId: 'team-host',
+      hostLabel: 'Shared',
+      host: 'server',
+      port: 22,
+      algorithm: 'ssh-ed25519',
+      publicKeyBase64: 'AAA',
+      fingerprintSha256: 'SHA256:x',
+    });
+
+    expect(teamKnownHosts.trust).toHaveBeenCalledWith(expect.objectContaining({ hostId: 'team-host' }));
+    expect(ctx.knownHosts.trust).not.toHaveBeenCalled();
+  });
+
+  // 붙는 사이 팀에서 빠진 팀 호스트의 남은 물음에서 신뢰하면 — 그 호스트는 이제 어느 볼트에도 없다. 모르는 호스트를 개인으로 보는
+  // scopeOfHost 로 두면 팀 호스트의 키가 개인 볼트로 새므로 받지 않는다(8-6 결함 ②의 데스크톱 쪽).
+  it.each([
+    ['trusting', ipcChannels.knownHosts.trust],
+    ['replacing', ipcChannels.knownHosts.replace],
+  ])('refuses %s a key for a host that is in no vault', async (_label, channel) => {
+    ipcHandlers.clear();
+    const ctx = createContext();
+    ctx.hosts.getById = vi.fn(() => null) as never;
+    registerKnownHostsLogsKeychainIpcHandlers(ctx as never);
+
+    await expect(
+      ipcHandlers.get(channel)!({}, {
+        hostId: 'gone-team-host',
+        hostLabel: 'Team SSH',
+        host: 'team.example.com',
+        port: 22,
+        algorithm: 'ssh-ed25519',
+        publicKeyBase64: 'AAA',
+        fingerprintSha256: 'SHA256:team',
+      }),
+    ).rejects.toThrow('Host not found');
+    expect(ctx.knownHosts.trust).not.toHaveBeenCalled();
+    expect(ctx.queueSync).not.toHaveBeenCalled();
+  });
+
+  it('still keeps a key for a hop that is not a saved host (no host id)', async () => {
+    ipcHandlers.clear();
+    const ctx = createContext();
+    registerKnownHostsLogsKeychainIpcHandlers(ctx as never);
+
+    await ipcHandlers.get(ipcChannels.knownHosts.trust)!({}, {
+      hostId: '',
+      hostLabel: 'bastion.example.com',
+      host: 'bastion.example.com',
+      port: 22,
+      algorithm: 'ssh-ed25519',
+      publicKeyBase64: 'AAA',
+      fingerprintSha256: 'SHA256:hop',
+    });
+
+    expect(ctx.knownHosts.trust).toHaveBeenCalledWith(expect.objectContaining({ host: 'bastion.example.com' }));
+  });
+
   it('applies the same scope rule when replacing a key', async () => {
     ipcHandlers.clear();
     const ctx = createContext();
@@ -415,5 +515,129 @@ describe('known host trust scope', () => {
     expect(ctx.knownHosts.trust).toHaveBeenCalledWith(
       expect.objectContaining({ tailnetId: 'net-a' }),
     );
+  });
+});
+
+// 설정의 팀 묶음(4-7): 팀의 저장 자격 증명·호스트 키는 그 팀에서 읽고, 바꾸고, 지운다 — 멤버 모두에게 간다.
+describe('team vault saved credentials and host keys', () => {
+  beforeEach(() => {
+    ipcHandlers.clear();
+    electronMocks.clipboardWriteText.mockClear();
+  });
+
+  function createTeamContext() {
+    const ctx = createContext();
+    // 개인 볼트에는 없는 것으로(목의 기본 undefined 는 "있다"로 읽힌다).
+    ctx.secretMetadata.getBySecretRef.mockImplementation((secretRef: string) =>
+      secretRef === 'secret:personal' ? { secretRef, label: 'mine', updatedAt: 't' } : null,
+    );
+    ctx.secretStore.load.mockResolvedValue(JSON.stringify({ secretRef: 'secret:personal', label: 'mine', password: 'my-pw' }));
+    ctx.knownHosts.list.mockReturnValue([{ id: 'kh-personal' }]);
+    const stored = new Map([
+      ['secret:team', JSON.stringify({ secretRef: 'secret:team', label: 'acme-db', password: 'team-pw', updatedAt: 't' })],
+    ]);
+    const team = {
+      secretMetadata: {
+        getBySecretRef: vi.fn((secretRef: string) =>
+          secretRef === 'secret:team' ? { secretRef, label: 'acme-db', updatedAt: 't', linkedHostCount: 2 } : null,
+        ),
+        list: vi.fn(() => []),
+        removeMany: vi.fn(),
+        upsert: vi.fn(),
+      },
+      secrets: {
+        load: vi.fn(async (secretRef: string) => stored.get(secretRef) ?? null),
+        save: vi.fn(async (secretRef: string) => secretRef),
+        remove: vi.fn(async () => {}),
+      },
+      hosts: { clearSecretRefs: vi.fn() },
+      syncOutbox: { upsertDeletion: vi.fn(), upsertDeletions: vi.fn() },
+      knownHosts: { list: vi.fn(() => [{ id: 'kh-team' }]), remove: vi.fn() },
+    };
+    withVaults(ctx, { 'team-1': team });
+    registerKnownHostsLogsKeychainIpcHandlers(ctx);
+    return { ctx, team };
+  }
+
+  const invoke = (channel: string, ...args: unknown[]) => ipcHandlers.get(channel)!({}, ...args);
+
+  it('loads, copies and edits a team credential in the team, and keeps a personal one personal', async () => {
+    const { ctx, team } = createTeamContext();
+
+    await expect(invoke(ipcChannels.keychain.load, 'secret:team')).resolves.toMatchObject({
+      secretRef: 'secret:team',
+      label: 'acme-db',
+      password: 'team-pw',
+    });
+    await invoke(ipcChannels.keychain.copyPassword, 'secret:team');
+    expect(electronMocks.clipboardWriteText).toHaveBeenCalledWith('team-pw');
+
+    await invoke(ipcChannels.keychain.update, { secretRef: 'secret:team', secrets: { password: 'new-team-pw' } });
+    expect(team.secrets.save).toHaveBeenCalledWith('secret:team', expect.stringContaining('new-team-pw'));
+    expect(team.secretMetadata.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ secretRef: 'secret:team', label: 'acme-db', hasPassword: true }),
+    );
+    expect(ctx.secretStore.save).not.toHaveBeenCalled();
+    expect(ctx.secretMetadata.upsert).not.toHaveBeenCalled();
+
+    // 개인 것은 팀이 있어도 개인 저장소로 간다.
+    await expect(invoke(ipcChannels.keychain.load, 'secret:personal')).resolves.toMatchObject({ password: 'my-pw' });
+    expect(ctx.secretStore.load).toHaveBeenCalledWith('secret:personal');
+    expect(team.secrets.load).not.toHaveBeenCalledWith('secret:personal');
+  });
+
+  it('removes a team credential from the team and unlinks it from the team hosts', async () => {
+    const { ctx, team } = createTeamContext();
+    // 지움 기록이 먼저다 — 지우는 사이 팀 동기화가 돌아도 서버 사본으로 되살리지 않게(실제 앱에서 잠깐 되살아났다).
+    team.secrets.remove.mockImplementation(async () => {
+      expect(team.syncOutbox.upsertDeletions).toHaveBeenCalledWith('secrets', ['secret:team']);
+    });
+
+    await invoke(ipcChannels.keychain.remove, ['secret:team']);
+
+    expect(team.secrets.remove).toHaveBeenCalledWith('secret:team');
+    expect(team.secretMetadata.removeMany).toHaveBeenCalledWith(['secret:team']);
+    expect(team.hosts.clearSecretRefs).toHaveBeenCalledWith(['secret:team']);
+    expect(ctx.secretStore.remove).not.toHaveBeenCalled();
+    expect(ctx.hosts.clearSecretRefs).not.toHaveBeenCalled();
+    expect(ctx.syncOutbox.upsertDeletions).not.toHaveBeenCalled();
+  });
+
+  // 여러 개를 하나씩 지우면 지울 때마다 상태 쓰기·동기화·화면 새로 읽기가 돌고, 그러다 화면이 죽으면 반쯤 지운 채 남았다
+  // (호스트 169개를 지우며 안 쓰게 된 인증 정보 83개 중 11개만 지워졌다).
+  it('removes several credentials at once, each in its own vault, telling sync once', async () => {
+    const { ctx, team } = createTeamContext();
+    ctx.secretMetadata.getBySecretRef.mockImplementation((secretRef: string) =>
+      secretRef.startsWith('secret:mine') ? { secretRef, label: 'mine', updatedAt: 't' } : null,
+    );
+
+    await invoke(ipcChannels.keychain.remove, ['secret:mine-1', 'secret:team', 'secret:mine-2']);
+
+    expect(ctx.syncOutbox.upsertDeletions).toHaveBeenCalledWith('secrets', ['secret:mine-1', 'secret:mine-2']);
+    expect(ctx.secretStore.remove.mock.calls).toEqual([['secret:mine-1'], ['secret:mine-2']]);
+    expect(ctx.secretMetadata.removeMany).toHaveBeenCalledWith(['secret:mine-1', 'secret:mine-2']);
+    expect(ctx.hosts.clearSecretRefs).toHaveBeenCalledWith(['secret:mine-1', 'secret:mine-2']);
+    expect(team.syncOutbox.upsertDeletions).toHaveBeenCalledWith('secrets', ['secret:team']);
+    expect(team.secretMetadata.removeMany).toHaveBeenCalledWith(['secret:team']);
+    expect(ctx.activityLogs.append.mock.calls.map((call: unknown[]) => call[3])).toEqual([
+      { vaultId: 'personal', secretRef: 'secret:mine-1' },
+      { vaultId: 'personal', secretRef: 'secret:mine-2' },
+      { vaultId: 'team-1', secretRef: 'secret:team' },
+    ]);
+    expect(ctx.queueSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes a team host key from the team, a personal one from the personal vault', async () => {
+    const { ctx, team } = createTeamContext();
+
+    await invoke(ipcChannels.knownHosts.remove, 'kh-team');
+    expect(team.syncOutbox.upsertDeletion).toHaveBeenCalledWith('knownHosts', 'kh-team');
+    expect(team.knownHosts.remove).toHaveBeenCalledWith('kh-team');
+    expect(ctx.knownHosts.remove).not.toHaveBeenCalled();
+
+    await invoke(ipcChannels.knownHosts.remove, 'kh-personal');
+    expect(ctx.syncOutbox.upsertDeletion).toHaveBeenCalledWith('knownHosts', 'kh-personal');
+    expect(ctx.knownHosts.remove).toHaveBeenCalledWith('kh-personal');
+    expect(team.knownHosts.remove).toHaveBeenCalledTimes(1);
   });
 });

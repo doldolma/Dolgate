@@ -22,6 +22,7 @@ import {
   listExternalAwsProfiles,
   listAwsProfiles,
   listAwsRegions,
+  listTeamAwsProfiles,
   loginAwsProfile,
   prepareAwsSsoProfile,
   onWarpgateImportEvent,
@@ -42,6 +43,7 @@ export function useAwsImportController() {
   return useMemo(
     () => ({
       listAwsProfiles,
+      listTeamAwsProfiles,
       getSyncStatus,
       listExternalAwsProfiles,
       createAwsProfile,
@@ -78,6 +80,7 @@ export function useAwsProfilesController() {
   return useMemo(
     () => ({
       listAwsProfiles,
+      listTeamAwsProfiles,
       getSyncStatus,
       listExternalAwsProfiles,
       createAwsProfile,

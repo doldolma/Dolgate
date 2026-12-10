@@ -179,6 +179,26 @@ describe('연결 실패 문구', () => {
     ).toBe(t('connectFailure.awsAuth'));
   });
 
+  // 키 거절 문구는 AWS 원문 문장을 싣지 않는다 — 실으면 위 규칙이 '다시 로그인'으로 바꾼다. 할 일은 키를 다시
+  // 넣거나(팀) 데스크톱에서 바꾸는 것(개인)이라 두 언어 모두 그대로 남아야 한다.
+  it.each(['aws.teamKeyRejected', 'aws.personalKeyRejected'])(
+    'AWS 키 거절 문구는 그대로 남는다(%s)',
+    key => {
+      for (const language of ['ko', 'en'] as const) {
+        for (const code of ['InvalidClientTokenId', 'SignatureDoesNotMatch']) {
+          const message = i18next.t(key, {
+            lng: language,
+            profile: 'acme-static',
+            code,
+          });
+          expect(message).toContain(code);
+          expect(message).toContain('acme-static');
+          expect(getConnectFailureMessage(message, 'i-0abc')).toBe(message);
+        }
+      }
+    },
+  );
+
   // 분류되지 않은 실패를 뭉뚱그린 문구로 덮으면 유일한 단서가 사라진다.
   it('분류되지 않은 오류는 원문을 그대로 남긴다', () => {
     expect(getConnectFailureMessage('some brand new failure', 'host')).toBe(
@@ -207,5 +227,14 @@ describe('연결 실패 문구', () => {
     expect(getConnectFailureMessage('the server rejected the credentials', 'host')).toBe(
       'the server rejected the credentials',
     );
+  });
+
+  // RDP 로그온에서 다시 넣어도 풀리지 않는 것 — rdp-core 가 서버의 NTSTATUS 를 코드로 올린다(services/rdp-core/src/failure.rs).
+  it('RDP 계정 문제의 코드로 할 일을 말한다', () => {
+    const raw = 'finalize connection: CredSSP: status is STATUS_ACCOUNT_LOCKED_OUT [0xc0000234]';
+    expect(getConnectFailureMessage(raw, 'host', { failure: 'account-locked' })).toBe(t('connectFailure.accountLocked'));
+    expect(getConnectFailureMessage(raw, 'host', { failure: 'account-disabled' })).toBe(t('connectFailure.accountDisabled'));
+    expect(getConnectFailureMessage(raw, 'host', { failure: 'password-expired' })).toBe(t('connectFailure.passwordExpired'));
+    expect(getConnectFailureMessage(raw, 'host', { failure: 'logon-denied' })).toBe(t('connectFailure.logonDenied'));
   });
 });

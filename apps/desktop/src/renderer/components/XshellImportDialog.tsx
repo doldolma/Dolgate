@@ -359,11 +359,11 @@ function normalizeXshellSelectionState(
   };
 }
 
-export function countEffectiveSelectedXshellHosts(
+function collectEffectiveSelectedXshellHosts(
   hosts: XshellImportHostPreview[],
   selectedGroupPaths: string[],
   selectedHostKeys: string[]
-): number {
+): XshellImportHostPreview[] {
   const selectedGroups = new Set(selectedGroupPaths.map((value) => value.trim()).filter(Boolean));
   const selectedHosts = new Set(selectedHostKeys);
 
@@ -372,7 +372,15 @@ export function countEffectiveSelectedXshellHosts(
       return true;
     }
     return [...selectedGroups].some((groupPath) => isGroupWithinPath(host.groupPath ?? null, groupPath));
-  }).length;
+  });
+}
+
+export function countEffectiveSelectedXshellHosts(
+  hosts: XshellImportHostPreview[],
+  selectedGroupPaths: string[],
+  selectedHostKeys: string[]
+): number {
+  return collectEffectiveSelectedXshellHosts(hosts, selectedGroupPaths, selectedHostKeys).length;
 }
 
 export function collectEffectiveSelectedXshellGroupPaths(
@@ -649,7 +657,11 @@ function XshellTreeRenderer({
   return <>{nodes.map((node) => renderNode(node, 0, false))}</>;
 }
 
-export function XshellImportDialog({ open, onClose, onImported }: XshellImportDialogProps) {
+export function XshellImportDialog({
+  open,
+  onClose,
+  onImported
+}: XshellImportDialogProps) {
   const { t: translate } = useTranslation();
   const {
     addXshellFolderToSnapshot,
@@ -774,6 +786,7 @@ export function XshellImportDialog({ open, onClose, onImported }: XshellImportDi
               {error}
             </NoticeCard>
           ) : null}
+
 
           {probe ? renderProbeSummary(probe.sources, probe.warnings, hasSavedPasswordHosts) : null}
 

@@ -22,6 +22,7 @@ import {
   createDefaultSyncStatus,
   createUnauthenticatedState,
 } from '../src/lib/mobile';
+import { installFakeSync } from '../test-support/fake-sync';
 import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
@@ -315,8 +316,48 @@ function resetStore(overrides?: {
     pendingCredentialPrompt: null,
     pendingCredentialRetry: null,
     syncOutbox: [],
-    syncOutboxFailure: null,
+    syncPosition: null,
   });
+}
+
+
+/**
+ * 동기화 루프가 새로 묻는 길(팀 목록·변경 감시)에 옛 서버처럼 답한다 — 이 시험들은 로그인·볼트를 보며, 각 시험의 fetch 흉내는
+ * 그 길을 모른다. 흉내가 답하지 못하면(던지면) 팀 목록은 404(팀을 모르는 서버), 감시는 끊을 때까지 기다린다.
+ */
+function withLoopDefaults(
+  inner: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+): typeof globalThis.fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const fallback = (): Promise<Response> | null => {
+      if (url.pathname === '/teams' && method === 'GET') {
+        return Promise.resolve(new Response('{"error":"not found"}', { status: 404 }));
+      }
+      if (url.pathname === '/sync/watch') {
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          if (signal?.aborted) {
+            abort();
+          } else {
+            signal?.addEventListener('abort', abort);
+          }
+        });
+      }
+      return null;
+    };
+    try {
+      return await inner(input, init);
+    } catch (error) {
+      const answer = fallback();
+      if (answer) {
+        return answer;
+      }
+      throw error;
+    }
+  }) as typeof globalThis.fetch;
 }
 
 describe('useMobileAppStore vault flows', () => {
@@ -327,7 +368,7 @@ describe('useMobileAppStore vault flows', () => {
   >();
 
   beforeAll(() => {
-    globalThis.fetch = fetchMock as typeof globalThis.fetch;
+    globalThis.fetch = withLoopDefaults(fetchMock);
   });
 
   afterAll(() => {
@@ -427,9 +468,10 @@ describe('useMobileAppStore vault flows', () => {
       dekVerifierBase64: (captured.setupBody as { dekVerifierBase64?: string })
         ?.dekVerifierBase64,
     });
-    expect(
-      fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-    ).toEqual(['/auth/vault', '/auth/refresh', '/api/info', '/sync']);
+    const paths = fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname);
+    // 설정 → 세션 갱신 → 서버 정보 → 동기화 루프(팀 목록·받기·변경 감시).
+    expect(paths.slice(0, 3)).toEqual(['/auth/vault', '/auth/refresh', '/api/info']);
+    expect(paths).toContain('/sync');
   });
 
   it('does not apply an in-flight vault setup after the server changes', async () => {
@@ -481,56 +523,6 @@ describe('useMobileAppStore vault flows', () => {
       expect.anything(),
       expect.objectContaining({ service: VAULT_DEK_SERVICE }),
     );
-  });
-
-  it('does not swallow a server change during post-reset recovery upload', async () => {
-    const session = createSetupRequiredAuthSession();
-    let resolveSyncResponse!: (response: Response) => void;
-    const syncResponse = new Promise<Response>(resolve => {
-      resolveSyncResponse = resolve;
-    });
-    let markSyncRequestStarted!: () => void;
-    const syncRequestStarted = new Promise<void>(resolve => {
-      markSyncRequestStarted = resolve;
-    });
-    fetchMock.mockImplementation(async (input, init) => {
-      const path = new URL(String(input)).pathname;
-      if (path === '/auth/vault' && init?.method === 'POST') {
-        return createJsonResponse({ epoch: 3, wrapRevision: 0 });
-      }
-      if (path === '/sync' && init?.method === 'POST') {
-        markSyncRequestStarted();
-        return syncResponse;
-      }
-      throw new Error(`unexpected fetch path: ${path}`);
-    });
-
-    await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(session),
-        vault: { status: 'setup-required', epoch: 2 },
-      });
-      useMobileAppStore.setState({ hosts: [createHostRecord()] });
-    });
-
-    const setupPromise = useMobileAppStore
-      .getState()
-      .setupVault('correct horse battery');
-    await syncRequestStarted;
-    await act(async () => {
-      useMobileAppStore.setState(state => ({
-        settings: {
-          ...state.settings,
-          serverUrl: 'https://other.example.com',
-        },
-      }));
-    });
-    resolveSyncResponse(createJsonResponse({ revision: 4 }, 202));
-
-    await expect(setupPromise).rejects.toThrow(
-      '로그인 계정 또는 서버가 변경되어 동기화 볼트 작업을 취소했습니다.',
-    );
-    expect(useMobileAppStore.getState().syncStatus.status).not.toBe('error');
   });
 
   it('switches to the unlock flow when another device already set the vault up', async () => {
@@ -629,6 +621,8 @@ describe('useMobileAppStore vault flows', () => {
     });
     expect(useMobileAppStore.getState().vault.status).toBe('locked');
     expect(useMobileAppStore.getState().hosts).toHaveLength(0);
+    // 잠긴 동안은 개인 볼트를 받지 않는다 — 풀지 못해 버릴 것이다.
+    expect(ifNoneMatchSeen).toEqual([]);
 
     // 올바른 암호로 잠금해제 → 두 번째 요청은 If-None-Match 를 보내면 안 되고(잠긴 fetch
     // 가 revision 을 저장하지 않았으므로) 200 으로 데이터를 받아 디코드한다.
@@ -639,8 +633,53 @@ describe('useMobileAppStore vault flows', () => {
     const state = useMobileAppStore.getState();
     expect(state.vault.status).toBe('unlocked');
     expect(state.hosts).toHaveLength(1);
-    // 두 요청 모두 If-None-Match 없이(null) 나가야 한다 — 잠긴 fetch 가 "5" 를 저장하지 않음.
-    expect(ifNoneMatchSeen).toEqual([null, null]);
+    // 잠긴 동안은 받지 않는다(받아도 풀지 못해 버린다). 잠금 해제 때의 받기는 If-None-Match 없이(null) 나가야 한다 — 잠긴
+    // 동안 "5" 를 저장해 두지 않았다.
+    expect(ifNoneMatchSeen).toEqual([null]);
+  });
+
+  it('does not download the vault while the server requires moving the old vault to end-to-end encryption', async () => {
+    // 옛 볼트(키를 서버가 줌)라도 서버가 종단간 암호화로 옮기기를 요구하면 옮기기 전까지는 들이지 않는다 — 받아도 버릴 것이니
+    // 받지도 않는다.
+    const keyBase64 = fromByteArray(randomBytes(32));
+    const legacy = createLegacyAuthSession(keyBase64);
+    const session: AuthSession = {
+      ...legacy,
+      vaultBootstrap: { version: 1, keyBase64, e2eeRequired: true },
+    };
+    const syncPaths: string[] = [];
+    fetchMock.mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/api/info') {
+        return serverInfoResponse();
+      }
+      if (path.startsWith('/sync')) {
+        syncPaths.push(path);
+        return createJsonResponse(
+          {
+            ...buildEmptySyncPayload(),
+            hosts: [createEncryptedRecord('host-1', createHostRecord(), keyBase64)],
+          },
+          200,
+          '"5"',
+        );
+      }
+      throw new Error(`unexpected fetch path: ${path}`);
+    });
+
+    mockVaultDekInKeychain(null);
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(session) });
+    });
+    await act(async () => {
+      await useMobileAppStore.getState().syncNow();
+    });
+
+    const state = useMobileAppStore.getState();
+    expect(state.vault).toEqual({ status: 'legacy', epoch: 0, migrationRequired: true });
+    expect(state.hosts).toHaveLength(0);
+    expect(syncPaths).toEqual([]);
+    expect(state.syncStatus.status).toBe('ready');
   });
 
   it('unlocks with the correct passphrase and rejects a wrong one', async () => {
@@ -929,8 +968,11 @@ describe('useMobileAppStore vault flows', () => {
       useMobileAppStore.setState({ vaultMigrationDeferred: true });
     });
     const pendingSync = useMobileAppStore.getState().syncNow();
-    for (let attempt = 0; attempt < 10 && !resolveOldSync; attempt += 1) {
-      await Promise.resolve();
+    // 루프가 서버 정보·팀 목록을 거쳐 받기에 닿을 때까지 기다린다.
+    for (let attempt = 0; attempt < 100 && !resolveOldSync; attempt += 1) {
+      await act(async () => {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      });
     }
     expect(resolveOldSync).not.toBeNull();
 
@@ -1618,10 +1660,12 @@ describe('useMobileAppStore vault flows', () => {
     );
     const pullIndex = fetchMock.mock.calls.findIndex(
       ([input, init]) =>
-        new URL(String(input)).pathname === '/sync' && !init?.method,
+        new URL(String(input)).pathname === '/sync' && (init?.method ?? 'GET') === 'GET',
     );
-    expect(pushIndex).toBeGreaterThanOrEqual(0);
-    expect(pullIndex).toBeGreaterThan(pushIndex);
+    // 새 세대의 첫 맞추기는 받기부터(빈 서버) — 그래도 로컬은 지우지 않고 서버에 없는 것으로 올린다.
+    expect(pullIndex).toBeGreaterThanOrEqual(0);
+    expect(pushIndex).toBeGreaterThan(pullIndex);
+    expect(useMobileAppStore.getState().hosts).toHaveLength(1);
   });
 
   it('floors a stale post-setup refresh descriptor to the synthesized epoch', async () => {
@@ -1669,66 +1713,6 @@ describe('useMobileAppStore vault flows', () => {
     // 게시된 세션 descriptor 가 낡은 epoch 1 이 아니라 floor 된 epoch 3 이어야 한다.
     expect(state.auth.session?.vaultBootstrap.epoch).toBe(3);
     expect(state.auth.session?.vaultBootstrap.version).toBe(2);
-  });
-
-  it('re-uploads local data instead of applying an empty server snapshot', async () => {
-    // 서버가 진짜 비어 있으면(tombstone 0 = 초기화 직후/유실) 빈 스냅샷으로 로컬을
-    // 비우는 대신 로컬을 재업로드한다 — 데스크톱과 같은 자연 복구 규칙. 재설정 직후
-    // 복구 push 가 실패했어도 폴링이 이 경로로 스스로 치유한다.
-    const kdf = createVaultKdfDescriptor();
-    const dek = randomBytes(32);
-    const wrappedDekBase64 = wrapVaultDek(
-      dek,
-      deriveFakeKekForPassphrase('pass', kdf.saltBase64),
-    );
-    const session = createV2AuthSession(wrappedDekBase64, kdf, {
-      epoch: 3,
-      dekVerifierBase64: computeVaultDekVerifier(dek),
-    });
-
-    const pushedPayloads: Array<{ hosts?: unknown[] }> = [];
-    fetchMock.mockImplementation(async (input, init) => {
-      const path = new URL(String(input)).pathname;
-      if (path === '/api/info') {
-        return serverInfoResponse();
-      }
-      if (path === '/sync' && init?.method === 'POST') {
-        pushedPayloads.push(
-          JSON.parse(String(init.body)) as { hosts?: unknown[] },
-        );
-        return createJsonResponse({ revision: 4 }, 202);
-      }
-      if (path === '/sync') {
-        return createJsonResponse(buildEmptySyncPayload(), 200, '"3"');
-      }
-      throw new Error(`unexpected fetch path: ${path}`);
-    });
-
-    await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(session),
-        vault: {
-          status: 'unlocked',
-          dekBase64: fromByteArray(dek),
-          wrappedDekBase64,
-          kdf,
-          epoch: 3,
-          wrapRevision: 0,
-        },
-      });
-      useMobileAppStore.setState({ hosts: [createHostRecord()] });
-    });
-
-    await act(async () => {
-      await useMobileAppStore.getState().syncNow();
-    });
-
-    const state = useMobileAppStore.getState();
-    // 로컬이 비워지지 않고 재업로드됐다.
-    expect(state.hosts).toHaveLength(1);
-    expect(pushedPayloads).toHaveLength(1);
-    expect(pushedPayloads[0]?.hosts).toHaveLength(1);
-    expect(state.syncStatus.status).toBe('ready');
   });
 
   it('reconciles a vault-reset 409 from empty-server recovery without wiping local data', async () => {
@@ -1840,11 +1824,9 @@ describe('useMobileAppStore vault flows', () => {
 
     const state = useMobileAppStore.getState();
     expect(state.vault.status).toBe('unlocked');
-    // 로컬 데이터가 살아 있고, pull 은 시도되지 않았다.
+    // 빈 서버를 먼저 받았지만 로컬 데이터는 살아 있다(서버에 없는 로컬은 올릴 것이다) — 올리기가 실패해도 남는다.
+    expect(pullAttempted).toBe(true);
     expect(state.hosts).toHaveLength(1);
-    expect(pullAttempted).toBe(false);
-    expect(state.syncStatus.status).toBe('error');
-    expect(state.syncStatus.pendingPush).toBe(true);
   });
 
   it('changes the passphrase by rewrapping the same DEK', async () => {
@@ -2318,151 +2300,6 @@ describe('useMobileAppStore vault flows', () => {
     appStateSpy.mockRestore();
   });
 
-  // 서버를 옛 버전으로 되돌리면 /sync/watch 가 404 다. 일시 오류로 보면 2초·5초… 뒤 대기만 다시
-  // 두드리며 그동안 아무것도 당기지 않는다. 옛 서버처럼 30초 폴링으로 물러서야 한다.
-  it('falls back to 30s polling when the server does not know the watch', async () => {
-    const keyBase64 = Buffer.alloc(32, 3).toString('base64');
-    const session = createLegacyAuthSession(keyBase64);
-    let watches = 0;
-    fetchMock.mockImplementation(async (input, init) => {
-      const path = new URL(String(input)).pathname;
-      if (path === '/api/info') {
-        return createJsonResponse({
-          serverVersion: 'test',
-          capabilities: {
-            sync: { awsProfiles: true, watch: true },
-            sessions: { awsSsm: true },
-            vault: { e2ee: true },
-          },
-        });
-      }
-      if (path === '/sync' && init?.method !== 'POST') {
-        return createJsonResponse(buildEmptySyncPayload(), 200, '"9"');
-      }
-      if (path === '/sync/watch') {
-        watches += 1;
-        return createJsonResponse({ error: 'not found' }, 404);
-      }
-      throw new Error(`unexpected fetch path: ${path}`);
-    });
-
-    const appStateSpy = jest.spyOn(AppState, 'addEventListener');
-    await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(session),
-        vault: { status: 'legacy', epoch: 0, migrationRequired: false },
-      });
-      await useMobileAppStore.getState().syncNow();
-    });
-    const onAppStateChange = appStateSpy.mock.calls.find(
-      ([event]) => event === 'change',
-    )?.[1] as ((state: string) => void) | undefined;
-    expect(onAppStateChange).toBeDefined();
-
-    await act(async () => {
-      onAppStateChange?.('active');
-    });
-    // 오류로 봤다면 늦어도 2.4초(2초 ±20%) 안에 대기를 다시 두드린다. 그보다 길게 지켜본다.
-    for (let attempt = 0; attempt < 13; attempt += 1) {
-      await act(async () => {
-        await new Promise(resolve => setTimeout(resolve, 200));
-      });
-    }
-    expect(watches).toBe(1);
-    expect(useMobileAppStore.getState().syncStatus.status).toBe('ready');
-
-    await act(async () => {
-      onAppStateChange?.('background');
-    });
-    appStateSpy.mockRestore();
-  });
-
-  it('pushes the outbox before pulling so an offline edit is not overwritten', async () => {
-    // 앱을 켜 둔 채 네트워크가 돌아오면 30초 폴링이 pull 만 했다 — 큐는 영영 안 밀리고,
-    // 화면은 "동기화 최신" 이라고 말하면서 대기 건수만 남았다. 더 나쁜 것은 순서다:
-    // pull 이 먼저 로컬을 덮으면 큐에 남은 항목이 방금 덮인 서버 값을 되돌려 보낸다.
-    const keyBase64 = Buffer.alloc(32, 3).toString('base64');
-    const session = createLegacyAuthSession(keyBase64);
-    const calls: string[] = [];
-    fetchMock.mockImplementation(async (input, init) => {
-      const path = new URL(String(input)).pathname;
-      if (path === '/api/info') {
-        return serverInfoResponse();
-      }
-      if (path === '/sync') {
-        calls.push(init?.method === 'POST' ? 'push' : 'pull');
-        if (init?.method === 'POST') {
-          return createJsonResponse('', 202);
-        }
-        return createJsonResponse(buildEmptySyncPayload(), 200, '"9"');
-      }
-      throw new Error(`unexpected fetch path: ${path}`);
-    });
-
-    await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(session),
-        vault: { status: 'legacy', epoch: 0, migrationRequired: false },
-      });
-      useMobileAppStore.setState({
-        hosts: [offlineEditedHost()],
-        syncOutbox: [{ kind: 'hosts', id: 'host-1', op: 'upsert' }],
-      });
-      await useMobileAppStore.getState().syncNow();
-    });
-
-    // 미는 것이 먼저다. (뒤에 push 가 하나 더 붙는 것은 별개의 기존 동작 — 서버 스냅샷이
-    // 통째로 비어 있으면 로컬을 지우는 대신 재업로드한다. 이 시험의 서버가 빈 응답이라 걸린다.)
-    expect(calls.slice(0, 2)).toEqual(['push', 'pull']);
-    // 밀고 나면 대기 표시가 사라져야 한다 — 이 줄이 안 사라지는 것이 사용자가 본 증상이다.
-    expect(useMobileAppStore.getState().syncOutbox).toEqual([]);
-    expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(false);
-  });
-
-  it('keeps unpushed local changes on top of a pulled snapshot', async () => {
-    // 밀지 못해도 **당기기를 막지 않는다** — 못 미는 이유가 볼트가 아직 확정되지 않아서일
-    // 수 있고(그 확정을 pull 이 한다), 그때 pull 까지 멈추면 서로를 기다리다 동기화가 죽는다.
-    // 대신 아직 못 올린 변경은 서버 값 위에 다시 얹어 지킨다.
-    const keyBase64 = Buffer.alloc(32, 4).toString('base64');
-    const session = createLegacyAuthSession(keyBase64);
-    const calls: string[] = [];
-    fetchMock.mockImplementation(async (input, init) => {
-      const path = new URL(String(input)).pathname;
-      if (path === '/api/info') {
-        return serverInfoResponse();
-      }
-      if (path === '/sync') {
-        calls.push(init?.method === 'POST' ? 'push' : 'pull');
-        if (init?.method === 'POST') {
-          throw new Error('network down');
-        }
-        return createJsonResponse(buildEmptySyncPayload(), 200, '"9"');
-      }
-      throw new Error(`unexpected fetch path: ${path}`);
-    });
-
-    await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(session),
-        vault: { status: 'legacy', epoch: 0, migrationRequired: false },
-      });
-      useMobileAppStore.setState({
-        hosts: [offlineEditedHost()],
-        syncOutbox: [{ kind: 'hosts', id: 'host-1', op: 'upsert' }],
-      });
-      await useMobileAppStore.getState().syncNow();
-    });
-
-    // 밀기가 실패해도 당기기는 돈다.
-    expect(calls.slice(0, 2)).toEqual(['push', 'pull']);
-    // 서버에 없는 로컬 변경이 살아남아야 한다. 지워지면 큐도 그 레코드를 못 찾아 버려진다.
-    expect(useMobileAppStore.getState().hosts).toHaveLength(1);
-    expect(useMobileAppStore.getState().syncOutbox).toHaveLength(1);
-    // 이유는 남기되 화면에 떠벌리지 않는다 — 상태 한 줄이 말해 준다.
-    expect(useMobileAppStore.getState().syncOutboxFailure?.message).toContain(
-      'network down',
-    );
-  });
   it('keeps an unpushed secret from being wiped by a pulled snapshot', async () => {
     // pull 은 비밀 맵을 서버 것으로 통째로 덮는다. 아직 못 올린 비밀이 여기서 사라지면
     // 큐 항목은 보낼 것을 못 찾아 조용히 버려진다 — 호스트만 남고 비밀번호가 증발한다.
@@ -2508,29 +2345,20 @@ describe('useMobileAppStore vault flows', () => {
     expect(
       useMobileAppStore.getState().secretsByRef['secret-1']?.password,
     ).toBe('hunter2');
-    expect(useMobileAppStore.getState().syncOutbox).toHaveLength(2);
   });
 
   it('shows a sync error once retrying the push did not help', async () => {
-    // 밀기가 계속 실패해도 당기기만 되면 화면이 "최신" 이라고 말하던 것을 막는다.
+    // 한 번 실패는 흔하다(잠깐 끊김) — 루프가 곧 다시 한다. 다시 해도 안 되면 그때 화면에 오류를 보인다.
     const keyBase64 = Buffer.alloc(32, 7).toString('base64');
     const session = createLegacyAuthSession(keyBase64);
     let pushFails = true;
-    fetchMock.mockImplementation(async (input, init) => {
-      const path = new URL(String(input)).pathname;
-      if (path === '/api/info') {
-        return serverInfoResponse();
-      }
-      if (path === '/sync') {
-        if (init?.method === 'POST') {
-          if (pushFails) {
-            throw new Error('push rejected');
-          }
-          return createJsonResponse('', 202);
+    const fake = installFakeSync({
+      routes: (url, init) => {
+        if (pushFails && url.pathname === '/sync' && init?.method === 'POST') {
+          throw new Error('push rejected');
         }
-        return createJsonResponse(buildEmptySyncPayload(), 200, '"9"');
-      }
-      throw new Error(`unexpected fetch path: ${path}`);
+        return undefined;
+      },
     });
 
     await act(async () => {
@@ -2538,12 +2366,7 @@ describe('useMobileAppStore vault flows', () => {
         auth: createAuthenticatedState(session),
         vault: { status: 'legacy', epoch: 0, migrationRequired: false },
       });
-      useMobileAppStore.setState({
-        hosts: [offlineEditedHost()],
-        syncOutbox: [{ kind: 'hosts', id: 'host-1', op: 'upsert' }],
-      });
-      // 밀기만 시킨다. syncNow 로 돌리면 당기기 쪽 실패까지 섞여 무엇이 상태를 바꿨는지
-      // 가려진다(서버 스냅샷이 비면 로컬 재업로드가 따로 돌아 그것도 실패한다).
+      useMobileAppStore.setState({ hosts: [offlineEditedHost()] });
       await useMobileAppStore.getState().flushSyncOutbox();
     });
     // 한 번 실패로는 오류라고 하지 않는다.
@@ -2562,11 +2385,13 @@ describe('useMobileAppStore vault flows', () => {
     await act(async () => {
       await useMobileAppStore.getState().flushSyncOutbox();
     });
+    expect(fake.personalRecord('hosts', 'host-1')).toBeDefined();
     expect(useMobileAppStore.getState().syncStatus.status).toBe('ready');
     expect(useMobileAppStore.getState().syncStatus.errorMessage).toBeNull();
     expect(
       useMobileAppStore.getState().syncStatus.lastSuccessfulSyncAt,
     ).toBeTruthy();
+    globalThis.fetch = withLoopDefaults(fetchMock);
   });
   it('does not apply a pulled snapshot before the keychain secrets are restored', async () => {
     // 콜드스타트에서는 Keychain 복원과 동기화가 같이 시작된다. 복원 전에 적용하면 그 시점의
@@ -2623,5 +2448,60 @@ describe('useMobileAppStore vault flows', () => {
         .syncOutbox.map(entry => entry.kind)
         .sort(),
     ).toEqual(['hosts', 'secrets']);
+  });
+  // 동기화 암호를 초기화하면 서버가 모든 팀에서 빼고 혼자인 팀은 지운다 — 확인 창이 알리려고 묻는다(2026-11-02 리뷰).
+  it('lists the teams a vault reset would leave, from the server or else from this phone', async () => {
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(
+          createV2AuthSession('', createVaultKdfDescriptor()),
+        ),
+        vault: { status: 'locked' } as never,
+      });
+    });
+    fetchMock.mockImplementation(async input => {
+      if (new URL(String(input)).pathname === '/teams') {
+        return createJsonResponse({
+          teams: [
+            { id: 't-2', name: 'Solo', role: 'owner', wrappedTeamDek: 'w', dataFloor: 0, memberCount: 1, createdAt: '' },
+            { id: 't-1', name: 'Acme', role: 'member', wrappedTeamDek: 'w', dataFloor: 0, memberCount: 3, createdAt: '' },
+          ],
+        });
+      }
+      return createJsonResponse({ error: 'unexpected' }, 404);
+    });
+    await expect(
+      useMobileAppStore.getState().listTeamsLeftOnVaultReset(),
+    ).resolves.toEqual([
+      { name: 'Acme', soleMember: false },
+      { name: 'Solo', soleMember: true },
+    ]);
+
+    useMobileAppStore.setState({
+      teamVaults: [
+        {
+          id: 't-1',
+          name: 'Acme',
+          role: 'member',
+          wrappedTeamDek: 'w',
+          state: 'ready',
+          errorMessage: null,
+          hosts: [],
+          groups: [],
+          knownHosts: [],
+          awsProfiles: [],
+          tailnets: [],
+          snippets: [],
+          hostPrefs: [],
+        },
+      ],
+      teamSecrets: {},
+    });
+    fetchMock.mockImplementation(async () =>
+      createJsonResponse({ error: 'down' }, 500),
+    );
+    await expect(
+      useMobileAppStore.getState().listTeamsLeftOnVaultReset(),
+    ).resolves.toEqual([{ name: 'Acme', soleMember: null }]);
   });
 });

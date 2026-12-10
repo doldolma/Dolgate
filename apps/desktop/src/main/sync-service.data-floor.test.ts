@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostRecord } from "@shared";
 import type { AuthSyncContext } from "./auth-service";
+import { FakeSyncServer, fetchViaFakeServer } from "./sync-loop-server.test-support";
 
 // 계정의 데이터 수준을 서버에 알리는 헤더. 서버는 페이로드가 암호문이라 안을 볼 수 없어서, 이
 // 헤더가 없으면 옛 클라이언트가 RDP 호스트를 받아 화면이 비거나 레코드를 SSH 로 고쳐 되올린다.
@@ -72,8 +73,11 @@ async function createHarness(hosts: HostRecord[]) {
     getAccessToken: vi.fn(() => CONTEXT.accessToken),
     refreshSession: vi.fn(),
     handleVaultDekRejected: vi.fn(),
+    forceUnauthenticated: vi.fn(),
     getVaultStatus: vi.fn(() => "unlocked"),
     noteServerVaultSupport: vi.fn(),
+    noteServerWebauthnSupport: vi.fn(),
+    noteServerDataFloorSupport: vi.fn(),
   };
   const emptyRepository = {
     list: vi.fn(() => []),
@@ -109,39 +113,17 @@ async function createHarness(hosts: HostRecord[]) {
   return service;
 }
 
-/**
- * push 요청의 헤더를 잡아 둔다.
- *
- * `withAccessToken` 이 헤더를 `Headers` 인스턴스로 다시 만들어 넘기므로, 객체 스프레드로 읽으면
- * 항상 비어 보인다. Headers 로 감싸 읽는다.
- */
+/** 가짜 서버로 잇고, 올리기(POST /sync) 요청의 헤더를 잡아 둔다. */
 function stubFetch() {
   const pushHeaders: Headers[] = [];
+  const server = new FakeSyncServer();
+  server.addUser(CONTEXT.userId);
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (url: URL, init?: RequestInit) => {
-      if (new URL(String(url)).pathname === "/api/info") {
-        return new Response(
-          JSON.stringify({
-            capabilities: {
-              sync: { awsProfiles: true },
-              vault: { e2ee: true },
-            },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+    fetchViaFakeServer(server, CONTEXT.userId, ({ path, method, headers }) => {
+      if (method === "POST" && path === "/sync") {
+        pushHeaders.push(headers);
       }
-      if (init?.method === "POST") {
-        pushHeaders.push(new Headers(init.headers ?? {}));
-        return new Response(JSON.stringify({ revision: 2 }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ hosts: [] }), {
-        status: 200,
-        headers: { "content-type": "application/json", etag: '"2"' },
-      });
     }),
   );
   return pushHeaders;
@@ -164,7 +146,8 @@ describe("계정 데이터 수준 헤더", () => {
     const service = await createHarness([SSH_HOST, RDP_HOST]);
     const headers = stubFetch();
 
-    await service.pushDirty();
+    await service.bootstrap();
+    service.pause();
 
     expect(headers.at(-1)?.get("X-Dolgate-Sync-Data-Floor")).toBe("1");
   });
@@ -181,7 +164,8 @@ describe("계정 데이터 수준 헤더", () => {
     const service = await createHarness([SSH_HOST, futureHost]);
     const headers = stubFetch();
 
-    await service.pushDirty();
+    await service.bootstrap();
+    service.pause();
 
     expect(headers.at(-1)?.get("X-Dolgate-Sync-Data-Floor")).toBe("1");
   });
@@ -193,7 +177,8 @@ describe("계정 데이터 수준 헤더", () => {
     const service = await createHarness([SSH_HOST]);
     const headers = stubFetch();
 
-    await service.pushDirty();
+    await service.bootstrap();
+    service.pause();
 
     expect(headers.at(-1)?.get("X-Dolgate-Sync-Data-Floor")).toBe("0");
   });

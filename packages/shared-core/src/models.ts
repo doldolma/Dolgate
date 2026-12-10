@@ -1255,6 +1255,11 @@ export interface TermiusImportHostPreview {
   hasPassword: boolean;
   hasPrivateKey: boolean;
   identityName: string | null;
+  /**
+   * 가져오면 만들 비밀번호·SSH 키를 가리키는 키 — 같은 ID 를 쓰는 호스트는 같다(하나만 만든다). 가져올 비밀값이 없으면
+   * null. 화면은 이것으로 '함께 공유' 수를 센다.
+   */
+  secretKey?: string | null;
 }
 
 export interface TermiusProbeResult {
@@ -1269,6 +1274,16 @@ export interface TermiusProbeResult {
   } | null;
   groups: TermiusImportGroupPreview[];
   hosts: TermiusImportHostPreview[];
+}
+
+/**
+ * AWS 가져오기를 넣을 볼트(팀 AWS 프로필은 그 팀에 있어 팀으로 바로 가져온다 — 다른 가져오기는 개인으로만 한다). 없거나
+ * 개인이면 개인 볼트, 팀이면 그 팀 볼트에 바로 쓴다. shareSecrets 는 팀일 때 비밀번호·SSH 키를 팀에 함께 넣을지다(기본 켬).
+ * 끄면 팀에는 넣지 않고 그 호스트의 내 자격 증명에 둔다 — 팀원은 처음 붙을 때 자기 것을 넣는다.
+ */
+export interface ImportVaultTarget {
+  vaultId?: string | null;
+  shareSecrets?: boolean;
 }
 
 export interface TermiusImportSelectionInput {
@@ -1588,6 +1603,13 @@ export interface AppSettings extends TerminalAppearanceSettings {
    * 여러 군데 지나는데, 선택으로 두면 한 곳만 빠뜨려도 컴파일러가 못 잡고 조용히 사라진다.
    */
   rdpDrivesByHostId: Record<string, RdpDriveShare[]>;
+  /**
+   * 개발자 모드. 켜진 기기에서만 아직 실험 중인 팀 기능이 보인다. **기기 로컬 전용이다 — 동기화하지 않는다.**
+   *
+   * 읽을 때는 늘 정해진 값이다 — 사용자가 고른 적이 없으면 빌드에 따른 기본값(개발 빌드 켬, 배포판 꺼짐)을 준다.
+   * `tailnetHostname` 과 같은 이유로 선택 필드가 아니다.
+   */
+  developerMode: boolean;
   dismissedUpdateVersion?: string | null;
   updatedAt: string;
 }
@@ -1945,6 +1967,11 @@ export interface DesktopWindowState {
    * 다시 내려오게 한다 — 원격 화면이나 터미널이 화면을 온전히 쓰게 하기 위해서다.
    */
   isFullScreen: boolean;
+  /**
+   * 창이 보이는지 — 내리거나(최소화) 숨기면 false. 메인 창은 숨어도 페이지가 늘 '보임'이라(backgroundThrottling 끔)
+   * 주기적으로 서버에 묻는 화면은 이것을 보고 쉰다. 없으면(모르면) 보이는 것으로 본다 — 모를 때 쉬면 화면이 멈춘다.
+   */
+  isVisible?: boolean;
 }
 
 export interface TerminalThemePreset {
@@ -2015,11 +2042,18 @@ export interface AwsStaticProfileDraft {
   region?: string | null;
 }
 
-export interface AwsStaticProfileCreateInput extends AwsStaticProfileDraft {
+/**
+ * 관리할 볼트. 설정 화면의 팀 묶음에서 만들고 고칠 때만 싣는다 — 없거나 "personal" 이면 개인 볼트(지금까지와 같다).
+ */
+export interface AwsProfileVaultTarget {
+  vaultId?: string | null;
+}
+
+export interface AwsStaticProfileCreateInput extends AwsStaticProfileDraft, AwsProfileVaultTarget {
   kind: "static";
 }
 
-export interface AwsSsoProfilePrepareInput {
+export interface AwsSsoProfilePrepareInput extends AwsProfileVaultTarget {
   profileName: string;
   ssoStartUrl: string;
   ssoRegion: string;
@@ -2058,7 +2092,7 @@ export interface AwsSsoProfileCreateInput extends AwsSsoProfilePrepareInput {
   ssoRoleName: string;
 }
 
-export interface AwsRoleProfileCreateInput {
+export interface AwsRoleProfileCreateInput extends AwsProfileVaultTarget {
   kind: "role";
   profileName: string;
   sourceProfileId?: string | null;
@@ -2072,16 +2106,16 @@ export type AwsProfileCreateInput =
   | AwsSsoProfileCreateInput
   | AwsRoleProfileCreateInput;
 
-export interface AwsProfileUpdateInput extends AwsStaticProfileDraft {
+export interface AwsProfileUpdateInput extends AwsStaticProfileDraft, AwsProfileVaultTarget {
   profileName: string;
 }
 
-export interface AwsProfileRegionUpdateInput {
+export interface AwsProfileRegionUpdateInput extends AwsProfileVaultTarget {
   profileName: string;
   region?: string | null;
 }
 
-export interface AwsProfileRenameInput {
+export interface AwsProfileRenameInput extends AwsProfileVaultTarget {
   profileName: string;
   nextProfileName: string;
 }
@@ -2130,6 +2164,17 @@ export const AWS_PROFILE_REGION_OPTIONS = [
   "us-west-2",
 ] as const;
 
+/**
+ * 이 기기에 키가 없어 붙을 수 없는 팀 정적 프로필 — 키를 넣을 곳(assume role 이면 그 원본). 팀에는 설정만 가고 정적
+ * 키는 동기화하지 않아 기기마다 넣는다.
+ */
+export interface AwsProfileMissingKey {
+  teamId: string;
+  profileId: string;
+  /** 팀에서의 원래 이름(화면에 보이는 이름). */
+  profileName: string;
+}
+
 export interface AwsProfileStatus {
   id: string | null;
   profileName: string;
@@ -2140,6 +2185,8 @@ export interface AwsProfileStatus {
   accountId?: string | null;
   arn?: string | null;
   errorMessage?: string | null;
+  /** 있으면 이 프로필로는 이 기기에 키를 넣기 전까지 붙을 수 없다. */
+  missingKey?: AwsProfileMissingKey | null;
 }
 
 export interface AwsProfileDetails extends AwsProfileStatus {
@@ -2631,6 +2678,11 @@ export type DnsOverrideDraft = LinkedDnsOverrideDraft | StaticDnsOverrideDraft;
 
 export type DnsOverrideResolvedRecord = (DnsOverrideRecord & {
   status: DnsOverrideStatus;
+  /**
+   * 같은 이름을 앞 볼트(개인 → 먼저 있는 팀)의 것이 적용하고 있으면 그 볼트 id. 이 줄은 켜져 있어도 쓰이지 않는다.
+   * status(켜 둔 상태)는 그대로 둔다 — 켜기·끄기는 그것을 본다.
+   */
+  appliedByVaultId?: string | null;
 });
 
 export function isLinkedDnsOverrideRecord(value: DnsOverrideRecord): value is LinkedDnsOverrideRecord {

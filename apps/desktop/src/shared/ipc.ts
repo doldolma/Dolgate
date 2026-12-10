@@ -1,3 +1,4 @@
+import type { ReplayCommandScanResult, ReplaySnapshot } from "../common/replay/replay-command-scan";
 import type {
   ActivityLogRecord,
   AiProviderId,
@@ -117,7 +118,11 @@ import type {
   WarpgateImportEvent,
   WarpgateTargetSummary,
 } from "@dolssh/shared-core";
-import type { SyncPayloadV2, SyncWatchResult } from "@dolssh/shared-core";
+import type { SyncKind, SyncPayloadV2 } from "@dolssh/shared-core";
+// 팀 역할은 shared-core 에 있다(모바일도 같은 규칙을 쓴다). 여기서는 받아 쓰기만 한다 — @shared 가 shared-core 를 함께 내보낸다.
+import type { TeamAssignableRole, TeamInviteRole, TeamRole } from "@dolssh/shared-core";
+// 팀 기록 본문도 모바일이 같은 모양으로 올리므로 shared-core 에 있다(team-history-crypto.ts).
+import type { TeamActivityBody } from "@dolssh/shared-core";
 import type {
   AiApiKeyStatus,
   AiApprovalResponse,
@@ -596,6 +601,61 @@ export interface DesktopConnectInput {
    * tmux=true 일 때만 의미가 있고, 비우면 코어가 최신 가정으로 동작한다.
    */
   tmuxVersion?: string;
+  /**
+   * 이번 시도에서 요청 창에 넣은 점프 호스트의 값(점프 호스트 id → 값). 그 홉의 저장된 것보다 먼저 쓰고,
+   * 붙으면 그 홉 제자리(팀 호스트는 내 자격 증명)에 저장한다.
+   */
+  jumpSecrets?: Record<string, HostSecretInput>;
+}
+
+/**
+ * 메인이 "이 호스트의 자격 증명을 넣어야 붙는다"고 알린다. 화면은 요청 창을 이 호스트로 띄운다 — 점프
+ * 체인이면 대상이 아니라 그 점프 호스트일 수 있다.
+ */
+export interface ConnectCredentialsNeeded {
+  /** 물어야 할 호스트(점프 호스트 또는 대상). */
+  hostId: string;
+  /** missing: 쓸 비밀번호가 없다(붙기 전에 안다). rejected: 그 홉이 인증을 거절했다. */
+  reason: "missing" | "rejected";
+  /** rejected 일 때 코어가 올린 문구. */
+  message?: string;
+  /**
+   * VNC·RDP 호스트 자신이 계정·비밀번호를 요구하거나 거절했을 때 그 까닭 코드 — 화면이 계정까지 묻는지와 문구를 고른다.
+   * 어느 쪽인지는 hostId 의 호스트 종류가 정한다.
+   */
+  failure?: import("./vnc").VncCredentialFailure | import("./rdp").RdpCredentialFailure;
+  /** 그 시도에서 VNC·RDP 가 쓴 계정. 계정까지 묻는 창에 미리 채운다(비밀이 아니다). */
+  username?: string;
+  /** 그 시도에서 RDP 가 쓴 도메인. 요청 창에 미리 채운다(비밀이 아니다). */
+  domain?: string;
+}
+
+export interface CredentialsNeededResult {
+  credentialsNeeded: ConnectCredentialsNeeded;
+}
+
+/**
+ * 붙지 못했고, 코어가 그 실패를 화면에 이미 알렸다(까닭 코드와 함께, 세션 이벤트로) — 탭은 그 알림이 그렸으니(실패 표시·재연결
+ * 예약) 화면 흐름은 다시 그리지 않는다. 메인은 그 시도의 통로를 닫고 끝냈다.
+ */
+export interface ConnectFailureReportedResult {
+  failureReported: true;
+}
+
+/**
+ * 한 접속 시도에서 요청 창에 넣은 값 — 대상의 것과 점프 호스트마다의 것. 저장된 것보다 먼저 쓰고, 붙으면 그 호스트
+ * 제자리(팀 호스트는 내 자격 증명)에 저장한다. 포트 포워딩·컨테이너·VNC 터널이 SSH 터미널·SFTP 처럼 받는다.
+ */
+export interface ConnectAttemptSecrets {
+  secrets?: HostSecretInput;
+  jumpSecrets?: Record<string, HostSecretInput>;
+  /**
+   * VNC 호스트 자신의 값(계정·비밀번호) — SSH 터널의 값(secrets·jumpSecrets)과 따로 싣는다. username 이 실려 있으면 빈 값이라도
+   * 그것을 쓴다(계정을 비워 VNC 암호로 붙기).
+   */
+  vncSecrets?: Pick<HostSecretInput, "username" | "password">;
+  /** RDP 호스트 자신의 값(계정·비밀번호·도메인) — 요청 창이 셋을 함께 받으므로 실려 있으면 셋 모두 이것을 쓴다. */
+  rdpSecrets?: Pick<HostSecretInput, "username" | "password" | "domain">;
 }
 
 export type AgentForwardingEndpointKind = "unix" | "windows-openssh-pipe";
@@ -638,6 +698,8 @@ export interface DesktopSftpConnectInput {
   hostId: string;
   endpointId: string;
   secrets?: HostSecretInput;
+  /** 이번 시도에서 요청 창에 넣은 점프 호스트의 값(DesktopConnectInput.jumpSecrets 와 같다). */
+  jumpSecrets?: Record<string, HostSecretInput>;
 }
 
 // main 프로세스가 점프(베스천) 호스트의 자격증명/신뢰키까지 해석한 결과. Go 코어의
@@ -1275,6 +1337,364 @@ export type TabCommandPayload =
   | { kind: "last" }
   | { kind: "reopen" };
 
+/**
+ * 팀 볼트 동기화 상태.
+ * - idle: 아직 돌지 않는다(막 생겼거나 볼트가 잠겼다)
+ * - ready: 돌고 있다
+ * - needs-rejoin: 팀 키를 열지 못했다 — 새 링크로 다시 들어와야 한다
+ * - outdated: 이 팀에 이 앱이 모르는 것이 있다 — 업데이트해야 한다
+ * - error: 마지막 동기화가 실패했다(다음 변경 때 다시 시도한다)
+ */
+export type TeamSyncStateName = "idle" | "ready" | "needs-rejoin" | "outdated" | "error";
+
+/** 서버가 남긴 멤버 변화(평문). 이메일은 그때의 것이다. */
+export interface TeamMemberChange {
+  type: "member_joined" | "member_left" | "member_removed" | "owner_changed" | "role_changed" | (string & {});
+  userId: string;
+  email?: string;
+  byUserId?: string;
+  byEmail?: string;
+  /** member_left 의 까닭(vault_reset·account_deleted)이나, 소유자가 저절로 바뀐 까닭(successor). */
+  reason?: string;
+  /** 들어온 사람의 역할(member_joined)이나 바뀐 역할(role_changed). */
+  role?: string;
+}
+
+/** 화면에 주는 팀 기록 한 줄. 앱 활동이면 activity, 멤버 변화면 memberChange 가 있다. */
+export interface TeamActivityItem {
+  seq: number;
+  id: string;
+  source: "app" | "server";
+  authorUserId: string;
+  authorEmail: string;
+  createdAt: string;
+  receivedAt: string;
+  activity: TeamActivityBody | null;
+  memberChange: TeamMemberChange | null;
+  /** 풀지 못한 줄 — 더 새 형식이면(업데이트하면 보인다) unsupported-version, 아니면 broken. */
+  unreadable: "unsupported-version" | "broken" | null;
+}
+
+/** 기록 화면의 CSV 내보내기 — 글은 화면이 지금 거른 줄로 만든다. */
+export interface LogsCsvExportInput {
+  content: string;
+  /** 저장 창에 미리 넣을 파일 이름. */
+  fileName: string;
+  /** 내보낸 줄 수 — 내보냈다는 기록에 남긴다. */
+  rowCount: number;
+  /** 팀 기록이면 그 팀 — 내보냈다는 줄이 그 팀 기록에도 남는다. */
+  vaultId?: string | null;
+}
+
+export interface LogsCsvExportResult {
+  canceled: boolean;
+  savedPath: string | null;
+}
+
+export interface TeamActivityQuery {
+  before?: number;
+  after?: number;
+  limit?: number;
+}
+
+/**
+ * 팀 녹화 상태. live 는 아직 받는 중(열면 그때까지 재생), cut 은 끝을 알리지 못하고 끊김, truncated 는 한 개
+ * 최대를 넘어 앞부분만, deleted 는 팀 녹화 한도로 지워짐.
+ */
+export type TeamReplayState = "live" | "ended" | "cut" | "truncated" | "deleted";
+
+/** 서버에 있는 팀 녹화 하나의 상태 — 기록 화면의 Replay 단추가 본다. */
+export interface TeamReplayStatus {
+  recordingId: string;
+  state: TeamReplayState;
+  authorEmail: string;
+  /** 서버에 온 구간 수. 0 이면 아직 볼 것이 없다(녹화한 쪽 앱이 첫 구간을 보내는 중). */
+  segmentCount: number;
+  /** 내가 받아 볼 수 있는지 — 관리자 이상이거나 내가 녹화한 것. 아니면 서버가 내주지 않는다. */
+  viewable: boolean;
+}
+
+/** 팀 볼트 레코드의 종류 — 팀 동기화의 종류와 같다(앱 설정은 팀에 없다). */
+export type TeamRecordKind = Exclude<SyncKind, "preferences">;
+
+/** 바뀐 것 묶음의 항목 하나 — 그 올리기가 고치거나 지운 레코드. */
+export interface TeamChangeItem {
+  kind: TeamRecordKind;
+  recordId: string;
+  /** 그 판의 이름(호스트 이름·그룹 경로·포워딩 이름 등). 풀지 못했으면 null. */
+  label: string | null;
+  /** 그 올리기가 지운 것인지(아니면 고쳤다). */
+  deleted: boolean;
+  /** 고친 것이고 그 뒤 이름이 바뀌었으면 지금 이름. */
+  currentLabel: string | null;
+}
+
+/** 한 번에 올라간 변경 — 같은 사람·같은 시각에 밀려난 이전 판들. 복원하면 그 판들이 지금 것으로 돌아온다. */
+export interface TeamChangeSet {
+  /** 묶음의 판 순번 범위(서버). 복원할 때 그대로 넘긴다. */
+  firstSeq: number;
+  lastSeq: number;
+  changedBy: string;
+  changedByEmail: string;
+  changedAt: string;
+  items: TeamChangeItem[];
+  /** 그 뒤에 다시 바뀐 레코드가 있다 — 복원하면 그 변경을 덮는다. */
+  changedLater: boolean;
+  /** 모두 지금 내용과 같다 — 이미 복원했거나 되돌려져 복원할 것이 없다. */
+  restored: boolean;
+}
+
+export interface TeamChangesPage {
+  sets: TeamChangeSet[];
+  /** 더 오래된 묶음을 받을 기준(listChanges 의 before). 끝이면 null. */
+  nextBefore: number | null;
+}
+
+/** 복원할 묶음을 가리키는 것. */
+export type TeamChangeRef = Pick<TeamChangeSet, "firstSeq" | "lastSeq" | "changedBy" | "changedAt">;
+
+/** 복원에 든 레코드 하나. */
+export interface TeamRestoredRecord {
+  kind: TeamRecordKind;
+  recordId: string;
+  label: string | null;
+}
+
+/** 복원에서 건너뛴 레코드. */
+export interface TeamRestoreSkipped extends TeamRestoredRecord {
+  /** other-vault: 다른 볼트에 같은 것이 있다. unreadable: 이 앱이 열 수 없다(다른 키로 잠김·모르는 종류). */
+  reason: "other-vault" | "unreadable";
+}
+
+/** 복원하면 덮게 되는, 그 뒤의 변경. */
+export interface TeamRestoreOverwrite extends TeamRestoredRecord {
+  /** 그 뒤에 바꾼 사람·시각. 지운 것을 그 뒤 다시 만든 것이면 알 수 없다(null). */
+  byEmail: string | null;
+  at: string | null;
+}
+
+export type TeamRestoreOutcome =
+  /** 남이 그 뒤에 바꾼 것을 덮게 된다 — 쓰지 않았다. 덮어도 되면 overwrite 로 다시 부른다. */
+  | { status: "needs-confirm"; overwrites: TeamRestoreOverwrite[] }
+  | {
+      status: "restored";
+      restored: TeamRestoredRecord[];
+      /** 복원한 것이 쓰는데 지워져 있어 함께 돌아온 것(비밀번호·점프 호스트 등). */
+      dependencies: TeamRestoredRecord[];
+      /** 다른 볼트에 같은 것이 있거나 이 앱이 열 수 없어 건너뛴 것. */
+      skipped: TeamRestoreSkipped[];
+    };
+
+/** 팀 녹화를 열 때 함께 받는 것. 이 기기의 녹화에는 없다. */
+export interface TeamReplayView {
+  teamId: string;
+  authorEmail: string;
+  state: TeamReplayState;
+  /** 녹화한 쪽 앱이 세션 동안 만들어 올린 명령 목록. 이 앱이 모르는 형식이 섞였으면 null(업데이트하면 보인다). */
+  commands: ReplayCommandScanResult | null;
+  /** 스냅샷이 있는 구간(재생 창 구간 번호)과 그 시각. 화면은 멀리 건너뛸 때 readSnapshot 으로 받는다. */
+  snapshots: Array<{ segment: number; atMs: number }>;
+}
+
+/** 재생 창이 처음 받는 것. 팀 녹화면 team 이 있다. */
+export interface SessionReplayView extends SessionReplayIndex {
+  team?: TeamReplayView;
+}
+
+/**
+ * 동기화 암호를 초기화하거나 탈퇴하면 빠질 팀 하나(두 확인 창이 알린다). 혼자인 팀은 서버에서도 지워진다 — 혼자인지는 서버 목록에서만
+ * 알아서, 못 읽었으면 null 이다.
+ */
+export interface TeamVaultResetItem {
+  name: string;
+  soleMember: boolean | null;
+}
+
+/** 이 기기에 있는 팀 하나. */
+export interface TeamListItem {
+  id: string;
+  name: string;
+  role: TeamRole;
+  syncState: TeamSyncStateName;
+  syncError: string | null;
+}
+
+export interface TeamMember {
+  userId: string;
+  email: string;
+  role: TeamRole;
+  /** 팀 키 사본을 올렸다(링크로 들어와 끝까지 마쳤다). */
+  hasKey: boolean;
+  addedBy: string;
+  addedByEmail: string;
+  addedAt: string;
+}
+
+export interface TeamInvite {
+  code: string;
+  createdBy: string;
+  createdByEmail: string;
+  /** 이 링크로 들어오는 사람의 역할. */
+  role: TeamInviteRole;
+  expiresAt: string;
+  useCount: number;
+  createdAt: string;
+  active: boolean;
+  revokedAt: string | null;
+  /**
+   * 다시 복사할 링크. 링크의 비밀값은 팀 키로 잠가 링크 기록에 함께 두므로 관리자 이상이 링크가 살아 있는
+   * 동안 다시 복사한다. 쓸 수 없는 링크와 그 칸이 없는 링크(이 기능 전에 만든 것)는 null 이다.
+   */
+  link: string | null;
+}
+
+/** 만든 초대 링크. 같은 링크를 관리자 이상이 링크 목록(`TeamInvite.link`)에서 다시 복사할 수 있다. */
+export interface TeamInviteCreated {
+  link: string;
+  invite: TeamInvite;
+}
+
+/** 링크를 열었을 때 참여 카드에 보일 것. */
+export interface TeamInviteInfo {
+  teamId: string;
+  teamName: string;
+  inviterEmail: string;
+  memberCount: number;
+  /** 들어가면 받을 역할. */
+  role: TeamInviteRole;
+  expiresAt: string;
+  /** 이 기기에 이미 그 팀이 있다. */
+  alreadyJoined: boolean;
+}
+
+/**
+ * 참여 카드에 띄울 것. 열 수 있는 링크면 팀 정보(`ok`), 아니면 왜 못 여는지다.
+ * - other-server: 다른 동기화 서버의 팀이다(그 서버로 로그인하면 들어갈 수 있다)
+ * - expired: 기한이 지났거나 취소됐거나 없는 링크다
+ * - update-required: 이 앱이 모르는 새 형식의 링크다
+ * - invalid: 잘린 링크다
+ */
+export type TeamInvitePreview =
+  | ({ status: "ok" } & TeamInviteInfo)
+  | { status: "other-server"; serverHost: string }
+  | { status: "expired" }
+  | { status: "update-required" }
+  | { status: "invalid" };
+
+/** 볼트 사이 복사에서 고른 것 — 호스트 여럿, 또는 그룹 여럿(하위 그룹과 호스트 통째로). */
+export type VaultCopySelection =
+  | { kind: 'hosts'; hostIds: string[] }
+  /** 그룹마다 놓은 자리 아래에 그 이름으로 간다. 그룹과 그 안의 그룹을 함께 고르면 바깥 그룹째 한 번 복사한다. */
+  | { kind: 'groups'; groupPaths: string[] }
+  /** 워크스페이스와 그 창의 호스트(호스트가 쓰는 것까지). 창은 복사본 호스트로 다시 잇는다. */
+  | { kind: 'workspaces'; workspaceIds: string[] };
+
+/** 개인 ↔ 팀(또는 팀 ↔ 팀) 복사. 볼트 id 는 'personal' 이나 팀 id 다. */
+export interface VaultCopyRequest {
+  sourceVaultId: string;
+  targetVaultId: string;
+  selection: VaultCopySelection;
+  /** 대상 볼트에서 놓을 그룹 경로. 없으면 맨 위. */
+  targetGroupPath?: string | null;
+  /**
+   * 대상이 팀일 때 호스트의 비밀번호·SSH 키도 팀에 함께 넣는다. 기본 켬. 끄면 복사한 사람의 내 자격 증명에만
+   * 두고, 다른 멤버는 처음 접속할 때 자기 것을 넣는다. AWS 정적 키와 tailnet auth key 는 이 값과 상관없이 대상
+   * 볼트에 따라가고, 팀이면 동기화하지 않아 복사한 기기에만 있다(팀에는 설정만).
+   */
+  shareSecrets?: boolean;
+}
+
+/** 확인 창에 보일 종류별 개수. */
+export interface VaultCopyCounts {
+  groups: number;
+  hosts: number;
+  /** 고르지 않았는데 함께 오는 호스트(점프·VNC 터널). hosts 에 들어 있다. */
+  dependencyHosts: number;
+  /**
+   * 비밀번호와 키 — 대상 볼트에 들어가는 것만 센다. 팀으로 갈 때는 호스트 비밀값뿐이다(AWS 정적 키·tailnet auth
+   * key 는 동기화하지 않아 복사한 기기에만 있다). 개인으로 가져올 때는 그 둘도 센다.
+   */
+  secrets: number;
+  knownHosts: number;
+  portForwards: number;
+  dnsOverrides: number;
+  snippets: number;
+  awsProfiles: number;
+  tailnets: number;
+  workspaces: number;
+}
+
+/** 팀 호스트에 쓰는 내 자격 증명 — 넣을 때. 비운 칸은 호스트 것을 쓴다. */
+export interface MyHostCredentialsInput {
+  username?: string;
+  authType?: AuthType;
+  password?: string;
+  passphrase?: string;
+  privateKeyPem?: string;
+  certificateText?: string;
+  domain?: string;
+  privateKeyPath?: string;
+  certificatePath?: string;
+}
+
+/** 내 자격 증명이 무엇을 담았는지(비밀값은 돌려주지 않는다). */
+export interface MyHostCredentialsSummary {
+  username: string | null;
+  authType: AuthType | null;
+  domain: string | null;
+  hasPassword: boolean;
+  hasPrivateKey: boolean;
+  hasCertificate: boolean;
+  hasPassphrase: boolean;
+}
+
+export interface VaultCopyResult {
+  /** 원본 호스트 id → 복사본 id. */
+  hostIds: Record<string, string>;
+  /** 원본 워크스페이스 id → 복사본 id(워크스페이스를 복사했을 때). */
+  workspaceIds: Record<string, string>;
+  counts: VaultCopyCounts;
+}
+
+/**
+ * 이 계정으로 팀을 쓸 수 있는지. 못 쓰면 화면은 팀 메뉴(Teams 탭)를 그리지 않는다.
+ * - signed-out: 로그인하지 않았다(계정 없이 쓰는 중 포함)
+ * - vault-locked: 볼트가 잠겨 있다
+ * - unsupported-vault: 팀 키를 감쌀 E2EE 볼트가 아니다(옛 볼트)
+ * - server-unsupported: 서버가 팀을 모른다(옛 자체 호스팅)
+ * - developer-mode-off: 이 기기에서 개발자 모드가 꺼져 있다(팀은 아직 실험 중인 기능이다)
+ */
+export type TeamAvailability =
+  | { available: true }
+  | {
+      available: false;
+      reason: "signed-out" | "vault-locked" | "unsupported-vault" | "server-unsupported" | "developer-mode-off";
+    };
+
+/** 이 기기에 있는 팀 볼트 하나와 그 그룹. 그룹 경로는 볼트 안에서만 유일해서 볼트마다 따로 준다. */
+export interface TeamVaultEntry extends TeamListItem {
+  groups: GroupRecord[];
+}
+
+/**
+ * 화면이 레코드의 볼트를 찾는 표. 레코드 모양은 그대로 두고, 팀 레코드의 id 로 그 팀을 찾는다 — id 는 볼트를
+ * 넘어 겹치지 않는다. 표에 없는 레코드는 개인 볼트 것이다.
+ *
+ * id 가 겹친 팀 레코드는 목록에 나오지 않으므로 표에도 없다(목록과 같은 규칙 — 개인이 이기고, 팀끼리는 먼저
+ * 있는 팀이 이긴다).
+ */
+export interface VaultIndex {
+  /** 이 기기의 팀 볼트. 개인 볼트는 늘 있으므로 따로 두지 않는다. */
+  teams: TeamVaultEntry[];
+  teamIdByHostId: Record<string, string>;
+  teamIdByWorkspaceId: Record<string, string>;
+  teamIdByPortForwardId: Record<string, string>;
+  teamIdByDnsOverrideId: Record<string, string>;
+  teamIdBySnippetId: Record<string, string>;
+  /** 팀 호스트에 둔 내 사용자 이름(내 자격 증명에 있을 때만). 화면은 팀 레코드의 이름 대신 이것을 보인다. */
+  myUsernameByHostId: Record<string, string>;
+}
+
 export interface DesktopApi {
   auth: {
     getState: () => Promise<AuthState>;
@@ -1314,7 +1734,6 @@ export interface DesktopApi {
      * 다른 기기의 변경을 기다린다(서버 롱폴링). 'changed' 면 지금 bootstrap 으로 당긴다.
      * 서버가 대기를 모르면 30초마다 'changed' 가 온다(live: false).
      */
-    watch: () => Promise<SyncWatchResult>;
     pushDirty: () => Promise<SyncStatus>;
     status: () => Promise<SyncStatus>;
     exportDecryptedSnapshot: () => Promise<SyncPayloadV2>;
@@ -1326,17 +1745,25 @@ export interface DesktopApi {
   };
   hosts: {
     list: () => Promise<HostRecord[]>;
+    /** vaultId 는 만들 볼트다. 없으면 개인, 팀 ID 면 그 팀 볼트(비밀값도 그 팀에 둔다). */
     create: (
       draft: HostDraft,
       secrets?: HostSecretInput,
+      vaultId?: string | null,
     ) => Promise<HostRecord>;
     update: (
       id: string,
       draft: HostDraft,
       secrets?: HostSecretInput,
     ) => Promise<HostRecord>;
-    remove: (id: string) => Promise<void>;
+    /** 한 번에 지운다 — 동기화와 다른 창 알림도 한 번이다. */
+    remove: (ids: string[]) => Promise<void>;
     setFavorite: (id: string, favorite: boolean) => Promise<HostRecord | null>;
+    /**
+     * SSH 로 붙을 사용자 이름을 둔다(사용자 이름이 없을 때 묻는 창). 개인 호스트는 레코드에, 팀 호스트는 내
+     * 자격 증명에 둔다 — 팀 레코드에 쓰면 팀 모두의 사용자 이름이 바뀐다.
+     */
+    setLoginUsername: (id: string, username: string) => Promise<HostRecord | null>;
     /**
      * 이 호스트의 터미널 테마만 바꾼다. null 은 앱 설정을 따른다는 뜻.
      *
@@ -1358,31 +1785,43 @@ export interface DesktopApi {
       detectedOs: HostDetectedOs | null,
     ) => Promise<HostRecord | null>;
   };
+  /**
+   * 개인 볼트의 그룹(list). 쓰기는 마지막 인자 vaultId 로 볼트를 고른다 — 없으면 개인, 팀 ID 면 그 팀 볼트
+   * (이 기기에 없는 팀이면 던진다). 팀 볼트에 쓴 결과의 목록은 그 팀 것이라, 화면은 팀에 쓴 뒤 목록을 다시
+   * 읽는다.
+   */
   groups: {
     list: () => Promise<GroupRecord[]>;
-    create: (name: string, parentPath?: string | null) => Promise<GroupRecord>;
-    remove: (path: string, mode: GroupRemoveMode) => Promise<GroupRemoveResult>;
+    create: (name: string, parentPath?: string | null, vaultId?: string | null) => Promise<GroupRecord>;
+    remove: (path: string, mode: GroupRemoveMode, vaultId?: string | null) => Promise<GroupRemoveResult>;
     move: (
       path: string,
       targetParentPath: string | null,
+      vaultId?: string | null,
     ) => Promise<GroupPathMutationResult>;
-    rename: (path: string, name: string) => Promise<GroupPathMutationResult>;
+    rename: (path: string, name: string, vaultId?: string | null) => Promise<GroupPathMutationResult>;
     /**
      * 직접 정렬 순서를 저장한다. 보통 한 건이지만, 형제 사이 간격이 닫히면 그 부모 아래를
      * 통째로 다시 매기므로 배열로 받는다(group-ordering 의 planGroupReorder).
      */
     setOrder: (
       assignments: Array<{ id: string; sortRank: number }>,
+      vaultId?: string | null,
     ) => Promise<GroupRecord[]>;
   };
   aws: {
-    listProfiles: () => Promise<AwsProfileSummary[]>;
+    /** vaultId 는 볼 볼트다. 없으면 개인, 팀 ID 면 그 팀 볼트(이 기기에 없는 팀이면 빈 목록). */
+    listProfiles: (vaultId?: string | null) => Promise<AwsProfileSummary[]>;
     listExternalProfiles: () => Promise<AwsProfileSummary[]>;
     createProfile: (input: AwsProfileCreateInput) => Promise<void>;
     prepareSsoProfile: (
       input: AwsSsoProfilePrepareInput,
     ) => Promise<AwsSsoProfilePrepareResult>;
-    getProfileDetails: (profileName: string) => Promise<AwsProfileDetails>;
+    /**
+     * vaultId 는 그 프로필이 든 볼트다(설정의 팀 묶음). 없으면 개인. 관리 입력(만들기·고치기·리전·이름 바꾸기)은
+     * 입력의 vaultId 로 같은 뜻이다. 팀 것도 화면에서는 원래 이름으로 다룬다.
+     */
+    getProfileDetails: (profileName: string, vaultId?: string | null) => Promise<AwsProfileDetails>;
     getExternalProfileDetails: (profileName: string) => Promise<AwsProfileDetails>;
     importExternalProfiles: (
       input: AwsExternalProfileImportInput,
@@ -1390,15 +1829,20 @@ export interface DesktopApi {
     updateProfile: (input: AwsProfileUpdateInput) => Promise<void>;
     updateProfileRegion: (input: AwsProfileRegionUpdateInput) => Promise<void>;
     renameProfile: (input: AwsProfileRenameInput) => Promise<void>;
-    deleteProfile: (profileName: string) => Promise<void>;
-    getProfileStatus: (profileName: string) => Promise<AwsProfileStatus>;
+    deleteProfile: (profileName: string, vaultId?: string | null) => Promise<void>;
+    getProfileStatus: (profileName: string, vaultId?: string | null) => Promise<AwsProfileStatus>;
     getProfileStatusById: (profileId: string) => Promise<AwsProfileStatus>;
-    login: (profileName: string) => Promise<void>;
+    login: (profileName: string, vaultId?: string | null) => Promise<void>;
     loginById: (profileId: string) => Promise<void>;
-    listRegions: (profileName: string) => Promise<string[]>;
+    /**
+     * 가져오기 창의 찾기(지역·EC2·ECS, 아래 Windows 비밀번호·SSH 검사도). vaultId 는 창에서 고른 볼트다 — 팀이면 그
+     * 팀의 프로필(원래 이름)로 찾는다. 없거나 개인이면 개인 프로필이다.
+     */
+    listRegions: (profileName: string, vaultId?: string | null) => Promise<string[]>;
     listEc2Instances: (
       profileName: string,
       region: string,
+      vaultId?: string | null,
     ) => Promise<AwsEc2InstanceSummary[]>;
     /**
      * Windows 초기 관리자 비밀번호를 가져온다. 개인키는 메인 프로세스가 받아 그 자리에서 복호화하고
@@ -1409,10 +1853,12 @@ export interface DesktopApi {
       region: string;
       instanceId: string;
       privateKeyPem: string;
+      vaultId?: string | null;
     }) => Promise<AwsWindowsPasswordResult>;
     listEcsClusters: (
       profileName: string,
       region: string,
+      vaultId?: string | null,
     ) => Promise<AwsEcsClusterListItem[]>;
     loadEcsClusterSnapshot: (hostId: string) => Promise<AwsEcsClusterSnapshot>;
     loadEcsClusterUtilization: (
@@ -1440,7 +1886,7 @@ export interface DesktopApi {
       serviceName: string,
     ) => Promise<AwsEcsTaskTunnelServiceDetails>;
     inspectHostSshMetadata: (
-      input: AwsHostSshInspectionInput,
+      input: AwsHostSshInspectionInput & { vaultId?: string | null },
     ) => Promise<AwsHostSshInspectionResult>;
     loadHostSshMetadata: (hostId: string) => Promise<HostRecord>;
   };
@@ -1514,7 +1960,9 @@ export interface DesktopApi {
        * 대신한다.
        */
       viewport?: { width: number; height: number },
-    ) => Promise<import("./rdp").RdpConnectedPayload>;
+      /** 요청 창에 넣은 값(rdpSecrets). 저장된 것보다 먼저 쓰고, 붙으면 제자리에 저장한다. */
+      attempt?: ConnectAttemptSecrets,
+    ) => Promise<import("./rdp").RdpConnectedPayload | CredentialsNeededResult | ConnectFailureReportedResult>;
     disconnect: (sessionId: string) => Promise<void>;
     sendInput: (
       sessionId: string,
@@ -1563,10 +2011,12 @@ export interface DesktopApi {
   };
   // RDP 와 같은 모양이되 RFB 에 없는 것들이 빠져 있다(오디오·클립보드 동기화·모니터 배치).
   vnc: {
+    /** SSH 터널 호스트(또는 그 점프)의 자격 증명을 넣어야 붙으면 오류 대신 그 홉을 알린다. attempt 는 요청 창에 넣은 값. */
     connect: (
       sessionId: string,
       hostId: string,
-    ) => Promise<import("./vnc").VncConnectedPayload>;
+      attempt?: ConnectAttemptSecrets,
+    ) => Promise<import("./vnc").VncConnectedPayload | CredentialsNeededResult | ConnectFailureReportedResult>;
     disconnect: (sessionId: string) => Promise<void>;
     sendInput: (
       sessionId: string,
@@ -1608,12 +2058,16 @@ export interface DesktopApi {
      * (`awsFallback`)이 함께 온다. 연결은 됐으니 오류가 아니라서 예전에는 아무 데도 안 나왔다.
      * 문장이 아니라 구조로 넘긴다 — 화면이 토스트·툴팁으로 나눠 쓴다.
      */
-    connect: (input: DesktopConnectInput) => Promise<{
-      sessionId: string;
-      awsTransport?: AwsSessionTransport;
-      awsFallback?: AwsSessionFallback;
-      sessionProtocol?: 'ssh' | 'mosh' | 'ssm-shell';
-    }>;
+    connect: (input: DesktopConnectInput) => Promise<
+      | {
+          sessionId: string;
+          awsTransport?: AwsSessionTransport;
+          awsFallback?: AwsSessionFallback;
+          sessionProtocol?: 'ssh' | 'mosh' | 'ssm-shell';
+        }
+      // 붙기 전에 쓸 비밀번호가 없는 홉을 찾으면 코어를 부르지 않고 그 홉을 알린다.
+      | CredentialsNeededResult
+    >;
     connectLocal: (
       input: DesktopLocalConnectInput,
     ) => Promise<{ sessionId: string }>;
@@ -1819,26 +2273,107 @@ export interface DesktopApi {
       draft: PortForwardDraft,
     ) => Promise<PortForwardRuleRecord>;
     remove: (id: string) => Promise<void>;
-    start: (ruleId: string) => Promise<PortForwardRuntimeRecord>;
+    /** 그 홉의 자격 증명을 넣어야 붙으면(없음·거절) 오류 대신 그 홉을 알린다. attempt 는 요청 창에 넣은 값. */
+    start: (
+      ruleId: string,
+      attempt?: ConnectAttemptSecrets,
+    ) => Promise<PortForwardRuntimeRecord | CredentialsNeededResult>;
     stop: (ruleId: string) => Promise<PortForwardRuntimeRecord>;
     onEvent: (listener: (event: PortForwardRuntimeEvent) => void) => () => void;
   };
   dnsOverrides: {
     list: () => Promise<DnsOverrideResolvedRecord[]>;
-    create: (draft: DnsOverrideDraft) => Promise<DnsOverrideResolvedRecord>;
+    /** Linked 는 규칙의 볼트에 만든다. Static 은 vaultId 볼트에(없으면 개인). */
+    create: (draft: DnsOverrideDraft, vaultId?: string) => Promise<DnsOverrideResolvedRecord>;
     update: (id: string, draft: DnsOverrideDraft) => Promise<DnsOverrideResolvedRecord>;
     setStaticActive: (id: string, active: boolean) => Promise<DnsOverrideResolvedRecord>;
     remove: (id: string) => Promise<void>;
   };
   snippets: {
     list: () => Promise<SnippetRecord[]>;
-    create: (draft: SnippetDraft) => Promise<SnippetRecord>;
+    /** vaultId 볼트에 만든다(없으면 개인). */
+    create: (draft: SnippetDraft, vaultId?: string) => Promise<SnippetRecord>;
     update: (id: string, draft: SnippetDraft) => Promise<SnippetRecord>;
     remove: (id: string) => Promise<void>;
   };
+  teams: {
+    /** 이 기기에 있는 팀들. */
+    list: () => Promise<TeamListItem[]>;
+    /** 동기화 암호를 초기화하거나 탈퇴하면 빠질 팀들. 서버 목록을 먼저 보고(잠겨 있어도 된다), 못 읽으면 이 기기 목록이다. */
+    listForVaultReset: () => Promise<TeamVaultResetItem[]>;
+    /** 이 계정으로 팀을 쓸 수 있는지(로그인·E2EE 볼트·서버). */
+    getAvailability: () => Promise<TeamAvailability>;
+    /** 팀 볼트 목록·그룹과, 팀 레코드 id → 팀 표. 화면이 레코드의 볼트를 찾는다. */
+    getVaultIndex: () => Promise<VaultIndex>;
+    /** 서버에서 팀 목록을 다시 읽은 뒤의 목록. */
+    refresh: () => Promise<TeamListItem[]>;
+    create: (name: string) => Promise<TeamListItem>;
+    /** 소유자만. */
+    rename: (teamId: string, name: string) => Promise<void>;
+    /** 팀을 지운다. 소유자만, 다른 멤버가 남아 있어도 된다. */
+    remove: (teamId: string) => Promise<void>;
+    /** 소유자만. */
+    transferOwnership: (teamId: string, userId: string) => Promise<void>;
+    listMembers: (teamId: string) => Promise<TeamMember[]>;
+    /**
+     * 관리자 이상. 관리자는 멤버·읽기 전용만 뺀다. 그 멤버의 접근이 끊기고 이 팀의 초대 링크가 모두 취소된다.
+     */
+    removeMember: (teamId: string, userId: string) => Promise<void>;
+    /** 관리자 이상. 관리자는 멤버 ↔ 읽기 전용만 바꾸고, 관리자로 올리거나 관리자를 바꾸는 것은 소유자만 한다. */
+    setMemberRole: (teamId: string, userId: string, role: TeamAssignableRole) => Promise<void>;
+    /** 다른 멤버가 남은 소유자는 소유권을 넘긴 뒤에 나갈 수 있다. */
+    leave: (teamId: string) => Promise<void>;
+    /** 관리자 이상. 기한은 1시간~30일(시간 단위), 없으면 7일. 역할은 없으면 멤버. */
+    createInvite: (
+      teamId: string,
+      options?: { expiresInHours?: number; role?: TeamInviteRole },
+    ) => Promise<TeamInviteCreated>;
+    /** 관리자 이상. */
+    listInvites: (teamId: string) => Promise<TeamInvite[]>;
+    /** 관리자 이상. */
+    revokeInvite: (teamId: string, code: string) => Promise<void>;
+    getInviteInfo: (link: string) => Promise<TeamInviteInfo>;
+    /** 참여 카드에 띄울 것 — 열 수 없는 링크면 그 까닭(던지지 않는다). 팀 키 상자는 받지 않는다. */
+    previewInvite: (link: string) => Promise<TeamInvitePreview>;
+    /** 브라우저의 링크 페이지가 넘긴, 아직 화면이 가져가지 않은 초대 링크. 가져가면 비운다. */
+    takePendingInviteLink: () => Promise<string | null>;
+    /** 링크 페이지가 초대 링크를 넘겼다 — takePendingInviteLink 로 가져간다. */
+    onInviteLink: (listener: () => void) => () => void;
+    join: (link: string) => Promise<TeamListItem>;
+    /** 볼트 사이 복사를 하면 무엇이 몇 개 오는지(쓰지 않는다). */
+    previewCopy: (request: VaultCopyRequest) => Promise<VaultCopyCounts>;
+    /** 고른 것과 그것이 쓰는 것을 새 id 로 대상 볼트에 복사한다. 원본은 그대로다. */
+    copy: (request: VaultCopyRequest) => Promise<VaultCopyResult>;
+    /** 그 팀 호스트에 둔 내 자격 증명(비밀값 없이). 없으면 null. */
+    getMyCredentials: (hostId: string) => Promise<MyHostCredentialsSummary | null>;
+    /** 팀 호스트에 내 자격 증명을 둔다(통째로 바꾼다). 내 기기끼리만 맞춰진다. */
+    setMyCredentials: (hostId: string, credentials: MyHostCredentialsInput) => Promise<MyHostCredentialsSummary | null>;
+    clearMyCredentials: (hostId: string) => Promise<void>;
+    /** 팀 기록(서버). after 를 주면 그 뒤를 오래된 것부터, 아니면 before 앞을 최신부터 준다. */
+    listActivity: (teamId: string, query?: TeamActivityQuery) => Promise<TeamActivityItem[]>;
+    /** 그 녹화들이 팀 서버에 있는지와 상태. 서버에 없는 녹화는 결과에 없다. */
+    getReplayStatuses: (teamId: string, recordingIds: string[]) => Promise<TeamReplayStatus[]>;
+    /** 관리자 이상. 팀 볼트에서 바뀐 것(이전 판)을 한 번에 올라간 묶음으로, 최신부터. before 를 주면 그 앞을 준다. */
+    listChanges: (teamId: string, query?: { before?: number }) => Promise<TeamChangesPage>;
+    /**
+     * 관리자 이상. 그 묶음의 판들을 지금 것으로 다시 쓰고 팀에 올린다. 그것이 쓰는데 지워진 것(비밀번호·점프 호스트 등)도
+     * 함께 돌아온다. 남이 그 뒤에 바꾼 것을 덮게 되면 overwrite 없이는 쓰지 않고 needs-confirm 을 돌려준다.
+     */
+    restoreChange: (
+      teamId: string,
+      change: TeamChangeRef,
+      options?: { overwrite?: boolean },
+    ) => Promise<TeamRestoreOutcome>;
+    /** 팀 목록이 바뀌었다(참여·빠짐·이름·역할). */
+    onChanged: (listener: () => void) => () => void;
+  };
   savedWorkspaces: {
     list: () => Promise<SavedWorkspaceRecord[]>;
-    create: (draft: SavedWorkspaceDraft) => Promise<SavedWorkspaceRecord>;
+    /**
+     * 창의 호스트가 든 볼트에 만든다(로컬 창만이면 vaultId, 없으면 개인). 호스트의 볼트가 섞이거나 vaultId 와
+     * 다르면 거절한다.
+     */
+    create: (draft: SavedWorkspaceDraft, vaultId?: string) => Promise<SavedWorkspaceRecord>;
     rename: (id: string, name: string) => Promise<SavedWorkspaceRecord>;
     moveToGroup: (id: string, groupName: string | null) => Promise<SavedWorkspaceRecord>;
     setFavorite: (id: string, favorite: boolean) => Promise<SavedWorkspaceRecord>;
@@ -1849,11 +2384,19 @@ export interface DesktopApi {
     commandFinished: (payload: CommandFinishedNotification) => Promise<void>;
   };
   tailnet: {
-    list: () => Promise<TailnetRecord[]>;
-    /** authKey 를 생략하면 기존 키를 그대로 둔다. 빈 문자열이면 지운다. */
+    /**
+     * vaultId 는 볼 볼트다. 없으면 개인, 팀 ID 면 그 팀 볼트(이 기기에 없는 팀이면 빈 목록). 팀 tailnet 의
+     * hasAuthKey 는 이 기기에 키가 있는지다 — 키는 팀에 올리지 않는다.
+     */
+    list: (vaultId?: string | null) => Promise<TailnetRecord[]>;
+    /**
+     * authKey 를 생략하면 기존 키를 그대로 둔다. 빈 문자열이면 지운다. vaultId 는 새 설정을 둘 볼트다(없으면 개인) —
+     * 있는 설정은 그것이 든 볼트에 그대로 둔다. 팀 것의 auth key 는 이 기기에만 둔다(팀에 올리지 않는다).
+     */
     save: (input: {
       record: TailnetRecord;
       authKey?: string;
+      vaultId?: string | null;
     }) => Promise<TailnetRecord>;
     /** 노드를 정리하고 설정까지 지운다. */
     remove: (id: string) => Promise<void>;
@@ -1879,7 +2422,8 @@ export interface DesktopApi {
     onStatus: (listener: (status: TailnetStatus) => void) => () => void;
   };
   knownHosts: {
-    list: () => Promise<KnownHostRecord[]>;
+    /** vaultId 는 볼 볼트다. 없으면 개인, 팀 ID 면 그 팀 볼트(이 기기에 없는 팀이면 빈 목록). */
+    list: (vaultId?: string | null) => Promise<KnownHostRecord[]>;
     probeHost: (input: KnownHostProbeInput) => Promise<HostKeyProbeResult>;
     trust: (input: KnownHostTrustInput) => Promise<KnownHostRecord>;
     replace: (input: KnownHostTrustInput) => Promise<KnownHostRecord>;
@@ -1888,24 +2432,36 @@ export interface DesktopApi {
   logs: {
     list: () => Promise<ActivityLogRecord[]>;
     clear: () => Promise<void>;
+    /** 화면이 만든 CSV 를 저장 창으로 저장한다. 취소하면 아무것도 쓰지 않는다. */
+    exportCsv: (input: LogsCsvExportInput) => Promise<LogsCsvExportResult>;
     onChanged: (listener: () => void) => () => void;
   };
   sessionReplays: {
-    open: (recordingId: string) => Promise<void>;
+    /** teamId 를 주면 그 팀의 녹화(서버)를 연다. 없으면 이 기기의 녹화다. */
+    open: (recordingId: string, teamId?: string | null) => Promise<void>;
     /** 녹화 정보와 구간 목록(출력은 담지 않는다). */
-    load: (recordingId: string) => Promise<SessionReplayIndex>;
+    load: (recordingId: string, teamId?: string | null) => Promise<SessionReplayView>;
     /** 한 구간의 항목. 재생 창이 재생 위치 근처만 받아 간다. */
     readSegment: (
       recordingId: string,
       segmentIndex: number,
+      teamId?: string | null,
     ) => Promise<SessionReplaySegment>;
+    /** 팀 녹화의 스냅샷 하나(멀리 건너뛸 때). 쓸 수 없으면 null — 재생 창은 처음부터 그린다. */
+    readSnapshot: (
+      recordingId: string,
+      segmentIndex: number,
+      teamId: string,
+    ) => Promise<ReplaySnapshot | null>;
     storageUsage: () => Promise<SessionReplayStorageUsage>;
   };
   keychain: {
-    list: () => Promise<SecretMetadataRecord[]>;
+    /** vaultId 는 볼 볼트다. 없으면 개인, 팀 ID 면 그 팀 볼트(이 기기에 없는 팀이면 빈 목록). */
+    list: (vaultId?: string | null) => Promise<SecretMetadataRecord[]>;
     load: (secretRef: string) => Promise<LoadedManagedSecretPayload | null>;
     copyPassword: (secretRef: string) => Promise<void>;
-    remove: (secretRef: string) => Promise<void>;
+    /** 한 번에 지운다 — 동기화도 한 번이다. */
+    remove: (secretRefs: string[]) => Promise<void>;
     update: (input: KeychainSecretUpdateInput) => Promise<void>;
     cloneForHost: (input: KeychainSecretCloneInput) => Promise<void>;
   };
@@ -1920,7 +2476,11 @@ export interface DesktopApi {
       lifecycleId: string;
       message: string;
     }) => Promise<void>;
-    list: (hostId: string) => Promise<HostContainerListResult>;
+    /** 그 홉의 자격 증명을 넣어야 붙으면(없음·거절) 오류 대신 그 홉을 알린다. attempt 는 요청 창에 넣은 값. */
+    list: (
+      hostId: string,
+      attempt?: ConnectAttemptSecrets,
+    ) => Promise<HostContainerListResult | CredentialsNeededResult>;
     inspect: (
       hostId: string,
       containerId: string,
@@ -1935,7 +2495,8 @@ export interface DesktopApi {
     openShell: (
       hostId: string,
       containerId: string,
-    ) => Promise<{ sessionId: string }>;
+      attempt?: ConnectAttemptSecrets,
+    ) => Promise<{ sessionId: string } | CredentialsNeededResult>;
     start: (hostId: string, containerId: string) => Promise<void>;
     stop: (hostId: string, containerId: string) => Promise<void>;
     restart: (hostId: string, containerId: string) => Promise<void>;
@@ -1950,7 +2511,8 @@ export interface DesktopApi {
     ) => () => void;
   };
   sftp: {
-    connect: (input: DesktopSftpConnectInput) => Promise<SftpEndpointSummary>;
+    /** 그 홉의 자격 증명을 넣어야 붙으면(없음·점프 홉 거절) 오류 대신 그 홉을 알린다. */
+    connect: (input: DesktopSftpConnectInput) => Promise<SftpEndpointSummary | CredentialsNeededResult>;
     disconnect: (endpointId: string) => Promise<void>;
     list: (input: SftpListInput) => Promise<DirectoryListing>;
     mkdir: (input: SftpMkdirInput) => Promise<void>;

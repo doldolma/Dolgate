@@ -80,6 +80,8 @@ export const defaultSettings: AppSettings = {
   tailnetHostname: null,
   rdpMonitorsByHostId: {},
   rdpDrivesByHostId: {},
+  // 기기 로컬. 메인이 읽어 온 값(빌드 기본값 포함)으로 바뀐다 — 그 전에는 팀을 보이지 않는다.
+  developerMode: false,
   theme: "system",
   homeHostViewMode: "grid",
   globalTerminalThemeId: "system",

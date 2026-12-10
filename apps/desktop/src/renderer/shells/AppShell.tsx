@@ -240,6 +240,8 @@ export function AppShell({
           renderNewTabAction={() => (
             <NewTabButton
               hosts={homeViewModel.hosts}
+              myUsernameByHostId={homeViewModel.vaultIndex?.myUsernameByHostId}
+              vaultIndex={homeViewModel.vaultIndex}
               savedWorkspaces={homeViewModel.savedWorkspaces}
               onOpenSavedWorkspace={(workspaceId) =>
                 void homeViewModel.openSavedWorkspace(
@@ -443,6 +445,7 @@ export function AppShell({
           setIsUpdateInstallConfirmOpen(false);
           await loginController.installUpdateAndRestart();
         }}
+        onRequestLogin={() => setIsLoginDialogOpen(true)}
       />
 
       <LoginDialog

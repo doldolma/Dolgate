@@ -83,6 +83,7 @@ const settings: AppSettings = {
   tailnetHostname: null,
   rdpMonitorsByHostId: {},
       rdpDrivesByHostId: {},
+      developerMode: false,
   globalTerminalThemeId: 'dolssh-dark',
   terminalFontFamily: 'sf-mono',
   terminalFontSize: 13,

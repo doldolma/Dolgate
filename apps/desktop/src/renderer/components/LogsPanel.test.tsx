@@ -2,6 +2,8 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ActivityLogRecord, ContainerActionLogMetadata, ContainerLifecycleLogMetadata, PortForwardLifecycleLogMetadata, SessionLifecycleLogMetadata, SftpLifecycleLogMetadata } from '@shared';
 import { LogsPanel } from './LogsPanel';
+import { appStore } from '../store/appStore';
+import { createEmptyVaultIndex } from '../store/utils';
 
 function createLifecycleLog(
   metadata: SessionLifecycleLogMetadata,
@@ -273,7 +275,7 @@ describe('LogsPanel', () => {
     expect(screen.getByText('Local')).toBeInTheDocument();
     expect(screen.getByText('1분 0초')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Replay' }));
-    expect(onOpenReplay).toHaveBeenCalledWith('local-recording-1');
+    expect(onOpenReplay).toHaveBeenCalledWith('local-recording-1', null);
   });
 
   it('renders ECS Exec lifecycle metadata with the AWS ECS Exec badge', () => {
@@ -383,6 +385,57 @@ describe('LogsPanel', () => {
     expect(within(lifecycleCard as HTMLElement).getByText('Error')).toBeInTheDocument();
     expect(screen.getByText('5분 12초')).toBeInTheDocument();
     expect(screen.getByText('opening SSM data channel: websocket: bad handshake')).toBeInTheDocument();
+  });
+
+  // 앱이 꺼져 끝을 못 적은 줄은 다음 실행 때 닫힌다(interrupted-sessions). 끝 시각을 모르면 비워 둔다 — "연결 중"이나
+  // 0초로 보이면 아직 붙어 있거나 아무것도 안 한 것처럼 읽힌다.
+  it('leaves the end and the duration blank on a row that ended at an unknown time', () => {
+    render(
+      <LogsPanel
+        logs={[
+          createLifecycleLog({
+            sessionId: 'crashed-1',
+            hostId: 'host-2',
+            hostLabel: 'bastion',
+            title: 'bastion',
+            connectionKind: 'ssh',
+            connectedAt: '2026-03-29T00:00:00.000Z',
+            disconnectedAt: null,
+            durationMs: null,
+            status: 'closed',
+            disconnectReason: '앱이 꺼져 끊겼습니다.',
+          }),
+          createPortForwardLifecycleLog({
+            ruleId: 'rule-1',
+            ruleLabel: 'db tunnel',
+            hostId: 'host-2',
+            hostLabel: 'bastion',
+            transport: 'ssh',
+            mode: 'local',
+            bindAddress: '127.0.0.1',
+            bindPort: 15432,
+            targetSummary: 'db:5432',
+            startedAt: '2026-03-29T00:00:00.000Z',
+            stoppedAt: null,
+            durationMs: null,
+            status: 'closed',
+            endReason: '앱이 꺼져 끊겼습니다.',
+          }),
+        ]}
+        onClear={vi.fn().mockResolvedValue(undefined)}
+        onOpenReplay={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    for (const name of ['bastion', 'db tunnel']) {
+      const card = screen.getAllByText(name)[0]!.closest('article') as HTMLElement;
+      expect(within(card).getByText('Closed')).toBeInTheDocument();
+      expect(within(card).getAllByText('—')).toHaveLength(2);
+      expect(within(card).queryByText('연결 중')).not.toBeInTheDocument();
+      expect(within(card).queryByText('포워딩 중')).not.toBeInTheDocument();
+      expect(within(card).queryByText('0초')).not.toBeInTheDocument();
+      expect(within(card).getByText('앱이 꺼져 끊겼습니다.')).toBeInTheDocument();
+    }
   });
 
   it('keeps generic logs rendering metadata details', () => {
@@ -622,7 +675,7 @@ describe('LogsPanel', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Replay' }));
 
-    expect(onOpenReplay).toHaveBeenCalledWith('recording-9');
+    expect(onOpenReplay).toHaveBeenCalledWith('recording-9', null);
     expect(screen.queryAllByRole('button', { name: 'Replay' })).toHaveLength(1);
   });
 
@@ -827,3 +880,84 @@ describe('LogsPanel', () => {
     expect(screen.getByText('조건에 맞는 로그가 없습니다.')).toBeInTheDocument();
   });
 });
+
+// 써 보는 점검: Logs 의 개인 칸(이 기기 기록)에는 내가 팀 호스트에 붙은 줄도 섞이는데 어느 팀 것인지 표시가 없었다.
+describe('LogsPanel team marks in this device log', () => {
+  it('marks a session on a team host with its team, and leaves a personal host plain', () => {
+    appStore.setState({
+      vaultIndex: { ...createEmptyVaultIndex(), teamIdByHostId: { 'h-team': 'team-1' } },
+    });
+    try {
+      const session = (sessionId: string, hostId: string, hostLabel: string) =>
+        createLifecycleLog({
+          sessionId,
+          hostId,
+          hostLabel,
+          title: hostLabel,
+          connectionKind: 'ssh',
+          connectedAt: '2026-11-25T00:00:00.000Z',
+          status: 'connected',
+        });
+      render(
+        <LogsPanel
+          onClear={vi.fn()}
+          onOpenReplay={vi.fn()}
+          teams={[{ id: 'team-1', name: 'Acme Infra', role: 'member' }]}
+          logs={[session('s-team', 'h-team', 'nas'), session('s-mine', 'h-mine', 'mine-box')]}
+        />,
+      );
+      const cards = screen.getAllByTestId('logs-lifecycle-card');
+      const teamCard = cards.find((card) => card.textContent?.includes('nas'))!;
+      const mineCard = cards.find((card) => card.textContent?.includes('mine-box'))!;
+      expect(teamCard.querySelector('[data-team-tag]')).toHaveTextContent('Acme Infra');
+      expect(mineCard.querySelector('[data-team-tag]')).toBeNull();
+    } finally {
+      appStore.setState(appStore.getInitialState(), true);
+    }
+  });
+
+  it('marks an SFTP session on a team host with its team too', () => {
+    appStore.setState({
+      vaultIndex: { ...createEmptyVaultIndex(), teamIdByHostId: { 'h-team': 'team-1' } },
+    });
+    try {
+      render(
+        <LogsPanel
+          onClear={vi.fn()}
+          onOpenReplay={vi.fn()}
+          teams={[{ id: 'team-1', name: 'Acme Infra', role: 'member' }]}
+          logs={[
+            createSftpLifecycleLog({
+              endpointId: 'endpoint-team',
+              hostId: 'h-team',
+              hostLabel: 'nas',
+              title: 'nas',
+              startedAt: '2026-11-25T00:00:00.000Z',
+              connectedAt: '2026-11-25T00:00:00.000Z',
+              status: 'connected',
+              uploadedCount: 0,
+              downloadedCount: 0,
+              remoteCopyCount: 0,
+              uploadedBytes: 0,
+              downloadedBytes: 0,
+              remoteCopyBytes: 0,
+              mkdirCount: 0,
+              renameCount: 0,
+              chmodCount: 0,
+              chownCount: 0,
+              deleteCount: 0,
+              errorCount: 0,
+              visitedPathCount: 1,
+              lastPath: '/home/user',
+            }),
+          ]}
+        />,
+      );
+      const card = screen.getByText('nas').closest('article')!;
+      expect(card.querySelector('[data-team-tag]')).toHaveTextContent('Acme Infra');
+    } finally {
+      appStore.setState(appStore.getInitialState(), true);
+    }
+  });
+});
+

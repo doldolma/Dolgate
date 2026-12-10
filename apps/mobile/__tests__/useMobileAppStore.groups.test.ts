@@ -18,6 +18,7 @@ import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
 } from "../src/store/useMobileAppStore";
+import { installFakeSync, type FakeSync } from "../test-support/fake-sync";
 
 jest.mock("@react-native-async-storage/async-storage", () => ({
   getItem: jest.fn(async () => null),
@@ -147,6 +148,8 @@ function resetStore(overrides?: {
     activeSessionTabId: null,
     activeConnectionTab: null,
     secretsByRef: {},
+    syncOutbox: [],
+    syncPosition: null,
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
@@ -176,29 +179,43 @@ describe("useMobileAppStore group mutations", () => {
   });
   afterEach(async () => {
     resetMobileStoreRuntimeForTests();
+    globalThis.fetch = fetchMock as typeof globalThis.fetch;
+    fake = null;
     await act(async () => {
       resetStore();
     });
   });
 
-  function capturePushes(): SyncPayloadV2[] {
-    const pushed: SyncPayloadV2[] = [];
-    fetchMock.mockImplementation(async (input, init) => {
-      const path = new URL(String(input)).pathname;
-      if (path === "/sync" && init?.method === "POST") {
-        pushed.push(JSON.parse(String(init.body)) as SyncPayloadV2);
-        return createJsonResponse("", 202);
-      }
-      throw new Error(`unexpected fetch path: ${path}`);
+  let fake: FakeSync | null = null;
+  /**
+   * 가짜 동기화 서버를 붙이고 올린 본문(POST /sync)을 돌려준다. 지금 로컬에 있는 그룹·호스트는 서버에도 있는 것으로 둔다 —
+   * 맞춰 둔 상태라 고친 것만 올라간다. 상태를 다 놓은 뒤에 부른다.
+   */
+  function capturePushes(): () => SyncPayloadV2[] {
+    fake = installFakeSync();
+    const state = useMobileAppStore.getState();
+    for (const record of state.groups) {
+      fake.writePersonal("groups", record.id, record, record.updatedAt, VAULT_KEY_BASE64);
+    }
+    for (const record of state.hosts) {
+      fake.writePersonal("hosts", record.id, record, record.updatedAt, VAULT_KEY_BASE64);
+    }
+    const server = fake;
+    return () =>
+      server.requests
+        .filter((request) => request.method === "POST" && request.path === "/sync")
+        .map((request) => request.body as SyncPayloadV2);
+  }
+  async function flush(): Promise<void> {
+    await act(async () => {
+      await useMobileAppStore.getState().flushSyncOutbox();
     });
-    return pushed;
   }
 
   // 그룹 이름은 호스트의 groupName(경로 문자열) 안에도 들어 있다. 그래서 이름을 바꾸면
   // 그 아래 호스트가 전부 다시 쓰이고, **한 번의 push 에 함께 실려야 한다** —
   // 나눠 보내면 중간에 실패했을 때 그룹만 바뀌고 호스트는 옛 경로에 남는다.
   it("renames a group and pushes the rewritten hosts in the same request", async () => {
-    const pushed = capturePushes();
     await act(async () => {
       resetStore({
         auth: createAuthenticatedState(),
@@ -206,13 +223,15 @@ describe("useMobileAppStore group mutations", () => {
         hosts: [host("h1", "work/aws"), host("h2", "personal")],
       });
     });
+    const pushed = capturePushes();
 
     await act(async () => {
       await useMobileAppStore.getState().renameGroup("work", "office");
     });
+    await flush();
 
-    expect(pushed).toHaveLength(1);
-    const payload = pushed[0]!;
+    expect(pushed()).toHaveLength(1);
+    const payload = pushed()[0]!;
     expect(
       payload.groups.map((record) =>
         decryptRecord<GroupRecord>(record.encrypted_payload).path,
@@ -230,6 +249,50 @@ describe("useMobileAppStore group mutations", () => {
     ).toBe("office/aws");
   });
 
+  // 두 기기가 서로 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘이다. 예전에는 이름 바꾸기가 둘을 같은 새
+  // 경로로 옮기다 'Group already exists' 로 멈췄다. 이제 하나로 합치고(id 가 가장 작은 것), 뺀 것은
+  // 같은 올리기에 지움으로 싣는다.
+  it("renames a group that two devices created at once, sending the merged-away one as deleted", async () => {
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(),
+        groups: [
+          { ...group("work"), id: "group-b" },
+          { ...group("work"), id: "group-a" },
+        ],
+        hosts: [host("h1", "work")],
+      });
+    });
+    const pushed = capturePushes();
+
+    await act(async () => {
+      await useMobileAppStore.getState().renameGroup("work", "office");
+    });
+    await flush();
+
+    expect(
+      useMobileAppStore.getState().groups.map(record => [record.id, record.path]),
+    ).toEqual([["group-a", "office"]]);
+    expect(pushed()).toHaveLength(1);
+    const payload = pushed()[0]!;
+    expect(
+      payload.groups
+        .filter(record => !record.deleted_at)
+        .map(record => [
+          record.id,
+          decryptRecord<GroupRecord>(record.encrypted_payload).path,
+        ]),
+    ).toEqual([["group-a", "office"]]);
+    expect(
+      payload.groups
+        .filter(record => record.deleted_at)
+        .map(record => record.id),
+    ).toEqual(["group-b"]);
+    expect(
+      decryptRecord<SshHostRecord>(payload.hosts[0]!.encrypted_payload).groupName,
+    ).toBe("office");
+  });
+
   // push 가 실패하면 로컬도 그대로여야 한다. 폰만 바뀌면 되돌릴 방법이 없다.
   // 로컬 우선이다 — 서버가 죽어 있어도 이름은 바뀌고, 못 민 변경은 큐에 남는다.
   it("keeps the rename locally and queues it when the push fails", async () => {
@@ -245,15 +308,16 @@ describe("useMobileAppStore group mutations", () => {
     await act(async () => {
       await useMobileAppStore.getState().renameGroup("work", "office");
     });
+    await flush();
 
     expect(useMobileAppStore.getState().groups[0]?.path).toBe("office");
     expect(useMobileAppStore.getState().hosts[0]?.groupName).toBe("office");
-    expect(useMobileAppStore.getState().syncOutbox.length).toBeGreaterThan(0);
+    // 못 올린 것으로 남는다 — 고친 것은 '서버에 있는 시각' 표가 센다.
+    expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
   });
 
   // 하위 항목까지 삭제하면 그룹과 호스트 모두 삭제 표식(deleted_at)으로 나가야 한다.
   it("marks both groups and hosts deleted when removing the whole subtree", async () => {
-    const pushed = capturePushes();
     await act(async () => {
       resetStore({
         auth: createAuthenticatedState(),
@@ -261,12 +325,14 @@ describe("useMobileAppStore group mutations", () => {
         hosts: [host("h1", "work/aws"), host("h2", "personal")],
       });
     });
+    const pushed = capturePushes();
 
     await act(async () => {
       await useMobileAppStore.getState().removeGroup("work", "delete-subtree");
     });
+    await flush();
 
-    const payload = pushed[0]!;
+    const payload = pushed()[0]!;
     expect(payload.groups.every((record) => Boolean(record.deleted_at))).toBe(true);
     expect(payload.groups).toHaveLength(2);
     expect(payload.hosts).toHaveLength(1);
@@ -280,7 +346,6 @@ describe("useMobileAppStore group mutations", () => {
 
   // 하위 항목 유지 = 한 단계 끌어올리기. 호스트는 하나도 지워지지 않는다.
   it("keeps every host when reparenting descendants", async () => {
-    const pushed = capturePushes();
     await act(async () => {
       resetStore({
         auth: createAuthenticatedState(),
@@ -288,14 +353,16 @@ describe("useMobileAppStore group mutations", () => {
         hosts: [host("h1", "work/aws")],
       });
     });
+    const pushed = capturePushes();
 
     await act(async () => {
       await useMobileAppStore
         .getState()
         .removeGroup("work", "reparent-descendants");
     });
+    await flush();
 
-    expect(pushed[0]!.hosts.every((record) => !record.deleted_at)).toBe(true);
+    expect(pushed()[0]!.hosts.every((record) => !record.deleted_at)).toBe(true);
     expect(useMobileAppStore.getState().hosts[0]?.groupName).toBe("aws");
     expect(
       useMobileAppStore.getState().groups.map((record) => record.path),
@@ -311,9 +378,10 @@ describe("useMobileAppStore group mutations", () => {
     await act(async () => {
       await useMobileAppStore.getState().renameGroup("work", "office");
     });
+    await flush();
 
     expect(useMobileAppStore.getState().groups[0]?.path).toBe("office");
-    expect(useMobileAppStore.getState().syncOutbox.length).toBeGreaterThan(0);
+    expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

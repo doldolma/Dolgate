@@ -2,6 +2,7 @@ import type {
   AppSettings,
   AwsSftpDiagnosticDetails,
   AwsSftpDiagnosticReasonCode,
+  ConnectAttemptSecrets,
   DesktopBootstrapSnapshot,
   DesktopConnectInput,
   DesktopLocalConnectInput,
@@ -55,18 +56,54 @@ import type { SecretStore } from "../secret-store";
 import type { SessionReplayService } from "../session-replay-service";
 import type { SessionShareService } from "../session-share-service";
 import type { SyncService } from "../sync-service";
+import type { TeamService } from "../team-service";
+import type { TeamHistoryService } from "../team-history-service";
+import type { TeamRestoreService } from "../team-restore-service";
 import type { TermiusImportService } from "../termius-import-service";
 import type { UpdateService } from "../update-service";
+import type { VaultCatalog, VaultScope } from "../vault-catalog";
 import type { WarpgateService } from "../warpgate-service";
 import type { XshellImportService } from "../xshell-import-service";
 
 export type SshHostRecord = Extract<HostRecord, { kind: "ssh" }>;
+
+/** SSH 로 붙을 때 쓸 자격 증명 — 사용자 이름·인증 방식·비밀값. SSH 계열 접속 경로는 모두 이것을 쓴다. */
+/** 붙은 뒤 제자리에 저장할 한 홉의 요청 창 값(점프 호스트). */
+export interface PendingHopSecret {
+  hostId: string;
+  label: string;
+  secrets: HostSecretInput;
+  username?: string | null;
+}
+
+export interface ResolvedSshAuth {
+  username: string;
+  authType: SshHostRecord["authType"];
+  secrets: HostSecretInput;
+  /** 요청 창에서 넣은 값이 들어왔다 — 접속에 성공하면 저장한다. */
+  shouldPersistHostSecret: boolean;
+  /** 요청 창에서 넣은 사용자 이름(이번 시도에 쓴다). 넣지 않았으면 null. */
+  typedUsername: string | null;
+}
 export type SftpCompatibleHostRecord = Extract<
   HostRecord,
   { kind: "ssh" | "warpgate-ssh" | "aws-ec2" }
 >;
 export type AwsEc2HostRecord = Extract<HostRecord, { kind: "aws-ec2" }>;
 export type AwsEcsHostRecord = Extract<HostRecord, { kind: "aws-ecs" }>;
+
+/**
+ * 신뢰 키를 찾을 대상.
+ *
+ * known hosts 는 주소로 찾지만, 어느 볼트의 known hosts 에서 찾을지는 호스트가 정한다 — 같은 주소가
+ * 개인과 팀에 따로 있을 수 있다. 그래서 그 호스트의 id 가 함께 와야 한다.
+ */
+export interface TrustedHostKeyTarget {
+  id: string;
+  hostname: string;
+  port: number;
+  tailnetId?: string | null;
+}
 
 export type AwsSftpProgressStage =
   | "loading-instance-metadata"
@@ -94,6 +131,8 @@ export type AwsConnectionProgressEmitter = (event: {
 }) => void;
 
 export interface MainIpcContext {
+  /** 호스트를 읽을 때는 이것을 쓴다(쓰기는 아직 hosts). */
+  vaults: VaultCatalog;
   hosts: HostRepository;
   groups: GroupRepository;
   settings: SettingsRepository;
@@ -115,6 +154,12 @@ export interface MainIpcContext {
   updater: UpdateService;
   authService: AuthService;
   syncService: SyncService;
+  /** 팀 볼트 관리(만들기·멤버·초대 링크·참여). */
+  teams: TeamService;
+  /** 팀 기록(서버의 팀 기록 읽기·녹화 상태). 시험에서는 없을 수 있다. */
+  teamHistory?: TeamHistoryService;
+  /** 팀 볼트의 바뀐 것과 복원(관리자 이상). 시험에서는 없을 수 있다. */
+  teamRestore?: TeamRestoreService;
   termiusImportService: TermiusImportService;
   opensshImportService: OpenSshImportService;
   xshellImportService: XshellImportService;
@@ -150,6 +195,10 @@ export interface MainIpcContext {
       hostId: string;
       label: string;
       secrets: HostSecretInput;
+      /** 요청 창에서 넣은 사용자 이름. 붙으면 그 자리(개인=호스트, 팀=내 칸)에 저장한다. */
+      username?: string | null;
+      /** 요청 창에서 넣은 점프 호스트의 값. 붙으면 홉마다 그 자리에 저장한다. */
+      jumps?: PendingHopSecret[];
     }
   >;
   trackAwsSftpTunnelRuntime: (endpointId: string, runtimeId: string) => void;
@@ -186,6 +235,7 @@ export interface MainIpcContext {
     hostId: string,
     label: string,
     secrets: HostSecretInput,
+    typedUsername?: string | null,
   ) => Promise<string | null>;
   resolveAwsSftpPreflight: (input: {
     endpointId: string;
@@ -193,9 +243,14 @@ export interface MainIpcContext {
     allowBrowserLogin: boolean;
     emitProgress?: AwsConnectionProgressEmitter;
   }) => Promise<AwsEc2HostRecord>;
+  /**
+   * attempt 는 요청 창에 넣은 값 — 붙을 때 쓰고, 붙으면 제자리에 저장한다. 넣은 값을 거절하면
+   * CredentialsNeededError(connect-credentials.ts)를 던진다.
+   */
   ensureContainersEndpoint: (
     host: SftpCompatibleHostRecord,
     endpointId?: string,
+    attempt?: ConnectAttemptSecrets,
   ) => Promise<{
     endpointId: string;
     runtime: HostContainerRuntime | null;
@@ -215,35 +270,41 @@ export interface MainIpcContext {
     bindPort: number;
     /** 패널이 이미 알고 있는 네트워크. 있으면 코어에 다시 묻지 않는다. */
     networks?: readonly { name: string; ipAddress: string }[];
+    /** 요청 창에 넣은 값(컨테이너 연결에 쓴다 — ensureContainersEndpoint 의 attempt). */
+    attempt?: ConnectAttemptSecrets;
   }) => Promise<unknown>;
   resolveWindowFromSender: (sender: WebContents) => BrowserWindow;
   buildWindowState: (window: BrowserWindow) => DesktopWindowState;
   emitWorkspaceChanged: (sender?: WebContents) => void;
+  /** target 은 비밀값을 둘 볼트다(없으면 개인). 팀 호스트의 비밀값은 그 팀 볼트에 둔다. */
   persistSecret: (
     label: string,
     secrets?: HostSecretInput,
+    target?: Pick<VaultScope, "secrets" | "secretMetadata">,
   ) => Promise<string | null>;
   persistImportedSecret: (
     label: string,
     secrets: HostSecretInput,
   ) => Promise<string | null>;
   loadSecrets: (secretRef?: string | null) => Promise<HostSecretInput>;
+  /** RDP·VNC 처럼 비밀값만 읽는 접속. 팀 호스트는 내 자격 증명이 먼저다. */
+  loadHostSecrets: (host: { id: string; secretRef?: string | null }) => Promise<HostSecretInput>;
   hasSecretValue: (secrets: HostSecretInput) => boolean;
   mergeSecrets: (
     current: HostSecretInput,
     patch: HostSecretInput,
   ) => HostSecretInput;
-  resolveRuntimeSshSecrets: (
-    host: SshHostRecord,
-    secrets?: HostSecretInput,
-  ) => Promise<{
-    secrets: HostSecretInput;
-    shouldPersistHostSecret: boolean;
-  }>;
+  /**
+   * SSH 로 붙을 자격 증명. 호스트의 사용자 이름·인증 방식·비밀값을 따로 읽지 말고 이것을 쓴다 — 팀
+   * 호스트는 내 자격 증명이 먼저다(작업 3).
+   */
+  resolveSshAuth: (host: SshHostRecord, secrets?: HostSecretInput) => Promise<ResolvedSshAuth>;
   // host.jumpHostId가 있으면 그 점프 호스트를 해석한 ResolvedJumpHost, 없으면
   // undefined를 돌려준다. 4개 connect 핸들러가 payload.jump로 실어 보낸다.
+  // jumpSecrets 는 이번 시도에서 요청 창에 넣은 점프 호스트의 값(id → 값)이다.
   resolveJumpHostTarget: (
     host: SshHostRecord,
+    jumpSecrets?: Record<string, HostSecretInput>,
   ) => Promise<ResolvedJumpHost | undefined>;
   resolveManagedPrivateKeyPem: (
     draft: HostDraft,
@@ -271,18 +332,11 @@ export interface MainIpcContext {
   ensureCertificateAuthReady: (
     host: SshHostRecord,
     secrets: HostSecretInput,
+    authType?: SshHostRecord["authType"],
   ) => Promise<SshCertificateInfo | null>;
-  requireTrustedHostKey: (host: { hostname: string; port: number }) => string;
-  resolveTrustedHostKeys: (host: {
-    hostname: string;
-    port: number;
-    tailnetId?: string | null;
-  }) => string[];
-  requireTrustedHostKeys: (host: {
-    hostname: string;
-    port: number;
-    tailnetId?: string | null;
-  }) => string[];
+  requireTrustedHostKey: (host: TrustedHostKeyTarget) => string;
+  resolveTrustedHostKeys: (host: TrustedHostKeyTarget) => string[];
+  requireTrustedHostKeys: (host: TrustedHostKeyTarget) => string[];
   /**
    * 이 호스트를 어느 tailnet 으로 보낼지. tailnet 이 없으면 빈 객체다.
    *
@@ -290,11 +344,10 @@ export interface MainIpcContext {
    * 다르면 연결을 거부해야 하기 때문이다 — 다른 계정으로 로그인해 엉뚱한 tailnet 의 동명
    * 머신에 붙는 것을 막는다. 그 이름은 tailnet 설정에만 있으므로 여기서 읽어 넣는다.
    */
-  resolveTailnetRoute: (host: { tailnetId?: string | null }) => {
+  resolveTailnetRoute: (host: { id: string; tailnetId?: string | null }) => {
     tailnetId?: string;
     tailnetName?: string;
   };
-  requireConfiguredSshUsername: (host: SshHostRecord) => string;
   buildKnownSshDuplicateKeys: () => Set<string>;
   assertSshHost: (host: ReturnType<HostRepository["getById"]>) => void;
   assertSftpCompatibleHost: (

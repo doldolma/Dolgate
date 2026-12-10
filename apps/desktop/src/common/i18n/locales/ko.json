@@ -78,7 +78,9 @@
       "title": "Workspace 상세",
       "placeholder": "Workspace를 선택하면 배치와 pane 정보를 볼 수 있습니다."
     },
-    "hostMissingUsername": "{{label}} 호스트에 사용자 이름이 없습니다. 호스트에 사용자 이름을 지정한 뒤 이 pane 을 재시도하세요."
+    "hostMissingUsername": "{{label}} 호스트에 사용자 이름이 없습니다. 호스트에 사용자 이름을 지정한 뒤 이 pane 을 재시도하세요.",
+    "mixedVaults": "개인 호스트와 팀 호스트가 섞여 있어 Workspace로 저장할 수 없습니다. 한 볼트의 창만 남기면 저장됩니다.",
+    "mixedTeams": "여러 팀의 호스트가 섞여 있어 Workspace로 저장할 수 없습니다. 한 볼트의 창만 남기면 저장됩니다."
   },
   "homeAssets": {
     "menu": {
@@ -233,6 +235,8 @@
       "title": "회원 탈퇴",
       "warning": "서버에 저장된 모든 데이터(동기화된 호스트·시크릿·스니펫·계정 정보)가 <strong>즉시 영구 삭제</strong>됩니다. 복구할 수 없으며, 로그인된 다른 기기도 곧 로그아웃됩니다.",
       "localNote": "이 기기의 로컬 데이터(호스트·시크릿·세션 리플레이·활동 로그·AI 키)도 함께 삭제됩니다.",
+      "teamsLeave": "팀 {{count}}개({{names}})에서도 빠집니다.",
+      "teamsLeave_other": "팀 {{count}}개({{names}})에서도 빠집니다.",
       "failed": "회원 탈퇴에 실패했습니다.",
       "submitting": "탈퇴 중...",
       "submit": "탈퇴"
@@ -277,6 +281,8 @@
       "diagnosticsCopyFailed": "진단 정보를 복사하지 못했습니다."
     },
     "hostPicker": {
+      "hostCount": "호스트 {{count}}개",
+      "hostCount_other": "호스트 {{count}}개",
       "emptyNoHosts": "표시할 host가 없습니다.",
       "emptySearch": "검색 결과가 없습니다.",
       "emptyGroup": "이 위치에는 아직 host가 없습니다.",
@@ -511,8 +517,10 @@
       "containerDiscovery": "컨테이너 탐색"
     },
     "status": {
-      "stopped": "정지됨"
-    }
+      "stopped": "정지됨",
+      "notApplied": "Not applied"
+    },
+    "appliedBy": "같은 이름을 {{vault}} 것이 적용하고 있습니다"
   },
   "ai": {
     "provider": {
@@ -682,7 +690,8 @@
       "updateSubmit": "프로필 업데이트",
       "updateSubmitting": "업데이트 중...",
       "profileName": "프로필명",
-      "currentAccessKey": "현재 저장된 access key: {{key}}"
+      "currentAccessKey": "현재 저장된 access key: {{key}}",
+      "createDescriptionTeam": "{{team}} 에 저장합니다. 팀원 모두가 이 프로필을 씁니다."
     },
     "region": {
       "title": "기본 Region 변경",
@@ -876,7 +885,8 @@
       "screenShare": "화면 공유",
       "os": "운영체제",
       "portForward": "포워딩",
-      "portForwardStarting": "{{count}}개 시작 중"
+      "portForwardStarting": "{{count}}개 시작 중",
+      "team": "팀"
     },
     "update": {
       "checking": "GitHub Releases에서 새 버전을 확인하고 있습니다.",
@@ -909,7 +919,11 @@
       "selectSession": "{{title}} 세션으로 이동"
     },
     "newTab": "새 탭",
-    "newTabSearch": "Workspace와 호스트 검색"
+    "newTabSearch": "Workspace와 호스트 검색",
+    "developerMode": {
+      "on": "개발자 모드가 켜져 있습니다. 실험 중인 팀 기능이 보입니다.",
+      "turnOff": "끄기"
+    }
   },
   "aws": {
     "ssm": {
@@ -966,7 +980,9 @@
       "notFound": "선택한 AWS 프로필을 찾지 못했습니다.",
       "sameName": "새 프로필명이 기존 프로필명과 같습니다.",
       "linkedNotFoundNamed": "연결된 AWS 프로필 \"{{label}}\"을 찾을 수 없습니다. 호스트 설정에서 프로필을 다시 선택해 주세요.",
-      "linkedNotFound": "연결된 AWS 프로필을 찾을 수 없습니다. 호스트 설정에서 프로필을 다시 선택해 주세요."
+      "linkedNotFound": "연결된 AWS 프로필을 찾을 수 없습니다. 호스트 설정에서 프로필을 다시 선택해 주세요.",
+      "teamKeyMissing": "팀 프로필 \"{{profile}}\" 에 이 기기의 AWS 키가 없습니다. 키는 동기화되지 않아 기기마다 넣습니다.",
+      "teamKeyRejected": "팀 프로필 \"{{profile}}\" 에 넣은 이 기기의 AWS 키를 AWS 가 받지 않았습니다({{code}})."
     },
     "role": {
       "assumeDenied": "선택한 source profile로 이 Role을 Assume할 수 없습니다. IAM 권한과 대상 role trust policy를 확인해 주세요.",
@@ -1193,7 +1209,7 @@
     "authRequestFailed": "인증 요청에 실패했습니다.",
     "authResponseInvalid": "인증 응답 형식이 올바르지 않습니다.",
     "vaultStateRestoreFailed": "동기화 볼트 상태를 복원할 수 없습니다.",
-    "offlineLeaseExpired": "서버에 연결되지 않은 채 오프라인으로 쓸 수 있는 시간이 지났습니다. 서버에 연결되면 자동으로 다시 로그인합니다.",
+    "offlineLeaseExpired": "다시 로그인이 필요합니다.",
     "passkeyRegisterUnavailable": "패스키 등록을 시작할 수 없습니다.",
     "registrationLinkInvalid": "등록 링크가 올바르지 않습니다.",
     "callbackPortFailed": "로컬 로그인 콜백 포트를 열지 못했습니다.",
@@ -1211,6 +1227,7 @@
     "shutdownSession": "앱 종료로 세션이 정리되었습니다.",
     "shutdownSftp": "앱 종료로 SFTP 연결이 정리되었습니다.",
     "shutdownContainers": "앱 종료로 Containers 연결이 정리되었습니다.",
+    "interruptedByAppExit": "앱이 꺼져 끊겼습니다.",
     "transferFailed": "전송에 실패했습니다.",
     "noReadPermission": "원본 파일을 읽을 권한이 없습니다.",
     "noOverwritePermission": "기존 항목을 덮어쓰거나 삭제할 권한이 없습니다.",
@@ -1526,6 +1543,21 @@
       "forwardStarted": "포워딩 시작",
       "forwardEnded": "포워딩 종료",
       "forwarding": "포워딩 중"
+    },
+    "count": "{{count}}줄",
+    "loadingOlder": " · 지난 기록을 받는 중… {{date}}까지",
+    "period": {
+      "all": "전체 기간",
+      "aria": "기간: {{range}}",
+      "relativeHint": "지금을 기준으로 거릅니다 — 새로 들어오는 기록도 함께 보입니다.",
+      "absoluteHint": "날짜는 이 기기의 시간대로 봅니다."
+    },
+    "export": {
+      "exporting": "내보내는 중… {{count}}줄",
+      "stop": "멈춤",
+      "saved": "{{file}} 로 저장했습니다",
+      "failed": "내보내지 못했습니다 — {{message}}",
+      "nothing": "내보낼 기록이 없습니다"
     }
   },
   "hostForm": {
@@ -1547,6 +1579,7 @@
       "addAria": "점프 호스트 추가",
       "addPlaceholder": "점프 호스트 추가…",
       "description": "다른 SSH 호스트를 거쳐 연결합니다 (배스천). 여러 개면 위에서부터 순서대로 거칩니다 — 첫 번째가 클라이언트에서 직접 연결, 마지막이 대상 바로 앞입니다.",
+      "empty": "점프 호스트는 같은 볼트의 SSH 호스트만 쓸 수 있는데, 이 볼트에는 다른 SSH 호스트가 없습니다.",
       "tailnetOverridden": "이 호스트에 고른 Tailscale 은 쓰이지 않습니다 — 첫 홉 {{jump}} 의 {{tailnet}} 으로 연결합니다.",
       "tailnetFromEntryHop": "첫 홉 {{jump}} 의 {{tailnet}} 을 거쳐 연결합니다."
     },
@@ -1596,7 +1629,8 @@
       "none": "사용하지 않음 (일반 네트워크)",
       "empty": "등록된 Tailscale 네트워크가 없습니다. 설정 → 네트워크에서 먼저 추가하세요. 네트워크는 기기마다 따로 등록합니다.",
       "missingOption": "설정에 없는 Tailscale 네트워크",
-      "missing": "이 호스트가 지정한 Tailscale 네트워크 설정이 없습니다. '사용하지 않음'을 선택해 해제하거나 네트워크를 다시 등록하세요."
+      "missing": "이 호스트가 지정한 Tailscale 네트워크 설정이 없습니다. '사용하지 않음'을 선택해 해제하거나 네트워크를 다시 등록하세요.",
+      "emptyTeam": "이 팀에 등록된 Tailscale 네트워크가 없습니다. 추가로 이 팀에 만드세요."
     },
     "rdp": {
       "domain": "도메인",
@@ -1825,7 +1859,9 @@
       "exportMany": "내보내기... ({{count}}개)",
       "newSubgroup": "하위 그룹 생성",
       "rename": "이름 변경",
-      "exportGroup": "내보내기... (항목 {{count}}개)"
+      "exportGroup": "내보내기... (항목 {{count}}개)",
+      "share": "공유…",
+      "copyToVault": "볼트로 복사…"
     },
     "error": {
       "groupCreateFailed": "그룹을 만들지 못했습니다.",
@@ -1843,7 +1879,14 @@
       "groupEmpty": "이 그룹은 비어 있습니다. 삭제하면 바로 사라집니다.",
       "keepChildren": "하위 항목 유지",
       "deleteChildren": "하위 항목까지 삭제"
-    }
+    },
+    "vaultMenu": {
+      "invite": "초대 링크",
+      "newHost": "새 호스트",
+      "newGroup": "새 그룹",
+      "manageTeam": "팀 관리"
+    },
+    "dropCopy": "Copy"
   },
   "awsWizard": {
     "error": {
@@ -1923,11 +1966,16 @@
     "reset": {
       "warning": "동기화 암호 없이는 서버에 저장된 데이터를 복구할 수 없습니다. 초기화하면 서버의 동기화 데이터가 모두 삭제되고 새로 시작합니다. 이 작업은 되돌릴 수 없습니다.",
       "confirm": "모두 삭제하고 새로 시작",
-      "open": "동기화 암호를 잊으셨나요? 데이터 초기화"
+      "open": "동기화 암호를 잊으셨나요? 데이터 초기화",
+      "teamsLeave": "팀 {{count}}개({{names}})에서도 빠집니다. 이 기기의 팀 데이터는 지워지고, 다시 들어오려면 새 초대 링크가 필요합니다.",
+      "teamsLeave_other": "팀 {{count}}개({{names}})에서도 빠집니다. 이 기기의 팀 데이터는 지워지고, 다시 들어오려면 새 초대 링크가 필요합니다.",
+      "teamsSoleDeleted": "혼자 있는 팀은 서버에서도 지워집니다: {{names}}.",
+      "teamsSoleMaybe": "혼자 있는 팀은 서버에서도 지워집니다."
     },
     "switchAccount": "다른 계정으로 로그인 (로그아웃)"
   },
   "hostDetail": {
+    "missingHost": "없는 호스트",
     "ago": {
       "justNow": "방금 전",
       "minutes": "{{count}}분 전",
@@ -2044,7 +2092,6 @@
     "quickSsh": "저장하고 SSH 연결",
     "host": {
       "connect": "{{label}} 연결",
-      "containers": "{{label}} 컨테이너",
       "recent": "최근 접속"
     },
     "group": {
@@ -2168,7 +2215,9 @@
     "azUnknown": "Availability Zone을 확인하지 못했습니다.",
     "remoteHostUnknown": "원격 호스트 주소를 확인해 주세요.",
     "hostsOverrideFailed": "hosts override를 적용하지 못했습니다.",
-    "ssmForwardStartFailed": "AWS SSM port forward를 시작하지 못했습니다."
+    "ssmForwardStartFailed": "AWS SSM port forward를 시작하지 못했습니다.",
+    "ruleInOtherVault": "다른 볼트의 포트 포워딩 규칙에는 이을 수 없습니다.",
+    "hostInOtherVault": "이 규칙을 다른 볼트의 호스트로 바꿀 수 없습니다. 그 볼트에 새로 만드세요."
   },
   "aiService": {
     "apiKeyEmpty": "API 키가 비어 있습니다.",
@@ -2245,7 +2294,9 @@
     },
     "secret": {
       "deleteLinked": "이 secret을 삭제하면 {{count}}개 호스트와의 secret 연결이 해제됩니다. 호스트 자체는 삭제되지 않습니다. 계속할까요?",
-      "delete": "이 secret을 삭제할까요?"
+      "delete": "이 secret을 삭제할까요?",
+      "deleteUnused": "연결된 호스트가 없는 인증 정보 {{count}}개를 삭제할까요?",
+      "deleteUnusedTeam": "{{team}} 팀에서 연결된 호스트가 없는 인증 정보 {{count}}개를 삭제할까요? 팀 멤버 모두에게서 지워집니다."
     },
     "key": {
       "installedAuthorizedKeys": "{{label}} 인스턴스의 authorized_keys에 새 SSH 키를 설치했습니다.",
@@ -2403,7 +2454,8 @@
       "copyPassword": "비밀번호 복사",
       "edit": "편집",
       "copyPublicKey": "공개 키 복사",
-      "installOnHost": "호스트에 설치"
+      "installOnHost": "호스트에 설치",
+      "removeUnused": "사용하지 않는 인증 정보 {{count}}개 삭제"
     },
     "keyCreated": "{{label}} SSH 키를 생성했습니다.",
     "keyCreateFailed": "SSH 키를 생성하지 못했습니다.",
@@ -2415,7 +2467,13 @@
     },
     "aboutToggle": "자격증명 저장 방식 설명",
     "aboutStorage": "OS 암호화 저장소에 저장됩니다",
-    "aboutSync": "동기화 암호로 암호화해 올리므로 서버는 암호문만 봅니다"
+    "aboutSync": "동기화 암호로 암호화해 올리므로 서버는 암호문만 봅니다",
+    "team": {
+      "aboutToggle": "팀 자격 증명 설명",
+      "shared": "{{team}} 멤버가 함께 쓰는 비밀번호·키입니다",
+      "changesReachAll": "바꾸거나 지우면 멤버 모두에게 갑니다"
+    },
+    "removeUnusedFailed": "인증 정보를 삭제하지 못했습니다."
   },
   "sshKeyInstall": {
     "generateTitle": "새 SSH 키 생성·설치",
@@ -2638,7 +2696,8 @@
     "edit": "편집",
     "noResults": "검색 결과가 없습니다.",
     "addTitle": "새 스니펫",
-    "editTitle": "스니펫 편집"
+    "editTitle": "스니펫 편집",
+    "addAction": "스니펫 추가"
   },
   "sessionPane": {
     "dropPathFailed": "드롭한 파일 경로를 읽지 못했습니다.",
@@ -2788,7 +2847,11 @@
     "accountAuthRejected": "계정 기반 인증은 이 컴퓨터의 로그인 비밀번호를 씁니다. 따로 설정한 VNC 암호로 붙으려면 자격증명의 계정을 비워 두세요.",
     "passwordRequired": "이 서버는 비밀번호를 요구합니다. 자격증명에 비밀번호를 입력하세요.",
     "accountRequired": "이 서버는 계정이 필요합니다. 자격증명에 계정을 입력하세요.",
-    "passwordTruncated": "비밀번호를 거부했습니다. VNC 는 앞 8자만 사용하므로 8자 이내로 맞춰 다시 시도해 보세요."
+    "passwordTruncated": "비밀번호를 거부했습니다. VNC 는 앞 8자만 사용하므로 8자 이내로 맞춰 다시 시도해 보세요.",
+    "accountLocked": "계정이 잠겼습니다. 잠금이 풀린 뒤 다시 시도하거나 관리자에게 문의하세요.",
+    "accountDisabled": "계정이 사용 중지되었거나 만료되었습니다. 관리자에게 문의하세요.",
+    "passwordExpired": "비밀번호가 만료되었거나 바꿔야 합니다. 비밀번호를 바꾼 뒤(또는 관리자에게 바꿔 달라고 한 뒤) 다시 시도하세요.",
+    "logonDenied": "이 계정은 이 컴퓨터에 원격으로 로그인할 수 없습니다. 원격 데스크톱 사용 권한과 로그인 제한을 관리자에게 확인하세요."
   },
   "knownHostsIpc": {
     "noSecrets": "저장할 인증 정보가 없습니다.",
@@ -2805,6 +2868,12 @@
     "sharedSecretUpdated": "공유 secret을 갱신했습니다.",
     "secretCreateFailed": "새 secret을 생성하지 못했습니다.",
     "hostSecretCreated": "호스트 전용 secret을 새로 생성했습니다."
+  },
+  "logsExport": {
+    "title": "기록 내보내기",
+    "plaintext": "암호를 푼 글로 저장됩니다.",
+    "exported": "기록 {{count}}줄을 CSV 로 내보냈습니다.",
+    "invalid": "내보낼 기록이 올바르지 않습니다."
   },
   "connectStage": {
     "sshConfig": "SSH 설정 확인",
@@ -2846,8 +2915,256 @@
     "initialFailed": "초기 동기화에 실패했습니다.",
     "pausedOfflineUpload": "오프라인 모드에서는 변경 내용을 로컬에 보관하고 나중에 동기화합니다.",
     "pausedNeedsVaultUpload": "동기화 암호를 입력하면 변경 내용을 동기화합니다.",
+    "recordTooLarge": "'{{name}}' 항목이 너무 커서({{size}}) 동기화하지 못했습니다. 크기를 줄이거나 지우면 다시 동기화됩니다.",
+    "recordsTooLarge": "'{{name}}' 항목({{size}}) 외 {{count}}개가 너무 커서 동기화하지 못했습니다. 크기를 줄이거나 지우면 다시 동기화됩니다.",
     "uploadFailed": "동기화 업로드에 실패했습니다.",
-    "fetchFailed": "동기화 데이터 조회에 실패했습니다."
+    "fetchFailed": "동기화 데이터 조회에 실패했습니다.",
+    "vaultKeyChanged": "다른 기기에서 동기화 암호가 바뀌었습니다. 새 동기화 암호로 잠금을 해제해 주세요.",
+    "clientOutdated": "이 데이터를 동기화하려면 앱을 업데이트해 주세요."
+  },
+  "teams": {
+    "nameRequired": "팀 이름을 입력해 주세요.",
+    "inviteHoursRange": "초대 링크 기한은 1시간~30일로 정할 수 있습니다.",
+    "needsRejoin": "이 기기에 이 팀의 키가 없습니다. 초대 링크로 다시 들어와 주세요.",
+    "inviteOtherServer": "다른 동기화 서버의 초대 링크입니다.",
+    "inviteOtherTeam": "다른 팀의 초대 링크입니다.",
+    "needsUnlockedVault": "로그인하고 동기화 암호를 입력한 뒤에 팀을 쓸 수 있습니다.",
+    "notOnDevice": "이 기기에 없는 팀입니다.",
+    "readOnly": "읽기 전용 팀입니다. 이 팀의 것은 고칠 수 없습니다.",
+    "contextChanged": "로그인 계정 또는 서버가 변경되어 팀 작업을 취소했습니다.",
+    "copied": "{{hosts}}개 호스트를 다른 볼트로 복사했습니다.",
+    "myCredentialsTeamOnly": "내 자격 증명은 팀 호스트에만 둘 수 있습니다.",
+    "myCredentialsSaved": "팀 호스트에 쓸 내 자격 증명을 저장했습니다.",
+    "myCredentialsCleared": "팀 호스트에 쓰던 내 자격 증명을 지웠습니다.",
+    "restored": "팀 볼트에서 {{count}}개를 복원했습니다.",
+    "restoreGone": "이 변경은 보존 기간이 지나 복원할 수 없습니다.",
+    "connectionsClosed": {
+      "notice": "팀에서 빠져 이 연결을 닫았습니다.",
+      "log": "{{team}} 팀에서 빠져 그 팀 호스트의 연결 {{count}}개를 닫았습니다."
+    },
+    "api": {
+      "inviteInvalid": "초대 링크가 만료되었거나 올바르지 않습니다.",
+      "notFound": "팀을 찾을 수 없습니다.",
+      "ownerOnly": "팀 소유자만 할 수 있습니다.",
+      "ownerMustTransfer": "다른 멤버가 남아 있으면 소유권을 넘긴 뒤에 나갈 수 있습니다.",
+      "vaultRequired": "동기화 암호를 설정한 계정만 팀을 쓸 수 있습니다.",
+      "clientOutdated": "이 팀에는 최신 버전에서 추가한 항목이 있습니다. 앱을 업데이트한 뒤 다시 시도해 주세요.",
+      "memberNotFound": "이 팀의 멤버가 아닙니다.",
+      "alreadyMember": "이미 이 팀의 멤버입니다.",
+      "exists": "이미 있는 팀입니다.",
+      "replayNotFound": "팀 녹화를 찾을 수 없습니다.",
+      "replayDeleted": "팀 녹화 한도로 지워진 녹화입니다.",
+      "adminOnly": "팀 관리자만 할 수 있습니다.",
+      "readOnly": "읽기 전용 멤버는 팀 데이터를 바꿀 수 없습니다.",
+      "roleInvalid": "줄 수 없는 역할입니다.",
+      "replayForbidden": "녹화는 팀 관리자와 녹화한 사람만 볼 수 있습니다."
+    },
+    "crossVault": {
+      "jumpHost": "점프 호스트는 같은 볼트의 호스트만 쓸 수 있습니다.",
+      "tunnelHost": "SSH 터널 호스트는 같은 볼트의 호스트만 쓸 수 있습니다.",
+      "tailnet": "tailnet 은 같은 볼트의 것만 쓸 수 있습니다.",
+      "awsProfile": "AWS 프로필은 같은 볼트의 것만 쓸 수 있습니다.",
+      "snippet": "시작 스니펫은 같은 볼트의 것만 쓸 수 있습니다.",
+      "secret": "저장된 자격 증명은 같은 볼트의 것만 쓸 수 있습니다."
+    },
+    "perPerson": {
+      "favorite": "즐겨찾기는 나에게만 적용됩니다.",
+      "agentForwarding": "나에게만 적용됩니다 — 팀원의 설정은 그대로입니다.",
+      "terminalTheme": "이 기기에만 적용됩니다."
+    },
+    "copy": {
+      "shareTitle": "{{target}} 에 공유",
+      "copyTitle": "{{target}} 로 복사",
+      "share": "공유",
+      "copy": "복사",
+      "root": "맨 위",
+      "hostCount": "호스트 {{count}}개",
+      "groupCount": "그룹 {{count}}개",
+      "vault": "Vault",
+      "group": "Group",
+      "shareSecrets": "비밀번호·SSH 키 {{count}}개도 함께 공유",
+      "shareSecretsHint": "끄면 팀원은 처음 접속할 때 자기 것을 넣습니다. 내 것은 내 자격 증명에 들어갑니다.",
+      "members": "멤버 {{count}}명이 보고 쓸 수 있습니다.",
+      "keepsOriginal": "원본은 {{source}} 에 그대로 남습니다.",
+      "onlyMe": "복사본은 나만 봅니다.",
+      "alongWith": "함께 오는 것: {{items}}",
+      "extra": {
+        "dependencyHosts": "점프·터널 호스트 {{count}}",
+        "knownHosts": "known hosts {{count}}",
+        "portForwards": "포트 포워딩 {{count}}",
+        "dnsOverrides": "DNS {{count}}",
+        "snippets": "스니펫 {{count}}",
+        "awsProfiles": "AWS 프로필 {{count}}",
+        "tailnets": "Tailscale {{count}}"
+      },
+      "previewFailed": "무엇을 복사할지 읽지 못했습니다.",
+      "failed": "복사하지 못했습니다.",
+      "workspaceCount": "Workspace {{count}}개"
+    },
+    "myCredentials": {
+      "cardHint": "나에게만 적용 — 채우면 팀 것 대신 이것으로 접속합니다.",
+      "dialogHint": "나에게만 적용됩니다. 비운 칸은 팀 것으로 접속합니다.",
+      "empty": "비어 있으면 팀 것으로 접속합니다.",
+      "title": "{{host}} · 내 자격 증명",
+      "teamValue": "{{value}} (팀)",
+      "teamAuth": "팀 것 그대로 ({{auth}})",
+      "account": "계정",
+      "domain": "도메인",
+      "clear": "지우기",
+      "saveFailed": "내 자격 증명을 저장하지 못했습니다.",
+      "stored": {
+        "password": "비밀번호",
+        "privateKey": "개인키",
+        "certificate": "인증서",
+        "passphrase": "패스프레이즈"
+      }
+    },
+    "vault": {
+      "addTo": "{{vault}}에 {{action}}"
+    },
+    "awsKey": {
+      "add": "키 넣기",
+      "dialogTitle": "{{profile}} · 키",
+      "saveFailed": "키를 저장하지 못했습니다."
+    },
+    "viewerHint": "Viewer — 보고 접속만 할 수 있습니다"
+  },
+  "teamsPanel": {
+    "empty": {
+      "title": "아직 팀이 없습니다.",
+      "stepCreate": "‘새 팀’으로 팀을 만듭니다",
+      "stepInvite": "‘초대 링크’를 만들어 동료에게 보냅니다",
+      "stepShare": "호스트를 사이드바의 팀으로 끌어다 놓아 함께 씁니다"
+    },
+    "newTeam": "새 팀",
+    "joinWithLink": "링크로 참여",
+    "inviteLink": "초대 링크",
+    "memberCount": "멤버 {{count}}명",
+    "sync": {
+      "outdated": "이 팀에 최신 버전에서 추가한 항목이 있습니다. 앱을 업데이트하면 다시 맞춰집니다.",
+      "error": "동기화하지 못했습니다: {{message}}"
+    },
+    "invites": {
+      "copy": "링크 복사",
+      "copied": "복사됨",
+      "copyFailed": "링크를 복사하지 못했습니다.",
+      "revoke": "링크 취소",
+      "title": "{{name}} 의 링크",
+      "expires": "{{when}} 만료",
+      "joined": "{{count}}명 참여",
+      "label": "초대 링크"
+    },
+    "members": {
+      "you": "나",
+      "actions": "멤버 메뉴",
+      "makeOwner": "소유자로 지정",
+      "remove": "제거",
+      "loadFailed": "멤버 목록을 읽지 못했습니다.",
+      "joinedVia": "{{name}} 의 링크로 참여",
+      "label": "멤버"
+    },
+    "danger": {
+      "leave": "팀 나가기",
+      "delete": "팀 삭제"
+    },
+    "nameDialog": {
+      "create": "만들기"
+    },
+    "joinDialog": {
+      "next": "다음"
+    },
+    "invite": {
+      "title": "{{team}} 초대",
+      "createAndCopy": "만들고 복사",
+      "copied": "링크를 복사했습니다 — {{duration}} 동안 열립니다.",
+      "copyFailed": "복사하지 못했습니다. 아래 링크를 직접 복사하세요.",
+      "copyAgain": "다시 복사",
+      "recopyHint": "링크가 살아 있는 동안 초대 링크 목록에서 다시 복사할 수 있습니다.",
+      "duration": {
+        "hour1": "1시간",
+        "day1": "1일",
+        "day7": "7일",
+        "day30": "30일"
+      }
+    },
+    "remove": {
+      "title": "{{email}} 제거",
+      "body": "팀에서 빠지고 이 팀의 데이터를 더 받지 못하며, 그 사람의 열린 연결도 닫힙니다. 이 팀의 초대 링크도 모두 취소됩니다.",
+      "done": "뺐습니다 — 초대 링크가 모두 취소됐습니다."
+    },
+    "makeOwner": {
+      "title": "{{email}} 에게 소유권 넘기기",
+      "body": "이름 바꾸기·팀 삭제와 관리자 바꾸기는 소유자만 할 수 있습니다. 넘기면 나는 관리자가 됩니다.",
+      "confirm": "넘기기"
+    },
+    "leave": {
+      "title": "{{team}} 나가기",
+      "member": "이 기기에서 팀의 호스트·비밀번호·키가 사라지고, 그 호스트에 열린 연결도 닫힙니다. 다시 들어오려면 새 초대 링크가 필요합니다.",
+      "owner": "소유자는 다른 멤버에게 넘기고 나갑니다. 나가면 이 팀 호스트에 열린 연결도 닫힙니다.",
+      "last": "마지막 멤버입니다. 나가면 팀과 그 안의 것이 모두 지워지고, 열린 연결도 닫힙니다.",
+      "copyFirst": "남기고 싶은 것은 먼저 개인 볼트로 복사하세요.",
+      "confirm": "나가기",
+      "transferAndLeave": "넘기고 나가기",
+      "deleteAndLeave": "지우고 나가기"
+    },
+    "delete": {
+      "title": "{{team}} 팀 삭제",
+      "others": "다른 멤버 {{count}}명의 화면에서도 사라지고, 모두의 열린 연결이 닫힙니다.",
+      "alone": "이 팀에 다른 멤버는 없습니다. 이 팀 호스트에 열린 연결은 닫힙니다.",
+      "copyFirst": "남기고 싶은 것은 지우기 전에 각자 개인 볼트로 복사하세요."
+    },
+    "counts": {
+      "groups": "그룹",
+      "hosts": "호스트",
+      "secrets": "비밀번호와 키",
+      "workspaces": "Workspace"
+    },
+    "joinCard": {
+      "invitedBy": "{{email}} 님의 초대 · 멤버 {{count}}명",
+      "what": "참여하면 사이드바에 이 팀이 생기고, 팀의 호스트를 멤버 모두와 함께 씁니다. 서버는 내용을 볼 수 없습니다.",
+      "join": "참여",
+      "alreadyJoined": "이미 들어가 있는 팀입니다.",
+      "goToTeam": "팀으로 가기",
+      "otherServerTitle": "다른 서버의 팀입니다",
+      "otherServerBody": "이 팀은 {{host}} 에 있습니다. 그 서버로 로그인하면 들어갈 수 있습니다.",
+      "expiredTitle": "만료된 초대 링크",
+      "expiredBody": "기한이 지났거나 취소됐습니다. 팀 멤버에게 새 링크를 받으세요.",
+      "updateTitle": "앱 업데이트가 필요합니다",
+      "updateBody": "이 앱이 모르는 새 형식의 초대 링크입니다. 최신 버전으로 업데이트한 뒤 다시 여세요.",
+      "invalidTitle": "열 수 없는 초대 링크",
+      "invalidBody": "링크가 잘렸거나 올바르지 않습니다. 받은 링크를 통째로 붙여 넣으세요.",
+      "failedTitle": "초대를 확인하지 못했습니다",
+      "retry": "다시 시도",
+      "signedOutTitle": "로그인이 필요합니다",
+      "signedOutBody": "팀은 계정으로 로그인해야 쓸 수 있습니다.",
+      "login": "로그인",
+      "unsupportedVaultTitle": "새 동기화 볼트가 필요합니다",
+      "unsupportedVaultBody": "팀은 동기화 암호로 잠그는 새 볼트에서 쓸 수 있습니다. 볼트를 옮긴 뒤 다시 여세요.",
+      "serverUnsupportedTitle": "이 서버는 팀을 지원하지 않습니다",
+      "serverUnsupportedBody": "동기화 서버를 최신 버전으로 올리면 쓸 수 있습니다.",
+      "history": "이 팀 호스트의 접속 기록은 멤버 모두가, 터미널 녹화는 관리자와 녹화한 사람이 봅니다.",
+      "viewer": "Viewer 로 들어갑니다 — 보고 접속만 할 수 있습니다.",
+      "developerModeOffTitle": "팀 기능을 쓸 수 없습니다",
+      "developerModeOffBody": "이 버전에서는 아직 팀 기능을 쓸 수 없습니다."
+    },
+    "actionFailed": "팀 작업을 마치지 못했습니다.",
+    "intro": "팀원과 호스트·비밀번호를 함께 씁니다. 서버는 내용을 볼 수 없습니다.",
+    "about": {
+      "label": "팀 볼트에 넣으면",
+      "edit": "Member 이상은 팀에 넣은 것을 보고 고칩니다. Viewer 는 보고 접속만 합니다.",
+      "members": "링크로 들어온 사람은 누구의 링크로 언제 들어왔는지 멤버 목록에 남습니다.",
+      "ownKeys": "AWS 정적 키와 Tailscale auth key 는 동기화되지 않아 기기마다 따로 넣습니다. 내 것을 공유하면 공유한 기기에는 채워 둡니다."
+    },
+    "hostCount": "호스트 {{count}}개",
+    "teamActions": "팀 메뉴",
+    "listTitle": "팀",
+    "roles": {
+      "label": "역할마다 할 수 있는 것",
+      "owner": "팀 이름 바꾸기·소유권 넘기기·팀 삭제까지 합니다.",
+      "admin": "초대 링크·멤버 빼기·역할 바꾸기·복원을 하고, 모두의 녹화를 봅니다.",
+      "member": "호스트를 고치고 지우고 팀으로 공유해 넣습니다.",
+      "viewer": "보고 접속만 합니다. 팀의 것은 고치지 못합니다."
+    }
   },
   "shareChat": {
     "titleWith": "채팅 기록 · {{title}}",
@@ -2903,7 +3220,11 @@
     "hideEmpty": "빈 그룹 숨기기",
     "favorites": "즐겨찾기",
     "noGroups": "아직 만든 그룹이 없습니다.",
-    "sortManual": "사용자 지정"
+    "sortManual": "사용자 지정",
+    "personalVault": "Personal",
+    "vaultMenu": "{{name}} 메뉴",
+    "expandVault": "{{name}} 펼치기",
+    "collapseVault": "{{name}} 접기"
   },
   "sessionStatusBar": {
     "latencyValue": "{{ms}}ms",
@@ -2988,7 +3309,14 @@
     "ssh": "이 호스트에는 아직 저장된 SSH 사용자명이 없습니다. SSH 연결을 계속하려면 사용자명을 입력해 주세요. 지금 입력한 값은 이 호스트에 저장되며, 다음 연결부터 자동으로 재사용합니다.",
     "prompt": "{{label}} 사용자명을 입력해 주세요.",
     "saveFailed": "사용자명을 저장하지 못했습니다.",
-    "submit": "저장 후 계속"
+    "submit": "저장 후 계속",
+    "team": {
+      "sftp": "이 호스트에는 아직 저장된 SSH 사용자명이 없습니다. SFTP 연결을 계속하려면 사용자명을 입력해 주세요. 지금 입력한 값은 내 자격 증명에 저장되며 팀원에게는 보이지 않습니다. 다음 연결부터 자동으로 재사용합니다.",
+      "containers": "이 호스트에는 아직 저장된 SSH 사용자명이 없습니다. 컨테이너 연결을 계속하려면 사용자명을 입력해 주세요. 지금 입력한 값은 내 자격 증명에 저장되며 팀원에게는 보이지 않습니다. 다음 연결부터 자동으로 재사용합니다.",
+      "containerShell": "이 호스트에는 아직 저장된 SSH 사용자명이 없습니다. 컨테이너 셸 연결을 계속하려면 사용자명을 입력해 주세요. 지금 입력한 값은 내 자격 증명에 저장되며 팀원에게는 보이지 않습니다. 다음 연결부터 자동으로 재사용합니다.",
+      "portForward": "이 호스트에는 아직 저장된 SSH 사용자명이 없습니다. 포트 포워딩을 시작하려면 사용자명을 입력해 주세요. 지금 입력한 값은 내 자격 증명에 저장되며 팀원에게는 보이지 않습니다. 다음 연결부터 자동으로 재사용합니다.",
+      "ssh": "이 호스트에는 아직 저장된 SSH 사용자명이 없습니다. SSH 연결을 계속하려면 사용자명을 입력해 주세요. 지금 입력한 값은 내 자격 증명에 저장되며 팀원에게는 보이지 않습니다. 다음 연결부터 자동으로 재사용합니다."
+    }
   },
   "credentialRetry": {
     "prompt": "{{label}} 인증 정보를 다시 확인해 주세요.",
@@ -2998,7 +3326,17 @@
     "keyImportRequired": "개인키를 가져와 주세요.",
     "certificateRequired": "SSH 인증서를 가져와 주세요.",
     "retryFailed": "다시 시도하지 못했습니다.",
-    "retry": "다시 시도"
+    "retry": "다시 시도",
+    "passwordNeeded": "{{label}} 비밀번호를 넣어 주세요.",
+    "jumpPasswordNeeded": "점프 호스트 {{label}} 비밀번호를 넣어 주세요 — {{target}} 에 갈 때 거칩니다.",
+    "tunnelPasswordNeeded": "SSH 터널 호스트 {{label}} 비밀번호를 넣어 주세요 — {{target}} 에 갈 때 거칩니다.",
+    "vncPasswordNeeded": "{{label}} VNC 비밀번호를 넣어 주세요.",
+    "vncPasswordRejected": "비밀번호가 맞지 않습니다. 다시 넣어 주세요.",
+    "vncPasswordTruncated": "VNC 는 비밀번호 앞 8자만 씁니다. 8자 이내로 다시 넣어 주세요.",
+    "vncAccountNeeded": "{{label}} 계정과 비밀번호를 넣어 주세요.",
+    "vncAccountRejected": "계정 또는 비밀번호가 맞지 않습니다. VNC 암호로 붙으려면 계정을 비워 두세요.",
+    "rdpCredentialsNeeded": "{{label}} 계정과 비밀번호를 넣어 주세요.",
+    "rdpCredentialsRejected": "계정 또는 비밀번호가 맞지 않습니다. 다시 넣어 주세요."
   },
   "opensshSvc": {
     "circularInclude": "{{path}}에서 순환 Include를 건너뛰었습니다.",
@@ -3162,7 +3500,9 @@
     "keychainDetail": "Linux 자동 로그인 세션에서는 키링(GNOME Keyring/KWallet)이 잠긴 채 시작되어 발생할 수 있습니다. 로그아웃 후 비밀번호로 다시 로그인하거나 키링 잠금을 해제한 뒤 앱을 다시 실행해 주세요.",
     "ok": "확인",
     "newWindow": "새 창",
-    "newWindowDescription": "새 Dolgate 창 열기"
+    "newWindowDescription": "새 Dolgate 창 열기",
+    "rendererReloaded": "화면이 비정상 종료되어 다시 불러왔습니다.",
+    "rendererGaveUp": "화면이 1분 안에 여러 번 비정상 종료되어 자동으로 다시 불러오지 않았습니다. 다시 불러오기(Cmd/Ctrl+R)로 열 수 있습니다."
   },
   "runtimeCoord": {
     "preparing": "{{label}} 컨테이너 런타임 연결을 준비하는 중입니다.",
@@ -3362,7 +3702,8 @@
     "closeTab": "{{title}} 닫기",
     "emptyInline": "열린 컨테이너 화면이 없습니다.",
     "emptyTitle": "열린 컨테이너 화면이 없습니다.",
-    "emptyDescription": "Host 카드에서 우클릭한 뒤 컨테이너를 열어 주세요."
+    "emptyDescription": "Host 카드에서 우클릭한 뒤 컨테이너를 열어 주세요.",
+    "hostGone": "이 호스트를 더 이상 찾을 수 없습니다."
   },
   "tmuxPrompt": {
     "raw": "tmux 명령",
@@ -3697,6 +4038,8 @@
       "node": "이 기기"
     },
     "connect": "연결",
+    "edit": "편집",
+    "connectedWhileEditing": "편집하는 사이 이 네트워크가 연결돼 저장하지 않았습니다. 취소한 뒤 연결을 종료하고 다시 고쳐 주세요.",
     "tailnetMismatch": "이 설정은 {{expected}} 용인데 {{actual}} 에 연결됐습니다. 다른 계정으로 로그인한 것 같습니다 — 이 tailnet 에 같은 이름의 다른 기기가 있으면 엉뚱한 곳에 연결될 수 있습니다.",
     "stopTest": "테스트 중단",
     "removed": {
@@ -3804,7 +4147,8 @@
     "workspaceDetail": "이 Workspace 를 표시할 수 없습니다 — {{label}}"
   },
   "hostDrawer": {
-    "kindNeedsServerUpdate": "동기화 서버가 {{kind}} 호스트를 지원하지 않습니다. 서버를 업데이트하면 열립니다."
+    "kindNeedsServerUpdate": "동기화 서버가 {{kind}} 호스트를 지원하지 않습니다. 서버를 업데이트하면 열립니다.",
+    "vault": "Vault"
   },
   "vnc": {
     "clipboardLossy": "이 서버는 ASCII 클립보드만 지원합니다 — 담을 수 없는 글자 {{count}}개가 ? 로 바뀌었습니다",
@@ -4083,5 +4427,107 @@
   "snippetDelete": {
     "body": "이 스니펫을 지웁니다. 되돌릴 수 없습니다.",
     "hostUsage": "호스트 {{count}}개의 시작 명령으로 쓰이고 있습니다 — 그 호스트의 시작 명령이 함께 해제됩니다."
+  },
+  "teamReplay": {
+    "truncated": "{{host}} 녹화가 팀 녹화 한 개 최대를 넘어 앞부분만 팀에 남았습니다. 나머지는 녹화한 사람 기기에만 있습니다.",
+    "teamNotOpen": "이 팀을 아직 이 기기에서 열지 못했습니다. 잠시 뒤 다시 열어 보세요.",
+    "unsupported": "앱을 업데이트하면 볼 수 있습니다.",
+    "stateLive": "아직 녹화 중입니다 — 연 때까지 올라온 만큼 재생합니다",
+    "stateCut": "녹화한 사람의 앱이 끝을 알리지 못하고 끊겼습니다 — 올라온 데까지 재생합니다",
+    "statePartial": "팀 녹화 한 개 최대를 넘어 앞부분만 팀에 있습니다",
+    "inProgress": "진행 중"
+  },
+  "teamLogs": {
+    "memberJoined": "{{email}} 님이 팀에 들어왔습니다",
+    "memberLeft": "{{email}} 님이 팀을 나갔습니다",
+    "memberLeftVaultReset": "{{email}} 님이 동기화 암호를 초기화해 팀에서 빠졌습니다",
+    "memberLeftAccountDeleted": "{{email}} 님이 계정을 지워 팀에서 빠졌습니다",
+    "memberRemoved": "{{by}} 님이 {{email}} 님을 팀에서 내보냈습니다",
+    "ownerChanged": "{{by}} 님이 {{email}} 님에게 소유권을 넘겼습니다",
+    "ownerSucceeded": "소유자가 떠나 {{email}} 님이 소유자가 되었습니다",
+    "membersChanged": "팀 멤버가 바뀌었습니다",
+    "unreadable": "이 기록을 열 수 없습니다",
+    "replayDeleted": "팀 녹화 한도로 지워졌습니다",
+    "replayPending": "아직 올라오는 중입니다 — 녹화한 사람의 앱이 보내는 중이거나 오프라인입니다",
+    "loadFailed": "팀 기록을 불러오지 못했습니다",
+    "loading": "팀 기록을 불러오는 중입니다",
+    "emptyDescription": "이 팀 볼트의 접속·변경 기록이 여기에 쌓입니다.",
+    "memberJoinedAs": "{{email}} 님이 {{role}} 로 팀에 들어왔습니다",
+    "roleChanged": "{{by}} 님이 {{email}} 님의 역할을 {{role}} 로 바꿨습니다",
+    "replayForbidden": "녹화는 관리자와 녹화한 사람만 볼 수 있습니다",
+    "memberLeftEnd": "팀에서 빠져 연결이 끝났습니다.",
+    "mobileNotRecorded": "모바일 접속은 녹화하지 않습니다"
+  },
+  "teamChanges": {
+    "tabsLabel": "기록 보기",
+    "about": {
+      "label": "바뀐 것과 복원",
+      "body": "팀 볼트에서 수정·삭제된 것을 보존 기간(기본 90일) 동안 복원할 수 있습니다.",
+      "together": "복원하면 그때 함께 바뀐 것과, 그것이 쓰던 것(비밀번호·점프 호스트 등)이 지워졌으면 그것도 함께 돌아옵니다.",
+      "admins": "관리자만 봅니다."
+    },
+    "searchPlaceholder": "Name, member",
+    "loading": "바뀐 것을 불러오는 중입니다",
+    "loadFailed": "바뀐 것을 불러오지 못했습니다",
+    "emptyTitle": "복원할 것이 없습니다",
+    "emptyDescription": "보존 기간(기본 90일) 동안 이 팀 볼트에서 수정·삭제된 것이 없습니다.",
+    "one": "{{name}} {{kind}}",
+    "many": "{{kind}} {{count}}개",
+    "kind": {
+      "groups": "그룹",
+      "hosts": "호스트",
+      "secrets": "비밀번호",
+      "portForwards": "포워딩",
+      "dnsOverrides": "DNS 덮어쓰기",
+      "knownHosts": "호스트 키",
+      "snippets": "스니펫",
+      "workspaces": "Workspace",
+      "tailnets": "tailnet",
+      "awsProfiles": "AWS 프로필"
+    },
+    "kinds": {
+      "groups": "그룹",
+      "hosts": "호스트",
+      "secrets": "비밀번호",
+      "portForwards": "포워딩",
+      "dnsOverrides": "DNS 덮어쓰기",
+      "knownHosts": "호스트 키",
+      "snippets": "스니펫",
+      "workspaces": "Workspace",
+      "tailnets": "tailnet",
+      "awsProfiles": "AWS 프로필"
+    },
+    "title": {
+      "deleted": "{{what}} 삭제했습니다.",
+      "edited": "{{what}} 수정했습니다.",
+      "mixed": "{{edited}} 수정하고 {{deleted}} 삭제했습니다."
+    },
+    "badge": {
+      "deleted": "삭제",
+      "edited": "수정"
+    },
+    "unreadable": "(열 수 없음)",
+    "nowLabel": "지금 {{name}}",
+    "more": "외 {{count}}개",
+    "changedLater": "이후 다시 수정됨",
+    "changedLaterHint": "복원하면 그 뒤의 변경을 덮습니다. 복원할 때 물어봅니다.",
+    "restore": "복원",
+    "restored": "복원됨",
+    "restoredHint": "지금 내용과 같습니다",
+    "result": {
+      "restored": "{{count}}개를 복원했습니다 — {{names}}",
+      "dependencies": "함께 돌아온 것: {{names}}",
+      "skippedOtherVault": "건너뛴 것: {{names}} — 다른 볼트에 같은 것이 있습니다.",
+      "skippedUnreadable": "건너뛴 것: {{names}} — 이 앱이 열 수 없습니다.",
+      "nothing": "이미 지금 내용과 같습니다.",
+      "failed": "복원하지 못했습니다"
+    },
+    "confirm": {
+      "title": "{{what}} 복원",
+      "lead": "복원하면 그 뒤에 바뀐 것을 덮습니다.",
+      "changedBy": "{{name}} — {{by}} 님이 {{when}}에 다시 바꿨습니다",
+      "recreated": "{{name}} — 그 뒤에 다시 만들어졌습니다",
+      "overwrite": "덮고 복원"
+    }
   }
 }

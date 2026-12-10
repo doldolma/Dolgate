@@ -1,8 +1,11 @@
 import {
   buildAwsSsmKnownHostIdentity,
   getAwsEc2HostSshPort,
+  isLinkedDnsOverrideDraft,
   isLinkedDnsOverrideRecord,
+  isSshHostRecord,
   isStaticDnsOverrideRecord,
+  type ConnectAttemptSecrets,
   type DnsOverrideDraft,
   type PortForwardDraft,
 } from "@shared";
@@ -22,8 +25,16 @@ import type {
   SshHostRecord,
 } from "./context";
 import { resolveLocalAgentEndpoint } from "./agent-endpoint";
+import {
+  collectHopSecretsToPersist,
+  credentialsNeededAfterFailure,
+  CredentialsNeededError,
+  findHostNeedingPassword,
+  persistAttemptSecrets,
+} from "./connect-credentials";
 import { t } from "../i18n";
 import { logMessage } from "../activity-log-message";
+import { PERSONAL_VAULT_ID, type VaultScope } from "../vault-catalog";
 
 export function registerPortForwardAndDnsIpcHandlers(
   ctx: MainIpcContext,
@@ -36,6 +47,32 @@ export function registerPortForwardAndDnsIpcHandlers(
       host.awsProfileId,
       host.awsProfileName,
     );
+
+  // 볼트는 레코드가 정한다 — 규칙은 호스트의 볼트, Linked DNS 는 규칙의 볼트, Static DNS 는 화면이 고른 볼트.
+  // 팀이 없으면 모두 개인 저장소다(지금과 같은 호출).
+  const requireScope = (vaultId: string): VaultScope => {
+    const scope = ctx.vaults.getScope(vaultId);
+    if (!scope) {
+      throw new Error(t("teams.notOnDevice"));
+    }
+    return scope;
+  };
+  /** 그 규칙이 이 볼트에 없고 다른 볼트에 있으면 던진다 — 팀 DNS 가 개인 규칙을(또는 그 반대를) 가리키지 않게. */
+  const assertRuleInScope = (scope: VaultScope, ruleId: string) => {
+    if (!scope.portForwards.getById(ruleId) && ctx.vaults.getPortForward(ruleId)) {
+      throw new Error(t("pfIpc.ruleInOtherVault"));
+    }
+  };
+  const scopeForNewDnsOverride = (draft: DnsOverrideDraft, vaultId?: string): VaultScope => {
+    if (isLinkedDnsOverrideDraft(draft)) {
+      const scope = ctx.vaults.scopeOfPortForward(draft.portForwardRuleId);
+      if (vaultId !== undefined && vaultId !== scope.id) {
+        throw new Error(t("pfIpc.ruleInOtherVault"));
+      }
+      return scope;
+    }
+    return requireScope(vaultId ?? PERSONAL_VAULT_ID);
+  };
 
   const buildUserFacingDnsOverrideErrorMessage = (
     failure: ReturnType<typeof describeHostsOverrideManagerFailure>,
@@ -64,12 +101,13 @@ export function registerPortForwardAndDnsIpcHandlers(
 
   ipcMain.handle(
     ipcChannels.dnsOverrides.create,
-    async (_event, draft: DnsOverrideDraft) => {
-      const record = ctx.dnsOverrides.create(draft, ctx.portForwards);
+    async (_event, draft: DnsOverrideDraft, vaultId?: string) => {
+      const scope = scopeForNewDnsOverride(draft, vaultId);
+      const record = scope.dnsOverrides.create(draft, scope.portForwards);
       try {
         await ctx.rewriteActiveDnsOverrides();
       } catch (error) {
-        ctx.dnsOverrides.remove(record.id);
+        scope.dnsOverrides.remove(record.id);
         throw error;
       }
       ctx.activityLogs.append("info", "audit", logMessage("pfIpc.dnsCreated"), {
@@ -94,12 +132,16 @@ export function registerPortForwardAndDnsIpcHandlers(
   ipcMain.handle(
     ipcChannels.dnsOverrides.update,
     async (_event, id: string, draft: DnsOverrideDraft) => {
-      const previous = ctx.dnsOverrides.list();
-      const record = ctx.dnsOverrides.update(id, draft, ctx.portForwards);
+      const scope = ctx.vaults.scopeOfDnsOverride(id);
+      if (isLinkedDnsOverrideDraft(draft)) {
+        assertRuleInScope(scope, draft.portForwardRuleId);
+      }
+      const previous = scope.dnsOverrides.list();
+      const record = scope.dnsOverrides.update(id, draft, scope.portForwards);
       try {
         await ctx.rewriteActiveDnsOverrides();
       } catch (error) {
-        ctx.dnsOverrides.replaceAll(previous);
+        scope.dnsOverrides.replaceAll(previous);
         throw error;
       }
       ctx.activityLogs.append("info", "audit", logMessage("pfIpc.dnsUpdated"), {
@@ -124,7 +166,7 @@ export function registerPortForwardAndDnsIpcHandlers(
   ipcMain.handle(
     ipcChannels.dnsOverrides.setStaticActive,
     async (_event, id: string, active: boolean) => {
-      const record = ctx.dnsOverrides.getById(id);
+      const record = ctx.vaults.getDnsOverride(id);
       if (!record || !isStaticDnsOverrideRecord(record)) {
         throw new Error("Static DNS override not found");
       }
@@ -188,19 +230,21 @@ export function registerPortForwardAndDnsIpcHandlers(
   ipcMain.handle(
     ipcChannels.dnsOverrides.remove,
     async (_event, id: string) => {
-      const previous = ctx.dnsOverrides.list();
-      const current = ctx.dnsOverrides.getById(id);
-      ctx.dnsOverrides.remove(id);
+      const scope = ctx.vaults.scopeOfDnsOverride(id);
+      const previous = scope.dnsOverrides.list();
+      const current = scope.dnsOverrides.getById(id);
+      scope.dnsOverrides.remove(id);
       try {
         await ctx.rewriteActiveDnsOverrides();
       } catch (error) {
-        ctx.dnsOverrides.replaceAll(previous);
+        scope.dnsOverrides.replaceAll(previous);
         throw error;
       }
-      ctx.syncOutbox.upsertDeletion("dnsOverrides", id);
+      scope.syncOutbox.upsertDeletion("dnsOverrides", id);
       if (current) {
         ctx.hostsOverrideManager.removeStaticOverrideState(current.id);
         ctx.activityLogs.append("warn", "audit", logMessage("pfIpc.dnsDeleted"), {
+          vaultId: scope.id,
           dnsOverrideId: current.id,
           type: current.type,
           hostname: current.hostname,
@@ -216,7 +260,7 @@ export function registerPortForwardAndDnsIpcHandlers(
   ipcMain.handle(
     ipcChannels.portForwards.create,
     async (_event, draft: PortForwardDraft) => {
-      const host = ctx.hosts.getById(draft.hostId);
+      const host = ctx.vaults.getHost(draft.hostId);
       if (draft.transport === "aws-ssm") {
         ctx.assertAwsEc2Host(host);
       } else if (draft.transport === "ecs-task") {
@@ -226,7 +270,8 @@ export function registerPortForwardAndDnsIpcHandlers(
       } else {
         ctx.assertSshHost(host);
       }
-      const record = ctx.portForwards.create(draft);
+      // 규칙은 호스트와 같은 볼트에 둔다.
+      const record = ctx.vaults.scopeOfHost(draft.hostId).portForwards.create(draft);
       ctx.activityLogs.append("info", "audit", logMessage("pfIpc.ruleCreated"), {
         ruleId: record.id,
         label: record.label,
@@ -249,7 +294,7 @@ export function registerPortForwardAndDnsIpcHandlers(
   ipcMain.handle(
     ipcChannels.portForwards.update,
     async (_event, id: string, draft: PortForwardDraft) => {
-      const host = ctx.hosts.getById(draft.hostId);
+      const host = ctx.vaults.getHost(draft.hostId);
       if (draft.transport === "aws-ssm") {
         ctx.assertAwsEc2Host(host);
       } else if (draft.transport === "ecs-task") {
@@ -259,7 +304,11 @@ export function registerPortForwardAndDnsIpcHandlers(
       } else {
         ctx.assertSshHost(host);
       }
-      const record = ctx.portForwards.update(id, draft);
+      const scope = ctx.vaults.scopeOfPortForward(id);
+      if (ctx.vaults.scopeOfHost(draft.hostId).id !== scope.id) {
+        throw new Error(t("pfIpc.hostInOtherVault"));
+      }
+      const record = scope.portForwards.update(id, draft);
       ctx.activityLogs.append("info", "audit", logMessage("pfIpc.ruleUpdated"), {
         ruleId: record.id,
         label: record.label,
@@ -282,11 +331,13 @@ export function registerPortForwardAndDnsIpcHandlers(
   ipcMain.handle(
     ipcChannels.portForwards.remove,
     async (_event, id: string) => {
-      const current = ctx.portForwards.getById(id);
+      // 규칙과 거기 딸린 Linked DNS 는 같은 볼트에 있다 — 그 볼트에서 지우고 그 볼트의 삭제 기록에 올린다.
+      const scope = ctx.vaults.scopeOfPortForward(id);
+      const current = scope.portForwards.getById(id);
       if (current) {
         await ctx.stopPortForwardWithDnsOverrideCleanup(id).catch(() => undefined);
       }
-      const linkedOverrides = ctx.dnsOverrides
+      const linkedOverrides = scope.dnsOverrides
         .list()
         .filter(
           (override) =>
@@ -294,13 +345,14 @@ export function registerPortForwardAndDnsIpcHandlers(
             override.portForwardRuleId === id,
         );
       for (const override of linkedOverrides) {
-        ctx.dnsOverrides.remove(override.id);
-        ctx.syncOutbox.upsertDeletion("dnsOverrides", override.id);
+        scope.dnsOverrides.remove(override.id);
+        scope.syncOutbox.upsertDeletion("dnsOverrides", override.id);
       }
-      ctx.syncOutbox.upsertDeletion("portForwards", id);
-      ctx.portForwards.remove(id);
+      scope.syncOutbox.upsertDeletion("portForwards", id);
+      scope.portForwards.remove(id);
       if (current) {
         ctx.activityLogs.append("warn", "audit", logMessage("pfIpc.ruleDeleted"), {
+          vaultId: scope.id,
           ruleId: current.id,
           label: current.label,
           hostId: current.hostId,
@@ -321,23 +373,39 @@ export function registerPortForwardAndDnsIpcHandlers(
 
   ipcMain.handle(
     ipcChannels.portForwards.start,
-    async (_event, ruleId: string) => {
-      const rule = ctx.portForwards.getById(ruleId);
+    async (_event, ruleId: string, attempt?: ConnectAttemptSecrets) => {
+      // 팀 볼트의 규칙도 켠다 — 규칙 id 는 볼트를 넘어 겹치지 않는다.
+      const rule = ctx.vaults.getPortForward(ruleId);
       if (!rule) {
         throw new Error("Port forward rule not found");
       }
-      const host = ctx.hosts.getById(rule.hostId);
+      const host = ctx.vaults.getHost(rule.hostId);
       if (rule.transport === "container") {
         ctx.assertSftpCompatibleHost(host);
-        return ctx.startContainerTunnelRuntime({
-          ruleId: rule.id,
-          host: host as SftpCompatibleHostRecord,
-          containerId: rule.containerId,
-          networkName: rule.networkName,
-          targetPort: rule.targetPort,
-          bindAddress: "127.0.0.1",
-          bindPort: rule.bindPort,
-        });
+        // 쓸 비밀번호가 없는 홉이 있으면 코어를 부르지 않고 그 홉을 알린다(SSH 터미널·SFTP 와 같다).
+        if (host && isSshHostRecord(host)) {
+          const needsPasswordFor = await findHostNeedingPassword(ctx, host, attempt?.secrets, attempt?.jumpSecrets);
+          if (needsPasswordFor) {
+            return { credentialsNeeded: { hostId: needsPasswordFor, reason: "missing" as const } };
+          }
+        }
+        try {
+          return await ctx.startContainerTunnelRuntime({
+            ruleId: rule.id,
+            host: host as SftpCompatibleHostRecord,
+            containerId: rule.containerId,
+            networkName: rule.networkName,
+            targetPort: rule.targetPort,
+            bindAddress: "127.0.0.1",
+            bindPort: rule.bindPort,
+            attempt,
+          });
+        } catch (error) {
+          if (error instanceof CredentialsNeededError) {
+            return { credentialsNeeded: error.needed };
+          }
+          throw error;
+        }
       }
       if (rule.transport === "ecs-task") {
         ctx.assertAwsEcsHost(host);
@@ -496,6 +564,7 @@ export function registerPortForwardAndDnsIpcHandlers(
             const sshPort = getAwsEc2HostSshPort(hydratedHost);
             const proxyProfileName = resolveHostProfileName(hydratedHost);
             const trustedHostKeysBase64 = ctx.requireTrustedHostKeys({
+              id: hydratedHost.id,
               hostname: buildAwsSsmKnownHostIdentity({
                 profileName: proxyProfileName,
                 region: hydratedHost.awsRegion,
@@ -622,14 +691,20 @@ export function registerPortForwardAndDnsIpcHandlers(
 
       ctx.assertSshHost(host);
       const sshHost = host as SshHostRecord;
+      // 쓸 비밀번호가 없는 홉이 있으면 코어를 부르지 않고 그 홉을 알린다 — 화면이 요청 창을 그 홉으로 띄운다
+      // (점프 호스트면 베스천부터). 코어에 맡기면 붙기 전에 영어 원문으로 멈춘다.
+      const needsPasswordFor = await findHostNeedingPassword(ctx, sshHost, attempt?.secrets, attempt?.jumpSecrets);
+      if (needsPasswordFor) {
+        return { credentialsNeeded: { hostId: needsPasswordFor, reason: "missing" as const } };
+      }
       const trustedHostKeysBase64 = ctx.resolveTrustedHostKeys(sshHost);
-      const username = ctx.requireConfiguredSshUsername(sshHost);
-      const { secrets, shouldPersistHostSecret } =
-        await ctx.resolveRuntimeSshSecrets(sshHost);
-      await ctx.ensureCertificateAuthReady(sshHost, secrets);
-      const jump = await ctx.resolveJumpHostTarget(sshHost);
+      const auth = await ctx.resolveSshAuth(sshHost, attempt?.secrets);
+      const { username, authType, secrets } = auth;
+      await ctx.ensureCertificateAuthReady(sshHost, secrets, authType);
+      const jump = await ctx.resolveJumpHostTarget(sshHost, attempt?.jumpSecrets);
+      const hopSecretsToPersist = await collectHopSecretsToPersist(ctx, sshHost, attempt?.jumpSecrets);
       const authAgentEndpoint =
-        sshHost.authType === "agent" ? await resolveLocalAgentEndpoint() : null;
+        authType === "agent" ? await resolveLocalAgentEndpoint() : null;
 
       const runtime = await ctx.coreManager.startPortForward({
         ruleId: rule.id,
@@ -637,7 +712,7 @@ export function registerPortForwardAndDnsIpcHandlers(
         host: sshHost.hostname,
         port: sshHost.port,
         username,
-        authType: sshHost.authType,
+        authType,
         password: secrets.password,
         privateKeyPem: secrets.privateKeyPem,
         certificateText: secrets.certificateText,
@@ -654,10 +729,19 @@ export function registerPortForwardAndDnsIpcHandlers(
         bindPort: rule.bindPort,
         targetHost: rule.targetHost ?? undefined,
         targetPort: rule.targetPort ?? undefined,
+      }).catch((error: unknown) => {
+        // 점프 홉이나 대상이 넣은 값을 거절했으면 오류 대신 그 홉을 알린다 — 화면이 그 홉을 다시 묻는다.
+        const needed = credentialsNeededAfterFailure(ctx, sshHost, error);
+        if (!needed) {
+          throw error;
+        }
+        return { credentialsNeeded: needed };
       });
-      if (shouldPersistHostSecret) {
-        await ctx.persistHostSpecificSecret(sshHost.id, sshHost.label, secrets);
+      if ("credentialsNeeded" in runtime) {
+        return runtime;
       }
+      // 코어는 SSH 인증을 마친 뒤에 '시작됨'을 알린다 — 이제 넣은 값을 제자리에(팀 호스트는 내 자격 증명).
+      await persistAttemptSecrets(ctx, sshHost, auth, hopSecretsToPersist);
       try {
         await ctx.rewriteActiveDnsOverrides();
       } catch (error) {

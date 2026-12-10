@@ -240,6 +240,8 @@ describe("Warpgate import dialog", () => {
         warpgateUsername: "example.user",
       }),
     );
+    // 개인으로만 가져온다 — 볼트를 넘기지 않는다.
+    expect(onImport.mock.lastCall).toHaveLength(1);
     expect(onClose).toHaveBeenCalled();
   });
 
@@ -266,5 +268,14 @@ describe("Warpgate import dialog", () => {
       expect(api.warpgate.cancelBrowserImport).toHaveBeenCalledWith("attempt-1"),
     );
     expect(onClose).toHaveBeenCalled();
+  });
+});
+
+// 가져오기는 개인으로만 한다(팀에는 가져온 뒤 공유) — 2026-11-25 사용자 결정.
+describe("Warpgate import dialog — 개인으로만", () => {
+  it("has no Vault field", () => {
+    installMockApi();
+    render(<WarpgateImportDialog open currentGroupPath={null} onClose={vi.fn()} onImport={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Vault" })).toBeNull();
   });
 });

@@ -32,7 +32,6 @@ type RouterConfig struct {
 	TrustedProxies     []string
 	PublicBaseURL      string
 	ServerVersion      string
-	RateLimit          AuthRateLimitConfig
 	OIDC               OIDCConfig
 	WebAuthn           WebAuthnRouterConfig
 	AwsSsmRuntime      AwsSsmRuntime
@@ -87,6 +86,23 @@ type serverInfoCapabilities struct {
 	Sessions serverInfoSessionCapabilities `json:"sessions"`
 	Vault    serverInfoVaultCapabilities   `json:"vault"`
 	Auth     serverInfoAuthCapabilities    `json:"auth"`
+	Teams    serverInfoTeamsCapabilities   `json:"teams"`
+}
+
+// serverInfoTeamsCapabilities: 팀 볼트 API(/teams, /invite)가 있는가. 없으면 앱은 팀 메뉴를 숨긴다 —
+// 자체 호스팅 서버가 옛것일 때다.
+type serverInfoTeamsCapabilities struct {
+	Enabled bool `json:"enabled"`
+	// History 는 팀 기록·녹화 API 와 그 한도다. 없으면(옛 서버) 앱은 팀 기록·녹화를 올리지 않는다.
+	History *serverInfoTeamHistoryCapabilities `json:"history,omitempty"`
+}
+
+// serverInfoTeamHistoryCapabilities 는 앱이 녹화를 보내기 전에 알아야 하는 한도다(바이트).
+type serverInfoTeamHistoryCapabilities struct {
+	ReplayMaxCount             int64 `json:"replayMaxCount"`
+	ReplayMaxBytes             int64 `json:"replayMaxBytes"`
+	ReplayMaxBytesPerRecording int64 `json:"replayMaxBytesPerRecording"`
+	SegmentMaxBytes            int64 `json:"segmentMaxBytes"`
 }
 
 type serverInfoAuthCapabilities struct {
@@ -107,7 +123,36 @@ type serverInfoSyncCapabilities struct {
 	DataFloor bool `json:"dataFloor"`
 	// watch: 변경 대기(GET /sync/watch, 롱폴링)를 지원하는가. 없으면 클라이언트는 30초 폴링으로
 	// 물러선다.
+	//
+	// 바뀐 것만 받기(?since=)와 팀까지 함께 기다리기(?teams=)는 표시가 없다 — 옛 길에 얹은 선택 값이라, 그 값을
+	// 모르는 옛 서버는 무시하고 예전 답(통째·개인만)을 준다. 앱은 답의 모양으로 안다.
 	Watch bool `json:"watch"`
+}
+
+// syncChangesResponse 는 바뀐 것만 받기(GET /sync?since=, GET /teams/:id/sync?since=)의 답이다(개인·팀 같은
+// 모양). 리비전을 ETag 만이 아니라 본문에도 싣는다 — 앞단이 ETag 를 지워도 앱이 다음 since 를 안다.
+type syncChangesResponse struct {
+	Revision int64             `json:"revision"`
+	Full     bool              `json:"full"`
+	Records  syncmodel.Payload `json:"records"`
+}
+
+func newSyncChangesResponse(changes storepkg.SyncChanges) syncChangesResponse {
+	records := changes.Payload
+	if records == nil {
+		records = syncmodel.Payload{}
+	}
+	return syncChangesResponse{Revision: changes.Revision, Full: changes.Full, Records: records}
+}
+
+// parseRevisionQuery 는 since·epoch 같은 리비전 쿼리 값이다. 없거나 숫자가 아니면 nil — 받는 쪽은 그때 통째로 준다
+// (틀린 값을 400 으로 막기보다 맞는 답을 주는 편이 낫다).
+func parseRevisionQuery(value string) *int64 {
+	parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil {
+		return nil
+	}
+	return &parsed
 }
 
 type serverInfoVaultCapabilities struct {
@@ -400,8 +445,8 @@ func highestKnownSyncDataFloor() int {
 	return highest
 }
 
-// 게이트가 읽어 둔 리비전을 GET /sync 의 304 판정에 넘기는 gin 컨텍스트 키.
-const syncGateRevisionContextKey = "dolgate.syncGateRevision"
+// 게이트가 읽어 둔 값(store.SyncGate)을 GET /sync 의 304 판정과 감시에 넘기는 gin 컨텍스트 키.
+const syncGateContextKey = "dolgate.syncGate"
 
 // syncRevisionETag 는 리비전을 GET /sync 의 ETag 로 만든다. 304 판정과 200 응답이 같은 모양을
 // 써야 한다 — 어긋나면 304 가 영영 안 나고 폴링마다 전체를 받는다.
@@ -582,7 +627,6 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		syncWatchHold = defaultSyncWatchHold
 	}
 	shareAssetHandler := http.StripPrefix("/share/assets/", http.FileServer(http.FS(mustShareAssetFS())))
-	authLimiters := newAuthRouteLimiters(config.RateLimit)
 
 	oidcRuntime, err := newOIDCRuntime(config.OIDC)
 	if err != nil {
@@ -608,13 +652,14 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		renderLoginPage(ctx, data)
 	}
 
-	registerWebAuthnRoutes(router, webauthnRuntime, authService, store, authLimiters, config)
+	registerWebAuthnRoutes(router, webauthnRuntime, authService, store, config)
 
 	router.GET("/healthz", func(ctx *gin.Context) {
 		ctx.JSON(http.StatusOK, gin.H{"status": "ok", "time": time.Now().UTC().Format(time.RFC3339)})
 	})
 
 	router.GET("/api/info", func(ctx *gin.Context) {
+		teamHistoryLimits := store.TeamHistoryLimits()
 		ctx.JSON(http.StatusOK, serverInfoResponse{
 			ServerVersion: resolveServerVersion(config.ServerVersion),
 			Capabilities: serverInfoCapabilities{
@@ -633,6 +678,15 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 				},
 				Auth: serverInfoAuthCapabilities{
 					WebAuthn: webAuthnEnabled,
+				},
+				Teams: serverInfoTeamsCapabilities{
+					Enabled: true,
+					History: &serverInfoTeamHistoryCapabilities{
+						ReplayMaxCount:             teamHistoryLimits.ReplayMaxCount,
+						ReplayMaxBytes:             teamHistoryLimits.ReplayMaxBytes,
+						ReplayMaxBytesPerRecording: teamHistoryLimits.ReplayMaxBytesPerRecording,
+						SegmentMaxBytes:            teamReplaySegmentMaxBytes,
+					},
 				},
 			},
 		})
@@ -690,24 +744,6 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			})
 			return
 		}
-		if !authLimiters.login.Allow(authAttemptKeys(ctx.ClientIP(), form.Email)...) {
-			ctx.Status(http.StatusTooManyRequests)
-			renderLogin(ctx, loginPageData{
-				IsSignup:           false,
-				ErrorMessage:       pageTextOf(ctx).TooManyAttempts,
-				Email:              form.Email,
-				Client:             form.Client,
-				RedirectURI:        form.RedirectURI,
-				State:              form.State,
-				Platform:           form.Platform,
-				LocalAuthEnabled:   config.LocalAuthEnabled,
-				LocalSignupEnabled: config.LocalSignupEnabled,
-				OIDCEnabled:        oidcVisibleForPlatform(config, oidcRuntime, browserLoginPlatform(ctx)),
-				OIDCDisplayName:    oidcButtonLabel(oidcRuntime),
-				ShowSignupLink:     config.LocalAuthEnabled && config.LocalSignupEnabled,
-			})
-			return
-		}
 		if !config.LocalAuthEnabled {
 			renderLogin(ctx, loginPageData{
 				IsSignup:           false,
@@ -733,6 +769,25 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		// 이 세션은 앱으로 전달되지 않고 곧장 exchange code 로 바뀐다 — 볼트를 건드리지
 		// 않아야 신규 유저가 웹 폼을 거쳤다는 이유로 v1 볼트가 미리 생성되지 않는다.
 		user, _, err := authService.Login(ctx.Request.Context(), form.Email, form.Password, resolveRequestOrigin(ctx), auth.VaultResolutionSkip)
+		if errors.Is(err, auth.ErrTooManyPasswordAttempts) {
+			// 이 계정에 비밀번호가 15분 안에 10번 틀렸다. IP 가 아니라 계정마다 센다.
+			ctx.Status(http.StatusTooManyRequests)
+			renderLogin(ctx, loginPageData{
+				IsSignup:           false,
+				ErrorMessage:       pageTextOf(ctx).TooManyAttempts,
+				Email:              form.Email,
+				Client:             form.Client,
+				RedirectURI:        form.RedirectURI,
+				State:              form.State,
+				Platform:           form.Platform,
+				LocalAuthEnabled:   config.LocalAuthEnabled,
+				LocalSignupEnabled: config.LocalSignupEnabled,
+				OIDCEnabled:        oidcVisibleForPlatform(config, oidcRuntime, browserLoginPlatform(ctx)),
+				OIDCDisplayName:    oidcButtonLabel(oidcRuntime),
+				ShowSignupLink:     config.LocalAuthEnabled && config.LocalSignupEnabled,
+			})
+			return
+		}
 		if err != nil {
 			renderLogin(ctx, loginPageData{
 				IsSignup:           false,
@@ -794,23 +849,6 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			renderLogin(ctx, loginPageData{
 				IsSignup:           true,
 				ErrorMessage:       pageTextOf(ctx).InvalidInput,
-				Email:              form.Email,
-				Client:             form.Client,
-				RedirectURI:        form.RedirectURI,
-				State:              form.State,
-				Platform:           form.Platform,
-				LocalAuthEnabled:   true,
-				LocalSignupEnabled: true,
-				OIDCEnabled:        oidcVisibleForPlatform(config, oidcRuntime, browserLoginPlatform(ctx)),
-				OIDCDisplayName:    oidcButtonLabel(oidcRuntime),
-			})
-			return
-		}
-		if !authLimiters.signup.Allow(authAttemptKeys(ctx.ClientIP(), form.Email)...) {
-			ctx.Status(http.StatusTooManyRequests)
-			renderLogin(ctx, loginPageData{
-				IsSignup:           true,
-				ErrorMessage:       pageTextOf(ctx).TooManyAttempts,
 				Email:              form.Email,
 				Client:             form.Client,
 				RedirectURI:        form.RedirectURI,
@@ -976,10 +1014,6 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			logAndJSONError(ctx, http.StatusBadRequest, "잘못된 요청입니다.", err)
 			return
 		}
-		if !authLimiters.signup.Allow(authAttemptKeys(ctx.ClientIP(), request.Email)...) {
-			ctx.JSON(http.StatusTooManyRequests, gin.H{"error": tooManyAuthAttemptsMessage})
-			return
-		}
 
 		_, session, err := authService.Signup(ctx.Request.Context(), request.Email, request.Password, resolveRequestOrigin(ctx), resolveVaultResolution(ctx))
 		if err != nil {
@@ -1004,13 +1038,12 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			logAndJSONError(ctx, http.StatusBadRequest, "잘못된 요청입니다.", err)
 			return
 		}
-		if !authLimiters.login.Allow(authAttemptKeys(ctx.ClientIP(), request.Email)...) {
-			ctx.JSON(http.StatusTooManyRequests, gin.H{"error": tooManyAuthAttemptsMessage})
-			return
-		}
-
 		_, session, err := authService.Login(ctx.Request.Context(), request.Email, request.Password, resolveRequestOrigin(ctx), resolveVaultResolution(ctx))
 		if err != nil {
+			if errors.Is(err, auth.ErrTooManyPasswordAttempts) {
+				ctx.JSON(http.StatusTooManyRequests, gin.H{"error": tooManyAuthAttemptsMessage})
+				return
+			}
 			if errors.Is(err, auth.ErrVaultClientOutdated) {
 				ctx.JSON(http.StatusUpgradeRequired, gin.H{"error": vaultClientOutdatedMessage})
 				return
@@ -1040,17 +1073,9 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			logAndJSONError(ctx, http.StatusBadRequest, "잘못된 요청입니다.", err)
 			return
 		}
-		if !authLimiters.exchange.Allow(authAttemptKeys(ctx.ClientIP(), "")...) {
-			ctx.JSON(http.StatusTooManyRequests, gin.H{"error": tooManyAuthAttemptsMessage})
-			return
-		}
 		session, err := authService.ExchangeCode(ctx.Request.Context(), request.Code, resolveRequestOrigin(ctx), resolveVaultResolution(ctx))
 		if err != nil {
-			if errors.Is(err, auth.ErrVaultClientOutdated) {
-				ctx.JSON(http.StatusUpgradeRequired, gin.H{"error": vaultClientOutdatedMessage})
-				return
-			}
-			logAndJSONError(ctx, http.StatusUnauthorized, "인증에 실패했습니다.", err)
+			respondSessionIssueError(ctx, err)
 			return
 		}
 		if err := recordAuthClientObservation(ctx, store, session.User.ID, "exchange"); err != nil {
@@ -1071,17 +1096,9 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			logAndJSONError(ctx, http.StatusBadRequest, "잘못된 요청입니다.", err)
 			return
 		}
-		if !authLimiters.refresh.Allow(authAttemptKeys(ctx.ClientIP(), "")...) {
-			ctx.JSON(http.StatusTooManyRequests, gin.H{"error": tooManyAuthAttemptsMessage})
-			return
-		}
 		session, err := authService.Refresh(ctx.Request.Context(), request.RefreshToken, resolveRequestOrigin(ctx), resolveVaultResolution(ctx))
 		if err != nil {
-			if errors.Is(err, auth.ErrVaultClientOutdated) {
-				ctx.JSON(http.StatusUpgradeRequired, gin.H{"error": vaultClientOutdatedMessage})
-				return
-			}
-			logAndJSONError(ctx, http.StatusUnauthorized, "인증에 실패했습니다.", err)
+			respondSessionIssueError(ctx, err)
 			return
 		}
 		if err := recordAuthClientObservation(ctx, store, session.User.ID, "refresh"); err != nil {
@@ -1118,11 +1135,6 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			ctx.JSON(http.StatusBadRequest, gin.H{"code": "invalid_password", "error": "새 비밀번호를 확인해 주세요."})
 			return
 		}
-		if !authLimiters.password.Allow(accountAuthAttemptKeys(ctx.ClientIP(), userID)...) {
-			ctx.JSON(http.StatusTooManyRequests, gin.H{"code": "too_many_attempts", "error": tooManyAuthAttemptsMessage})
-			return
-		}
-
 		err := authService.ChangePassword(
 			ctx.Request.Context(),
 			userID,
@@ -1133,6 +1145,8 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		switch {
 		case err == nil:
 			ctx.JSON(http.StatusOK, gin.H{"passwordState": auth.PasswordStateSet})
+		case errors.Is(err, auth.ErrTooManyPasswordAttempts):
+			ctx.JSON(http.StatusTooManyRequests, gin.H{"code": "too_many_attempts", "error": tooManyAuthAttemptsMessage})
 		case errors.Is(err, auth.ErrCurrentPasswordInvalid):
 			ctx.JSON(http.StatusBadRequest, gin.H{"code": "current_password_invalid", "error": "현재 비밀번호가 올바르지 않습니다."})
 		case errors.Is(err, auth.ErrPasswordChangeUnavailable):
@@ -1153,12 +1167,15 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 	// 다른 기기는 다음 토큰 갱신(401)에서 로그아웃된다.
 	router.DELETE("/auth/account", authMiddleware(authService), func(ctx *gin.Context) {
 		userID := ctx.GetString("userId")
+		// 탈퇴는 그 사람을 모든 팀에서 뺀다. 같은 팀 사람들의 팀 목록(멤버 수·잇는 소유자)이 바뀌므로 먼저 읽어 둔다.
+		mates := teamMatesForTouch(ctx, store, userID)
 		if err := authService.DeleteAccount(ctx.Request.Context(), userID); err != nil {
 			logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
 			return
 		}
 		// 기다리던 다른 기기를 깨워 401 을 받게 한다 — 그래야 바로 로그아웃된다.
 		syncWatch.notify(userID)
+		touchTeams(ctx, store, syncWatch, mates...)
 		ctx.Status(http.StatusNoContent)
 	})
 
@@ -1632,6 +1649,8 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": "볼트 세대 정보가 누락되었습니다. 앱을 최신 버전으로 업데이트해 주세요."})
 			return
 		}
+		// 초기화는 그 사람을 모든 팀에서 뺀다. 같은 팀 사람들의 팀 목록(멤버 수·잇는 소유자)이 바뀌므로 먼저 읽어 둔다.
+		mates := teamMatesForTouch(ctx, store, userID)
 		epoch, err := store.ResetUserVault(ctx.Request.Context(), userID, *request.ExpectedEpoch)
 		if err != nil {
 			if errors.Is(err, storepkg.ErrVaultEpochMismatch) {
@@ -1642,6 +1661,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			return
 		}
 		syncWatch.notify(userID)
+		touchTeams(ctx, store, syncWatch, mates...)
 		ctx.JSON(http.StatusOK, gin.H{"epoch": epoch})
 	})
 
@@ -1690,7 +1710,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		if rejectOutdatedClientForFloor(ctx, gate.DataFloor) {
 			return
 		}
-		ctx.Set(syncGateRevisionContextKey, gate.Revision)
+		ctx.Set(syncGateContextKey, gate)
 		ctx.Next()
 	})
 	syncGroup.GET("", func(ctx *gin.Context) {
@@ -1701,10 +1721,24 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		// 견줘 버렸다 — 응답만 가볍고 서버 일은 그대로였다. 리비전은 게이트가 같은 users 행에서
 		// 이미 읽어 왔다(GetSyncGate 주석 참고).
 		// (구버전 클라는 If-None-Match 를 안 보내므로 항상 200 전체를 받는다.)
-		gateETag := syncRevisionETag(ctx.GetInt64(syncGateRevisionContextKey))
+		gateETag := syncRevisionETag(ctx.MustGet(syncGateContextKey).(storepkg.SyncGate).Revision)
 		if matchesSyncETag(ctx.GetHeader("If-None-Match"), gateETag) {
 			ctx.Header("ETag", gateETag)
 			ctx.Status(http.StatusNotModified)
+			return
+		}
+
+		// 바뀐 것만 받기. 새 앱은 마지막으로 받은 리비전(since)과 아는 볼트 세대(epoch)를 준다 — 그 뒤에 바뀐
+		// 레코드(지운 표시 포함)만 오고, 바뀐 것만 줄 수 없으면 통째로 오며 full 로 알린다(GetSyncChanges 주석).
+		// since 가 비어 있어도(처음 받기) 이 모양이다. 옛 앱은 since 를 보내지 않으므로 아래 예전 답을 받는다.
+		if since, ok := ctx.GetQuery("since"); ok {
+			changes, err := store.GetSyncChanges(ctx.Request.Context(), userID, parseRevisionQuery(since), parseRevisionQuery(ctx.Query("epoch")))
+			if err != nil {
+				logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
+				return
+			}
+			ctx.Header("ETag", syncRevisionETag(changes.Revision))
+			ctx.JSON(http.StatusOK, newSyncChangesResponse(changes))
 			return
 		}
 
@@ -1721,59 +1755,9 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		// (모든 레거시 kind 가 빈 배열로라도 존재)을 유지한다 — WithLegacyWireKinds 주석 참고.
 		ctx.JSON(http.StatusOK, payload.WithLegacyWireKinds())
 	})
-	// 변경 대기(롱폴링). 클라이언트는 마지막으로 적용한 리비전을 If-None-Match 로 보내고, 그것이
-	// 바뀌는 순간 {revision} 을 받는다. 바뀐 것이 없으면 대기 시간(25초 안팎)이 지나 304 로
-	// 끝나고, 클라이언트는 바로 다시 붙는다.
-	//
-	// 데이터는 주지 않는다 — 바뀌었다는 것만 알리고 실제 동기화는 GET /sync 가 한다. 그래야
-	// ETag·스냅샷 규칙이 한 곳에만 있다. 기다리는 동안 DB 연결도 잡지 않는다 — 리비전은 게이트가
-	// 이미 읽어 왔고, 깨어난 뒤에만 다시 읽는다.
-	//
-	// 게이트를 읽은 뒤 대기를 걸기 전 사이에 커밋된 push 는 그 순간의 알림을 놓치지만, 묶음
-	// 확인(SyncWatchHub)이 몇 초 안에 잡는다.
+	// 변경 대기(롱폴링) 하나 — 개인과, 새 앱이면 팀 목록·팀마다 팀 칸·내 칸까지(serveSyncWatch 주석).
 	syncGroup.GET("/watch", func(ctx *gin.Context) {
-		userID := ctx.GetString("userId")
-		since := ctx.GetInt64(syncGateRevisionContextKey)
-		gateETag := syncRevisionETag(since)
-		if !matchesSyncETag(ctx.GetHeader("If-None-Match"), gateETag) {
-			respondSyncWatchChanged(ctx, since)
-			return
-		}
-
-		deadline := time.NewTimer(jitterSyncWatchHold(syncWatchHold))
-		defer deadline.Stop()
-		for {
-			changed, release := syncWatch.subscribe(userID, since)
-			woke := false
-			select {
-			case <-changed:
-				woke = true
-			case <-deadline.C:
-			case <-syncWatch.done():
-			case <-ctx.Request.Context().Done():
-			}
-			release()
-			if !woke {
-				ctx.Header("ETag", gateETag)
-				ctx.Status(http.StatusNotModified)
-				return
-			}
-
-			gate, err := store.GetSyncGate(ctx.Request.Context(), userID)
-			if err != nil {
-				logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
-				return
-			}
-			if !gate.Exists {
-				ctx.JSON(http.StatusUnauthorized, gin.H{"error": "로그인이 필요합니다."})
-				return
-			}
-			if gate.Revision != since {
-				respondSyncWatchChanged(ctx, gate.Revision)
-				return
-			}
-			// 이 기기는 이미 그 리비전이다(다른 기기 몫의 신호). 남은 시간 동안 다시 기다린다.
-		}
+		serveSyncWatch(ctx, store, syncWatch, syncWatchHold)
 	})
 	syncGroup.POST("", func(ctx *gin.Context) {
 		userID := ctx.GetString("userId")
@@ -1872,6 +1856,8 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		// 새 revision 을 돌려줘 push 한 기기가 자기 push 를 다시 pull 하지 않게 한다.
 		ctx.JSON(http.StatusAccepted, gin.H{"revision": revision})
 	})
+
+	registerTeamRoutes(router, store, authService, syncWatch, syncWatchHold, requireExistingUser)
 
 	return router, nil
 }
@@ -2135,6 +2121,23 @@ var (
 
 // logAndJSONError/logAndStringError는 클라이언트에는 generic 메시지만 주고 원본 오류는 서버
 // 로그에만 남긴다 — DB/OIDC/JWT 등 내부 오류 문자열이 응답 body로 새어 나가는 것을 막는다.
+// respondSessionIssueError 는 토큰 갱신·코드 교환이 세션을 못 준 까닭을 상태 번호로 갈라 답한다.
+// 앱은 401 이면 토큰을 버리고 로그아웃하므로, 401 은 서버가 정말 거절한 것(토큰·코드가 없거나 만료됨)에만 쓴다.
+// 그 밖의 실패(DB 잠금·끊김 같은 저장소 오류)는 500 이라 앱이 토큰을 남긴 채 다시 묻는다. 예전에는 모두 401 이라,
+// SQLite 가 5초 넘게 잠기면 그 순간 갱신한 기기가 멀쩡한 토큰을 버리고 로그아웃됐다(재현).
+func respondSessionIssueError(ctx *gin.Context, err error) {
+	switch {
+	case errors.Is(err, auth.ErrVaultClientOutdated):
+		ctx.JSON(http.StatusUpgradeRequired, gin.H{"error": vaultClientOutdatedMessage})
+	case errors.Is(err, auth.ErrInvalidCredentials),
+		errors.Is(err, auth.ErrExpiredRefreshToken),
+		errors.Is(err, auth.ErrInvalidExchangeCode):
+		logAndJSONError(ctx, http.StatusUnauthorized, "인증에 실패했습니다.", err)
+	default:
+		logAndJSONError(ctx, http.StatusInternalServerError, "서버 오류가 발생했습니다.", err)
+	}
+}
+
 func logAndJSONError(ctx *gin.Context, status int, publicMsg string, err error) {
 	if err != nil {
 		log.Printf("http error (%d): %s: %v", status, publicMsg, err)

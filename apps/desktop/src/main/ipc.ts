@@ -6,6 +6,7 @@ import type { RdpManager } from "./rdp-manager";
 import type { VncManager } from "./vnc-manager";
 import type {
   ActivityLogRepository,
+  AwsProfileRepository,
   DnsOverrideRepository,
   GroupRepository,
   HostRepository,
@@ -24,6 +25,14 @@ import type { SecretStore } from "./secret-store";
 import type { SessionReplayService } from "./session-replay-service";
 import type { SessionShareService } from "./session-share-service";
 import type { SyncService } from "./sync-service";
+import { TeamService } from "./team-service";
+import type { TeamSyncService } from "./team-sync-service";
+import { resolveLogTeamId, type TeamHistoryService } from "./team-history-service";
+import { TeamRestoreService } from "./team-restore-service";
+import { logMessage } from "./activity-log-message";
+import { TeamApi } from "./team-api";
+import { PERSONAL_VAULT_ID } from "./vault-root";
+import { createStoredTeamVaults } from "./team-vault-scope";
 import type { TermiusImportService } from "./termius-import-service";
 import type { UpdateService } from "./update-service";
 import type { WarpgateService } from "./warpgate-service";
@@ -36,6 +45,7 @@ import { registerContainersIpcHandlers } from "./ipc/containers";
 import { registerHostsGroupsIpcHandlers } from "./ipc/hosts-groups";
 import { registerImportIpcHandlers } from "./ipc/imports";
 import { registerKnownHostsLogsKeychainIpcHandlers } from "./ipc/known-hosts-logs-keychain";
+import { registerLogsExportIpcHandlers } from "./ipc/logs-export";
 import { registerTailnetIpcHandlers } from "./ipc/tailnet";
 import { registerPortForwardAndDnsIpcHandlers } from "./ipc/port-forwards-dns";
 import { registerSessionShareIpcHandlers } from "./ipc/session-shares";
@@ -48,6 +58,7 @@ import { registerSftpIpcHandlers } from "./ipc/sftp";
 import { registerSshKeyIpcHandlers } from "./ipc/ssh-keys";
 import { registerSshIpcHandlers } from "./ipc/ssh";
 import { registerSyncIpcHandlers } from "./ipc/sync";
+import { registerTeamsIpcHandlers } from "./ipc/teams";
 import {
   registerWindowUpdaterSettingsFilesIpcHandlers,
   type DesktopWindowIpcRuntime,
@@ -82,9 +93,12 @@ export function registerIpcHandlers(
   tailnets: TailnetRepository,
   rdpManager: RdpManager,
   vncManager: VncManager,
+  awsProfiles: AwsProfileRepository,
+  teamSync: TeamSyncService,
   windowRuntime?: DesktopWindowIpcRuntime,
+  teamHistory?: TeamHistoryService,
 ): void {
-  const ctx = createMainIpcContext({
+  const baseCtx = createMainIpcContext({
     hosts,
     groups,
     settings,
@@ -97,6 +111,10 @@ export function registerIpcHandlers(
     activityLogs,
     secretMetadata,
     syncOutbox,
+    awsProfiles,
+    teamVaults: createStoredTeamVaults(),
+    teamSync,
+    teams: new TeamService({ auth: authService, teamSync, serverUrl: () => authService.getServerUrl() }),
     secretStore,
     awsService,
     awsSsmTunnelService,
@@ -112,10 +130,42 @@ export function registerIpcHandlers(
     sessionShareService,
     sessionReplayService,
   });
+  // 팀 볼트 복원 — 이전 판을 팀 키로 풀어 묶어 보이고, 되살린 것은 보통 올리기로 올린다. 기록은 팀 기록에도 간다.
+  const teamRestore = new TeamRestoreService({
+    api: new TeamApi(authService),
+    openTeamAccess: (teamId) => teamSync.openTeamAccess(teamId),
+    writeTime: (teamId, records) => teamSync.writeTimeAfterServer(teamId, records),
+    onRestored: async (teamId, outcome) => {
+      baseCtx.activityLogs.append(
+        "info",
+        "audit",
+        logMessage("teams.restored", { count: outcome.restored.length + outcome.dependencies.length }),
+        {
+          vaultId: teamId,
+          restored: outcome.restored.length,
+          dependencies: outcome.dependencies.length,
+          skipped: outcome.skipped.length,
+        },
+      );
+      // 팀 볼트만 바뀌었다 — 그 팀에 올리고 기다린다(실패해도 던지지 않는다. 남은 것은 다음 올리기가 가져간다).
+      await teamSync.pushDirty();
+    },
+  });
+  // 팀 기록은 기록의 볼트를 여기서 만든 카탈로그로 찾는다.
+  const ctx = { ...baseCtx, teamHistory, teamRestore };
+  teamHistory?.setTeamResolver((metadata) => resolveLogTeamId(ctx.vaults, metadata));
+  // 팀 호스트 세션의 녹화는 그 팀으로도 간다(team-replay-uploads).
+  sessionReplayService.setTeamOfHost((hostId) => {
+    const vaultId = ctx.vaults.scopeOfHost(hostId).id;
+    return vaultId === PERSONAL_VAULT_ID ? null : vaultId;
+  });
+  // 다이얼 직전 마지막 확인 — 기다리는 사이 팀에서 빠진(지운) 호스트에는 붙지 않는다(core-manager 의 assertHostStillPresent).
+  coreManager.setHostPresence((hostId) => Boolean(ctx.vaults.getHost(hostId)));
 
   registerAiIpcHandlers(ctx);
   registerAuthIpcHandlers(ctx);
   registerSyncIpcHandlers(ctx);
+  registerTeamsIpcHandlers(ctx);
   registerSessionShareIpcHandlers(ctx);
   registerHostsGroupsIpcHandlers(ctx);
   registerAwsIpcHandlers(ctx);
@@ -129,6 +179,7 @@ export function registerIpcHandlers(
   );
   registerRdpIpcHandlers(ctx, rdpManager, {
     askCertificate: certificatePrompts.ask,
+    cancelCertificate: certificatePrompts.cancel,
   });
   registerVncIpcHandlers(ctx, vncManager);
   registerContainersIpcHandlers(ctx);
@@ -137,6 +188,7 @@ export function registerIpcHandlers(
   registerSnippetsIpcHandlers(ctx);
   registerSavedWorkspacesIpcHandlers(ctx);
   registerKnownHostsLogsKeychainIpcHandlers(ctx);
+  registerLogsExportIpcHandlers(ctx);
   registerTailnetIpcHandlers(ctx);
   registerSshKeyIpcHandlers(ctx);
   registerWindowUpdaterSettingsFilesIpcHandlers(ctx, windowRuntime);

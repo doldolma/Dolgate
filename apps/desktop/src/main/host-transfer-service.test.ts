@@ -10,6 +10,7 @@ import type { DolgateHostBundleV1 } from "./host-transfer-format";
 import {
   buildDolgateHostBundle,
   buildHostTransferImportPlan,
+  mergeHostBundles,
   parseDolgateBundle,
 } from "./host-transfer-service";
 import type { DesktopStateFile } from "./state-storage";
@@ -246,6 +247,31 @@ describe("buildDolgateHostBundle", () => {
           previousInsecureOverride;
       }
     }
+  });
+
+  // 비밀번호·키를 빼고 팀에 공유한 정적 프로필은 키가 둘 다 비어 있다. 복사·내보내기·가져오기가 그것에
+  // 막히면 안 된다 — 키 하나만 빈 것은 여전히 깨진 파일이다.
+  it("carries a static profile whose keys were left out, but not one missing only one key", () => {
+    const record = awsHost("host-aws", "Production EC2", "keyless");
+    const state = stateWithHosts([record]);
+    addAwsProfile(state, {
+      id: "keyless",
+      name: "team",
+      kind: "static",
+      region: null,
+      accessKeyId: "",
+      secretAccessKey: "",
+      updatedAt: timestamp,
+    });
+
+    const bundle = buildDolgateHostBundle(state, [record.id]);
+    expect(bundle.awsProfiles).toEqual([expect.objectContaining({ id: "keyless", accessKeyId: "", secretAccessKey: "" })]);
+    expect(parseDolgateBundle(JSON.parse(JSON.stringify(bundle))).bundle.awsProfiles).toEqual([
+      expect.objectContaining({ id: "keyless", accessKeyId: "", secretAccessKey: "" }),
+    ]);
+
+    const halfKey = { ...bundle, awsProfiles: [{ ...bundle.awsProfiles[0], accessKeyId: "AKIAEXAMPLE" }] };
+    expect(() => parseDolgateBundle(JSON.parse(JSON.stringify(halfKey)))).toThrow(/AWS access key|AWS secret key/);
   });
 
   it("exports an AWS host without a profile reference when the profile is missing", () => {
@@ -849,3 +875,48 @@ describe("parseDolgateBundle unknown host kinds", () => {
     ).toThrow();
   });
 });
+
+
+// 써 보는 점검 13번: 개인·팀을 섞어 골라 내보내면 볼트마다 묶은 것을 한 파일로 합친다.
+describe("mergeHostBundles", () => {
+  const part = (tag: string, groupPath: string): DolgateHostBundleV1 => ({
+    ...bundleWithHosts([host(`h-${tag}`, tag)]),
+    rootWorkspaceIds: [`w-${tag}`],
+    groups: [{ id: `g-${tag}`, path: groupPath } as never],
+    workspaces: [{ id: `w-${tag}` } as never],
+    secrets: [{ secretRef: `secret:${tag}` } as never],
+    knownHosts: [{ id: `k-${tag}` } as never],
+    portForwards: [{ id: `pf-${tag}` } as never],
+    dnsOverrides: [{ id: `dns-${tag}` } as never],
+    awsProfiles: [{ id: `aws-${tag}` } as never],
+    snippets: [{ id: `sn-${tag}` } as never],
+    tailnets: [{ id: `tn-${tag}` } as never],
+  });
+
+  it("returns a single vault's bundle as it is", () => {
+    const only = part("a", "Prod");
+    expect(mergeHostBundles([only])).toBe(only);
+  });
+
+  it("joins every list from each vault, keeping one group per path", () => {
+    const merged = mergeHostBundles([part("a", "Prod"), part("b", "Prod"), part("c", "Lab")]);
+    expect(merged).toMatchObject({ schemaVersion: 1, scope: "hosts" });
+    expect(merged.rootHostIds).toEqual(["h-a", "h-b", "h-c"]);
+    expect(merged.rootWorkspaceIds).toEqual(["w-a", "w-b", "w-c"]);
+    expect(merged.groups.map((group) => group.id)).toEqual(["g-a", "g-c"]);
+    const keyOf = (record: unknown) => {
+      const value = record as { id?: string; secretRef?: string };
+      return value.id ?? value.secretRef;
+    };
+    expect(merged.hosts.map(keyOf)).toEqual(["h-a", "h-b", "h-c"]);
+    expect((merged.workspaces ?? []).map(keyOf)).toEqual(["w-a", "w-b", "w-c"]);
+    expect(merged.secrets.map(keyOf)).toEqual(["secret:a", "secret:b", "secret:c"]);
+    expect(merged.knownHosts.map(keyOf)).toEqual(["k-a", "k-b", "k-c"]);
+    expect(merged.portForwards.map(keyOf)).toEqual(["pf-a", "pf-b", "pf-c"]);
+    expect(merged.dnsOverrides.map(keyOf)).toEqual(["dns-a", "dns-b", "dns-c"]);
+    expect(merged.awsProfiles.map(keyOf)).toEqual(["aws-a", "aws-b", "aws-c"]);
+    expect(merged.snippets.map(keyOf)).toEqual(["sn-a", "sn-b", "sn-c"]);
+    expect(merged.tailnets.map(keyOf)).toEqual(["tn-a", "tn-b", "tn-c"]);
+  });
+});
+

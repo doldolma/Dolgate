@@ -4,6 +4,7 @@ import {
   type StoredEncryptedValue,
 } from "./state-storage";
 import { t } from './i18n';
+import { stampSecretAfterCurrent } from "./vault-write-times";
 
 const REFRESH_TOKEN_ACCOUNT = "auth:refresh-token";
 const insecureSecretStorageOverrideEnv =
@@ -94,7 +95,11 @@ export class SecretStore {
   }
 
   async save(account: string, secret: string): Promise<string> {
-    this.storage.writeSecureValue(account, encodeSecret(secret));
+    // 동기화하는 자격 증명(JSON)이면 안의 시각을 있던 것보다 뒤로 — 다른 기기 시계가 빨라도 지지 않게(vault-write-times.ts).
+    // 받은 자격 증명을 담는 길(동기화 적용)은 여기를 거치지 않는다. 토큰처럼 JSON 이 아닌 값은 그대로다.
+    const current = this.storage.readSecureValue(account);
+    const stamped = stampSecretAfterCurrent(secret, current ? decodeSecretFromStorage(current) : null);
+    this.storage.writeSecureValue(account, encodeSecret(stamped));
     return account;
   }
 

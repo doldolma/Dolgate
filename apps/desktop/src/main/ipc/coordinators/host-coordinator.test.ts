@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { withVaults } from "../../vault-catalog.test-support";
 import { createHostCoordinator } from "./host-coordinator";
 
 function createAwsHost() {
@@ -114,7 +115,7 @@ function createCoordinator(
   return {
     deps,
     host,
-    coordinator: createHostCoordinator(deps),
+    coordinator: createHostCoordinator(withVaults(deps)),
   };
 }
 
@@ -218,7 +219,7 @@ describe("resolveTailnetRoute", () => {
   it("carries the expected tailnet name from the settings record", () => {
     const { coordinator } = createCoordinator();
 
-    expect(coordinator.resolveTailnetRoute({ tailnetId: "net-a" })).toEqual({
+    expect(coordinator.resolveTailnetRoute({ id: "host-1", tailnetId: "net-a" })).toEqual({
       tailnetId: "net-a",
       tailnetName: "acme-corp.com",
     });
@@ -227,9 +228,9 @@ describe("resolveTailnetRoute", () => {
   it("returns no route when the host does not use a tailnet", () => {
     const { coordinator } = createCoordinator();
 
-    expect(coordinator.resolveTailnetRoute({})).toEqual({});
-    expect(coordinator.resolveTailnetRoute({ tailnetId: null })).toEqual({});
-    expect(coordinator.resolveTailnetRoute({ tailnetId: "  " })).toEqual({});
+    expect(coordinator.resolveTailnetRoute({ id: "host-1" })).toEqual({});
+    expect(coordinator.resolveTailnetRoute({ id: "host-1", tailnetId: null })).toEqual({});
+    expect(coordinator.resolveTailnetRoute({ id: "host-1", tailnetId: "  " })).toEqual({});
   });
 
   // 저장소의 신뢰 범위 정규화(normalizeTailnetScope)와 같은 규칙이어야 한다. 여기서 안
@@ -237,7 +238,7 @@ describe("resolveTailnetRoute", () => {
   it("trims the id so a padded value still resolves", () => {
     const { coordinator } = createCoordinator();
 
-    expect(coordinator.resolveTailnetRoute({ tailnetId: " net-a " })).toEqual({
+    expect(coordinator.resolveTailnetRoute({ id: "host-1", tailnetId: " net-a " })).toEqual({
       tailnetId: "net-a",
       tailnetName: "acme-corp.com",
     });
@@ -252,8 +253,68 @@ describe("resolveTailnetRoute", () => {
   it("refuses to connect when the tailnet setting is gone", () => {
     const { coordinator } = createCoordinator();
 
-    expect(() => coordinator.resolveTailnetRoute({ tailnetId: "net-deleted" })).toThrow(
+    expect(() => coordinator.resolveTailnetRoute({ id: "host-1", tailnetId: "net-deleted" })).toThrow(
       /tailnet/i,
     );
+  });
+});
+
+describe("jump hosts", () => {
+  // 팀 호스트가 개인 호스트를(또는 그 반대를) 점프로 쓰면 팀원은 그 점프 호스트가 없다.
+  it("looks a jump host up only in the target's own vault", async () => {
+    const { deps } = createCoordinator();
+    deps.vaults = { ...deps.vaults, getHostInSameVault: vi.fn(() => null) };
+    const coordinator = createHostCoordinator(deps);
+    const target = {
+      id: "team-target",
+      kind: "ssh",
+      label: "Shared",
+      hostname: "target.internal",
+      port: 22,
+      username: "ubuntu",
+      authType: "password",
+      jumpHostIds: ["personal-bastion"],
+    } as never;
+
+    await expect(coordinator.resolveJumpHostTarget(target)).rejects.toThrow();
+    expect(deps.vaults.getHostInSameVault).toHaveBeenCalledWith("team-target", "personal-bastion");
+  });
+
+  // 이번 시도에서 요청 창에 넣은 점프 호스트의 값이 그 홉의 저장된 것보다 먼저다(비밀번호 빼고 공유한 팀 호스트).
+  it("hands this attempt's prompt values to their jump host", async () => {
+    const { deps } = createCoordinator();
+    const bastion = {
+      id: "bastion",
+      kind: "ssh",
+      label: "Bastion",
+      hostname: "bastion.example.com",
+      port: 22,
+      username: "jump",
+      authType: "password",
+    };
+    deps.vaults = { ...deps.vaults, getHostInSameVault: vi.fn(() => bastion) };
+    deps.resolveSshAuth = vi.fn(async (_host: unknown, provided?: { password?: string }) => ({
+      username: "jump",
+      authType: "password",
+      secrets: { password: provided?.password },
+      shouldPersistHostSecret: Boolean(provided?.password),
+      typedUsername: null,
+    }));
+    const coordinator = createHostCoordinator(deps);
+    const target = {
+      id: "target",
+      kind: "ssh",
+      label: "Target",
+      hostname: "target.internal",
+      port: 22,
+      username: "app",
+      authType: "password",
+      jumpHostIds: ["bastion"],
+    } as never;
+
+    await expect(
+      coordinator.resolveJumpHostTarget(target, { bastion: { password: "jump-pw" } }),
+    ).resolves.toMatchObject({ host: "bastion.example.com", username: "jump", password: "jump-pw" });
+    expect(deps.resolveSshAuth).toHaveBeenCalledWith(bastion, { password: "jump-pw" });
   });
 });

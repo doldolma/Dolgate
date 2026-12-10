@@ -1,6 +1,7 @@
 import { webUtils, type IpcRenderer } from "electron";
 import type { DesktopApi } from "@shared";
 import { ipcChannels } from "../../common/ipc-channels";
+import { invokeVaultList } from "./vault-list";
 import {
   subscribeActivityLogsChanged,
   subscribeTailnetStatus,
@@ -101,12 +102,17 @@ export function buildPortForwardsBridge(
       ipcRenderer.invoke(ipcChannels.portForwards.update, id, draft),
     remove: (id: string) =>
       ipcRenderer.invoke(ipcChannels.portForwards.remove, id),
-    start: (ruleId: string) =>
-      ipcRenderer.invoke(ipcChannels.portForwards.start, ruleId),
+    start: (ruleId, attempt) =>
+      ipcRenderer.invoke(ipcChannels.portForwards.start, ruleId, attempt),
     stop: (ruleId: string) =>
       ipcRenderer.invoke(ipcChannels.portForwards.stop, ruleId),
     onEvent: (listener) => subscribePortForwardEvent(listener),
   };
+}
+
+/** 볼트 인자는 줄 때만 넘긴다 — 개인으로 만드는 옛 호출의 모양을 바꾸지 않는다. */
+function optionalVault(vaultId: string | undefined): [string] | [] {
+  return vaultId === undefined ? [] : [vaultId];
 }
 
 export function buildDnsOverridesBridge(
@@ -114,8 +120,9 @@ export function buildDnsOverridesBridge(
 ): DesktopApi["dnsOverrides"] {
   return {
     list: () => ipcRenderer.invoke(ipcChannels.dnsOverrides.list),
-    create: (draft) =>
-      ipcRenderer.invoke(ipcChannels.dnsOverrides.create, draft),
+    // 볼트를 주지 않으면 지금과 같은 호출이다(개인).
+    create: (draft, vaultId) =>
+      ipcRenderer.invoke(ipcChannels.dnsOverrides.create, draft, ...optionalVault(vaultId)),
     update: (id: string, draft) =>
       ipcRenderer.invoke(ipcChannels.dnsOverrides.update, id, draft),
     setStaticActive: (id: string, active: boolean) =>
@@ -130,7 +137,8 @@ export function buildSnippetsBridge(
 ): DesktopApi["snippets"] {
   return {
     list: () => ipcRenderer.invoke(ipcChannels.snippets.list),
-    create: (draft) => ipcRenderer.invoke(ipcChannels.snippets.create, draft),
+    create: (draft, vaultId) =>
+      ipcRenderer.invoke(ipcChannels.snippets.create, draft, ...optionalVault(vaultId)),
     update: (id: string, draft) =>
       ipcRenderer.invoke(ipcChannels.snippets.update, id, draft),
     remove: (id: string) => ipcRenderer.invoke(ipcChannels.snippets.remove, id),
@@ -142,7 +150,8 @@ export function buildSavedWorkspacesBridge(
 ): DesktopApi["savedWorkspaces"] {
   return {
     list: () => ipcRenderer.invoke(ipcChannels.savedWorkspaces.list),
-    create: (draft) => ipcRenderer.invoke(ipcChannels.savedWorkspaces.create, draft),
+    create: (draft, vaultId) =>
+      ipcRenderer.invoke(ipcChannels.savedWorkspaces.create, draft, ...optionalVault(vaultId)),
     rename: (id: string, name: string) =>
       ipcRenderer.invoke(ipcChannels.savedWorkspaces.rename, id, name),
     moveToGroup: (id: string, groupName: string | null) =>
@@ -169,7 +178,7 @@ export function buildTailnetBridge(
   ipcRenderer: IpcRenderer,
 ): DesktopApi["tailnet"] {
   return {
-    list: () => ipcRenderer.invoke(ipcChannels.tailnet.list),
+    list: (vaultId) => invokeVaultList(ipcRenderer, ipcChannels.tailnet.list, vaultId),
     save: (input) => ipcRenderer.invoke(ipcChannels.tailnet.save, input),
     remove: (id: string) => ipcRenderer.invoke(ipcChannels.tailnet.remove, id),
     test: (config) => ipcRenderer.invoke(ipcChannels.tailnet.test, config),
@@ -186,7 +195,7 @@ export function buildKnownHostsBridge(
   ipcRenderer: IpcRenderer,
 ): DesktopApi["knownHosts"] {
   return {
-    list: () => ipcRenderer.invoke(ipcChannels.knownHosts.list),
+    list: (vaultId) => invokeVaultList(ipcRenderer, ipcChannels.knownHosts.list, vaultId),
     probeHost: (input) =>
       ipcRenderer.invoke(ipcChannels.knownHosts.probeHost, input),
     trust: (input) => ipcRenderer.invoke(ipcChannels.knownHosts.trust, input),
@@ -202,6 +211,7 @@ export function buildLogsBridge(
   return {
     list: () => ipcRenderer.invoke(ipcChannels.logs.list),
     clear: () => ipcRenderer.invoke(ipcChannels.logs.clear),
+    exportCsv: (input) => ipcRenderer.invoke(ipcChannels.logs.exportCsv, input),
     onChanged: (listener) => subscribeActivityLogsChanged(listener),
   };
 }
@@ -210,15 +220,23 @@ export function buildSessionReplaysBridge(
   ipcRenderer: IpcRenderer,
 ): DesktopApi["sessionReplays"] {
   return {
-    open: (recordingId: string) =>
-      ipcRenderer.invoke(ipcChannels.sessionReplays.open, recordingId),
-    load: (recordingId: string) =>
-      ipcRenderer.invoke(ipcChannels.sessionReplays.load, recordingId),
-    readSegment: (recordingId: string, segmentIndex: number) =>
+    open: (recordingId: string, teamId?: string | null) =>
+      ipcRenderer.invoke(ipcChannels.sessionReplays.open, recordingId, teamId ?? null),
+    load: (recordingId: string, teamId?: string | null) =>
+      ipcRenderer.invoke(ipcChannels.sessionReplays.load, recordingId, teamId ?? null),
+    readSegment: (recordingId: string, segmentIndex: number, teamId?: string | null) =>
       ipcRenderer.invoke(
         ipcChannels.sessionReplays.readSegment,
         recordingId,
         segmentIndex,
+        teamId ?? null,
+      ),
+    readSnapshot: (recordingId: string, segmentIndex: number, teamId: string) =>
+      ipcRenderer.invoke(
+        ipcChannels.sessionReplays.readSnapshot,
+        recordingId,
+        segmentIndex,
+        teamId,
       ),
     storageUsage: () =>
       ipcRenderer.invoke(ipcChannels.sessionReplays.storageUsage),
@@ -229,13 +247,13 @@ export function buildKeychainBridge(
   ipcRenderer: IpcRenderer,
 ): DesktopApi["keychain"] {
   return {
-    list: () => ipcRenderer.invoke(ipcChannels.keychain.list),
+    list: (vaultId) => invokeVaultList(ipcRenderer, ipcChannels.keychain.list, vaultId),
     load: (secretRef: string) =>
       ipcRenderer.invoke(ipcChannels.keychain.load, secretRef),
     copyPassword: (secretRef: string) =>
       ipcRenderer.invoke(ipcChannels.keychain.copyPassword, secretRef),
-    remove: (secretRef: string) =>
-      ipcRenderer.invoke(ipcChannels.keychain.remove, secretRef),
+    remove: (secretRefs: string[]) =>
+      ipcRenderer.invoke(ipcChannels.keychain.remove, secretRefs),
     update: (input) => ipcRenderer.invoke(ipcChannels.keychain.update, input),
     cloneForHost: (input) =>
       ipcRenderer.invoke(ipcChannels.keychain.cloneForHost, input),

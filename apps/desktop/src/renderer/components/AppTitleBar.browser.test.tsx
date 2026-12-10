@@ -7,6 +7,7 @@ import {
 } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { UpdateState } from "@shared";
+import { appStore } from "../store/appStore";
 import { AppTitleBar } from "./AppTitleBar";
 
 type AppTitleBarPropsForTest = Parameters<typeof AppTitleBar>[0];
@@ -377,6 +378,20 @@ describe("AppTitleBar update popover", () => {
     expect(
       screen.queryByRole("button", { name: "업데이트 상태 보기" }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps the developer mode switch on the version in the update menu, and says so while it is on", () => {
+    const before = appStore.getState().settings;
+    appStore.setState({ settings: { ...before, developerMode: true } });
+    try {
+      renderTitleBar();
+      fireEvent.click(screen.getByRole("button", { name: "업데이트 상태 보기" }));
+      const popover = screen.getByTestId("update-popover");
+      expect(within(popover).getByTestId("update-version")).toHaveTextContent("1.0.0");
+      expect(within(popover).getByTestId("developer-mode-line")).toBeInTheDocument();
+    } finally {
+      appStore.setState({ settings: before });
+    }
   });
 
   it("closes when clicking outside the update menu", () => {

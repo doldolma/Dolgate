@@ -42,6 +42,30 @@ export function AwsStaticProfileForm({
   onSubmit,
 }: AwsStaticProfileFormProps) {
   const { t: translate } = useTranslation();
+  // 팀 프로필도 같은 칸이다. 키는 그 볼트에 두고 팀에는 올리지 않을 뿐이라 화면에서 가를 것이 없다.
+  const accessKeyLabel = 'Access Key'
+  const secretLabel = 'Secret'
+  const accessKeyInput = (
+    <div className="grid gap-2">
+      <Input
+        aria-label={accessKeyLabel}
+        value={draft.accessKeyId}
+        onChange={(event) =>
+          onChange({
+            ...draft,
+            accessKeyId: event.target.value,
+          })
+        }
+        placeholder="AKIA..."
+        disabled={isSubmitting}
+      />
+      {accessKeyHelpText ? (
+        <p className="m-0 text-[0.82rem] text-[var(--text-soft)]">
+          {accessKeyHelpText}
+        </p>
+      ) : null}
+    </div>
+  )
   return (
     <form
       data-testid={testId}
@@ -104,31 +128,11 @@ export function AwsStaticProfileForm({
       </div>
 
       <div className="grid gap-4 md:grid-cols-2">
-        <FieldGroup label="Access Key">
-          <div className="grid gap-2">
-            <Input
-              aria-label="Access Key"
-              value={draft.accessKeyId}
-              onChange={(event) =>
-                onChange({
-                  ...draft,
-                  accessKeyId: event.target.value,
-                })
-              }
-              placeholder="AKIA..."
-              disabled={isSubmitting}
-            />
-            {accessKeyHelpText ? (
-              <p className="m-0 text-[0.82rem] text-[var(--text-soft)]">
-                {accessKeyHelpText}
-              </p>
-            ) : null}
-          </div>
-        </FieldGroup>
+        <FieldGroup label={accessKeyLabel}>{accessKeyInput}</FieldGroup>
 
-        <FieldGroup label="Secret">
+        <FieldGroup label={secretLabel}>
           <Input
-            aria-label="Secret"
+            aria-label={secretLabel}
             type="password"
             value={draft.secretAccessKey}
             onChange={(event) =>

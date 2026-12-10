@@ -1,17 +1,14 @@
-import {
-  isStaticDnsOverrideRecord,
-} from "@shared";
 import type { DnsOverrideResolvedRecord, PortForwardRuntimeRecord } from "@shared";
 import type { CoreManager } from "../../core-manager";
-import type {
-  DnsOverrideRepository,
-  PortForwardRepository,
-} from "../../database";
+import type { PortForwardRepository } from "../../database";
 import {
-  collectActiveDnsOverrideEntries,
+  collectActiveDnsOverrideEntriesAcrossVaults,
+  type DnsOverrideVault,
   HostsOverrideManager,
-  resolveDnsOverrideRecords,
+  listStaticDnsOverrideIds,
+  resolveDnsOverrideRecordsAcrossVaults,
 } from "../../hosts-override-manager";
+import type { VaultCatalog } from "../../vault-catalog";
 
 export interface DnsPortForwardCoordinator {
   listPortForwardSnapshot: () => {
@@ -26,28 +23,30 @@ export interface DnsPortForwardCoordinator {
 }
 
 export function createDnsPortForwardCoordinator(deps: {
-  dnsOverrides: DnsOverrideRepository;
-  portForwards: PortForwardRepository;
+  vaults: Pick<VaultCatalog, "listScopes" | "listPortForwards">;
   coreManager: CoreManager;
   hostsOverrideManager: HostsOverrideManager;
 }): DnsPortForwardCoordinator {
-  const { dnsOverrides, portForwards, coreManager, hostsOverrideManager } = deps;
+  const { vaults, coreManager, hostsOverrideManager } = deps;
+  // 목록·적용·켜 둔 상태 정리 모두 모든 볼트를 본다(개인이 먼저). 화면은 볼트 표로 묶는다.
+  const listDnsOverrideVaults = (): Array<DnsOverrideVault & { id: string }> =>
+    vaults.listScopes().map((scope) => ({
+      id: scope.id,
+      overrides: scope.dnsOverrides.list(),
+      rules: scope.portForwards.list(),
+    }));
 
   const listPortForwardSnapshot = () => ({
-    rules: portForwards.list(),
+    rules: vaults.listPortForwards(),
     runtimes: coreManager.listPortForwardRuntimes(),
   });
 
   const listResolvedDnsOverrides = (): DnsOverrideResolvedRecord[] => {
-    const overrides = dnsOverrides.list();
-    const portForwardSnapshot = listPortForwardSnapshot();
-    hostsOverrideManager.pruneStaticOverrideStates(
-      overrides.filter(isStaticDnsOverrideRecord).map((record) => record.id),
-    );
-    return resolveDnsOverrideRecords(
-      overrides,
-      portForwardSnapshot.rules,
-      portForwardSnapshot.runtimes,
+    const dnsVaults = listDnsOverrideVaults();
+    hostsOverrideManager.pruneStaticOverrideStates(listStaticDnsOverrideIds(dnsVaults));
+    return resolveDnsOverrideRecordsAcrossVaults(
+      dnsVaults,
+      coreManager.listPortForwardRuntimes(),
       hostsOverrideManager.getActiveStaticOverrideIds(),
     );
   };
@@ -55,15 +54,12 @@ export function createDnsPortForwardCoordinator(deps: {
   const rewriteActiveDnsOverrides = async (
     runtimeOverride?: PortForwardRuntimeRecord[],
   ): Promise<void> => {
-    const overrides = dnsOverrides.list();
-    hostsOverrideManager.pruneStaticOverrideStates(
-      overrides.filter(isStaticDnsOverrideRecord).map((record) => record.id),
-    );
+    const dnsVaults = listDnsOverrideVaults();
+    hostsOverrideManager.pruneStaticOverrideStates(listStaticDnsOverrideIds(dnsVaults));
     const runtimes = runtimeOverride ?? coreManager.listPortForwardRuntimes();
     await hostsOverrideManager.rewrite(
-      collectActiveDnsOverrideEntries(
-        overrides,
-        portForwards.list(),
+      collectActiveDnsOverrideEntriesAcrossVaults(
+        dnsVaults,
         runtimes,
         hostsOverrideManager.getActiveStaticOverrideIds(),
       ),

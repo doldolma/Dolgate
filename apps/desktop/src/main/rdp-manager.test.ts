@@ -6,14 +6,14 @@ import { RdpManager, type RdpLaunchConfig } from "./rdp-manager";
 
 // rdp-core 대역. stdin 으로 들어온 프레임을 모아두고, stdout 으로는 원하는 프레임을 밀어넣는다.
 function createFakeCore() {
-  const stdin = {
+  const stdin = Object.assign(new EventEmitter(), {
     written: [] as Buffer[],
     write(chunk: Buffer) {
       stdin.written.push(chunk);
       return true;
     },
     end: vi.fn(),
-  };
+  });
   const stdout = new EventEmitter();
   // 매니저가 stderr 를 읽는다(파이프가 차면 코어가 멈추므로). 대역에도 있어야 한다.
   const stderr = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
@@ -295,6 +295,133 @@ describe("RdpManager", () => {
     retry.catch(() => {});
   });
 
+  // 다듬기 3단계(RDP) — 붙는 중에 비밀번호가 없거나 거절돼 끝나면 화면에 알리지 않는다. 부른 쪽(ipc/rdp.ts)이 까닭을 받아 요청
+  // 창을 띄운다. 코어가 뒤이어 보내는 closed 도 화면에는 가지 않는다 — 가면 아직 붙는 중인 그 탭이 지워진다.
+  describe("a connect that ends for want of credentials", () => {
+    function failWith(failure: string | undefined) {
+      const created = createManager();
+      const sessionEvents: Array<{ type: string; sessionId: string }> = [];
+      created.manager.onSessionEvent = (event) => sessionEvents.push(event);
+      const pending = created.manager.connect("sess-1", CONNECT);
+      pending.catch(() => {});
+      const request = created.core.requests()[0].metadata as unknown as { id: string };
+      created.core.emit(
+        encodeControlFrame({
+          type: "error",
+          requestId: request.id,
+          sessionId: "sess-1",
+          payload: { message: "finalize connection: CredSSP: status is STATUS_LOGON_FAILURE", failure },
+        } as never),
+      );
+      created.core.emit(
+        encodeControlFrame({ type: "closed", sessionId: "sess-1", payload: { graceful: false } } as never),
+      );
+      const toScreens = () => created.sent.filter((entry) => entry.channel === "rdp:event").map((entry) => entry.payload);
+      return { ...created, pending, sessionEvents, toScreens };
+    }
+
+    it.each(["password-required", "auth-rejected"])("ends the connect with the %s reason and tells no screen", async (failure) => {
+      const { pending, toScreens, sessionEvents } = failWith(failure);
+
+      await expect(pending).rejects.toMatchObject({ failure, reported: false });
+      // 이름을 바꾸지 않는다 — 화면이 'Error: …' 앞머리를 벗긴다.
+      await expect(pending).rejects.toHaveProperty("name", "Error");
+      expect(toScreens()).toEqual([]);
+      // 메인의 정리(통로·모니터 창)는 그대로 한다.
+      expect(sessionEvents.map((event) => event.type)).toEqual(["closed"]);
+    });
+
+    it("tells the screens a failure typing cannot fix, as before", async () => {
+      const { pending, toScreens } = failWith("account-locked");
+
+      await expect(pending).rejects.toMatchObject({ failure: "account-locked", reported: true });
+      expect(toScreens()).toEqual([
+        expect.objectContaining({ type: "error", sessionId: "sess-1", failure: "account-locked" }),
+        expect.objectContaining({ type: "closed", sessionId: "sess-1" }),
+      ]);
+    });
+
+    it("tells the screens a failure without a reason, as before", async () => {
+      const { pending, toScreens } = failWith(undefined);
+
+      await expect(pending).rejects.toMatchObject({ failure: null, reported: true });
+      expect(toScreens().map((event) => (event as { type: string }).type)).toEqual(["error", "closed"]);
+    });
+
+    // 연결이 없는 세션의 실패(붙은 뒤 끊김 등)는 요청 창을 띄울 곳이 없다 — 늘 화면에 알린다.
+    it("tells the screens a credential failure that no connect is waiting for", () => {
+      const { manager, core, sent } = createManager();
+      manager.onSessionEvent = () => undefined;
+      // 코어를 띄우려고 다른 세션을 하나 붙여 둔다.
+      manager.connect("sess-1", CONNECT).catch(() => {});
+      core.emit(
+        encodeControlFrame({
+          type: "error",
+          sessionId: "sess-9",
+          payload: { message: "rejected", failure: "auth-rejected" },
+        } as never),
+      );
+      core.emit(encodeControlFrame({ type: "closed", sessionId: "sess-9", payload: {} } as never));
+      expect(sent.filter((entry) => entry.channel === "rdp:event").map((entry) => (entry.payload as { type: string }).type)).toEqual([
+        "error",
+        "closed",
+      ]);
+    });
+
+    // 숨긴 닫힘은 한 번뿐이다 — 같은 세션 번호로 다시 붙은 뒤의 닫힘은 화면에 간다.
+    it("lets the next session under that id tell its close again", async () => {
+      const { manager, core, sent, pending } = failWith("auth-rejected");
+      await expect(pending).rejects.toBeTruthy();
+      const retry = manager.connect("sess-1", CONNECT);
+      const request = core.requests()[1].metadata as unknown as { id: string };
+      core.emit(connectedFrame(request.id, "sess-1"));
+      await retry;
+      core.emit(encodeControlFrame({ type: "closed", sessionId: "sess-1", payload: { graceful: true } } as never));
+      expect(
+        sent
+          .filter((entry) => entry.channel === "rdp:event")
+          .map((entry) => entry.payload as { type: string; sessionId: string })
+          .filter((event) => event.type === "closed")
+          .map((event) => event.sessionId),
+      ).toEqual(["sess-1"]);
+    });
+
+    function failWithoutClose() {
+      const created = createManager();
+      const sessionEvents: Array<{ type: string; sessionId: string }> = [];
+      created.manager.onSessionEvent = (event) => sessionEvents.push(event);
+      const pending = created.manager.connect("sess-1", CONNECT);
+      pending.catch(() => {});
+      const request = created.core.requests()[0].metadata as unknown as { id: string };
+      created.core.emit(
+        encodeControlFrame({
+          type: "error",
+          requestId: request.id,
+          sessionId: "sess-1",
+          payload: { message: "x", failure: "password-required" },
+        } as never),
+      );
+      return { ...created, pending, sessionEvents };
+    }
+
+    // 접속이 끝난 뒤(세션 등록이 풀린 뒤) 코어가 closed 없이 죽었다 — 메인의 정리만 한다.
+    it("cleans up a waiting session when the core dies before its close", async () => {
+      const { core, sent, pending, sessionEvents } = failWithoutClose();
+      await expect(pending).rejects.toBeTruthy();
+      core.exit(1);
+      expect(sessionEvents).toEqual([expect.objectContaining({ type: "closed", sessionId: "sess-1" })]);
+      expect(sent.filter((entry) => entry.channel === "rdp:event")).toEqual([]);
+    });
+
+    // 실패와 같은 순간에 죽었다(세션 등록이 아직 남음) — 한 번만, 화면에는 알리지 않고 닫는다.
+    it("closes a waiting session once, quietly, when the core dies in the same moment", () => {
+      const { core, sent, sessionEvents } = failWithoutClose();
+      core.exit(1);
+      expect(sessionEvents).toEqual([expect.objectContaining({ type: "closed", sessionId: "sess-1" })]);
+      expect(sent.filter((entry) => entry.channel === "rdp:event")).toEqual([]);
+    });
+  });
+
   it("forwards pixel frames on the dedicated channel", async () => {
     const { manager, core, sent } = createManager();
 
@@ -503,6 +630,26 @@ describe("RdpManager", () => {
     expect((closed[0].payload as { sessionId: string }).sessionId).toBe("sess-1");
   });
 
+  // 코어가 죽은 직후의 틈 — 메인이 그 죽음(exit)을 처리하기 전에는 stdin 이 아직 쓸 수 있는 것으로 보여 요청이 써지고, 그 쓰기가
+  // EPIPE 로 실패한다. 받지 않으면 잡히지 않은 예외가 되어 Electron 기본 알림 창이 메인을 멈췄다(실제 앱, 2026-11-02 — ssh-core 가
+  // 죽은 직후 RDP 통로 정리가 쓰다가).
+  it("notes and swallows a write that fails because the core just died", async () => {
+    const { manager, core } = createManager();
+    const pending = manager.connect("sess-1", CONNECT);
+    pending.catch(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    expect(() =>
+      core.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" })),
+    ).not.toThrow();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("EPIPE"));
+
+    // 정리는 지금처럼 exit 처리기가 한다.
+    core.exit(1);
+    await expect(pending).rejects.toThrow(/exited/);
+    warn.mockRestore();
+  });
+
   it("fails an in-flight connect when the core dies mid-handshake", async () => {
     const { manager, core } = createManager();
 
@@ -616,6 +763,52 @@ describe("session lifecycle logs", () => {
     const closed = metadataOf(logs[1]);
     expect(closed.status).toBe("closed");
     expect(typeof closed.durationMs).toBe("number");
+  });
+
+  it("closes only the given hosts' sessions, telling the window why", async () => {
+    const NOTICE = "팀에서 빠져 이 연결을 닫았습니다.";
+    const { manager, core, sent, logs } = createManager();
+    const team = manager.connect("sess-team", CONNECT, { ...LIFECYCLE, hostId: "team-host" });
+    core.emit(connectedFrame((core.requests()[0].metadata as unknown as { id: string }).id, "sess-team"));
+    await team;
+    const mine = manager.connect("sess-mine", CONNECT, LIFECYCLE);
+    core.emit(connectedFrame((core.requests()[1].metadata as unknown as { id: string }).id, "sess-mine"));
+    await mine;
+
+    expect(manager.closeHostSessions(new Set(["team-host"]), NOTICE)).toBe(1);
+
+    const closedEvents = sent
+      .filter((entry) => entry.channel === "rdp:event" && (entry.payload as { type: string }).type === "closed")
+      .map((entry) => entry.payload);
+    expect(closedEvents).toEqual([
+      { type: "closed", sessionId: "sess-team", graceful: true, reason: NOTICE, notice: NOTICE },
+    ]);
+    const requests = core.requests().map((frame) => frame.metadata as unknown as { type: string; sessionId?: string });
+    expect(requests.at(-1)).toMatchObject({ type: "disconnect", sessionId: "sess-team" });
+    const teamRows = () => logs.filter((record) => metadataOf(record).hostId === "team-host");
+    expect(metadataOf(teamRows().at(-1)!)).toMatchObject({ status: "closed", disconnectReason: NOTICE });
+
+    // 코어의 닫힘이 뒤따라와도 기록은 한 번만 마감된다. 개인 세션은 그대로다.
+    const rowCount = teamRows().length;
+    core.emit(closedFrame("sess-team", "bye"));
+    expect(teamRows()).toHaveLength(rowCount);
+    expect(metadataOf(teamRows().at(-1)!).disconnectReason).toBe(NOTICE);
+    expect(metadataOf(logs.filter((record) => metadataOf(record).hostId === "host-1").at(-1)!).status).toBe(
+      "connected",
+    );
+    expect(manager.closeHostSessions(new Set(["team-host"]), NOTICE)).toBe(0);
+  });
+
+  it("closes the rows of open sessions when shutting down", async () => {
+    const { manager, core, logs } = createManager();
+    const pending = manager.connect("sess-1", CONNECT, LIFECYCLE);
+    core.emit(connectedFrame((core.requests()[0].metadata as unknown as { id: string }).id, "sess-1"));
+    await pending;
+
+    manager.shutdown();
+
+    expect(metadataOf(logs.at(-1)!)).toMatchObject({ status: "closed" });
+    expect(typeof metadataOf(logs.at(-1)!).durationMs).toBe("number");
   });
 
   it("gives each reconnect attempt its own log row", async () => {

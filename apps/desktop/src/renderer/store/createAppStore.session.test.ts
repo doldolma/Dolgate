@@ -69,10 +69,12 @@ describe("createAppStore sessions and auth recovery", () => {
     // 비밀번호는 메인 프로세스가 secretRef 로 푼다 — 렌더러는 hostId 만 넘긴다.
     //
     // 세 번째 인자는 원격 화면이 들어갈 자리의 크기다. 접속할 때 이 크기로 붙어야 화면이 뜨는
-    // 순간부터 창에 맞는다. 테스트 환경에는 그 요소가 없으므로 undefined 가 간다.
+    // 순간부터 창에 맞는다. 테스트 환경에는 그 요소가 없으므로 undefined 가 간다. 네 번째는 요청 창에
+    // 넣은 값인데, 그냥 열 때는 없다.
     expect(api.rdp.connect).toHaveBeenCalledWith(
       expect.any(String),
       "rdp-host-1",
+      undefined,
       undefined,
     );
     // 터미널 경로로 새지 않아야 한다.
@@ -706,12 +708,9 @@ describe("createAppStore sessions and auth recovery", () => {
       updatedAt: "2025-01-01T00:00:00.000Z",
     };
     api.hosts.list = vi.fn().mockResolvedValue([initialHost]);
-    api.hosts.update = vi.fn().mockImplementation(async (_id, draft) => ({
+    api.hosts.setLoginUsername = vi.fn().mockImplementation(async (_id, username) => ({
       ...initialHost,
-      ...draft,
-      kind: "ssh",
-      id: initialHost.id,
-      createdAt: initialHost.createdAt,
+      username,
       updatedAt: "2025-01-02T00:00:00.000Z",
     }));
     const store = createAppStore(api);
@@ -720,13 +719,10 @@ describe("createAppStore sessions and auth recovery", () => {
     await store.getState().connectHost("host-1", 120, 32);
     await store.getState().submitMissingUsernamePrompt({ username: "ubuntu" });
 
-    expect(api.hosts.update).toHaveBeenCalledWith(
-      "host-1",
-      expect.objectContaining({
-        kind: "ssh",
-        username: "ubuntu",
-      }),
-    );
+    // 어디에 둘지는 메인이 정한다(개인 호스트는 레코드, 팀 호스트는 내 자격 증명) — 호스트 레코드를 통째로
+    // 고치지 않는다.
+    expect(api.hosts.setLoginUsername).toHaveBeenCalledWith("host-1", "ubuntu");
+    expect(api.hosts.update).not.toHaveBeenCalled();
     expect(api.ssh.connect).toHaveBeenCalledTimes(1);
     expect(store.getState().pendingMissingUsernamePrompt).toBeNull();
     const updatedHost = store
@@ -763,6 +759,35 @@ describe("createAppStore sessions and auth recovery", () => {
       authType: "password",
       initialUsername: "ubuntu",
     });
+  });
+
+  it("prefills my username in the retry request for a team host", async () => {
+    // 팀 호스트는 내 자격 증명의 이름으로 붙는다 — 요청 창도 그 이름부터 보인다(팀 레코드의 ubuntu 가 아니라).
+    const api = createMockApi();
+    api.teams.getVaultIndex = vi.fn().mockResolvedValue({
+        teams: [],
+        teamIdByHostId: { "host-1": "team-1" },
+        teamIdByWorkspaceId: {},
+        teamIdByPortForwardId: {},
+        teamIdByDnsOverrideId: {},
+        teamIdBySnippetId: {},
+        myUsernameByHostId: { "host-1": "deploy" },
+      });
+    const store = createAppStore(api);
+
+    await store.getState().bootstrap();
+    await store.getState().refreshVaultIndex();
+    await store.getState().connectHost("host-1", 120, 32);
+    store.getState().handleCoreEvent({
+      type: "error",
+      sessionId: "session-1",
+      payload: {
+        message:
+          "ssh handshake failed: ssh: handshake failed: ssh: unexpected message type 51 (expected 60)",
+      },
+    });
+
+    expect(store.getState().pendingCredentialRetry).toMatchObject({ hostId: "host-1", initialUsername: "deploy" });
   });
 
   it("opens the retry dialog when certificate preflight fails before connect", async () => {
@@ -804,6 +829,21 @@ describe("createAppStore sessions and auth recovery", () => {
       initialUsername: "ubuntu",
       message: "SSH 인증서가 만료되었습니다. 새 인증서를 가져와 다시 시도하세요.",
     });
+
+    // 팀 호스트에 내 이름이 있으면 그 이름부터.
+    store.getState().dismissPendingCredentialRetry();
+    api.teams.getVaultIndex = vi.fn().mockResolvedValue({
+        teams: [],
+        teamIdByHostId: { "host-1": "team-1" },
+        teamIdByWorkspaceId: {},
+        teamIdByPortForwardId: {},
+        teamIdByDnsOverrideId: {},
+        teamIdBySnippetId: {},
+        myUsernameByHostId: { "host-1": "deploy" },
+      });
+    await store.getState().refreshVaultIndex();
+    await store.getState().connectHost("host-1", 120, 32);
+    expect(store.getState().pendingCredentialRetry).toMatchObject({ hostId: "host-1", initialUsername: "deploy" });
   });
 
   it("retries SSH auth with username and reopens using the attempted username on failure", async () => {
@@ -855,14 +895,14 @@ describe("createAppStore sessions and auth recovery", () => {
       passphrase: "secret",
     });
 
-    expect(api.hosts.update).toHaveBeenCalledWith(
-      "host-1",
+    // 바꾼 사용자 이름은 이번 시도의 값으로 넘기고, 호스트 레코드에는 쓰지 않는다 — 붙으면 메인이 제자리에
+    // 저장한다. 팀 호스트의 레코드에 쓰면 팀 모두의 이름이 바뀐다.
+    expect(api.ssh.connect).toHaveBeenCalledTimes(2);
+    expect(api.ssh.connect).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        kind: "ssh",
-        username: "test11",
+        secrets: expect.objectContaining({ username: "test11", privateKeyPem: "PRIVATE KEY" }),
       }),
     );
-    expect(api.ssh.connect).toHaveBeenCalledTimes(2);
     expect(store.getState().pendingCredentialRetry).toBeNull();
 
     store.getState().handleCoreEvent({
@@ -874,13 +914,8 @@ describe("createAppStore sessions and auth recovery", () => {
     });
     await flushMicrotasks();
 
-    expect(api.hosts.update).toHaveBeenLastCalledWith(
-      "host-1",
-      expect.objectContaining({
-        kind: "ssh",
-        username: "ubuntu",
-      }),
-    );
+    // 실패해도 되돌릴 것이 없다(쓴 적이 없다). 다시 뜨는 요청 창은 시도한 이름을 보여 준다.
+    expect(api.hosts.update).not.toHaveBeenCalled();
     expect(store.getState().pendingCredentialRetry).toMatchObject({
       hostId: "host-1",
       authType: "certificate",
@@ -2356,21 +2391,21 @@ describe("createAppStore sessions and auth recovery", () => {
 
     api.hosts.list = vi.fn().mockImplementation(async () => hosts);
     api.keychain.list = vi.fn().mockImplementation(async () => keychainEntries);
-    api.keychain.remove = vi.fn().mockImplementation(async (secretRef: string) => {
+    api.keychain.remove = vi.fn().mockImplementation(async (secretRefs: string[]) => {
       hosts = hosts.map((host) =>
-        isSshHostRecord(host) && host.secretRef === secretRef
+        isSshHostRecord(host) && host.secretRef && secretRefs.includes(host.secretRef)
           ? { ...host, secretRef: null, updatedAt: "2025-01-02T00:00:00.000Z" }
           : host,
       );
-      keychainEntries = keychainEntries.filter((entry) => entry.secretRef !== secretRef);
+      keychainEntries = keychainEntries.filter((entry) => !secretRefs.includes(entry.secretRef));
     });
 
     const store = createAppStore(api);
     await store.getState().bootstrap();
 
-    await store.getState().removeKeychainSecret("secret-1");
+    await store.getState().removeKeychainSecrets(["secret-1"]);
 
-    expect(api.keychain.remove).toHaveBeenCalledWith("secret-1");
+    expect(api.keychain.remove).toHaveBeenCalledWith(["secret-1"]);
     expect(api.hosts.list).toHaveBeenCalledTimes(2);
     expect(api.keychain.list).toHaveBeenCalledTimes(2);
     const refreshedHost = store.getState().hosts[0];

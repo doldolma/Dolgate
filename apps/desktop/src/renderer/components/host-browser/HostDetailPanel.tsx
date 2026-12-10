@@ -13,6 +13,7 @@ import {
 } from '@shared';
 import type {
   ActivityLogRecord,
+  MyHostCredentialsSummary,
   HostEnvVar,
   HostRecord,
   HostStartupCommand,
@@ -20,9 +21,12 @@ import type {
   SecretMetadataRecord,
   SnippetRecord,
   SshHostRecord,
+  TeamActivityItem,
+  TeamReplayStatus,
   VncHostRecord,
 } from '@shared';
-import { listTailnets } from '../../services/desktop/tailnet';
+import { listTailnets, listTeamTailnets } from '../../services/desktop/tailnet';
+import { useTeamsRecentActivity } from '../../controllers/useTeamsRecentActivity';
 import { listAwsProfiles } from '../../services/desktop/imports';
 import { cn } from '../../lib/cn';
 import { collectRecentLogScopeHostIds, resolveRecentLogScope } from './recentLogScope';
@@ -33,6 +37,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  Info,
   Folder,
   FolderPlus,
   Keyboard,
@@ -56,16 +61,31 @@ import {
   hostSupportsSftp,
   hostSupportsTmux,
 } from './hostCapabilities';
-import type { HostBrowserModel } from './useHostBrowser';
+import type { HostBrowserModel, MyCredentialsApi } from './useHostBrowser';
+import {
+  MyCredentialsDialog,
+  authTypeLabel,
+  type MyCredentialsHost,
+} from '../teams/MyCredentialsDialog';
 import { useTranslation } from 'react-i18next';
 import { getFormatLocale, t } from '../../i18n';
 import { resolveLogMessage } from '../../lib/activity-log-message';
 import { HostBadge } from './HostBadge';
+import { TeamNameTag } from '../teams/VaultMark';
+import { MobileMark } from '../teams/AuthorLine';
+import type { AssetTeam } from './AssetLocation';
+import { PerPersonHint } from '../teams/PerPersonHint';
+import { memberLeavesOf, withMemberLeftEnd } from '../teams/team-member-left';
 
 interface HostDetailPanelProps {
   hb: HostBrowserModel;
   /** 단축키 안내에 실제 설정된 tmux 프리픽스를 보여주기 위해 전달받는다. */
   tmuxPrefixKey?: string;
+  /**
+   * 홈이 보이는가. 다른 탭(터미널·SFTP 등)을 보는 동안에도 홈은 붙어 있다 — 그동안 팀 기록을 서버에 묻지 않는다.
+   * 없으면 보이는 것으로 본다.
+   */
+  active?: boolean;
 }
 
 type DetailTab = 'overview' | 'connection';
@@ -172,6 +192,103 @@ function getReplayRecordingId(log: ActivityLogRecord): string | null {
     : null;
 }
 
+/** 상세의 활동 한 줄 — 이 기기의 기록이거나, 팀 호스트면 그 팀의 기록(서버)이다. */
+interface HostActivityEntry {
+  key: string;
+  log: ActivityLogRecord;
+  /** 팀 기록에서 온 줄을 남긴 멤버. 이 기기의 기록이면 null. */
+  author: string | null;
+  /** 폰이 남긴 팀 기록 줄(녹화 없음) — 부제 끝에 'Mobile'. */
+  mobile: boolean;
+  /** Replay 로 열 녹화. 팀 줄이면 teamId 가 있다(서버의 녹화). */
+  replay: { recordingId: string; teamId: string | null } | null;
+  /** 팀 녹화가 있지만 나는 볼 수 없다(관리자도, 녹화한 사람도 아니다) — Replay 를 끄고 까닭을 툴팁으로. */
+  replayForbidden: boolean;
+}
+
+/**
+ * 팀 기록 줄의 녹화 — 서버에 그 녹화의 구간이 있을 때만(기록 화면과 같은 규칙). 진행 중인 접속도 연다. 내가 볼 수
+ * 없는 녹화(viewable 거짓)도 돌려준다 — 화면이 꺼진 Replay 로 까닭을 말한다.
+ */
+function getTeamReplay(
+  log: ActivityLogRecord,
+  statuses: ReadonlyMap<string, TeamReplayStatus>,
+): { recordingId: string; viewable: boolean } | null {
+  if (log.kind !== 'session-lifecycle') {
+    return null;
+  }
+  const metadata = log.metadata as { hasReplay?: boolean; recordingId?: string } | null;
+  const recordingId = typeof metadata?.recordingId === 'string' ? metadata.recordingId : null;
+  if (!recordingId || metadata?.hasReplay === false) {
+    return null;
+  }
+  const status = statuses.get(recordingId);
+  return status && status.state !== 'deleted' && status.segmentCount > 0
+    ? { recordingId, viewable: status.viewable }
+    : null;
+}
+
+/**
+ * 호스트 활동 목록(호스트 상세의 Recent Activity·홈의 최근 로그). 팀 기록(서버)도 넣는다 — 이 기기 기록만 보면 다른
+ * 멤버가 붙은 것과 그 녹화가 보이지 않아, 다른 계정에서는 그 호스트에 아무 일도 없었던 것처럼 보였다. 내 접속은 이
+ * 기기 기록과 같은 줄이라 이 기기 것만 남긴다(이 기기의 녹화를 연다). 같은 접속의 시작·끝은 가장 최근 것 하나다.
+ */
+export function buildActivityEntries(input: {
+  localLogs: readonly ActivityLogRecord[];
+  /** 넣을 호스트. 호스트를 가리키지 않는 기록은 넣지 않는다. */
+  includeHost: (hostId: string) => boolean;
+  teams: ReadonlyArray<{ teamId: string; items: readonly TeamActivityItem[] }>;
+  replayStatuses: ReadonlyMap<string, TeamReplayStatus>;
+}): HostActivityEntry[] {
+  const includes = (log: ActivityLogRecord) => {
+    const hostId = getLogHostId(log);
+    return hostId !== null && input.includeHost(hostId);
+  };
+  const local = input.localLogs.filter(includes);
+  const entries: HostActivityEntry[] = local.slice(0, 40).map((log) => {
+    const recordingId = getReplayRecordingId(log);
+    return {
+      key: log.id,
+      log,
+      author: null,
+      mobile: false,
+      replay: recordingId ? { recordingId, teamId: null } : null,
+      replayForbidden: false,
+    };
+  });
+  if (input.teams.length === 0) {
+    return entries;
+  }
+  const localIds = new Set(local.map((log) => log.id));
+  const seen = new Set<string>();
+  const leftReason = t('teamLogs.memberLeftEnd');
+  for (const { teamId, items } of input.teams) {
+    // 시작만 있는 줄은 남긴 사람이 그 뒤에 팀에서 빠졌으면 그때 끝난 것으로 보인다(기록 화면과 같은 규칙).
+    const leaves = memberLeavesOf(items);
+    for (const item of items) {
+      const record = item.activity?.record;
+      if (!record || !includes(record) || localIds.has(record.id)) {
+        continue;
+      }
+      const key = `${item.authorUserId}:${record.id}`;
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      const teamReplay = getTeamReplay(record, input.replayStatuses);
+      entries.push({
+        key,
+        log: withMemberLeftEnd(record, item, leaves, leftReason),
+        author: item.authorEmail,
+        mobile: item.activity?.client === 'mobile',
+        replay: teamReplay?.viewable ? { recordingId: teamReplay.recordingId, teamId } : null,
+        replayForbidden: teamReplay?.viewable === false,
+      });
+    }
+  }
+  return entries.sort((left, right) => right.log.createdAt.localeCompare(left.log.createdAt)).slice(0, 40);
+}
+
 /** 로그 레벨 → 상태 점 색(토큰). info/성공은 녹색, warn 앰버, error 적색. */
 function getLogStatusColor(level?: string): string {
   if (level === 'error') {
@@ -228,9 +345,16 @@ function ActivityRow({
   onClick,
   replayRecordingId,
   onOpenReplay,
+  replayForbiddenReason = null,
+  team = null,
+  mobile = false,
 }: {
   primary: string;
+  /** 볼트가 섞인 목록에서 이 호스트가 든 팀 — 이름 뒤에 팀 표시(팀 이름은 툴팁). */
+  team?: AssetTeam | null;
   secondary?: string | null;
+  /** 폰이 남긴 팀 기록 줄 — 부제 끝에 'Mobile'(녹화 없음은 툴팁). 부제가 길어 잘려도 이것은 남는다. */
+  mobile?: boolean;
   level?: string;
   when: string;
   /** 연결이 이어진 시간. 아직 살아 있거나 옛 기록이면 null 이라 그 줄을 그리지 않는다. */
@@ -238,15 +362,29 @@ function ActivityRow({
   onClick?: () => void;
   replayRecordingId?: string | null;
   onOpenReplay?: (recordingId: string) => void;
+  /** 녹화가 있지만 볼 수 없는 까닭 — 있으면 꺼진 Replay 에 툴팁으로 단다. */
+  replayForbiddenReason?: string | null;
 }) {
   const textContent = (
     <span className="flex min-w-0 items-center gap-[0.55rem]">
       <StatusDot level={level} />
       <span className="flex min-w-0 flex-col">
-        <span className="min-w-0 truncate text-[0.82rem] font-medium text-[var(--text)]">
-          {primary}
+        <span className="flex min-w-0 items-center gap-[0.35rem]">
+          <span className="min-w-0 truncate text-[0.82rem] font-medium text-[var(--text)]">
+            {primary}
+          </span>
+          {team ? (
+            // 팀 표시와 이름 — 팀이 여럿이어도 어느 팀 것인지 읽힌다. 호스트 이름이 먼저 보이게 반 넘게 차지하지 않는다.
+            <TeamNameTag name={team.name} className="max-w-[50%]" />
+          ) : null}
         </span>
-        {secondary ? (
+        {secondary && mobile ? (
+          // 띄움은 글자 사이 빈칸만큼 — 부제 안의 ' · ' 와 같은 폭으로 보이게.
+          <span className="flex min-w-0 items-center gap-[0.2rem] text-[0.72rem] text-[var(--text-soft)]">
+            <span className="min-w-0 truncate">{secondary}</span>
+            <MobileMark icon={false} />
+          </span>
+        ) : secondary ? (
           <span className="min-w-0 truncate text-[0.72rem] text-[var(--text-soft)]">
             {secondary}
           </span>
@@ -280,6 +418,19 @@ function ActivityRow({
           <Play className="h-[0.8rem] w-[0.8rem]" aria-hidden />
           Replay
         </button>
+      ) : replayForbiddenReason ? (
+        // 왜 못 여는지 말해 준다(기록 화면의 꺼진 Replay 와 같은 규칙). 비활성 단추만 두면 고장으로 읽는다.
+        <Tooltip label={replayForbiddenReason} multiline className="shrink-0 cursor-not-allowed">
+          <button
+            type="button"
+            disabled
+            aria-label={`Replay — ${replayForbiddenReason}`}
+            className="inline-flex shrink-0 items-center gap-[0.3rem] rounded-[8px] border border-[var(--border)] px-[0.5rem] py-[0.3rem] text-[0.72rem] font-semibold text-[var(--text-soft)] opacity-50"
+          >
+            <Play className="h-[0.8rem] w-[0.8rem]" aria-hidden />
+            Replay
+          </button>
+        </Tooltip>
       ) : null}
       {/**
        * 오른쪽 열은 [얼마나 이어졌나 / 언제였나] 두 줄이다.
@@ -857,7 +1008,7 @@ function SectionCard({
   action,
   children,
 }: {
-  title: string;
+  title: React.ReactNode;
   action?: React.ReactNode;
   children: React.ReactNode;
 }) {
@@ -869,6 +1020,107 @@ function SectionCard({
       </div>
       {children}
     </div>
+  );
+}
+
+/**
+ * 팀 호스트의 내 자격 증명(후보 C1·C1e) — Host Information 과 같은 카드·줄. 값은 안 보이고 무엇이 들어 있는지만.
+ * 비어 있으면 팀 것으로 접속한다는 한 줄과 Add.
+ */
+function MyCredentialsCard({ host, api }: { host: MyCredentialsHost; api: MyCredentialsApi }) {
+  const { t: translate } = useTranslation();
+  // undefined = 읽는 중. 못 읽으면 비어 있는 것으로 본다(편집으로 다시 둘 수 있다).
+  const [summary, setSummary] = useState<MyHostCredentialsSummary | null | undefined>(undefined);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setSummary(undefined);
+    void Promise.resolve()
+      .then(() => api.load(host.id))
+      .then(
+        (next) => {
+          if (!cancelled) {
+            setSummary(next);
+          }
+        },
+        () => {
+          if (!cancelled) {
+            setSummary(null);
+          }
+        },
+      );
+    return () => {
+      cancelled = true;
+    };
+  }, [api, host.id]);
+
+  const stored = summary
+    ? (
+        [
+          ['password', summary.hasPassword],
+          ['privateKey', summary.hasPrivateKey],
+          ['certificate', summary.hasCertificate],
+          ['passphrase', summary.hasPassphrase],
+        ] as const
+      )
+        .filter(([, has]) => has)
+        .map(([key]) => translate(`teams.myCredentials.stored.${key}`))
+    : [];
+
+  return (
+    <>
+      <SectionCard
+        title={
+          <span className="inline-flex items-center gap-[0.3rem]">
+            My credentials
+            <Tooltip label={translate('teams.myCredentials.cardHint')} multiline>
+              <Info className="h-4 w-4 text-[var(--text-soft)]" aria-hidden />
+            </Tooltip>
+          </span>
+        }
+        action={
+          summary === undefined ? null : (
+            <Button size="sm" variant="secondary" onClick={() => setEditing(true)}>
+              {summary ? (
+                <Pencil className="h-3.5 w-3.5" aria-hidden />
+              ) : (
+                <Plus className="h-3.5 w-3.5" aria-hidden />
+              )}
+              {summary ? 'Edit' : 'Add'}
+            </Button>
+          )
+        }
+      >
+        {summary === undefined ? null : summary ? (
+          <div data-my-credentials>
+            {summary.username ? <InfoRow label="Username" value={summary.username} /> : null}
+            {summary.authType ? (
+              <InfoRow label="Auth" value={authTypeLabel(summary.authType, translate)} />
+            ) : null}
+            {summary.domain ? <InfoRow label="Domain" value={summary.domain} /> : null}
+            {stored.length > 0 ? <InfoRow label="Stored" value={stored.join(' · ')} /> : null}
+          </div>
+        ) : (
+          <p className="m-0 py-[0.35rem] text-[0.82rem] text-[var(--text-soft)]">
+            {translate('teams.myCredentials.empty')}
+          </p>
+        )}
+      </SectionCard>
+      {editing ? (
+        <MyCredentialsDialog
+          host={host}
+          summary={summary ?? null}
+          onSave={async (input) => {
+            setSummary(await api.save(host.id, input));
+          }}
+          onClear={async () => {
+            await api.clear(host.id);
+            setSummary(null);
+          }}
+          onClose={() => setEditing(false)}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -938,9 +1190,11 @@ function HostStackArt({ className }: { className?: string }) {
 function EmptyDetail({
   hb,
   tmuxPrefixKey,
+  active,
 }: {
   hb: HostBrowserModel;
   tmuxPrefixKey?: string;
+  active?: boolean;
 }) {
   const { t: translate } = useTranslation();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -959,77 +1213,84 @@ function EmptyDetail({
     [hb.currentGroupPath, hb.favoritesFilterActive, hb.selectedGroupPaths],
   );
 
-  const scopedHostIdSet = useMemo(
-    () => collectRecentLogScopeHostIds(hb.hosts, scope),
-    [hb.hosts, scope],
-  );
-
-  const recentLogs = useMemo(() => {
-    const items: Array<{
-      id: string;
-      hostId: string;
-      name: string;
-      detail: string;
-      when: string;
-      duration: string | null;
-      level?: string;
-      replayRecordingId?: string | null;
-    }> = [];
-    for (const log of hb.activityLogs ?? []) {
-      const hostId = getLogHostId(log);
-      if (!hostId) {
-        continue;
-      }
-      if (scopedHostIdSet && !scopedHostIdSet.has(hostId)) {
-        continue;
-      }
-      const metadata = log.metadata as {
-        hostLabel?: string;
-        label?: string;
-        title?: string;
-        connectionKind?: string;
-        awsTransport?: string;
-        tmux?: boolean;
-        durationMs?: number | null;
-        commandCount?: number | null;
-      } | null;
-      // 이름: 현재 호스트 목록 우선(최신 라벨), 없으면 로그 메타데이터(세션=hostLabel,
-      // 감사 로그=label, 그 외=title) 순. UUID(hostId) 노출은 최후 수단.
-      const name =
-        hb.hosts.find((entry) => entry.id === hostId)?.label ??
-        metadata?.hostLabel ??
-        metadata?.label ??
-        metadata?.title ??
-        hostId;
-      // 부제: 세션 로그는 연결 타입(SSH/AWS SSM 등), 그 외는 로그 메시지(무슨 일인지).
-      const detail = metadata?.connectionKind
-        ? getConnectionKindLabel(metadata.connectionKind, metadata.tmux, metadata.awsTransport)
-        : resolveLogMessage(log, translate);
-      /**
-       * 명령 수는 **셸 통합이 붙은 세션에만** 있다. 없는 세션에 "명령 0개" 를 적으면 아무것도
-       * 안 한 것처럼 보이는데, 사실은 세지 못한 것이다 — 값이 없으면 그 조각을 뺀다.
-       */
-      const commandCount = metadata?.commandCount;
-      const detailWithCount =
-        typeof commandCount === 'number' && Number.isFinite(commandCount)
-          ? `${detail} · ${translate('hostDetail.commandCount', { count: commandCount })}`
-          : detail;
-      items.push({
-        id: log.id,
-        hostId,
-        name,
-        detail: detailWithCount,
-        when: log.createdAt,
-        duration: formatSessionDuration(metadata?.durationMs),
-        level: log.level,
-        replayRecordingId: getReplayRecordingId(log),
-      });
-      if (items.length >= 6) {
-        break;
-      }
+  // 볼트 안이면 그 볼트의 호스트로만 좁힌다 — 같은 경로가 다른 볼트에 있어도 섞이지 않고, 볼트 맨 위면 그 볼트 전부다.
+  const scopedHostIdSet = useMemo(() => {
+    const scopeHosts = hb.locationHosts ?? hb.hosts;
+    const ids = collectRecentLogScopeHostIds(scopeHosts, scope);
+    if (ids || !hb.currentVault) {
+      return ids;
     }
-    return items;
-  }, [hb.activityLogs, hb.hosts, scopedHostIdSet, translate]);
+    return new Set(scopeHosts.map((host) => host.id));
+  }, [hb.currentVault, hb.hosts, hb.locationHosts, scope]);
+
+  // 범위 안 팀 호스트의 팀 기록(서버) — 다른 멤버의 접속과 녹화. 볼트 안이면 그 볼트가 팀일 때만, 전체·즐겨찾기면 내 팀
+  // 전부. 다시 들어와야 하는 팀은 열 수 없어 묻지 않는다.
+  const scopeTeamIds = useMemo(() => {
+    const vaults = hb.currentVault ? [hb.currentVault] : (hb.vaultTrees ?? []).map((tree) => tree.vault);
+    return vaults.flatMap((vault) =>
+      vault?.kind === 'team' && vault.blocked !== 'needs-rejoin' ? [vault.id] : [],
+    );
+  }, [hb.currentVault, hb.vaultTrees]);
+  const teamActivity = useTeamsRecentActivity(scopeTeamIds, { live: active });
+
+  const recentLogs = useMemo(
+    () =>
+      buildActivityEntries({
+        localLogs: hb.activityLogs ?? [],
+        includeHost: (hostId) => !scopedHostIdSet || scopedHostIdSet.has(hostId),
+        teams: teamActivity.teams,
+        replayStatuses: teamActivity.replayStatuses,
+      })
+        .slice(0, 6)
+        .map(({ key, log, author, mobile, replay, replayForbidden }) => {
+          const hostId = getLogHostId(log) ?? '';
+          const metadata = log.metadata as {
+            hostLabel?: string;
+            label?: string;
+            title?: string;
+            connectionKind?: string;
+            awsTransport?: string;
+            tmux?: boolean;
+            durationMs?: number | null;
+            commandCount?: number | null;
+          } | null;
+          // 이름: 현재 호스트 목록 우선(최신 라벨), 없으면 로그 메타데이터(세션=hostLabel,
+          // 감사 로그=label, 그 외=title) 순. 그래도 없으면(지운 호스트의 옛 기록) id 대신 '없는 호스트'.
+          const name =
+            hb.hosts.find((entry) => entry.id === hostId)?.label ??
+            metadata?.hostLabel ??
+            metadata?.label ??
+            metadata?.title ??
+            translate('hostDetail.missingHost');
+          // 부제: 세션 로그는 연결 타입(SSH/AWS SSM 등), 그 외는 로그 메시지(무슨 일인지).
+          const detail = metadata?.connectionKind
+            ? getConnectionKindLabel(metadata.connectionKind, metadata.tmux, metadata.awsTransport)
+            : resolveLogMessage(log, translate);
+          /**
+           * 명령 수는 **셸 통합이 붙은 세션에만** 있다. 없는 세션에 "명령 0개" 를 적으면 아무것도
+           * 안 한 것처럼 보이는데, 사실은 세지 못한 것이다 — 값이 없으면 그 조각을 뺀다.
+           */
+          const commandCount = metadata?.commandCount;
+          const detailWithCount =
+            typeof commandCount === 'number' && Number.isFinite(commandCount)
+              ? `${detail} · ${translate('hostDetail.commandCount', { count: commandCount })}`
+              : detail;
+          return {
+            id: key,
+            hostId,
+            name,
+            // 팀 기록 줄은 누가 남겼는지를 뒤에 붙인다.
+            detail: author ? `${detailWithCount} · ${author}` : detailWithCount,
+            mobile,
+            when: log.createdAt,
+            duration: formatSessionDuration(metadata?.durationMs),
+            level: log.level,
+            replay,
+            replayForbidden,
+          };
+        }),
+    [hb.activityLogs, hb.hosts, scopedHostIdSet, teamActivity, translate],
+  );
 
   // 섹션 제목에 범위를 적는다. 목록이 짧아진 이유를 화면에서 알 수 있어야 한다.
   const scopeLabel = useMemo(() => {
@@ -1038,7 +1299,8 @@ function EmptyDetail({
       return translate('sidebar.favorites');
     }
     if (scope.kind !== 'groups') {
-      return null;
+      // 볼트 맨 위면 그 볼트로 좁혀져 있다(scopedHostIdSet) — 범위 이름도 그 볼트다.
+      return hb.currentVault?.name ?? null;
     }
     if (scope.groupPaths.length === 1) {
       return getGroupLabel(scope.groupPaths[0]);
@@ -1046,7 +1308,7 @@ function EmptyDetail({
     return translate('hostDetail.empty.recentLogsGroupCount', {
       count: scope.groupPaths.length,
     });
-  }, [scope, translate]);
+  }, [hb.currentVault, scope, translate]);
 
   return (
     <div className="flex h-full flex-col divide-y divide-[var(--border)] overflow-y-auto px-[0.9rem] pb-[1.3rem]">
@@ -1079,10 +1341,13 @@ function EmptyDetail({
             <SquareTerminal className="h-[0.95rem] w-[0.95rem]" />
             {translate('hostDetail.empty.localTerminal')}
           </Button>
-          <Button variant="secondary" size="sm" onClick={hb.openCreateGroupModal}>
-            <FolderPlus className="h-[0.95rem] w-[0.95rem]" />
-            {translate('hostDetail.empty.newGroup')}
-          </Button>
+          {/* 지금 위치(읽기 전용 팀)에 만들 수 없으면 숨긴다 — 그룹은 지금 위치의 볼트에 만든다. */}
+          {hb.isReadOnlyVault(hb.currentVaultId) ? null : (
+            <Button variant="secondary" size="sm" onClick={hb.openCreateGroupModal}>
+              <FolderPlus className="h-[0.95rem] w-[0.95rem]" />
+              {translate('hostDetail.empty.newGroup')}
+            </Button>
+          )}
           <Button variant="secondary" size="sm" onClick={() => setShortcutsOpen(true)}>
             <Keyboard className="h-[0.95rem] w-[0.95rem]" />
             {translate('hostDetail.empty.shortcuts')}
@@ -1124,13 +1389,25 @@ function EmptyDetail({
               <ActivityRow
                 key={item.id}
                 primary={item.name}
+                team={
+                  hb.showsTeamMarks ? hb.teamOfAsset(`host:${item.hostId}`) : null
+                }
                 secondary={item.detail}
+                mobile={item.mobile}
                 level={item.level}
                 when={item.when}
                 duration={item.duration}
                 onClick={() => hb.selectSingleHost(item.hostId)}
-                replayRecordingId={item.replayRecordingId}
-                onOpenReplay={hb.onOpenReplay}
+                replayRecordingId={item.replay?.recordingId ?? null}
+                replayForbiddenReason={item.replayForbidden ? translate('teamLogs.replayForbidden') : null}
+                onOpenReplay={
+                  hb.onOpenReplay && item.replay
+                    ? (recordingId) => {
+                        const teamId = item.replay?.teamId;
+                        void (teamId ? hb.onOpenReplay?.(recordingId, teamId) : hb.onOpenReplay?.(recordingId));
+                      }
+                    : undefined
+                }
               />
             ))}
           </div>
@@ -1145,7 +1422,7 @@ function EmptyDetail({
   );
 }
 
-export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
+export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelProps) {
   // 공유 폴더는 기기 로컬 설정이다 — 어느 폴더가 원격에 열려 있는지는 이 기기 기준으로 말해야
   // 한다. 레코드 값을 그대로 보여주면 연결이 실제로 붙이는 것과 갈린다.
   const localDrivesByHostId = useAppStore(
@@ -1173,11 +1450,15 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
    * 한 번 스친다 — 정상 상태를 이상 상태로 보여주는 셈이다.
    */
   const [tailnetsLoaded, setTailnetsLoaded] = useState(false);
+  // 팀 볼트로 공유한 호스트는 tailnet 도 그 팀 볼트에 있다(복사본). 개인 목록에서 찾으면 "설정 없음" 이 된다.
+  const hostTeamId = useAppStore((state) =>
+    selectedHostId ? (state.vaultIndex?.teamIdByHostId?.[selectedHostId] ?? null) : null,
+  );
   useEffect(() => {
     let cancelled = false;
     // 브리지가 없으면 listTailnets 가 동기적으로 던진다 — Promise 로 감싸야 .catch 가 잡는다.
     void Promise.resolve()
-      .then(listTailnets)
+      .then(() => (hostTeamId ? listTeamTailnets(hostTeamId) : listTailnets()))
       .then((records) => {
         if (!cancelled) {
           setTailnets(records.map((record) => ({ id: record.id, label: record.label })));
@@ -1193,7 +1474,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [selectedHostId]);
+  }, [selectedHostId, hostTeamId]);
 
   // AWS 프로파일 이름은 설정에서 바뀔 수 있다. 레코드에 적힌 이름을 그대로 보여주면 이름을 바꾼
   // 뒤에도 옛 이름이 남아, 실제 접속(id 로 현재 이름을 찾는다)과 화면이 서로 다른 말을 한다.
@@ -1215,20 +1496,29 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
     };
   }, [selectedHostId]);
 
-  const hostActivity = useMemo(() => {
-    if (!host) {
-      return [] as ActivityLogRecord[];
-    }
-    return (hb.activityLogs ?? [])
-      .filter((log) => getLogHostId(log) === host.id)
-      .slice(0, 40);
-  }, [hb.activityLogs, host]);
+  // 팀 호스트면 그 팀의 기록(서버)도 받는다 — 다른 멤버의 접속과 녹화. 개인 호스트면 아무것도 하지 않는다.
+  const hostTeamIds = useMemo(() => (hostTeamId ? [hostTeamId] : []), [hostTeamId]);
+  const teamActivity = useTeamsRecentActivity(hostTeamIds, { live: active });
+  const hostActivity = useMemo(
+    () =>
+      host
+        ? buildActivityEntries({
+            localLogs: hb.activityLogs ?? [],
+            includeHost: (hostId) => hostId === host.id,
+            teams: teamActivity.teams,
+            replayStatuses: teamActivity.replayStatuses,
+          })
+        : [],
+    [hb.activityLogs, host, teamActivity],
+  );
 
   if (!host) {
-    return <EmptyDetail hb={hb} tmuxPrefixKey={tmuxPrefixKey} />;
+    return <EmptyDetail hb={hb} tmuxPrefixKey={tmuxPrefixKey} active={active} />;
   }
 
   const isFavorite = favoriteHostIdSet.has(host.id);
+  // 내가 읽기 전용인 팀의 호스트 — 고치는 길(Edit·Edit Host·공개 키 올리기)을 숨긴다. 접속·SFTP·내 자격 증명은 그대로.
+  const readOnly = hb.isReadOnlyAsset(`host:${host.id}`);
   const region = getHostRegion(host);
   const address = getHostAddress(host);
   // 경유 계층 행들. Overview·Connection 이 **같은 행**을 쓴다(라벨·값·순서가 갈리지 않게).
@@ -1250,6 +1540,13 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
           </h2>
         </div>
         <div className="flex shrink-0 items-center gap-[0.25rem]">
+          <PerPersonHint
+            hint={
+              hb.hasVaults && hb.teamOfAsset(`host:${host.id}`)
+                ? translate('teams.perPerson.favorite')
+                : null
+            }
+          >
           <button
             type="button"
             aria-label={translate('hostDetail.favorite', { label: host.label })}
@@ -1262,6 +1559,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
           >
             <Star className="h-[1.05rem] w-[1.05rem]" fill={isFavorite ? 'currentColor' : 'none'} />
           </button>
+          </PerPersonHint>
           <button
             type="button"
             aria-label={translate('hostDetail.close')}
@@ -1303,10 +1601,12 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
             <SectionCard
               title="Host Information"
               action={
-                <Button size="sm" variant="secondary" onClick={() => hb.onEditHost(host.id)}>
-                  <Pencil className="h-3.5 w-3.5" aria-hidden />
-                  Edit
-                </Button>
+                readOnly ? null : (
+                  <Button size="sm" variant="secondary" onClick={() => hb.onEditHost(host.id)}>
+                    <Pencil className="h-3.5 w-3.5" aria-hidden />
+                    Edit
+                  </Button>
+                )
               }
             >
               <div>
@@ -1346,16 +1646,26 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
               </div>
             </SectionCard>
 
+            {/* 팀 호스트(비밀값으로 붙는 SSH·RDP·VNC)에만 — 나에게만 적용되는 자격 증명. */}
+            {hb.myCredentials &&
+            hb.hasVaults &&
+            hb.teamOfAsset(`host:${host.id}`) &&
+            (isSshHostRecord(host) || isRdpHostRecord(host) || isVncHostRecord(host)) ? (
+              <MyCredentialsCard key={host.id} host={host} api={hb.myCredentials} />
+            ) : null}
+
             <SectionCard title="Quick Actions">
               <div className="grid grid-cols-2 gap-[0.55rem]">
                 <Button variant="primary" size="sm" onClick={() => hb.onConnectHost(host.id)}>
                   <SquareTerminal className="h-4 w-4" aria-hidden />
                   Connect
                 </Button>
-                <Button variant="secondary" size="sm" onClick={() => hb.onEditHost(host.id)}>
-                  <Pencil className="h-4 w-4" aria-hidden />
-                  Edit Host
-                </Button>
+                {readOnly ? null : (
+                  <Button variant="secondary" size="sm" onClick={() => hb.onEditHost(host.id)}>
+                    <Pencil className="h-4 w-4" aria-hidden />
+                    Edit Host
+                  </Button>
+                )}
                 {hostSupportsSftp(host) && hb.onOpenSftp ? (
                   <Button variant="secondary" size="sm" onClick={() => hb.onOpenSftp?.(host.id)}>
                     <Folder className="h-4 w-4" aria-hidden />
@@ -1382,7 +1692,8 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
                     Containers
                   </Button>
                 ) : null}
-                {(isSshHostRecord(host) || isAwsEc2HostRecord(host)) &&
+                {!readOnly &&
+                (isSshHostRecord(host) || isAwsEc2HostRecord(host)) &&
                 hb.onGenerateAndInstallSshKey &&
                 hb.onInstallSshPublicKey ? (
                   <Button
@@ -1399,7 +1710,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
 
             {hostActivity.length > 0 ? (
               <SectionCard title="Recent Activity">
-                <ActivityList logs={hostActivity.slice(0, 6)} onOpenReplay={hb.onOpenReplay} />
+                <ActivityList entries={hostActivity.slice(0, 6)} onOpenReplay={hb.onOpenReplay} />
               </SectionCard>
             ) : null}
           </>
@@ -1445,16 +1756,16 @@ export function HostDetailPanel({ hb, tmuxPrefixKey }: HostDetailPanelProps) {
 }
 
 function ActivityList({
-  logs,
+  entries,
   onOpenReplay,
 }: {
-  logs: ActivityLogRecord[];
-  onOpenReplay?: (recordingId: string) => void;
+  entries: HostActivityEntry[];
+  onOpenReplay?: (recordingId: string, teamId?: string | null) => void;
 }) {
   const { t: translate } = useTranslation();
   return (
     <div className="flex flex-col">
-      {logs.map((log) => {
+      {entries.map(({ key, log, author, mobile, replay, replayForbidden }) => {
         const metadata = log.metadata as {
           connectionKind?: string;
           awsTransport?: string;
@@ -1476,8 +1787,9 @@ function ActivityList({
               })
             : getConnectionKindLabel(metadata?.connectionKind, metadata?.tmux, metadata?.awsTransport)
           : resolveLogMessage(log, translate);
-        // 실패 사유만 부제로 노출(정상 종료의 기술적 사유는 노이즈라 숨김).
-        const secondary = isError ? metadata?.disconnectReason ?? null : null;
+        // 실패 사유만 부제로 노출(정상 종료의 기술적 사유는 노이즈라 숨김). 팀 기록 줄은 누가 남겼는지를 앞에 둔다.
+        const reason = isError ? metadata?.disconnectReason ?? null : null;
+        const secondary = [author, reason].filter(Boolean).join(' · ') || null;
         // 최근 로그 카드와 같은 규칙: 센 값이 있을 때만 붙인다(없음 ≠ 0회).
         const commandCount = metadata?.commandCount;
         const primaryWithCount =
@@ -1486,14 +1798,21 @@ function ActivityList({
             : primary;
         return (
           <ActivityRow
-            key={log.id}
+            key={key}
             primary={primaryWithCount}
             secondary={secondary}
+            mobile={mobile}
             level={log.level}
             when={log.createdAt}
             duration={isSession ? formatSessionDuration(metadata?.durationMs) : null}
-            replayRecordingId={getReplayRecordingId(log)}
-            onOpenReplay={onOpenReplay}
+            replayRecordingId={replay?.recordingId ?? null}
+            replayForbiddenReason={replayForbidden ? translate('teamLogs.replayForbidden') : null}
+            onOpenReplay={
+              onOpenReplay && replay
+                ? (recordingId) =>
+                    replay.teamId ? onOpenReplay(recordingId, replay.teamId) : onOpenReplay(recordingId)
+                : undefined
+            }
           />
         );
       })}

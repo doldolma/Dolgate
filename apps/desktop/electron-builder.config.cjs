@@ -10,15 +10,19 @@ module.exports = {
   productName: 'Dolgate',
   electronVersion: '44.7.0',
   artifactName: '${productName}-${version}-${os}-${arch}.${ext}',
+  // dolgate: 로그인 콜백, dolgate-invite: 팀 초대 링크 페이지의 `앱 열기`(src/main/protocol-links.ts).
   protocols: [
     {
       name: 'Dolgate',
-      schemes: ['dolgate']
+      schemes: ['dolgate', 'dolgate-invite']
     }
   ],
   directories: {
     output: 'release/dist'
   },
+  // 팀 녹화 훑기 작업 스레드는 asar 밖에 둔다 — 작업 스레드가 asar 안의 파일을 못 여는 Electron 에서도 뜨게
+  // (src/main/replay-scan-host.ts 의 resolveReplayScanWorkerPath 가 풀어 둔 쪽을 먼저 쓴다).
+  asarUnpack: ['.vite/build/replay-scan-worker.js'],
   publish: [
     {
       provider: 'github',

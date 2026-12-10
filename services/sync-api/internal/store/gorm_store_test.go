@@ -109,6 +109,16 @@ func resetTestStore(t *testing.T, store *GormStore) {
 	t.Helper()
 
 	tables := []string{
+		"team_replay_extras",
+		"team_replay_segments",
+		"team_replays",
+		"team_events",
+		"team_record_history",
+		"team_sync_records",
+		"team_member_private",
+		"team_invites",
+		"team_members",
+		"teams",
 		"sync_records",
 		"user_client_observations",
 		"user_vault_keys",
@@ -1010,7 +1020,7 @@ func TestSyncSnapshotIsolationKeepsRevisionAndRecordsTogether(t *testing.T) {
 
 // 롱폴링 묶음 확인은 대기자 리비전을 한 번에 읽는다. IN 목록을 나눠 읽는 경계에서 사용자를
 // 빠뜨리면 그 사용자는 다른 서버로 들어온 변경을 대기 시간 끝까지 모른다.
-func TestGormStoreGetSyncRevisionsReadsAcrossBatches(t *testing.T) {
+func TestGormStoreGetSyncWatchValuesReadsAcrossBatches(t *testing.T) {
 	for _, testCase := range storeTestCases() {
 		t.Run(testCase.name, func(t *testing.T) {
 			store := testCase.open(t)
@@ -1047,9 +1057,9 @@ func TestGormStoreGetSyncRevisionsReadsAcrossBatches(t *testing.T) {
 			userIDs[0] = first.ID
 			userIDs[syncRevisionBatchSize+syncRevisionBatchSize/2] = second.ID
 
-			revisions, err := store.GetSyncRevisions(ctx, userIDs)
+			revisions, err := store.GetSyncWatchValues(ctx, userIDs)
 			if err != nil {
-				t.Fatalf("GetSyncRevisions() error = %v", err)
+				t.Fatalf("GetSyncWatchValues() error = %v", err)
 			}
 			if len(revisions) != 2 {
 				t.Fatalf("expected only the two real users, got %d entries", len(revisions))

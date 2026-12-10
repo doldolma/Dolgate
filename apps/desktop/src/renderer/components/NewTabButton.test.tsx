@@ -85,6 +85,15 @@ describe("NewTabButton", () => {
     expect(props.onConnectHost).toHaveBeenCalledWith("h-2");
   });
 
+  it("팀 호스트에 내 사용자 이름이 있으면 부제에 그 이름을 적는다", () => {
+    renderButton({ myUsernameByHostId: { "h-1": "deploy" } });
+
+    fireEvent.click(screen.getByLabelText("새 탭"));
+    const texts = screen.getAllByRole("option").map((option) => option.textContent ?? "");
+    expect(texts.find((text) => text.includes("alpha"))).toContain("deploy@h-1.example.com");
+    expect(texts.find((text) => text.includes("bravo"))).toContain("ubuntu@h-2.example.com");
+  });
+
   // 그룹 머리글이 "PALETTE.GROUP.HOST" 로 떴다. 동작만 보는 테스트는 이것을 못 잡는다 —
   // 화면에 실제로 뭐가 적히는지 봐야 한다.
   it("그룹 머리글을 사람이 읽는 말로 적는다", () => {
@@ -276,5 +285,27 @@ describe("NewTabButton", () => {
 
     expect(screen.getByText("Morning checks")).toBeInTheDocument();
     expect(screen.queryByText("alpha")).not.toBeInTheDocument();
+  });
+
+  // 공유로 만든 팀 호스트는 이름·주소가 개인 원본과 같다 — 팀을 적지 않으면 두 줄이 똑같아 어느 것을 여는지 모른다.
+  // 홈 검색과 같은 문법("[팀 표시] 팀 이름 · 부제")으로 적는다. 개인 것은 그대로다.
+  it("팀 호스트·팀 Workspace 에는 팀을 적고, 개인 것은 그대로 둔다", () => {
+    renderButton({
+      hosts: [sshHost("h-1", "nas"), sshHost("h-2", "nas")],
+      savedWorkspaces: [savedWorkspace("w-team", "Oracle", "2026-08-04T01:00:00.000Z")],
+      onOpenSavedWorkspace: vi.fn(),
+      vaultIndex: {
+        teams: [{ id: "t-1", name: "sample", role: "owner", syncState: "ready", syncError: null, groups: [] }],
+        teamIdByHostId: { "h-2": "t-1" },
+        teamIdByWorkspaceId: { "w-team": "t-1" },
+      },
+    });
+
+    fireEvent.click(screen.getByLabelText("새 탭"));
+    const texts = screen.getAllByRole("option").map((option) => option.textContent ?? "");
+
+    expect(texts).toContain("Oraclesample · pane 2개 · Prod · Local shell");
+    expect(texts).toContain("nasubuntu@h-1.example.com:22");
+    expect(texts).toContain("nassample · ubuntu@h-2.example.com:22");
   });
 });

@@ -162,16 +162,23 @@ import {
   updatePaneState,
   toTrustInput,
   enqueueHostKeyPrompt,
+  dropHostKeyPromptsForSession,
+  dropHostKeyPromptsForEndpoint,
   findHostByAddress,
   hostMatchesHopAddress,
   updateConnectionView,
   upsertConnectionHop,
   clearConnectionView,
+  myUsernameOf,
+  credentialRetryAuthType,
 } from "../utils";
+import {
+  forgetConnectAttemptSecrets,
+  takeConnectAttemptSecrets,
+} from "../utils/connect-attempt-secrets";
 import { resolveHostTailnetId } from "../../lib/host-tailnet";
 import { createBootstrapSyncServices } from "../services/bootstrap-sync";
 import { createTrustAuthServices } from "../services/trust-auth";
-import { updateStoredSshUsername } from "../services/credential-retry";
 import { createRuntimeEventServices } from "../services/runtime-events";
 import {
   cancelReconnect,
@@ -188,8 +195,8 @@ import {
   markAutoRecoveredTransferJob,
 } from "../../lib/terminal-upload-registry";
 import { resolveHopHostNames } from "../../lib/connection-hops";
-import type { CoreEvent, HostRecord } from "@shared";
-import { hostIdFromKeyInstallCorrelation } from "@shared";
+import type { CoreEvent, HostRecord, SshHostRecord } from "@shared";
+import { hostIdFromKeyInstallCorrelation, jumpHostIdAtDepth } from "@shared";
 import { t } from "../../i18n";
 
 /**
@@ -481,6 +488,56 @@ function updateSessionContainerTunnels(
   return changed ? next : current;
 }
 
+/**
+ * 메인이 까닭과 함께 닫은 세션(팀에서 빠짐 — core-manager.closeHostConnections, RDP·VNC 의 closeHostSessions)의
+ * 탭. 끊김으로 남기고 까닭을 보인다 — 그냥 지우면 창이 이유도 없이 사라진다. 그 호스트는 곧 이 기기에서 사라지므로
+ * 되살리지 않고 다시 시도 단추도 없다.
+ */
+function keepTabClosedWithNotice(
+  state: AppState,
+  sessionId: string,
+  notice: string,
+): Partial<AppState> {
+  // 탭은 까닭을 보이려고 남기지만, 그 연결의 물음(호스트 키·OTP·인증 실패 뒤 다시 묻는 창)은 답할 대상이 없다 — 탭을 지울 때
+  // (removeSessionFromState)와 같이 거둔다. 남기면 거기서 신뢰를 눌러 빠진 팀 호스트의 키를 저장할 수 있었다.
+  return {
+    ...dropHostKeyPromptsForSession(state, sessionId),
+    pendingInteractiveAuths: clearSessionPendingInteractiveAuth(
+      state.pendingInteractiveAuths,
+      sessionId,
+    ),
+    pendingCredentialRetry:
+      state.pendingCredentialRetry?.sessionId === sessionId
+        ? null
+        : state.pendingCredentialRetry,
+    activeCredentialRetryAttempt:
+      state.activeCredentialRetryAttempt?.sessionId === sessionId
+        ? null
+        : state.activeCredentialRetryAttempt,
+    tabs: state.tabs.map(
+      (tab): TerminalTab =>
+        tab.sessionId === sessionId
+          ? {
+              ...tab,
+              status: "error" as const,
+              errorMessage: notice,
+              errorFailure: null,
+              connectionProgress: resolveErrorProgress(notice, false),
+              lastEventAt: new Date().toISOString(),
+            }
+          : tab,
+    ),
+    pendingConnectionAttempts: state.pendingConnectionAttempts.filter(
+      (attempt) => attempt.sessionId !== sessionId,
+    ),
+  };
+}
+
+/** 닫힌 이벤트에 실린, 메인이 닫은 까닭. 없으면 빈 문자열. */
+function closedNoticeOf(payload: Record<string, unknown> | undefined): string {
+  return typeof payload?.closedNotice === "string" ? payload.closedNotice.trim() : "";
+}
+
 export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
   const { api, set, get } = deps;
   const services = createRuntimeEventServices(deps);
@@ -513,6 +570,8 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
         stableId: string;
         hostId: string;
       } | null;
+      // 메인이 까닭과 함께 닫은 탭 — 걸려 있던 재연결 예약을 거둔다.
+      let cancelFor: string | null = null as string | null;
 
       // 세션이 끝나면 hover 의 "연결 경과" 시각을 지운다. 자동 재연결이 같은
       // sessionId 를 재사용하므로, 안 지우면 재연결 후에도 옛 시각부터 센다.
@@ -579,6 +638,11 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
         }
 
         if (event.type === "closed") {
+          // 메인이 까닭과 함께 닫았다(팀에서 빠짐). 되살리지 않는다.
+          if (event.notice) {
+            cancelFor = tab.stableId;
+            return keepTabClosedWithNotice(state, event.sessionId, event.notice);
+          }
           // rdp-core 는 실패 시 error 다음에 항상 closed 를 보낸다. 무조건 지우면 방금
           // 띄운 에러가 스쳐 지나가 사용자가 이유를 못 본다. 에러 상태면 남겨 둔다
           // (재연결 예약도 그 error 에서 이미 판단했다).
@@ -614,6 +678,9 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
           meta: { hostId: scheduleFor.hostId },
         });
       }
+      if (cancelFor) {
+        cancelReconnect(cancelFor, "closed-notice");
+      }
     },
     /**
      * VNC 세션 이벤트. RDP 와 같은 이유로 SSH 기계를 타지 않는다.
@@ -630,6 +697,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
         stableId: string;
         hostId: string;
       } | null;
+      let cancelFor: string | null = null as string | null;
 
       if (event.type === "error" || event.type === "closed") {
         clearSessionCwd(event.sessionId);
@@ -645,8 +713,13 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
 
         if (event.type === "progress") {
           // 결과가 난 탭에는 얹지 않는다. 통로를 여는 보고는 접속 요청 안에서 나오므로, 실패한
-          // 뒤에 도착하는 순서가 실제로 생긴다 — 그러면 방금 띄운 이유가 진행 문구로 덮인다.
-          if (tab.status === "connected" || tab.status === "error") {
+          // 뒤에 도착하는 순서가 실제로 생긴다 — 그러면 방금 띄운 이유가 진행 문구로 덮인다. 요청 창을 띄운 탭도 같다 — 그
+          // 탭은 답을 기다리는 문구를 둔다(진행 알림과 접속 응답은 도착 순서가 정해져 있지 않다).
+          if (
+            tab.status === "connected" ||
+            tab.status === "error" ||
+            state.pendingCredentialRetry?.sessionId === event.sessionId
+          ) {
             return state;
           }
           return {
@@ -713,6 +786,11 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
         }
 
         if (event.type === "closed") {
+          // 메인이 까닭과 함께 닫았다(팀에서 빠짐). 되살리지 않는다.
+          if (event.notice) {
+            cancelFor = tab.stableId;
+            return keepTabClosedWithNotice(state, event.sessionId, event.notice);
+          }
           // 실패 뒤에는 error 다음에 closed 가 온다. 무조건 지우면 방금 띄운 이유가 스쳐 지나간다.
           if (tab.status === "error") {
             return state;
@@ -739,6 +817,9 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
           key: scheduleFor.stableId,
           meta: { hostId: scheduleFor.hostId },
         });
+      }
+      if (cancelFor) {
+        cancelReconnect(cancelFor, "closed-notice");
       }
     },
     handleCoreEvent: (event) => {
@@ -906,6 +987,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
               ? null
               : (sessionId ?? null),
             liveChallengeId: String(payload.challengeId ?? ""),
+            endpointId: endpointId ?? null,
             probe: {
               hostId: hostRecord?.id ?? "",
               hostLabel: hostRecord?.label ?? host,
@@ -1409,9 +1491,18 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
             event.type === "containersDisconnected" ||
             event.type === "containersError"
           ) {
+            // 메인이 까닭과 함께 닫았다(팀에서 빠짐) — 컨테이너 화면에 까닭을 보인다.
+            const containersClosedNotice =
+              event.type === "containersDisconnected" || event.type === "containersError"
+                ? closedNoticeOf(event.payload)
+                : "";
             set((state) => {
               const currentTab = findContainersTab(state, containerHostId);
               return {
+                // 끝난 연결의 호스트 키 물음은 답할 대상이 없다 — OTP 와 같이 거둔다.
+                ...(event.type === "containersConnected"
+                  ? {}
+                  : dropHostKeyPromptsForEndpoint(state, endpointId)),
                 pendingInteractiveAuths: clearEndpointPendingInteractiveAuth(
                   state.pendingInteractiveAuths,
                   endpointId,
@@ -1427,6 +1518,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
                         event.type === "containersConnected"
                           ? currentTab.connectionProgress
                           : null,
+                      ...(containersClosedNotice ? { errorMessage: containersClosedNotice } : {}),
                     })
                   : state.containerTabs,
               };
@@ -1814,6 +1906,36 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
           // keepalive 없음). 연결돼 있던 pane(endpoint 존재) 또는 진행 중 재연결의
           // transient 에러면 백오프 재연결. 영구 오류는 제외.
           const sftpPaneId = resolveSftpPaneIdByEndpoint(get(), endpointId);
+          // 메인이 까닭과 함께 닫았다(팀에서 빠짐). 그 호스트는 곧 사라지므로 되살리지 않고, 창을 호스트 고르기로
+          // 돌려 까닭을 보인다 — 그대로 두면 끊긴 목록이 살아 있는 것처럼 남는다.
+          const sftpClosedNotice =
+            event.type === "sftpDisconnected" || event.type === "sftpError"
+              ? closedNoticeOf(event.payload)
+              : "";
+          if (sftpClosedNotice) {
+            if (sftpPaneId) {
+              cancelReconnect(sftpPaneId, "closed-notice");
+            }
+            set((state) => {
+              const paneId = resolveSftpPaneIdByEndpoint(state, endpointId);
+              return {
+                ...dropHostKeyPromptsForEndpoint(state, endpointId),
+                pendingInteractiveAuths: clearEndpointPendingInteractiveAuth(
+                  state.pendingInteractiveAuths,
+                  endpointId,
+                ),
+                ...(paneId
+                  ? {
+                      sftp: updatePaneState(state, paneId, {
+                        ...buildSftpHostPickerPane(getPane(state, paneId)),
+                        errorMessage: sftpClosedNotice,
+                      }),
+                    }
+                  : {}),
+              };
+            });
+            return;
+          }
           const sftpPaneBefore = sftpPaneId ? getPane(get(), sftpPaneId) : null;
           const sftpActiveReconnect = sftpPaneId
             ? isReconnecting(sftpPaneId)
@@ -1838,10 +1960,17 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
             !sftpPermanent &&
             (sftpPaneBefore?.endpoint != null || sftpActiveReconnect);
 
+          // 끝난 연결(끊김·오류)의 호스트 키 물음은 답할 대상이 없다 — OTP 와 같이 거둔다.
+          const sftpEnded =
+            event.type === "sftpDisconnected" || event.type === "sftpError";
           set((state) => {
             const paneId = resolveSftpPaneIdByEndpoint(state, endpointId);
+            const prompts = sftpEnded
+              ? dropHostKeyPromptsForEndpoint(state, endpointId)
+              : {};
             if (!paneId) {
               return {
+                ...prompts,
                 pendingInteractiveAuths: clearEndpointPendingInteractiveAuth(
                   state.pendingInteractiveAuths,
                   endpointId,
@@ -1859,6 +1988,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
                 ? event.payload.status
                 : "unknown";
             return {
+              ...prompts,
               pendingInteractiveAuths: clearEndpointPendingInteractiveAuth(
                 state.pendingInteractiveAuths,
                 endpointId,
@@ -2063,6 +2193,27 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
         return;
       }
 
+      // 메인이 까닭과 함께 닫은 세션(팀에서 빠짐). 그 호스트는 곧 사라지므로 되살리지 않는다 — 재연결 판정보다 먼저 본다.
+      const closedNotice =
+        event.type === "closed" ? closedNoticeOf(event.payload) : "";
+      if (closedNotice) {
+        forgetConnectAttemptSecrets(sessionId);
+        const noticeGroup = get().tmuxGroups.find(
+          (group) => group.controlSessionId === sessionId,
+        );
+        if (noticeGroup) {
+          cancelReconnect(noticeGroup.id, "closed-notice");
+          get().applyTmuxGroupReconnectGaveUp(noticeGroup.id, closedNotice, false);
+          return;
+        }
+        const noticeTab = get().tabs.find((tab) => tab.sessionId === sessionId);
+        if (noticeTab) {
+          cancelReconnect(noticeTab.stableId, "closed-notice");
+        }
+        set((state) => keepTabClosedWithNotice(state, sessionId, closedNotice));
+        return;
+      }
+
       // tmux control 세션의 비정상 단절: control 세션은 그룹 형성 시 탭이 제거돼
       // shouldAutoReconnectSession(탭 필요)을 못 탄다. 그룹을 controlSessionId 로
       // 찾아 그룹 단위 전용 재연결을 건다. 정상 종료(client/remote-exit)는 detach/
@@ -2154,6 +2305,15 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
           (activeSessionReconnect && !reconnectEventPermanent));
       const willCancelSessionReconnect =
         isDropEvent && activeSessionReconnect && reconnectEventPermanent;
+      // 이 세션 접속에 쓴, 아직 저장되지 않은 요청 창 값. 실패면 다음 요청 창에 실어 넘기고, 붙거나 닫히면
+      // 버린다(붙은 값은 메인이 저장한다).
+      const attemptSecrets =
+        event.type === "error"
+          ? takeConnectAttemptSecrets(sessionId)
+          : undefined;
+      if (event.type === "connected" || event.type === "closed") {
+        forgetConnectAttemptSecrets(sessionId);
+      }
 
       set((state) => {
         const currentTab = state.tabs.find(
@@ -2277,18 +2437,6 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
             isEcsExecTab &&
             currentTab?.status === "error" &&
             !hasKnownShellLaunchFailureState;
-          if (
-            activeRetryAttemptBeforeUpdate?.source === "ssh" &&
-            activeRetryAttemptBeforeUpdate.sessionId === sessionId &&
-            activeRetryAttemptBeforeUpdate.originalUsername !==
-              activeRetryAttemptBeforeUpdate.attemptedUsername
-          ) {
-            void updateStoredSshUsername(
-              { api, get, set },
-              activeRetryAttemptBeforeUpdate.hostId,
-              activeRetryAttemptBeforeUpdate.originalUsername,
-            ).catch(() => undefined);
-          }
           if (isContainerShellLaunchFailure) {
             return nextContainerShellFailureState(true);
           }
@@ -2384,10 +2532,24 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
           typeof (event.payload as { failure?: unknown }).failure === "string"
             ? ((event.payload as { failure: string }).failure)
             : null;
+        // 실패가 점프 홉에서 났으면(코어가 깊이를 싣는다) 요청 창은 대상이 아니라 그 점프 호스트를 묻는다 —
+        // 대상 창으로는 그 홉의 비밀번호를 넣을 길이 없다. 그 홉을 못 찾으면 묻지 않는다.
+        const jumpDepth = Number((event.payload as { jumpDepth?: unknown }).jumpDepth) || 0;
+        const failedJumpHostId =
+          event.type === "error" && currentSshHost
+            ? jumpHostIdAtDepth(currentSshHost, jumpDepth)
+            : null;
+        const failedJumpHost = failedJumpHostId
+          ? (state.hosts.find(
+              (host): host is SshHostRecord =>
+                host.id === failedJumpHostId && isSshHostRecord(host),
+            ) ?? null)
+          : null;
+        const credentialHost = jumpDepth > 0 ? failedJumpHost : currentSshHost;
         const shouldPromptCredentialRetry =
           event.type === "error"
             ? resolveCredentialRetryKind(
-                currentSshHost ?? undefined,
+                credentialHost ?? undefined,
                 errorMessage,
               )
             : null;
@@ -2464,21 +2626,21 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
                 )
               : state.pendingInteractiveAuths,
           pendingCredentialRetry:
-            shouldPromptCredentialRetry && currentSshHost
+            shouldPromptCredentialRetry && currentSshHost && credentialHost
               ? {
                   sessionId,
                   hostId: currentSshHost.id,
+                  ...(failedJumpHost ? { promptHostId: failedJumpHost.id } : {}),
                   source: "ssh",
-                  authType:
-                    currentSshHost.authType === "certificate"
-                      ? "certificate"
-                      : currentSshHost.authType === "privateKey"
-                        ? "privateKey"
-                        : "password",
+                  authType: credentialRetryAuthType(credentialHost.authType),
                   message: errorMessage,
-                  initialUsername:
-                    matchingRetryAttempt?.attemptedUsername ??
-                    currentSshHost.username,
+                  initialUsername: failedJumpHost
+                    ? (myUsernameOf(state.vaultIndex, failedJumpHost.id) ??
+                      failedJumpHost.username)
+                    : (matchingRetryAttempt?.attemptedUsername ??
+                      myUsernameOf(state.vaultIndex, currentSshHost.id) ??
+                      currentSshHost.username),
+                  ...(attemptSecrets ? { carried: attemptSecrets } : {}),
                 }
               : event.type === "connected" &&
                   state.pendingCredentialRetry?.source === "ssh" &&
@@ -2529,19 +2691,6 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
         ) {
           void refreshHostAndKeychainState(set);
         }
-      }
-      if (
-        event.type === "error" &&
-        activeRetryAttemptBeforeUpdate?.source === "ssh" &&
-        activeRetryAttemptBeforeUpdate.sessionId === sessionId &&
-        activeRetryAttemptBeforeUpdate.originalUsername !==
-          activeRetryAttemptBeforeUpdate.attemptedUsername
-      ) {
-        void updateStoredSshUsername(
-          { api, get, set },
-          activeRetryAttemptBeforeUpdate.hostId,
-          activeRetryAttemptBeforeUpdate.originalUsername,
-        ).catch(() => undefined);
       }
     },
     handleSessionShareEvent: (event) => {
@@ -2687,6 +2836,12 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
           nextState.pendingInteractiveAuths = clearEndpointPendingInteractiveAuth(
             state.pendingInteractiveAuths,
             event.runtime.ruleId,
+          );
+          // 호스트 키 물음도 같다 — 끝난 포워딩(팀에서 빠져 앱이 멈춘 VNC 터널 포함)에는 답할 대상이 없다. 남기면 답할 데 없는
+          // 창이 남는다. 실시간 물음의 끝점 id 가 곧 규칙 id 다.
+          Object.assign(
+            nextState,
+            dropHostKeyPromptsForEndpoint(state, event.runtime.ruleId),
           );
         }
 

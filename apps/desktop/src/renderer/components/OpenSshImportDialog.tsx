@@ -29,6 +29,7 @@ import { t } from "../i18n";
 
 interface OpenSshImportDialogProps {
   open: boolean;
+  /** 개인 볼트에서 지금 보고 있는 그룹 — 가져오기는 개인으로만 한다(팀에는 가져온 뒤 공유). 다른 데를 보고 있으면 null. */
   currentGroupPath: string | null;
   onClose: () => void;
   onImported: (result: OpenSshImportResult) => Promise<void> | void;
@@ -118,6 +119,7 @@ export function OpenSshImportDialog({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedHostKeys, setSelectedHostKeys] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const groupPath = currentGroupPath;
 
   useEffect(() => {
     if (!open) {
@@ -212,9 +214,10 @@ export function OpenSshImportDialog({
             </NoticeCard>
           ) : null}
 
+
           <div className="text-[0.9rem] leading-[1.6] text-[var(--text-soft)]">
             <strong>{translate('opensshImport.dialog.targetGroup')}</strong>{' '}
-            <span>{currentGroupPath ?? translate('opensshImport.dialog.ungrouped')}</span>
+            <span>{groupPath ?? translate('opensshImport.dialog.ungrouped')}</span>
           </div>
 
           {probe ? renderSourceList(probe.sources) : null}
@@ -390,7 +393,7 @@ export function OpenSshImportDialog({
                 const result = await importOpenSshSelection({
                   snapshotId: probe.snapshotId,
                   selectedHostKeys,
-                  groupPath: currentGroupPath,
+                  groupPath,
                 });
                 await onImported(result);
                 onClose();

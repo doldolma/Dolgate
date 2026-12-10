@@ -11,8 +11,22 @@ import { isSshHostRecord } from "@shared";
 import { BrowserWindow, clipboard, ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import type { MainIpcContext, SshHostRecord } from "./context";
+import { resolveListedVault } from "./listed-vault";
 import { t } from '../i18n';
 import { logMessage } from "../activity-log-message";
+import { PERSONAL_VAULT_ID } from "../vault-catalog";
+
+/**
+ * 그 저장 자격 증명이 든 볼트의 저장소. 개인이면 지금까지 쓰던 것(ctx 의 secretStore·secretMetadata·hosts·
+ * syncOutbox) 그대로다 — 팀이 없으면 호출이 하나도 바뀌지 않는다. 팀 것을 바꾸거나 지우면 멤버 모두에게 간다.
+ */
+function secretVaultOf(ctx: MainIpcContext, secretRef: string) {
+  const scope = ctx.vaults.scopeOfSecret(secretRef);
+  if (scope.id === PERSONAL_VAULT_ID) {
+    return { secrets: ctx.secretStore, metadata: ctx.secretMetadata, hosts: ctx.hosts, syncOutbox: ctx.syncOutbox };
+  }
+  return { secrets: scope.secrets, metadata: scope.secretMetadata, hosts: scope.hosts, syncOutbox: scope.syncOutbox };
+}
 
 function normalizeReplacementSecrets(secrets: HostSecretInput): HostSecretInput {
   const privateKeyPem =
@@ -53,7 +67,11 @@ function validateReplacementSecrets(secrets: HostSecretInput): string | null {
 export function registerKnownHostsLogsKeychainIpcHandlers(
   ctx: MainIpcContext,
 ): void {
-  ipcMain.handle(ipcChannels.knownHosts.list, async () => ctx.knownHosts.list());
+  // 설정 화면이 볼트를 골라 본다. 고르지 않았으면 개인 볼트다(지금까지와 같다).
+  ipcMain.handle(ipcChannels.knownHosts.list, async (_event, vaultId?: string | null) => {
+    const vault = resolveListedVault(ctx.vaults, vaultId);
+    return vault === "personal" ? ctx.knownHosts.list() : (vault?.knownHosts.list() ?? []);
+  });
 
   ipcMain.handle(
     ipcChannels.knownHosts.probeHost,
@@ -64,7 +82,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
           : ctx.emitSftpConnectionProgress;
       // 베스천 뒤의(직접 닿지 않는) 타깃이면 점프 호스트를 해석해 그 경유로 키를 읽는다.
       // 점프 호스트 자신을 probe할 땐 jumpHostId가 없어 jump는 undefined → 직접 probe된다.
-      const host = ctx.hosts.getById(input.hostId);
+      const host = ctx.vaults.getHost(input.hostId);
       const jump =
         host && isSshHostRecord(host)
           ? await ctx.resolveJumpHostTarget(host)
@@ -128,7 +146,13 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
    * 쪽이다(runtimeEventSlice: 탭의 호스트를 먼저 본다).
    */
   const resolveTrustScope = (input: KnownHostTrustInput): KnownHostTrustInput => {
-    const host = ctx.hosts.getById(input.hostId);
+    const host = ctx.vaults.getHost(input.hostId);
+    // 어느 볼트에도 없는 호스트의 키는 받지 않는다(마지막 안전장치). 붙는 사이 팀에서 빠진 팀 호스트의 남은 물음에서
+    // 신뢰하면, scopeOfHost 가 모르는 호스트를 개인으로 봐서 팀 호스트의 키가 개인 볼트(개인 동기화)로 갔다.
+    // 호스트 id 가 빈 것(볼트에 없는 홉)은 그대로 둔다.
+    if (input.hostId && !host) {
+      throw new Error("Host not found");
+    }
     const tailnetId =
       host && isSshHostRecord(host) ? (host.tailnetId ?? undefined) : undefined;
     return { ...input, tailnetId };
@@ -138,12 +162,14 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     ipcChannels.knownHosts.trust,
     async (_event, rawInput: KnownHostTrustInput) => {
       const input = resolveTrustScope(rawInput);
-      const record = ctx.knownHosts.trust(input);
+      // 신뢰는 그 호스트의 볼트에 둔다 — 팀 호스트의 키는 팀원 모두가 믿는다.
+      const record = ctx.vaults.scopeOfHost(input.hostId).knownHosts.trust(input);
       ctx.activityLogs.append(
         "info",
         "audit",
         logMessage('knownHostsIpc.hostKeyTrusted'),
         {
+          hostId: input.hostId,
           host: input.host,
           port: input.port,
           fingerprintSha256: input.fingerprintSha256,
@@ -158,7 +184,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     ipcChannels.knownHosts.replace,
     async (_event, rawInput: KnownHostTrustInput) => {
       const input = resolveTrustScope(rawInput);
-      const record = ctx.knownHosts.trust(input);
+      const record = ctx.vaults.scopeOfHost(input.hostId).knownHosts.trust(input);
       ctx.activityLogs.append("warn", "audit", logMessage('knownHostsIpc.hostKeyReplaced'), {
         host: input.host,
         port: input.port,
@@ -170,8 +196,15 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
   );
 
   ipcMain.handle(ipcChannels.knownHosts.remove, async (_event, id: string) => {
-    ctx.syncOutbox.upsertDeletion("knownHosts", id);
-    ctx.knownHosts.remove(id);
+    // 그 기록이 든 볼트에서 지운다 — 팀 것은 멤버 모두가 다음 접속에서 다시 확인한다.
+    const scope = ctx.vaults.scopeOfKnownHost(id);
+    if (scope.id === PERSONAL_VAULT_ID) {
+      ctx.syncOutbox.upsertDeletion("knownHosts", id);
+      ctx.knownHosts.remove(id);
+    } else {
+      scope.syncOutbox.upsertDeletion("knownHosts", id);
+      scope.knownHosts.remove(id);
+    }
     ctx.activityLogs.append(
       "info",
       "audit",
@@ -191,40 +224,51 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
 
   ipcMain.handle(
     ipcChannels.sessionReplays.open,
-    async (event, recordingId: string) => {
+    async (event, recordingId: string, teamId?: string | null) => {
       await ctx.sessionReplayService.openReplayWindow(
         recordingId,
         ctx.resolveWindowFromSender(event.sender),
+        teamId ?? null,
       );
     },
   );
 
   ipcMain.handle(
     ipcChannels.sessionReplays.load,
-    async (_event, recordingId: string) =>
-      ctx.sessionReplayService.load(recordingId),
+    async (_event, recordingId: string, teamId?: string | null) =>
+      ctx.sessionReplayService.load(recordingId, teamId ?? null),
   );
 
   ipcMain.handle(
     ipcChannels.sessionReplays.readSegment,
-    async (_event, recordingId: string, segmentIndex: number) =>
-      ctx.sessionReplayService.readSegment(recordingId, segmentIndex),
+    async (_event, recordingId: string, segmentIndex: number, teamId?: string | null) =>
+      ctx.sessionReplayService.readSegment(recordingId, segmentIndex, teamId ?? null),
+  );
+
+  ipcMain.handle(
+    ipcChannels.sessionReplays.readSnapshot,
+    async (_event, recordingId: string, segmentIndex: number, teamId: string) =>
+      ctx.sessionReplayService.readSnapshot(recordingId, segmentIndex, teamId),
   );
 
   ipcMain.handle(ipcChannels.sessionReplays.storageUsage, async () =>
     ctx.sessionReplayService.getStorageUsage(),
   );
 
-  ipcMain.handle(ipcChannels.keychain.list, async () => ctx.secretMetadata.list());
+  ipcMain.handle(ipcChannels.keychain.list, async (_event, vaultId?: string | null) => {
+    const vault = resolveListedVault(ctx.vaults, vaultId);
+    return vault === "personal" ? ctx.secretMetadata.list() : (vault?.secretMetadata.list() ?? []);
+  });
 
   ipcMain.handle(
     ipcChannels.keychain.load,
     async (_event, secretRef: string) => {
-      const metadata = ctx.secretMetadata.getBySecretRef(secretRef);
+      const vault = secretVaultOf(ctx, secretRef);
+      const metadata = vault.metadata.getBySecretRef(secretRef);
       if (!metadata) {
         return null;
       }
-      const raw = await ctx.secretStore.load(secretRef);
+      const raw = await vault.secrets.load(secretRef);
       if (!raw) {
         return null;
       }
@@ -246,12 +290,13 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
   ipcMain.handle(
     ipcChannels.keychain.copyPassword,
     async (_event, secretRef: string) => {
-      const metadata = ctx.secretMetadata.getBySecretRef(secretRef);
+      const vault = secretVaultOf(ctx, secretRef);
+      const metadata = vault.metadata.getBySecretRef(secretRef);
       if (!metadata) {
         throw new Error(t('knownHostsIpc.secretNotFound'));
       }
 
-      const raw = await ctx.secretStore.load(secretRef);
+      const raw = await vault.secrets.load(secretRef);
       if (!raw) {
         throw new Error(t('knownHostsIpc.secretLoadFailed'));
       }
@@ -265,16 +310,35 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     },
   );
 
+  // 여러 개를 한 번에 받는다(호스트를 지우며 안 쓰게 된 것, 안 쓰는 것 정리). 하나씩 부르면 지울 때마다 상태 쓰기·동기화·
+  // 화면 새로 읽기가 한 바퀴씩 돌고, 그러다 화면이 죽으면 반쯤 지운 채 남았다. 볼트마다 모아 지운다.
   ipcMain.handle(
     ipcChannels.keychain.remove,
-    async (_event, secretRef: string) => {
-      await ctx.secretStore.remove(secretRef);
-      ctx.secretMetadata.remove(secretRef);
-      ctx.hosts.clearSecretRef(secretRef);
-      ctx.syncOutbox.upsertDeletion("secrets", secretRef);
-      ctx.activityLogs.append("warn", "audit", logMessage('knownHostsIpc.secretRemoved'), {
-        secretRef,
-      });
+    async (_event, secretRefs: string[]) => {
+      const refsByVault = new Map<string, string[]>();
+      for (const secretRef of new Set(
+        Array.isArray(secretRefs) ? secretRefs.filter((ref): ref is string => typeof ref === "string") : [],
+      )) {
+        const vaultId = ctx.vaults.scopeOfSecret(secretRef).id;
+        refsByVault.set(vaultId, [...(refsByVault.get(vaultId) ?? []), secretRef]);
+      }
+      for (const [vaultId, refs] of refsByVault) {
+        // 그 볼트의 호스트만 이 비밀값을 가리킨다(볼트를 넘는 참조는 메인이 거절한다). 지움 기록을 먼저 남긴다 —
+        // 비밀값을 지우고 메타데이터를 지우기 전(기다리는 사이)에 팀 동기화가 돌면, 기록 없이 빠진 것을 서버 사본으로 되살린다.
+        const vault = secretVaultOf(ctx, refs[0]!);
+        vault.syncOutbox.upsertDeletions("secrets", refs);
+        for (const secretRef of refs) {
+          await vault.secrets.remove(secretRef);
+        }
+        vault.metadata.removeMany(refs);
+        vault.hosts.clearSecretRefs(refs);
+        for (const secretRef of refs) {
+          ctx.activityLogs.append("warn", "audit", logMessage('knownHostsIpc.secretRemoved'), {
+            vaultId,
+            secretRef,
+          });
+        }
+      }
       ctx.queueSync();
     },
   );
@@ -282,7 +346,8 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
   ipcMain.handle(
     ipcChannels.keychain.update,
     async (_event, input: KeychainSecretUpdateInput) => {
-      const currentMetadata = ctx.secretMetadata.getBySecretRef(input.secretRef);
+      const vault = secretVaultOf(ctx, input.secretRef);
+      const currentMetadata = vault.metadata.getBySecretRef(input.secretRef);
       if (!currentMetadata) {
         throw new Error("Keychain secret not found");
       }
@@ -292,7 +357,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
       if (validationError) {
         throw new Error(validationError);
       }
-      const currentRaw = await ctx.secretStore.load(input.secretRef);
+      const currentRaw = await vault.secrets.load(input.secretRef);
       const currentPayload = currentRaw
         ? (JSON.parse(currentRaw) as ManagedSecretPayload)
         : null;
@@ -303,7 +368,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
       // 서로 다른 이름을 말한다. 빈 값은 "그대로" 로 본다 — 이름 없는 자격증명은 고를 수 없다.
       const nextLabel = input.label?.trim() ? input.label.trim() : currentMetadata.label;
 
-      await ctx.secretStore.save(
+      await vault.secrets.save(
         input.secretRef,
         JSON.stringify({
           secretRef: input.secretRef,
@@ -339,7 +404,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
           updatedAt: new Date().toISOString(),
         } satisfies ManagedSecretPayload),
       );
-      ctx.secretMetadata.upsert({
+      vault.metadata.upsert({
         secretRef: input.secretRef,
         label: nextLabel,
         hasPassword: Boolean(replacementSecrets.password),
@@ -373,7 +438,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
   ipcMain.handle(
     ipcChannels.keychain.cloneForHost,
     async (_event, input: KeychainSecretCloneInput) => {
-      const host = ctx.hosts.getById(input.hostId);
+      const host = ctx.vaults.getHost(input.hostId);
       ctx.assertSshHost(host);
       const sshHost = host as SshHostRecord;
       if (!sshHost.secretRef || sshHost.secretRef !== input.sourceSecretRef) {
@@ -386,15 +451,18 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
         throw new Error(validationError);
       }
 
-      const nextSecretRef = await ctx.persistSecret(
-        input.label?.trim() ? input.label.trim() : ctx.describeHostLabel(sshHost),
-        replacementSecrets,
-      );
+      // 새 비밀값은 그 호스트의 볼트에 둔다(팀 호스트면 그 팀).
+      const vault = ctx.vaults.scopeOfHost(sshHost.id);
+      const label = input.label?.trim() ? input.label.trim() : ctx.describeHostLabel(sshHost);
+      const nextSecretRef =
+        vault === ctx.vaults.personal
+          ? await ctx.persistSecret(label, replacementSecrets)
+          : await ctx.persistSecret(label, replacementSecrets, vault);
       if (!nextSecretRef) {
         throw new Error(t('knownHostsIpc.secretCreateFailed'));
       }
 
-      ctx.hosts.updateSecretRef(sshHost.id, nextSecretRef);
+      ctx.vaults.writeHost(sshHost.id, (hosts) => hosts.updateSecretRef(sshHost.id, nextSecretRef));
       ctx.activityLogs.append(
         "info",
         "audit",

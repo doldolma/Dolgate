@@ -30,6 +30,7 @@
       "failed": "회원 탈퇴에 실패했습니다.",
       "confirmTitle": "회원 탈퇴",
       "confirmBody": "서버에 저장된 모든 데이터(동기화된 호스트·시크릿·계정 정보)가 즉시 영구 삭제됩니다. 복구할 수 없으며, 로그인된 다른 기기도 곧 로그아웃됩니다.",
+      "teamsLeave": "팀({{names}})에서도 빠집니다.",
       "continue": "계속",
       "finalTitle": "정말 탈퇴할까요?",
       "finalBody": "이 기기의 로컬 데이터(호스트·자격 증명)도 함께 삭제됩니다. 이 작업은 되돌릴 수 없습니다.",
@@ -123,6 +124,10 @@
     "terminalAutocomplete": {
       "title": "터미널 자동완성",
       "description": "명령 기록·실행 파일·원격 경로를 제안합니다. 끄면 셸에 아무것도 넣지 않습니다."
+    },
+    "developerMode": {
+      "title": "개발자 모드",
+      "description": "실험 중인 팀 기능이 보입니다. 끄면 다시 숨깁니다."
     }
   },
   "common": {
@@ -162,7 +167,11 @@
     "accountAuthRejected": "계정 기반 인증은 이 컴퓨터의 로그인 비밀번호를 씁니다. 따로 설정한 VNC 암호로 붙으려면 자격증명의 계정을 비워 두세요.",
     "passwordRequired": "이 서버는 비밀번호를 요구합니다. 자격증명에 비밀번호를 입력하세요.",
     "accountRequired": "이 서버는 계정이 필요합니다. 자격증명에 계정을 입력하세요.",
-    "passwordTruncated": "비밀번호를 거부했습니다. VNC 는 앞 8자만 사용하므로 8자 이내로 맞춰 다시 시도해 보세요."
+    "passwordTruncated": "비밀번호를 거부했습니다. VNC 는 앞 8자만 사용하므로 8자 이내로 맞춰 다시 시도해 보세요.",
+    "accountLocked": "계정이 잠겼습니다. 잠금이 풀린 뒤 다시 시도하거나 관리자에게 문의하세요.",
+    "accountDisabled": "계정이 사용 중지되었거나 만료되었습니다. 관리자에게 문의하세요.",
+    "passwordExpired": "비밀번호가 만료되었거나 바꿔야 합니다. 비밀번호를 바꾼 뒤(또는 관리자에게 바꿔 달라고 한 뒤) 다시 시도하세요.",
+    "logonDenied": "이 계정은 이 컴퓨터에 원격으로 로그인할 수 없습니다. 원격 데스크톱 사용 권한과 로그인 제한을 관리자에게 확인하세요."
   },
   "store": {
     "serverSlow": "서버 응답이 지연되고 있습니다. 다시 시도해 주세요.",
@@ -183,6 +192,7 @@
     "restoredOffline": "네트워크 없이 저장된 세션을 복구했습니다.",
     "networkUnavailable": "네트워크에 연결할 수 없습니다.",
     "sessionRestoreFailed": "로그인 세션을 복구하지 못했습니다.",
+    "serverWaitOfflineExpired": "다시 로그인이 필요합니다.",
     "vaultSetupRequired": "계속 동기화하려면 먼저 동기화 암호를 설정해야 합니다.",
     "vaultUnlockRequired": "동기화 잠금 해제가 필요합니다.",
     "vaultResetElsewhere": "동기화 암호가 초기화되었습니다. 새 동기화 암호로 잠금을 해제해 주세요.",
@@ -227,6 +237,8 @@
     "syncDecryptFailed": "동기화 데이터를 복호화할 수 없습니다. 데이터가 손상되었을 수 있습니다.",
     "syncPayloadUnreadable": "동기화 데이터를 읽을 수 없습니다. 앱을 최신 버전으로 업데이트해 주세요.",
     "usingCache": "네트워크 없이 캐시된 데이터를 사용하고 있습니다.",
+    "syncRecordTooLarge": "'{{name}}' 항목이 너무 커서({{size}}) 동기화하지 못했습니다. 크기를 줄이거나 지우면 다시 동기화됩니다.",
+    "syncRecordsTooLarge": "'{{name}}' 항목({{size}}) 외 {{count}}개가 너무 커서 동기화하지 못했습니다. 크기를 줄이거나 지우면 다시 동기화됩니다.",
     "onlineOnly": "온라인 로그인 상태에서만 사용할 수 있습니다.",
     "vaultCancelledAccountChanged": "로그인 계정 또는 서버가 변경되어 동기화 볼트 작업을 취소했습니다.",
     "sessionExpiredRetry": "세션이 만료되었습니다. 다시 로그인한 뒤 시도해 주세요.",
@@ -291,6 +303,9 @@
     "resetFailed": "볼트 초기화에 실패했습니다.",
     "resetTitle": "동기화 데이터 초기화",
     "resetBody": "동기화 암호 없이는 서버에 저장된 데이터를 복구할 수 없습니다. 초기화하면 서버의 호스트·자격 증명이 모두 삭제되고 새로 시작합니다.",
+    "resetTeamsLeave": "팀({{names}})에서도 빠집니다. 이 폰의 팀 데이터는 지워지고, 다시 들어오려면 데스크톱에서 새 초대 링크로 들어와야 합니다.",
+    "resetTeamsSoleDeleted": "혼자 있는 팀은 서버에서도 지워집니다: {{names}}.",
+    "resetTeamsSoleMaybe": "혼자 있는 팀은 서버에서도 지워집니다.",
     "continue": "계속",
     "resetFinalTitle": "정말 초기화할까요?",
     "resetFinalBody": "이 작업은 되돌릴 수 없습니다.",
@@ -527,6 +542,20 @@
     "groupHostCount": "{{count}}개 호스트",
     "groupHostCountOne": "{{count}}개 호스트",
     "groupMeta": "그룹 {{meta}}",
+    "personalVault": "Personal",
+    "openVault": "{{name}} 볼트 열기",
+    "vaultCount": "{{count}}개 볼트",
+    "vaultCountOne": "{{count}}개 볼트",
+    "teamState": {
+      "needsRejoin": "Rejoin needed",
+      "outdated": "Update required"
+    },
+    "teamBlocked": {
+      "needsRejoinTitle": "이 팀의 키가 없습니다.",
+      "needsRejoinBody": "데스크톱에서 초대 링크로 다시 들어오면 폰도 이 팀을 다시 받습니다.",
+      "outdatedTitle": "이 팀에는 새 앱이 필요합니다.",
+      "outdatedBody": "새 버전에서 추가한 항목이 있습니다. 앱을 업데이트하면 마저 받습니다."
+    },
     "connectHost": "{{name}} 접속",
     "action": {
       "quickConnect": "{{target}} 에 접속",
@@ -609,7 +638,10 @@
     "roleSourceNotFound": "AWS role source profile을 찾을 수 없습니다.",
     "roleCredentialFailed": "AWS role credential을 가져오지 못했습니다.",
     "ssoRoleCredentialFailed": "AWS SSO role credential을 가져오지 못했습니다.",
-    "credentialVerifyFailed": "AWS 자격 증명을 검증하지 못했습니다."
+    "credentialVerifyFailed": "AWS 자격 증명을 검증하지 못했습니다.",
+    "teamKeyMissing": "팀 프로필 \"{{profile}}\" 에 이 기기의 AWS 키가 없습니다. 키는 동기화되지 않아 기기마다 넣습니다.",
+    "teamKeyRejected": "팀 프로필 \"{{profile}}\" 에 넣은 이 기기의 AWS 키를 AWS 가 받지 않았습니다({{code}}).",
+    "personalKeyRejected": "AWS 가 프로필 \"{{profile}}\" 의 키를 받지 않았습니다({{code}}). 데스크톱에서 이 프로필의 키를 바꿔 주세요."
   },
   "credentialPrompt": {
     "fileReadFailed": "파일을 읽지 못했습니다.",
@@ -641,6 +673,7 @@
     "hoursAgo": "{{hours}}시간 전",
     "daysAgo": "{{days}}일 전",
     "sessionStoreFailed": "인증 세션을 보안 저장소에 저장하지 못했습니다.",
+    "sessionServerMismatch": "이 세션은 다른 서버의 것입니다. 다시 로그인해 주세요.",
     "vaultKeyStoreFailed": "동기화 키를 보안 저장소에 저장하지 못했습니다.",
     "requestTimeout": "요청 시간이 초과되었습니다.",
     "requestFailed": "요청이 실패했습니다. ({{status}})"
@@ -821,5 +854,18 @@
     "closeAria": "그룹 메뉴 닫기",
     "failedTitle": "그룹을 바꾸지 못했습니다",
     "failed": "잠시 후 다시 시도해 주세요."
+  },
+  "awsKey": {
+    "add": "키 넣기",
+    "addAria": "{{title}} 에 AWS 키 넣기",
+    "dialogTitle": "{{profile}} · 키",
+    "save": "저장 후 연결",
+    "saveFailed": "키를 저장하지 못했습니다."
+  },
+  "teamHistory": {
+    "sessionLog": "{{kind}} 세션",
+    "sftpSession": "SFTP 세션",
+    "interruptedByAppExit": "앱이 꺼져 끊겼습니다.",
+    "connectionsClosed": "팀에서 빠져 이 연결을 닫았습니다."
   }
 }

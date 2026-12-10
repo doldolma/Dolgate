@@ -7,6 +7,11 @@ export function listAwsProfiles() {
   return desktopApi.aws.listProfiles();
 }
 
+/** 그 팀 볼트의 AWS 프로필. 개인은 listAwsProfiles 다. */
+export function listTeamAwsProfiles(teamId: string) {
+  return desktopApi.aws.listProfiles(teamId);
+}
+
 export function getSyncStatus() {
   return desktopApi.sync.status();
 }
@@ -55,8 +60,11 @@ export function prepareAwsSsoProfile(
   return desktopApi.aws.prepareSsoProfile(input);
 }
 
-export function getAwsProfileDetails(profileName: string) {
-  return desktopApi.aws.getProfileDetails(profileName);
+// 볼트는 팀 프로필일 때만 싣는다(설정의 팀 묶음) — 개인 프로필은 지금과 같은 인자로 간다.
+export function getAwsProfileDetails(profileName: string, vaultId?: string | null) {
+  return vaultId
+    ? desktopApi.aws.getProfileDetails(profileName, vaultId)
+    : desktopApi.aws.getProfileDetails(profileName);
 }
 
 export function getExternalAwsProfileDetails(profileName: string) {
@@ -87,24 +95,33 @@ export function renameAwsProfile(
   return desktopApi.aws.renameProfile(input);
 }
 
-export function deleteAwsProfile(profileName: string) {
-  return desktopApi.aws.deleteProfile(profileName);
+export function deleteAwsProfile(profileName: string, vaultId?: string | null) {
+  return vaultId
+    ? desktopApi.aws.deleteProfile(profileName, vaultId)
+    : desktopApi.aws.deleteProfile(profileName);
 }
 
-export function getAwsProfileStatus(profileName: string) {
-  return desktopApi.aws.getProfileStatus(profileName);
+export function getAwsProfileStatus(profileName: string, vaultId?: string | null) {
+  return vaultId
+    ? desktopApi.aws.getProfileStatus(profileName, vaultId)
+    : desktopApi.aws.getProfileStatus(profileName);
 }
 
-export function loginAwsProfile(profileName: string) {
-  return desktopApi.aws.login(profileName);
+export function loginAwsProfile(profileName: string, vaultId?: string | null) {
+  return vaultId ? desktopApi.aws.login(profileName, vaultId) : desktopApi.aws.login(profileName);
 }
 
-export function listAwsRegions(profileName: string) {
-  return desktopApi.aws.listRegions(profileName);
+// 가져오기 창의 찾기 — vaultId 는 창에서 고른 팀(없으면 개인). 개인이면 지금까지의 인자 그대로 간다.
+export function listAwsRegions(profileName: string, vaultId?: string | null) {
+  return vaultId
+    ? desktopApi.aws.listRegions(profileName, vaultId)
+    : desktopApi.aws.listRegions(profileName);
 }
 
-export function listAwsEc2Instances(profileName: string, region: string) {
-  return desktopApi.aws.listEc2Instances(profileName, region);
+export function listAwsEc2Instances(profileName: string, region: string, vaultId?: string | null) {
+  return vaultId
+    ? desktopApi.aws.listEc2Instances(profileName, region, vaultId)
+    : desktopApi.aws.listEc2Instances(profileName, region);
 }
 
 /**
@@ -113,17 +130,16 @@ export function listAwsEc2Instances(profileName: string, region: string) {
  * 개인키는 메인 프로세스로 넘어가 그 자리에서 복호화되고 어디에도 저장되지 않는다 — 렌더러도, AWS 도
  * 개인키를 보관하지 않는다.
  */
-export function getAwsWindowsPassword(input: {
-  profileName: string;
-  region: string;
-  instanceId: string;
-  privateKeyPem: string;
-}) {
+export function getAwsWindowsPassword(
+  input: Parameters<typeof desktopApi.aws.getWindowsPassword>[0],
+) {
   return desktopApi.aws.getWindowsPassword(input);
 }
 
-export function listAwsEcsClusters(profileName: string, region: string) {
-  return desktopApi.aws.listEcsClusters(profileName, region);
+export function listAwsEcsClusters(profileName: string, region: string, vaultId?: string | null) {
+  return vaultId
+    ? desktopApi.aws.listEcsClusters(profileName, region, vaultId)
+    : desktopApi.aws.listEcsClusters(profileName, region);
 }
 
 export function inspectAwsHostSshMetadata(

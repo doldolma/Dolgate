@@ -13,6 +13,7 @@ import type {
 } from "@shared";
 import type { AwsService } from "../../aws-service";
 import type { HostRepository } from "../../database";
+import type { VaultCatalog } from "../../vault-catalog";
 import { createEd25519SshKeyPair } from "../../ssh-key-material";
 import type {
   AwsConnectionProgressEmitter,
@@ -89,6 +90,7 @@ export interface AwsSftpCoordinator {
 
 export function createAwsSftpCoordinator(deps: {
   hosts: HostRepository;
+  vaults: VaultCatalog;
   awsService: AwsService;
   queueSync: () => void;
   emitSftpConnectionProgress: AwsConnectionProgressEmitter;
@@ -97,6 +99,7 @@ export function createAwsSftpCoordinator(deps: {
 }): AwsSftpCoordinator {
   const {
     hosts,
+    vaults,
     awsService,
     queueSync,
     emitSftpConnectionProgress,
@@ -338,7 +341,7 @@ export function createAwsSftpCoordinator(deps: {
       return host;
     }
 
-    const nextHost = hosts.update(
+    const nextHost = vaults.updateHost(
       host.id,
       toAwsHostDraft(host, {
         awsAvailabilityZone:
@@ -366,7 +369,7 @@ export function createAwsSftpCoordinator(deps: {
     host: AwsEc2HostRecord,
   ): Promise<AwsEc2HostRecord> => {
     const currentHost = shouldLoadAwsHostSshMetadata(host)
-      ? (hosts.update(
+      ? (vaults.updateHost(
           host.id,
           toAwsHostDraft(host, {
             awsSshMetadataStatus: "loading",
@@ -394,7 +397,7 @@ export function createAwsSftpCoordinator(deps: {
       const nextError = nextUsername
         ? null
         : t("aws.ssh.noUserCandidates");
-      const nextHost = hosts.update(
+      const nextHost = vaults.updateHost(
         hydratedHost.id,
         toAwsHostDraft(hydratedHost, {
           awsSshUsername: nextUsername,
@@ -406,11 +409,11 @@ export function createAwsSftpCoordinator(deps: {
       queueSync();
       return nextHost;
     } catch (error) {
-      const latestHost = hosts.getById(host.id);
+      const latestHost = vaults.getHost(host.id);
       if (!latestHost || !isAwsEc2HostRecord(latestHost)) {
         throw new Error("Host not found");
       }
-      const nextHost = hosts.update(
+      const nextHost = vaults.updateHost(
         latestHost.id,
         toAwsHostDraft(latestHost, {
           awsSshMetadataStatus: "error",

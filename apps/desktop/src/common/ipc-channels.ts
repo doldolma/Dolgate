@@ -22,7 +22,6 @@ export const ipcChannels = {
   },
   sync: {
     bootstrap: 'sync:bootstrap',
-    watch: 'sync:watch',
     pushDirty: 'sync:push-dirty',
     status: 'sync:status',
     exportDecryptedSnapshot: 'sync:export-decrypted-snapshot'
@@ -38,6 +37,7 @@ export const ipcChannels = {
     update: 'hosts:update',
     remove: 'hosts:remove',
     setFavorite: 'hosts:set-favorite',
+    setLoginUsername: 'hosts:set-login-username',
     setTerminalTheme: 'hosts:set-terminal-theme',
     setDetectedOs: 'hosts:set-detected-os'
   },
@@ -320,6 +320,41 @@ export const ipcChannels = {
     update: 'snippets:update',
     remove: 'snippets:remove'
   },
+  teams: {
+    list: 'teams:list',
+    listForVaultReset: 'teams:list-for-vault-reset',
+    getAvailability: 'teams:get-availability',
+    getVaultIndex: 'teams:get-vault-index',
+    refresh: 'teams:refresh',
+    create: 'teams:create',
+    rename: 'teams:rename',
+    remove: 'teams:remove',
+    transferOwnership: 'teams:transfer-ownership',
+    listMembers: 'teams:list-members',
+    removeMember: 'teams:remove-member',
+    setMemberRole: 'teams:set-member-role',
+    leave: 'teams:leave',
+    createInvite: 'teams:create-invite',
+    listInvites: 'teams:list-invites',
+    revokeInvite: 'teams:revoke-invite',
+    getInviteInfo: 'teams:get-invite-info',
+    previewInvite: 'teams:preview-invite',
+    takePendingInviteLink: 'teams:take-pending-invite-link',
+    join: 'teams:join',
+    previewCopy: 'teams:preview-copy',
+    copy: 'teams:copy',
+    getMyCredentials: 'teams:get-my-credentials',
+    setMyCredentials: 'teams:set-my-credentials',
+    clearMyCredentials: 'teams:clear-my-credentials',
+    listActivity: 'teams:list-activity',
+    getReplayStatuses: 'teams:get-replay-statuses',
+    listChanges: 'teams:list-changes',
+    restoreChange: 'teams:restore-change',
+    // 팀 목록이 바뀌었을 때 메인이 렌더러로 보낸다.
+    changed: 'teams:changed',
+    // 브라우저의 링크 페이지가 초대 링크를 넘겼다 — 화면은 takePendingInviteLink 로 가져간다.
+    inviteLink: 'teams:invite-link'
+  },
   savedWorkspaces: {
     list: 'saved-workspaces:list',
     create: 'saved-workspaces:create',
@@ -352,12 +387,14 @@ export const ipcChannels = {
   logs: {
     list: 'logs:list',
     clear: 'logs:clear',
+    exportCsv: 'logs:export-csv',
     changed: 'logs:changed'
   },
   sessionReplays: {
     open: 'session-replays:open',
     load: 'session-replays:load',
     readSegment: 'session-replays:read-segment',
+    readSnapshot: 'session-replays:read-snapshot',
     storageUsage: 'session-replays:storage-usage'
   },
   keychain: {

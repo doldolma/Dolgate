@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -12,6 +13,23 @@ type AppConfig struct {
 	Server   ServerConfig   `json:"server"`
 	Database DatabaseConfig `json:"database"`
 	Auth     AuthConfig     `json:"auth"`
+	Teams    TeamsConfig    `json:"teams"`
+}
+
+// TeamsConfig 는 팀 볼트의 보존 한도다.
+type TeamsConfig struct {
+	// HistoryRetentionDays 는 바뀌거나 지워진 팀 레코드의 이전 판을 남겨 두는 날 수다. 소유자는 이
+	// 기간 안의 판으로 되돌릴 수 있고, 지나면 서버가 지운다.
+	HistoryRetentionDays int `json:"historyRetentionDays"`
+	// ReplayMaxCount 는 팀마다 남겨 두는 녹화 수다. 넘으면 끝났거나 끊긴 녹화를 오래된 것부터 지운다.
+	ReplayMaxCount int `json:"replayMaxCount"`
+	// ReplayMaxMegabytes 는 팀의 녹화가 차지할 수 있는 용량(MB)이다. 진행 중인 녹화도 센다.
+	ReplayMaxMegabytes int `json:"replayMaxMegabytes"`
+	// ReplayMaxMegabytesPerRecording 은 녹화 하나가 차지할 수 있는 용량(MB)이다. 큰 녹화 하나가 팀의
+	// 녹화를 통째로 밀어내지 않게 둔다. 넘는 녹화는 앞부분까지만 팀에 남는다.
+	ReplayMaxMegabytesPerRecording int `json:"replayMaxMegabytesPerRecording"`
+	// EventMaxCount 는 팀마다 남겨 두는 기록 줄 수다. 넘으면 오래된 것부터 지운다.
+	EventMaxCount int `json:"eventMaxCount"`
 }
 
 type ServerConfig struct {
@@ -29,30 +47,15 @@ type DatabaseConfig struct {
 }
 
 type AuthConfig struct {
-	SigningPrivateKeyPEM          string              `json:"signingPrivateKeyPem"`
-	SigningPrivateKeyPath         string              `json:"signingPrivateKeyPath"`
-	AccessTokenTTLMinutes         int                 `json:"accessTokenTtlMinutes"`
-	RefreshTokenIdleDays          int                 `json:"refreshTokenIdleDays"`
-	OfflineLeaseTTLHours          int                 `json:"offlineLeaseTtlHours"`
-	RefreshRotationHandoffSeconds int                 `json:"refreshRotationHandoffSeconds"`
-	RateLimit                     AuthRateLimitConfig `json:"rateLimit"`
-	Local                         LocalAuthConfig     `json:"local"`
-	OIDC                          OIDCConfig          `json:"oidc"`
-	WebAuthn                      WebAuthnConfig      `json:"webauthn"`
-}
-
-type AuthRateLimitConfig struct {
-	Login    AuthRateLimitRuleConfig `json:"login"`
-	Signup   AuthRateLimitRuleConfig `json:"signup"`
-	Refresh  AuthRateLimitRuleConfig `json:"refresh"`
-	Exchange AuthRateLimitRuleConfig `json:"exchange"`
-	Password AuthRateLimitRuleConfig `json:"password"`
-	Webauthn AuthRateLimitRuleConfig `json:"webauthn"`
-}
-
-type AuthRateLimitRuleConfig struct {
-	Limit         int `json:"limit"`
-	WindowSeconds int `json:"windowSeconds"`
+	SigningPrivateKeyPEM          string          `json:"signingPrivateKeyPem"`
+	SigningPrivateKeyPath         string          `json:"signingPrivateKeyPath"`
+	AccessTokenTTLMinutes         int             `json:"accessTokenTtlMinutes"`
+	RefreshTokenIdleDays          int             `json:"refreshTokenIdleDays"`
+	OfflineLeaseTTLHours          int             `json:"offlineLeaseTtlHours"`
+	RefreshRotationHandoffSeconds int             `json:"refreshRotationHandoffSeconds"`
+	Local                         LocalAuthConfig `json:"local"`
+	OIDC                          OIDCConfig      `json:"oidc"`
+	WebAuthn                      WebAuthnConfig  `json:"webauthn"`
 }
 
 type LocalAuthConfig struct {
@@ -109,13 +112,6 @@ func defaultConfig() AppConfig {
 			RefreshTokenIdleDays:          14,
 			OfflineLeaseTTLHours:          72,
 			RefreshRotationHandoffSeconds: 120,
-			RateLimit: AuthRateLimitConfig{
-				Login:    AuthRateLimitRuleConfig{Limit: 10, WindowSeconds: 300},
-				Signup:   AuthRateLimitRuleConfig{Limit: 5, WindowSeconds: 900},
-				Refresh:  AuthRateLimitRuleConfig{Limit: 30, WindowSeconds: 300},
-				Exchange: AuthRateLimitRuleConfig{Limit: 30, WindowSeconds: 300},
-				Password: AuthRateLimitRuleConfig{Limit: 5, WindowSeconds: 900},
-			},
 			Local: LocalAuthConfig{
 				Enabled:       true,
 				SignupEnabled: true,
@@ -129,6 +125,13 @@ func defaultConfig() AppConfig {
 				Enabled:       false,
 				RPDisplayName: "Dolgate",
 			},
+		},
+		Teams: TeamsConfig{
+			HistoryRetentionDays:           90,
+			ReplayMaxCount:                 1000,
+			ReplayMaxMegabytes:             2048,
+			ReplayMaxMegabytesPerRecording: 200,
+			EventMaxCount:                  100000,
 		},
 	}
 }
@@ -173,6 +176,7 @@ func Load() (AppConfig, string, error) {
 		if err := rejectLegacyAuthConfig(data); err != nil {
 			return AppConfig{}, configPath, err
 		}
+		warnIgnoredAuthConfig(data)
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return AppConfig{}, configPath, err
 		}
@@ -212,6 +216,11 @@ func applyEnvOverrides(cfg *AppConfig) {
 	cfg.Auth.WebAuthn.RPID = getenv("WEBAUTHN_RP_ID", cfg.Auth.WebAuthn.RPID)
 	cfg.Auth.WebAuthn.RPDisplayName = getenv("WEBAUTHN_RP_DISPLAY_NAME", cfg.Auth.WebAuthn.RPDisplayName)
 	cfg.Auth.WebAuthn.Origins = getenvCSV("WEBAUTHN_ORIGINS", cfg.Auth.WebAuthn.Origins)
+	cfg.Teams.HistoryRetentionDays = getenvInt("TEAM_HISTORY_RETENTION_DAYS", cfg.Teams.HistoryRetentionDays)
+	cfg.Teams.ReplayMaxCount = getenvInt("TEAM_REPLAY_MAX_COUNT", cfg.Teams.ReplayMaxCount)
+	cfg.Teams.ReplayMaxMegabytes = getenvInt("TEAM_REPLAY_MAX_MEGABYTES", cfg.Teams.ReplayMaxMegabytes)
+	cfg.Teams.ReplayMaxMegabytesPerRecording = getenvInt("TEAM_REPLAY_MAX_MEGABYTES_PER_RECORDING", cfg.Teams.ReplayMaxMegabytesPerRecording)
+	cfg.Teams.EventMaxCount = getenvInt("TEAM_EVENT_MAX_COUNT", cfg.Teams.EventMaxCount)
 }
 
 func validateConfig(cfg AppConfig) error {
@@ -224,10 +233,30 @@ func validateConfig(cfg AppConfig) error {
 	if strings.TrimSpace(cfg.Auth.SigningPrivateKeyPEM) == "" && strings.TrimSpace(cfg.Auth.SigningPrivateKeyPath) == "" {
 		return errors.New("auth.signingPrivateKeyPem or auth.signingPrivateKeyPath is required")
 	}
+	if cfg.Teams.HistoryRetentionDays < 1 {
+		return errors.New("teams.historyRetentionDays must be at least 1")
+	}
+	if cfg.Teams.ReplayMaxCount < 1 {
+		return errors.New("teams.replayMaxCount must be at least 1")
+	}
+	if cfg.Teams.ReplayMaxMegabytes < 1 {
+		return errors.New("teams.replayMaxMegabytes must be at least 1")
+	}
+	if cfg.Teams.ReplayMaxMegabytesPerRecording < 1 {
+		return errors.New("teams.replayMaxMegabytesPerRecording must be at least 1")
+	}
+	// 한 개 최대가 팀 전체보다 크면 그런 녹화는 다른 녹화를 다 지워도 들어갈 자리가 없다.
+	if cfg.Teams.ReplayMaxMegabytesPerRecording > cfg.Teams.ReplayMaxMegabytes {
+		return errors.New("teams.replayMaxMegabytesPerRecording must not exceed teams.replayMaxMegabytes")
+	}
+	if cfg.Teams.EventMaxCount < 1 {
+		return errors.New("teams.eventMaxCount must be at least 1")
+	}
 	return nil
 }
 
-func rejectLegacyAuthConfig(data []byte) error {
+// authSectionOf 는 설정 파일의 auth 칸을 키 그대로 읽는다. 못 읽으면 nil — 본 읽기(json.Unmarshal)가 오류를 낸다.
+func authSectionOf(data []byte) map[string]json.RawMessage {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(data, &root); err != nil {
 		return nil
@@ -236,9 +265,24 @@ func rejectLegacyAuthConfig(data []byte) error {
 	if !ok {
 		return nil
 	}
-
 	var authSection map[string]json.RawMessage
 	if err := json.Unmarshal(authRaw, &authSection); err != nil {
+		return nil
+	}
+	return authSection
+}
+
+// warnIgnoredAuthConfig 는 더는 쓰지 않는 auth 항목을 알리기만 한다. 서버는 그대로 켠다 — 보안 때문에 막아야 하는 키가
+// 아니고, 이 항목이 남은 옛 설정으로도 서버가 떠야 한다.
+func warnIgnoredAuthConfig(data []byte) {
+	if _, ok := authSectionOf(data)["rateLimit"]; ok {
+		log.Printf("config: auth.rateLimit is no longer used; sign-in is limited per account (wrong passwords), not per IP")
+	}
+}
+
+func rejectLegacyAuthConfig(data []byte) error {
+	authSection := authSectionOf(data)
+	if authSection == nil {
 		return nil
 	}
 	if _, ok := authSection["jwtSecret"]; ok {

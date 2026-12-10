@@ -33,8 +33,10 @@ import { t } from "../i18n";
 
 interface WarpgateImportDialogProps {
   open: boolean;
+  /** 개인 볼트에서 지금 보고 있는 그룹 — 가져오기는 개인으로만 한다(팀에는 가져온 뒤 공유). 다른 데를 보고 있으면 null. */
   currentGroupPath: string | null;
   onClose: () => void;
+  /** 개인 볼트에 만든다. */
   onImport: (draft: HostDraft) => Promise<void>;
 }
 
@@ -124,6 +126,7 @@ export function WarpgateImportDialog({
   const [activeAttemptId, setActiveAttemptId] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const activeAttemptIdRef = useRef<string | null>(null);
+  const groupPath = currentGroupPath;
 
   useEffect(() => {
     activeAttemptIdRef.current = activeAttemptId;
@@ -425,7 +428,7 @@ export function WarpgateImportDialog({
                             await onImport({
                               kind: "warpgate-ssh",
                               label: target.name,
-                              groupName: currentGroupPath ?? "",
+                              groupName: groupPath ?? "",
                               tags: [],
                               terminalThemeId: null,
                               warpgateBaseUrl: connectionInfo.baseUrl,

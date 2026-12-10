@@ -349,3 +349,28 @@ describe('Xshell import dialog', () => {
     expect(tree).toBeInTheDocument();
   });
 });
+
+// 가져오기는 개인으로만 한다(팀에는 가져온 뒤 공유) — 2026-11-25 사용자 결정. Vault 칸도, 팀으로 보낼 때의 공유 스위치도 없다.
+describe('Xshell import dialog — 개인으로만', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('has no Vault field or sharing switch, and sends nothing about vaults', async () => {
+    const api = installMockApi();
+    const onClose = vi.fn();
+    render(<XshellImportDialog open onClose={onClose} onImported={vi.fn()} />);
+    fireEvent.click(await screen.findByLabelText('Servers 그룹 선택'));
+
+    expect(screen.queryByRole('button', { name: 'Vault' })).toBeNull();
+    expect(screen.queryByRole('switch')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '가져오기' }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(api.xshell.importSelection).toHaveBeenCalledWith({
+      snapshotId: initialProbeResult.snapshotId,
+      selectedGroupPaths: ['Servers'],
+      selectedHostKeys: []
+    });
+  });
+});

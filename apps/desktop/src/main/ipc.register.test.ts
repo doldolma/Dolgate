@@ -116,10 +116,11 @@ function createDependencySet() {
     installAuthorizedKey: vi.fn(),
     setTailnetConfigProvider: vi.fn(),
     pushTailnetConfigs: vi.fn(),
+    setHostPresence: vi.fn(),
   };
 
   return {
-    hosts: {} as any,
+    hosts: { getById: vi.fn((id: string) => (id === "present-host" ? { id } : null)) } as any,
     groups: {} as any,
     settings: {} as any,
     portForwards: {} as any,
@@ -130,6 +131,8 @@ function createDependencySet() {
     activityLogs: {} as any,
     secretMetadata: {} as any,
     syncOutbox: {} as any,
+    awsProfiles: {} as any,
+    teamSync: { pushDirty: vi.fn() } as any,
     secretStore: {} as any,
     awsService: {} as any,
     awsSsmTunnelService: {} as any,
@@ -144,7 +147,7 @@ function createDependencySet() {
     opensshImportService: {} as any,
     xshellImportService: {} as any,
     sessionShareService: {} as any,
-    sessionReplayService: {} as any,
+    sessionReplayService: { setTeamOfHost: vi.fn() } as any,
     rdpManager: {
       setCertificateVerifier: vi.fn(),
       emitSessionEvent: vi.fn(),
@@ -194,6 +197,8 @@ describe("registerIpcHandlers", () => {
       deps.tailnets,
       deps.rdpManager,
       deps.vncManager,
+      deps.awsProfiles,
+      deps.teamSync,
     );
 
     expect(deps.coreManager.setTerminalEventHandler).toHaveBeenCalledTimes(1);
@@ -201,6 +206,11 @@ describe("registerIpcHandlers", () => {
       1,
     );
     expect(deps.coreManager.setTerminalStreamHandler).toHaveBeenCalledTimes(1);
+    // 다이얼 직전 확인은 볼트 목록으로 답한다 — 어느 볼트에도 없는 호스트는 '없다'.
+    expect(deps.coreManager.setHostPresence).toHaveBeenCalledTimes(1);
+    const isHostPresent = deps.coreManager.setHostPresence.mock.calls[0][0] as (hostId: string) => boolean;
+    expect(isHostPresent("gone-host")).toBe(false);
+    expect(isHostPresent("present-host")).toBe(true);
 
     expect(moduleSpies.auth).toHaveBeenCalledTimes(1);
     expect(moduleSpies.sync).toHaveBeenCalledTimes(1);

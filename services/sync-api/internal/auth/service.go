@@ -18,6 +18,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 
 	"dolssh/services/sync-api/internal/store"
 )
@@ -42,6 +43,10 @@ const (
 // 요청했다. keyBase64 없는 세션을 내려주면 구버전이 정체불명 에러로 죽으므로, 라우터가
 // 이 에러를 426 + 업데이트 안내 문구로 바꿔 내려준다.
 var ErrVaultClientOutdated = errors.New("client update required for e2ee vault")
+
+// ErrTooManyPasswordAttempts — 이 계정에 비밀번호가 15분 안에 10번 틀려, 창이 끝날 때까지 비밀번호 확인을 막았다.
+// 라우터가 429 와 '너무 많은 인증 시도' 문구로 바꾼다. IP 가 아니라 계정마다 센다(password_attempts.go).
+var ErrTooManyPasswordAttempts = errors.New("too many wrong passwords for this account")
 
 // TokenPair는 클라이언트가 세션을 유지하는 데 필요한 최소 정보다.
 type TokenPair struct {
@@ -129,6 +134,7 @@ type Service struct {
 	offlineLeaseTTL     time.Duration
 	refreshHandoffTTL   time.Duration
 	localAuthEnabled    bool
+	passwordAttempts    *passwordAttempts
 }
 
 // Claims는 access token에 실어 보낼 사용자 식별 정보다.
@@ -177,6 +183,7 @@ func NewService(
 		offlineLeaseTTL:     offlineLeaseTTL,
 		refreshHandoffTTL:   refreshHandoffTTL,
 		localAuthEnabled:    localAuthEnabled,
+		passwordAttempts:    newPasswordAttempts(),
 	}, nil
 }
 
@@ -194,25 +201,49 @@ func (s *Service) Signup(ctx context.Context, email string, password string, iss
 }
 
 func (s *Service) Login(ctx context.Context, email string, password string, issuer string, vaultResolution VaultResolution) (store.User, SessionBootstrap, error) {
+	attemptKey := emailAttemptKey(email)
+	// 막힌 동안에는 비밀번호를 확인하지도 세지도 않는다 — 맞는 비밀번호인지조차 알려 주지 않는다.
+	if s.passwordAttempts.locked(attemptKey) {
+		return store.User{}, SessionBootstrap{}, ErrTooManyPasswordAttempts
+	}
 	user, err := s.store.GetUserByEmail(ctx, email)
 	if err != nil {
+		// 저장소 오류는 틀린 비밀번호가 아니다. 세지 않고 그대로 올린다 — DB 가 흔들리는 동안 계정이 잠기지 않게.
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return store.User{}, SessionBootstrap{}, err
+		}
+		// 없는 계정도 똑같이 센다 — 응답으로 계정이 있는지 없는지 갈리지 않게.
+		s.passwordAttempts.fail(attemptKey)
 		return store.User{}, SessionBootstrap{}, ErrInvalidCredentials
 	}
 	if user.PasswordHash == "" {
+		s.passwordAttempts.fail(attemptKey)
 		return store.User{}, SessionBootstrap{}, ErrInvalidCredentials
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
+		s.passwordAttempts.fail(attemptKey)
 		return store.User{}, SessionBootstrap{}, ErrInvalidCredentials
 	}
+	s.passwordAttempts.succeed(attemptKey)
 	session, err := s.issueSession(ctx, user, issuer, vaultResolution)
 	return user, session, err
+}
+
+// rejectIfMissing 은 '그런 행이 없다'만 거절 오류(앱이 로그아웃하는 401)로 바꾸고, 그 밖의 저장소 오류는
+// 그대로 돌려준다(500). DB 가 잠깐 잠기거나 끊긴 것을 토큰 거절로 답하면, 그 순간 갱신한 기기가 멀쩡한
+// 토큰을 버리고 로그아웃된다(SQLite 잠금 5초로 재현).
+func rejectIfMissing(err error, rejection error) error {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return rejection
+	}
+	return err
 }
 
 func (s *Service) Refresh(ctx context.Context, refreshToken string, issuer string, vaultResolution VaultResolution) (SessionBootstrap, error) {
 	tokenHash := hashToken(refreshToken)
 	record, err := s.store.GetRefreshToken(ctx, tokenHash)
 	if err != nil {
-		return SessionBootstrap{}, ErrInvalidCredentials
+		return SessionBootstrap{}, rejectIfMissing(err, ErrInvalidCredentials)
 	}
 	now := time.Now()
 	if now.After(record.ExpiresAt) {
@@ -222,7 +253,7 @@ func (s *Service) Refresh(ctx context.Context, refreshToken string, issuer strin
 
 	user, err := s.store.GetUserByID(ctx, record.UserID)
 	if err != nil {
-		return SessionBootstrap{}, ErrInvalidCredentials
+		return SessionBootstrap{}, rejectIfMissing(err, ErrInvalidCredentials)
 	}
 
 	// 슬라이딩 idle: 토큰을 회전(교체)하지 않고 같은 토큰의 만료만 idle TTL 만큼 앞으로 민다.
@@ -258,6 +289,10 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, currentPass
 	if utf8.RuneCountInString(newPassword) < 8 || len([]byte(newPassword)) > 72 {
 		return ErrInvalidPassword
 	}
+	attemptKey := userAttemptKey(userID)
+	if s.passwordAttempts.locked(attemptKey) {
+		return ErrTooManyPasswordAttempts
+	}
 
 	user, err := s.store.GetUserByID(ctx, userID)
 	if err != nil {
@@ -266,6 +301,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, currentPass
 	expectedHash := user.PasswordHash
 	if expectedHash != "" {
 		if bcrypt.CompareHashAndPassword([]byte(expectedHash), []byte(currentPassword)) != nil {
+			s.passwordAttempts.fail(attemptKey)
 			return ErrCurrentPasswordInvalid
 		}
 		if bcrypt.CompareHashAndPassword([]byte(expectedHash), []byte(newPassword)) == nil {
@@ -294,6 +330,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID string, currentPass
 		}
 		return err
 	}
+	s.passwordAttempts.succeed(attemptKey)
 	return nil
 }
 
@@ -324,14 +361,14 @@ func (s *Service) IssueExchangeCode(ctx context.Context, user store.User) (strin
 func (s *Service) ExchangeCode(ctx context.Context, code string, issuer string, vaultResolution VaultResolution) (SessionBootstrap, error) {
 	record, err := s.store.ConsumeExchangeCode(ctx, hashToken(code))
 	if err != nil {
-		return SessionBootstrap{}, ErrInvalidExchangeCode
+		return SessionBootstrap{}, rejectIfMissing(err, ErrInvalidExchangeCode)
 	}
 	if time.Now().After(record.ExpiresAt) {
 		return SessionBootstrap{}, ErrInvalidExchangeCode
 	}
 	user, err := s.store.GetUserByID(ctx, record.UserID)
 	if err != nil {
-		return SessionBootstrap{}, ErrInvalidExchangeCode
+		return SessionBootstrap{}, rejectIfMissing(err, ErrInvalidExchangeCode)
 	}
 	return s.issueSession(ctx, user, issuer, vaultResolution)
 }

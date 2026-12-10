@@ -26,7 +26,7 @@ export function registerWindowUpdaterSettingsFilesIpcHandlers(
   ipcMain.handle(
     ipcChannels.window.openHost,
     async (_event, hostId: string) => {
-      if (typeof hostId !== "string" || !ctx.hosts.getById(hostId)) {
+      if (typeof hostId !== "string" || !ctx.vaults.getHost(hostId)) {
         throw new Error("Host not found");
       }
       await windowRuntime?.openWindow({ type: "connect-host", hostId });
@@ -107,7 +107,13 @@ export function registerWindowUpdaterSettingsFilesIpcHandlers(
     async (event, input: Partial<AppSettings>) => {
       const previousServerUrl = ctx.settings.get().serverUrl;
       const previousTailnetHostname = ctx.settings.get().tailnetHostname ?? null;
+      const previousDeveloperMode = ctx.settings.get().developerMode;
       const nextSettings = ctx.settings.update(input);
+      // 개발자 모드를 바꾸면 팀이 보이고 사라진다 — 다시 켜지 않아도 바로 따르게 팀 동기화에 알린다(화면·코어
+      // 설정을 다시 맞추고 팀 목록을 새로 읽는다).
+      if (nextSettings.developerMode !== previousDeveloperMode) {
+        ctx.teams.applyDeveloperMode(nextSettings.developerMode);
+      }
       // 노드 이름은 코어가 노드를 만들 때 쓴다. 다시 밀어 넣지 않으면 앱을 재시작할 때까지
       // 코어가 옛 이름을 들고 있다. 이름만 바뀐 변경은 노드를 버리지 않으므로 이 호출로
       // 끊기는 연결은 없다.

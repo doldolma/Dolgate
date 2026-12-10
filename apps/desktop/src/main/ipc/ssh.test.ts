@@ -27,6 +27,8 @@ import {
   resolveAgentForwardingEndpoint,
 } from "./ssh";
 import { connectAwsEc2OverSsm } from "./aws-ec2-ssh-over-ssm";
+import { withVaults } from "../vault-catalog.test-support";
+import { HostGoneError } from "../host-gone-error";
 
 const connectAwsEc2OverSsmMock = vi.mocked(connectAwsEc2OverSsm);
 
@@ -34,7 +36,7 @@ function createContext() {
   // 신뢰 키 조회는 두 이름으로 불린다(엄격/관대). 테스트는 값 하나만 세우면 되도록 같은 mock 을
   // 공유한다 — ssh-core 가 붙는 경로는 관대한 쪽을, AWS SSM·키 설치는 엄격한 쪽을 쓴다.
   const trustedHostKeys = vi.fn();
-  return {
+  return withVaults({
     hosts: {
       getById: vi.fn(),
     },
@@ -71,12 +73,11 @@ function createContext() {
     resolveTailnetRoute: vi.fn(() => ({})),
     requireTrustedHostKeys: trustedHostKeys,
     resolveTrustedHostKeys: trustedHostKeys,
-    requireConfiguredSshUsername: vi.fn(),
-    resolveRuntimeSshSecrets: vi.fn(),
+    resolveSshAuth: vi.fn(),
     resolveJumpHostTarget: vi.fn().mockResolvedValue(undefined),
     ensureCertificateAuthReady: vi.fn(),
     pendingSessionSecrets: new Map(),
-  } as any;
+  }) as any;
 }
 
 describe("registerSshIpcHandlers", () => {
@@ -255,14 +256,15 @@ describe("registerSshIpcHandlers", () => {
     });
     ctx.requireTrustedHostKey.mockReturnValue("trusted");
     ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
-    ctx.requireConfiguredSshUsername.mockReturnValue("ubuntu");
-    ctx.resolveRuntimeSshSecrets.mockResolvedValue({
+    ctx.resolveSshAuth.mockImplementation(async (host: { authType: string }) => ({
+      username: "ubuntu",
+      authType: host.authType,
       secrets: {
         privateKeyPem: "PRIVATE KEY",
         certificateText: "CERTIFICATE",
       },
       shouldPersistHostSecret: false,
-    });
+    }));
     ctx.ensureCertificateAuthReady.mockRejectedValue(
       new Error(
         "SSH 인증서가 만료되었습니다. 새 인증서를 가져와 다시 시도하세요.",
@@ -286,6 +288,102 @@ describe("registerSshIpcHandlers", () => {
     expect(ctx.coreManager.connect).not.toHaveBeenCalled();
   });
 
+  // 요청 창에서 바꾼 사용자 이름은 이번 시도에 쓰고, 붙으면 저장하도록 세션에 걸어 둔다(코어 이벤트 다리가 저장).
+  it("connects with the username typed into the prompt and keeps it until the session connects", async () => {
+    const ctx = createContext();
+    ctx.hosts.getById.mockReturnValue({
+      id: "host-1",
+      kind: "ssh",
+      label: "Prod",
+      hostname: "prod.example.com",
+      port: 22,
+      username: "ubuntu",
+      authType: "password",
+    });
+    ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
+    ctx.resolveSshAuth.mockResolvedValue({
+      username: "bob",
+      authType: "password",
+      secrets: { password: "pw" },
+      shouldPersistHostSecret: true,
+      typedUsername: "bob",
+    });
+    ctx.coreManager.connect.mockResolvedValue({ sessionId: "session-ssh" });
+    registerSshIpcHandlers(ctx);
+
+    await ipcHandlers.get(ipcChannels.ssh.connect)?.(null, {
+      hostId: "host-1",
+      cols: 120,
+      rows: 32,
+      secrets: { username: "bob", password: "pw" },
+    });
+
+    expect(ctx.coreManager.connect).toHaveBeenCalledWith(expect.objectContaining({ username: "bob" }));
+    expect(ctx.pendingSessionSecrets.get("session-ssh")).toEqual({
+      hostId: "host-1",
+      label: "Prod",
+      secrets: { password: "pw" },
+      username: "bob",
+    });
+  });
+
+  // 비밀번호 빼고 공유한 팀 호스트가 점프를 거치면, 요청 창이 대상만 물어 베스천 비밀번호를 넣을 길이 없었다.
+  // 붙기 전에 쓸 비밀번호가 없는 홉을 체인 순서대로 찾아 코어를 부르지 않고 알린다.
+  describe("password checks along the jump chain", () => {
+    const bastion = { id: "bastion", kind: "ssh", label: "Bastion", hostname: "b.example.com", port: 22, username: "jump", authType: "password" };
+    const target = { id: "target", kind: "ssh", label: "Target", hostname: "t.internal", port: 22, username: "app", authType: "password", jumpHostIds: ["bastion"] };
+
+    function chainContext() {
+      const ctx = createContext();
+      ctx.hosts.getById.mockImplementation((id: string) => ({ bastion, target })[id as "bastion" | "target"]);
+      ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
+      ctx.resolveSshAuth.mockImplementation(async (host: { username: string; authType: string }, provided?: { password?: string }) => ({
+        username: host.username,
+        authType: host.authType,
+        secrets: provided?.password ? { password: provided.password } : {},
+        shouldPersistHostSecret: Boolean(provided?.password),
+        typedUsername: null,
+      }));
+      ctx.coreManager.connect.mockResolvedValue({ sessionId: "session-chain" });
+      registerSshIpcHandlers(ctx);
+      return ctx;
+    }
+
+    it("asks for the jump host first, then the target, without calling the core", async () => {
+      const ctx = chainContext();
+      const connect = ipcHandlers.get(ipcChannels.ssh.connect)!;
+
+      await expect(connect(null, { hostId: "target", cols: 120, rows: 32 })).resolves.toEqual({
+        credentialsNeeded: { hostId: "bastion", reason: "missing" },
+      });
+      await expect(
+        connect(null, { hostId: "target", cols: 120, rows: 32, jumpSecrets: { bastion: { password: "jump-pw" } } }),
+      ).resolves.toEqual({ credentialsNeeded: { hostId: "target", reason: "missing" } });
+      expect(ctx.coreManager.connect).not.toHaveBeenCalled();
+    });
+
+    it("connects with this attempt's jump values and keeps them to save once the session connects", async () => {
+      const ctx = chainContext();
+
+      await ipcHandlers.get(ipcChannels.ssh.connect)?.(null, {
+        hostId: "target",
+        cols: 120,
+        rows: 32,
+        secrets: { password: "app-pw" },
+        jumpSecrets: { bastion: { password: "jump-pw" } },
+      });
+
+      expect(ctx.resolveJumpHostTarget).toHaveBeenCalledWith(target, { bastion: { password: "jump-pw" } });
+      expect(ctx.pendingSessionSecrets.get("session-chain")).toEqual({
+        hostId: "target",
+        label: "Target",
+        secrets: { password: "app-pw" },
+        username: null,
+        jumps: [{ hostId: "bastion", label: "Bastion", secrets: { password: "jump-pw" }, username: null }],
+      });
+    });
+  });
+
   it("forwards startup commands for direct SSH sessions", async () => {
     const ctx = createContext();
     ctx.hosts.getById.mockReturnValue({
@@ -298,11 +396,12 @@ describe("registerSshIpcHandlers", () => {
       authType: "password",
     });
     ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
-    ctx.requireConfiguredSshUsername.mockReturnValue("ubuntu");
-    ctx.resolveRuntimeSshSecrets.mockResolvedValue({
+    ctx.resolveSshAuth.mockImplementation(async (host: { authType: string }) => ({
+      username: "ubuntu",
+      authType: host.authType,
       secrets: { password: "secret" },
       shouldPersistHostSecret: false,
-    });
+    }));
     ctx.coreManager.connect.mockResolvedValue({ sessionId: "session-ssh" });
     registerSshIpcHandlers(ctx);
 
@@ -335,11 +434,12 @@ describe("registerSshIpcHandlers", () => {
       agentForwarding: true,
     });
     ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
-    ctx.requireConfiguredSshUsername.mockReturnValue("ubuntu");
-    ctx.resolveRuntimeSshSecrets.mockResolvedValue({
+    ctx.resolveSshAuth.mockImplementation(async (host: { authType: string }) => ({
+      username: "ubuntu",
+      authType: host.authType,
       secrets: { password: "secret" },
       shouldPersistHostSecret: false,
-    });
+    }));
     ctx.coreManager.connect.mockResolvedValue({ sessionId: "session-ssh" });
     vi.stubEnv("SSH_AUTH_SOCK", "/tmp/dolgate-agent.sock");
     registerSshIpcHandlers(ctx);
@@ -992,6 +1092,93 @@ describe("registerSshIpcHandlers", () => {
       expect(ctx.activityLogs.append).not.toHaveBeenCalled();
     },
   );
+
+  // 붙는 사이 호스트가 볼트에서 사라지면(팀에서 빠짐·지움) — 아직 탭이 없어 닫기가 닿지 않는다. SSM 셸로 물러나지 않고,
+  // 물러나는 중이었으면 붙지 않는다(8-6 결함 ②의 데스크톱 쪽).
+  it("does not fall back to the SSM shell when the host left during the SSH attempt", async () => {
+    const ctx = createAwsEc2Context();
+    connectAwsEc2OverSsmMock.mockRejectedValue(new HostGoneError("팀에서 빠져 이 연결을 닫았습니다."));
+
+    registerSshIpcHandlers(ctx);
+    const connectHandler = ipcHandlers.get(ipcChannels.ssh.connect);
+
+    await expect(
+      connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 }),
+    ).rejects.toThrow(new HostGoneError("팀에서 빠져 이 연결을 닫았습니다."));
+    expect(ctx.coreManager.connectAwsSession).not.toHaveBeenCalled();
+    expect(ctx.activityLogs.append).not.toHaveBeenCalled();
+  });
+
+  it("does not open the SSM shell when the host left after the SSH attempt failed", async () => {
+    const ctx = createAwsEc2Context();
+    // 앱 안에서 SSM 세션을 여는 길 — 열면 AWS 쪽에 세션이 생긴다. 빠진 호스트에는 열지도 않는다.
+    ctx.awsService.shouldUseInProcessSsm.mockReturnValue(true);
+    connectAwsEc2OverSsmMock.mockImplementation(async () => {
+      ctx.hosts.getById.mockReturnValue(null);
+      throw new Error("EIC not supported");
+    });
+
+    registerSshIpcHandlers(ctx);
+    const connectHandler = ipcHandlers.get(ipcChannels.ssh.connect);
+
+    await expect(
+      connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 }),
+    ).rejects.toThrow(new HostGoneError("Host not found"));
+    expect(ctx.awsService.startSsmShellSession).not.toHaveBeenCalled();
+    expect(ctx.coreManager.connectAwsSession).not.toHaveBeenCalled();
+  });
+
+  it("does not dial the SSM shell when the host left while its session was opening", async () => {
+    const ctx = createAwsEc2Context({ awsPlatform: "Windows" });
+    ctx.awsService.shouldUseInProcessSsm.mockReturnValue(true);
+    let opened!: (token: unknown) => void;
+    ctx.awsService.startSsmShellSession.mockReturnValue(
+      new Promise((resolve) => {
+        opened = resolve;
+      }),
+    );
+
+    registerSshIpcHandlers(ctx);
+    const connectHandler = ipcHandlers.get(ipcChannels.ssh.connect);
+    const result = connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
+    await vi.waitFor(() => expect(ctx.awsService.startSsmShellSession).toHaveBeenCalled());
+    ctx.hosts.getById.mockReturnValue(null);
+    opened({ sessionId: "ssm-1", streamUrl: "wss://ssm", tokenValue: "t" });
+
+    await expect(result).rejects.toThrow(new HostGoneError("Host not found"));
+    expect(ctx.coreManager.connectAwsSession).not.toHaveBeenCalled();
+  });
+
+  it("does not dial the server-proxy SSM session, nor refresh the login, when the host left meanwhile", async () => {
+    const ctx = createAwsEc2Context({ awsPlatform: "Windows", awsSsmServerProxyEnabled: true });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ serverVersion: "test", capabilities: { sync: { awsProfiles: true }, sessions: { awsSsm: true } } }),
+          { status: 200 },
+        ),
+      ),
+    );
+    let envReady!: (spec: unknown) => void;
+    ctx.awsService.buildServerProxySessionEnvSpec.mockReturnValue(
+      new Promise((resolve) => {
+        envReady = resolve;
+      }),
+    );
+
+    registerSshIpcHandlers(ctx);
+    const connectHandler = ipcHandlers.get(ipcChannels.ssh.connect);
+    const result = connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
+    await vi.waitFor(() => expect(ctx.awsService.buildServerProxySessionEnvSpec).toHaveBeenCalled());
+    ctx.hosts.getById.mockReturnValue(null);
+    envReady({ env: {}, unsetEnv: [] });
+
+    await expect(result).rejects.toThrow(new HostGoneError("Host not found"));
+    expect(ctx.coreManager.connectAwsServerProxySession).not.toHaveBeenCalled();
+    expect(ctx.authService.refreshSession).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
 
   it("skips the SSH-over-SSM attempt on the next connect after a fallback", async () => {
     const ctx = createAwsEc2Context();

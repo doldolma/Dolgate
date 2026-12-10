@@ -1,0 +1,796 @@
+// 동기화 루프 — 감지 → 올리기 → 받기의 되풀이 하나. 데스크톱·폰, 개인·팀 볼트가 함께 쓴다.
+//
+// 볼트(개인, 팀마다 팀 칸·내 칸)마다 기억하는 것은 커서(받은 리비전)와 대기열(못 올린 로컬 변경)뿐이다. 한 볼트를 맞추는 일은
+// 대기열 올리기 → 커서 뒤에 바뀐 것 받기 → 적용(커서와 함께 저장)이다(처음 맞추는 볼트는 받기부터). 감지는 감시(GET /sync/watch?teams=) 하나다 — 서버가 주는
+// 리비전을 커서와 견줘 다른 볼트만 맞춘다. 팀 목록 리비전이 다르면 팀 목록(GET /teams)을 다시 읽는다.
+//
+// 실패는 기다렸다(최대 1분) 처음부터 다시 — 모든 볼트와 팀 목록을 한 번 맞춘다. 멈추는 것은 로그인 만료·볼트 키 바뀜·앱이 낡음
+// 뿐이고, 팀에서 빠지면 팀 목록에서 사라진 것으로 안다. 옛 서버는 since·teams 값을 모르고 통째·개인만 답한다 — 같은 길로 받는다.
+//
+// 저장·암호·요청(인증)은 플랫폼이 넘긴다. React Native 에서도 돌아야 하므로 Node·브라우저 전용 API 를 쓰지 않는다.
+
+import type { SyncRecord } from "./api";
+import { isPushableSyncRecord, type SyncOutboxEntry } from "./sync-loop-merge";
+import { pushSyncRecordsInBatches, type SyncPushEntry } from "./sync-push-batches";
+import { toTeamSummary, type RawTeamSummary, type TeamSummary } from "./team-api-types";
+import { canEditTeamVault } from "./team-roles";
+import { formatSyncRevisionEtag, parseSyncRevisionEtag } from "./vault";
+
+export type SyncVault = { kind: "personal" } | { kind: "team"; teamId: string } | { kind: "teamMine"; teamId: string };
+
+export const PERSONAL_VAULT: SyncVault = { kind: "personal" };
+
+export function syncVaultKey(vault: SyncVault): string {
+  return vault.kind === "personal" ? "personal" : `${vault.kind}:${vault.teamId}`;
+}
+
+/** 마지막으로 적용한 서버 리비전. 개인 볼트는 그 리비전을 받은 볼트 세대도 든다 — 세대가 바뀌면 이어 받을 수 없다. */
+export interface SyncCursor {
+  revision: number;
+  epoch: number | null;
+}
+
+/** 받은 것 하나 — 적용할 레코드와, 적용한 뒤 저장할 커서. */
+export interface SyncRemoteAnswer {
+  records: Record<string, SyncRecord[]>;
+  /** 통째 답(처음, 옛 서버, 서버가 바뀐 것만 줄 수 없을 때) — 답에 없는 로컬 레코드는 서버에 없는 것이다. */
+  full: boolean;
+  cursor: SyncCursor | null;
+}
+
+export interface SyncHttpRequest {
+  method: "GET" | "POST" | "PUT";
+  path: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  signal?: AbortSignal;
+}
+
+export interface SyncHttpResponse {
+  status: number;
+  etag: string | null;
+  body: unknown;
+}
+
+/** 루프가 멈춘 까닭. 로그인 만료·볼트 키 바뀜은 루프 전체가, 앱이 낡음은 그 볼트만(감시가 막히면 전체가) 멈춘다. */
+export type SyncStop =
+  | { reason: "auth" }
+  | { reason: "keyChanged" }
+  | { reason: "outdated"; vault: SyncVault };
+
+/** 플랫폼이 던지면 루프가 멈춘다 — 예: 받은 레코드를 지금 볼트 키로 풀 수 없다(다른 기기에서 동기화 암호를 바꿈). */
+export class SyncStopError extends Error {
+  constructor(readonly stop: SyncStop) {
+    super(`sync stopped: ${stop.reason}`);
+    this.name = "SyncStopError";
+  }
+}
+
+/** 서버가 레코드를 받지 않았다(400·403) — 그 묶음은 버리고 서버 것을 따른다. */
+export class SyncRejectedError extends Error {
+  constructor(
+    readonly vault: SyncVault,
+    readonly status: number,
+    readonly records: Array<{ kind: string; id: string }>,
+  ) {
+    super(`sync push rejected: ${status}`);
+    this.name = "SyncRejectedError";
+  }
+}
+
+/** 레코드 하나가 앞단 본문 한도를 넘어 올릴 수 없다 — 대기열에서 빼고 알린다(내용을 바꾸면 다시 올린다). */
+export class SyncTooLargeError extends Error {
+  constructor(
+    readonly vault: SyncVault,
+    readonly records: Array<{ kind: string; id: string; bytes: number }>,
+  ) {
+    super("sync record too large");
+    this.name = "SyncTooLargeError";
+  }
+}
+
+/** 일시 실패(연결·5xx·429 등) — 기다렸다 다시 한다. */
+export class SyncHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`sync request failed: ${status}`);
+    this.name = "SyncHttpError";
+  }
+}
+
+class TeamGoneError extends Error {}
+class OutdatedError extends Error {}
+
+export interface SyncLoopPorts {
+  /** 요청 하나. 토큰 붙이기·갱신과 앱 이름·버전 헤더는 플랫폼이 한다(갱신에 실패하면 401 을 돌려준다). 연결이 안 되면 던진다. */
+  send(request: SyncHttpRequest): Promise<SyncHttpResponse>;
+  /** 지금 연 개인 볼트 키의 세대. 세대가 없는 옛 볼트면 null — 그때 서버는 늘 통째로 답한다(바뀌지 않았으면 304). */
+  personalEpoch(): number | null;
+  cursor(vault: SyncVault): Promise<SyncCursor | null>;
+  outbox(vault: SyncVault): Promise<SyncOutboxEntry[]>;
+  /** 올릴 레코드(암호문)를 로컬 값으로 만든다. 로컬에 없으면 null — 그 줄은 버린다. */
+  build(vault: SyncVault, kind: string, id: string): Promise<SyncRecord | null>;
+  /** 서버가 받은 줄을 대기열에서 뺀다(removeSentSyncOutbox — 그 사이 다시 고친 줄은 남는다). */
+  markSent(vault: SyncVault, sent: SyncOutboxEntry[]): Promise<void>;
+  /**
+   * 받은 것을 적용하고 커서를 함께 저장한다 — mergeRemoteRecords 로 정해 한 번에. 로컬이 바뀌었으면 true. 지금 볼트 키로 풀 수
+   * 없으면 SyncStopError({reason: "keyChanged"}) 를 던진다.
+   */
+  applyRemote(vault: SyncVault, answer: SyncRemoteAnswer, writable: boolean): Promise<boolean>;
+  /** 팀 목록을 적용한다(저장, 팀 키 풀기, 빠진 팀의 로컬 데이터 지우기). 키를 풀어 열 수 있는 팀의 ID 를 돌려준다. */
+  applyTeams(teams: TeamSummary[]): Promise<string[]>;
+  /** 올릴 때 덧붙일 헤더(데이터 수준 등). */
+  pushHeaders?(vault: SyncVault): Record<string, string>;
+  /** 받은 것으로 그 볼트의 로컬이 바뀌었다. */
+  onChanged?(vault: SyncVault): void;
+  /** 한 번 맞추기를 마쳤고 남은 일이 없다(화면의 '맞춤' 표시·마지막 성공 시각). */
+  onIdle?(): void;
+  onStopped?(stop: SyncStop): void;
+  /** 알릴 실패(거절·너무 큼·일시 실패) — 기록·안내용. 루프는 스스로 이어 간다. */
+  onError?(error: unknown, vault: SyncVault | null): void;
+}
+
+export interface SyncLoopTiming {
+  /** 실패가 이어질 때 기다리는 시간(마지막 값이 상한). */
+  retryMs: readonly number[];
+  /** 감시 요청 하나의 상한 — 서버 대기(20~30초)에 여유를 더했다. 넘으면 연결이 조용히 죽은 것으로 보고 다시 붙는다. */
+  watchTimeoutMs: number;
+  /** 감시가 이보다 빨리, 바뀐 것 없이 끝나면 서버가 기다려 주지 않는 것이다 — 다음 감시를 늦춘다. */
+  quickAnswerMs: number;
+  /** 감시를 모르는 아주 옛 서버(404)에서 받기 사이 간격. */
+  noWatchPollMs: number;
+}
+
+export const SYNC_LOOP_TIMING: SyncLoopTiming = {
+  retryMs: [1_000, 2_000, 5_000, 15_000, 30_000, 60_000],
+  watchTimeoutMs: 45_000,
+  quickAnswerMs: 1_000,
+  noWatchPollMs: 30_000,
+};
+
+/**
+ * 감시를 기다리지 않고 판을 잇달아 돌아도 되는 수. 판을 마칠 때마다 또 맞출 것이 생기는 일이 이보다 길게 이어지면 서버(또는 앞단)가
+ * 어긋난 것이다(올린 것을 받기가 돌려주지 않음, 감시가 늘 '바뀜') — 쉬지 않고 두드리지 않게 그 뒤로는 다시 하기 간격으로 쉰다.
+ */
+const BACK_TO_BACK_PASSES = 3;
+
+export interface SyncLoopOptions extends SyncLoopPorts {
+  /** 줄인 올리기 묶음 크기를 기억할 열쇠 — 서버 주소. */
+  serverKey: string;
+  timing?: Partial<SyncLoopTiming>;
+  /**
+   * 이 기기에서 팀을 쓰는가(개발자 모드). 거짓이면 팀을 모르는 옛 서버를 대하듯 한다 — 팀 목록을 읽지 않고, 감시는 개인 것만
+   * 기다리며, 로컬 팀 데이터는 지우지 않고 맞추지도 않는다. 판마다 다시 보므로 바뀐 뒤 깨우면(wake) 바로 따른다. 없으면 쓴다.
+   */
+  teamsEnabled?: () => boolean;
+}
+
+export type SyncWakeReason = "localEdit" | "reconnect" | "foreground";
+
+export interface SyncLoop {
+  start(): void;
+  stop(): void;
+  /** 로컬 편집(그 볼트만) · 다시 연결 · 앞으로 옴(전부). 기다리던 감시·재시도를 끊고 바로 맞춘다. */
+  wake(reason: SyncWakeReason, vault?: SyncVault): void;
+  /** 할 일을 다 하고 감시를 기다리기 시작하면(또는 멈추면) 풀린다. 판이 실패하면 다시 하기를 기다리기 전에 풀린다. */
+  settled(): Promise<void>;
+}
+
+interface OpenTeam {
+  writable: boolean;
+}
+
+interface WatchAnswer {
+  revision?: unknown;
+  teamsRevision?: unknown;
+  teams?: Record<string, { revision?: unknown; privateRevision?: unknown } | undefined>;
+  teamsState?: unknown;
+}
+
+function isOk(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+function errorCode(body: unknown): string | null {
+  const code = (body as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : null;
+}
+
+function vaultPath(vault: SyncVault): string {
+  if (vault.kind === "personal") {
+    return "/sync";
+  }
+  const team = `/teams/${encodeURIComponent(vault.teamId)}`;
+  return vault.kind === "team" ? `${team}/sync` : `${team}/me`;
+}
+
+/** 통째 답(종류 → 레코드)에서 레코드 배열만 남긴다. */
+function snapshotRecords(body: unknown): Record<string, SyncRecord[]> {
+  const records: Record<string, SyncRecord[]> = {};
+  for (const [kind, value] of Object.entries((body ?? {}) as Record<string, unknown>)) {
+    if (Array.isArray(value)) {
+      records[kind] = value as SyncRecord[];
+    }
+  }
+  return records;
+}
+
+function isChangesAnswer(body: unknown): body is { revision: number; full: boolean; records: Record<string, SyncRecord[]> } {
+  const candidate = body as { revision?: unknown; full?: unknown; records?: unknown } | null;
+  return (
+    typeof candidate?.revision === "number" &&
+    typeof candidate.full === "boolean" &&
+    typeof candidate.records === "object" &&
+    candidate.records !== null
+  );
+}
+
+export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
+  const timing: SyncLoopTiming = { ...SYNC_LOOP_TIMING, ...options.timing };
+  const teamsEnabled = options.teamsEnabled ?? (() => true);
+  let running = false;
+  let generation = 0;
+  let runAbort: AbortController | null = null;
+
+  let openTeams = new Map<string, OpenTeam>();
+  let teamsRevision: number | null = null;
+  /** 서버가 준 팀 쪽 표 — 다 맞춘 뒤에만 바꾼다. 모르면 빈 값(서버가 바로 답한다). */
+  let teamsState = "";
+  let nextTeamsState: string | null = null;
+  /** 마지막 감시 답의 개인 리비전 — ETag 를 지우는 앞단 뒤의 옛 서버에서 통째 답의 커서로 쓴다(그보다 옛것일 수는 없다). */
+  let watchRevision: number | null = null;
+  const outdated = new Set<string>();
+  /** 다음 받기를 통째로 할 볼트 — 쓸 수 있던 팀에서 읽기 전용이 되면 서버 것으로 되돌린다. */
+  const forceFull = new Set<string>();
+
+  let dirtyAll = true;
+  let dirtyTeams = false;
+  const dirtyVaults = new Map<string, SyncVault>();
+  /** 로컬 편집으로만 깨운 볼트 — 올릴 것이 없었으면 받지 않는다(남의 변경은 감시가 알린다). */
+  const editOnly = new Set<string>();
+  /** 지금 기다림(감시·재시도)을 끊는다. wake·stop 이 부른다. */
+  let interrupt: (() => void) | null = null;
+  let settledWaiters: Array<() => void> = [];
+  let isSettled = false;
+
+  function hasDirty(): boolean {
+    return dirtyAll || dirtyTeams || dirtyVaults.size > 0;
+  }
+
+  function markVault(vault: SyncVault): void {
+    dirtyVaults.set(syncVaultKey(vault), vault);
+    editOnly.delete(syncVaultKey(vault));
+  }
+
+  /** 기다리는 쪽을 깨운다. 판이 실패했을 때도 부른다 — 다시 하기를 기다리는 동안 부른 쪽이 지금 상태(오류)를 보게. */
+  function releaseWaiters(): void {
+    const waiters = settledWaiters;
+    settledWaiters = [];
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  function releaseSettled(): void {
+    isSettled = true;
+    releaseWaiters();
+  }
+
+  function writable(vault: SyncVault): boolean {
+    return vault.kind !== "team" || (openTeams.get(vault.teamId)?.writable ?? false);
+  }
+
+  function isOpen(vault: SyncVault): boolean {
+    return vault.kind === "personal" || openTeams.has(vault.teamId);
+  }
+
+  function allVaults(): SyncVault[] {
+    const vaults: SyncVault[] = [PERSONAL_VAULT];
+    for (const teamId of openTeams.keys()) {
+      vaults.push({ kind: "team", teamId }, { kind: "teamMine", teamId });
+    }
+    return vaults;
+  }
+
+  /** 끊을 수 있는 기다림. */
+  function pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (interrupt === done) {
+          interrupt = null;
+        }
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      interrupt = done;
+    });
+  }
+
+  function classify(response: SyncHttpResponse, vault: SyncVault | null): Error {
+    const { status } = response;
+    if (status === 401) {
+      return new SyncStopError({ reason: "auth" });
+    }
+    if (status === 409 && vault?.kind !== "team") {
+      return new SyncStopError({ reason: "keyChanged" });
+    }
+    if (status === 404 && vault && vault.kind !== "personal") {
+      return new TeamGoneError();
+    }
+    if (status === 426) {
+      return vault ? new OutdatedError() : new SyncStopError({ reason: "outdated", vault: PERSONAL_VAULT });
+    }
+    return new SyncHttpError(status);
+  }
+
+  async function send(request: SyncHttpRequest): Promise<SyncHttpResponse> {
+    return options.send({ ...request, signal: request.signal ?? runAbort?.signal });
+  }
+
+  /** 팀 목록을 읽어 연다. coversAll 이면 이번 판이 모든 볼트를 돌므로 새로 연 팀을 따로 적지 않는다(같은 판에서 두 번 묻지 않게). */
+  async function refreshTeams(alive: () => boolean, coversAll: boolean): Promise<void> {
+    if (!teamsEnabled()) {
+      // 이 기기는 팀을 끄고 있다(개발자 모드 꺼짐) — 팀을 모르는 옛 서버와 같게, 묻지 않는다.
+      openTeams = new Map();
+      teamsRevision = null;
+      return;
+    }
+    const response = await send({ method: "GET", path: "/teams" });
+    if (response.status === 404) {
+      // 팀을 모르는 옛 서버. 로컬 팀 데이터는 그대로 두고 맞추지 않는다.
+      openTeams = new Map();
+      teamsRevision = null;
+      return;
+    }
+    if (!isOk(response.status)) {
+      throw classify(response, null);
+    }
+    const body = response.body as { teams?: RawTeamSummary[]; teamsRevision?: unknown };
+    const teams = (body.teams ?? []).map(toTeamSummary);
+    if (!alive()) {
+      return;
+    }
+    const opened = new Set(await options.applyTeams(teams));
+    const next = new Map<string, OpenTeam>();
+    for (const team of teams) {
+      if (!opened.has(team.id)) {
+        continue;
+      }
+      const open: OpenTeam = { writable: canEditTeamVault(team.role) };
+      const before = openTeams.get(team.id);
+      if (!before) {
+        if (!coversAll) {
+          markVault({ kind: "team", teamId: team.id });
+          markVault({ kind: "teamMine", teamId: team.id });
+        }
+      } else if (before.writable && !open.writable) {
+        forceFull.add(syncVaultKey({ kind: "team", teamId: team.id }));
+        if (!coversAll) {
+          markVault({ kind: "team", teamId: team.id });
+        }
+      }
+      next.set(team.id, open);
+    }
+    openTeams = next;
+    teamsRevision = typeof body.teamsRevision === "number" ? body.teamsRevision : null;
+  }
+
+  async function sendBatch(vault: SyncVault, batch: Record<string, SyncRecord[]>): Promise<"sent" | "too-large"> {
+    const headers: Record<string, string> = { ...options.pushHeaders?.(vault) };
+    const epoch = options.personalEpoch();
+    if (vault.kind !== "team" && epoch !== null) {
+      headers["X-Dolgate-Vault-Epoch"] = String(epoch);
+    }
+    const response = await send({
+      method: vault.kind === "teamMine" ? "PUT" : "POST",
+      path: vaultPath(vault),
+      headers,
+      body: batch,
+    });
+    if (isOk(response.status)) {
+      return "sent";
+    }
+    if (response.status === 413) {
+      return "too-large";
+    }
+    if (response.status === 400 || response.status === 403) {
+      const records = Object.entries(batch).flatMap(([kind, list]) => list.map((record) => ({ kind, id: record.id })));
+      options.onError?.(new SyncRejectedError(vault, response.status, records), vault);
+      return "sent";
+    }
+    throw classify(response, vault);
+  }
+
+  /** 대기열을 올린다. 서버에 보낸 묶음이 있으면 true. */
+  async function push(vault: SyncVault, alive: () => boolean): Promise<boolean> {
+    const entries = await options.outbox(vault);
+    if (entries.length === 0 || !alive()) {
+      return false;
+    }
+    if (!writable(vault)) {
+      await options.markSent(vault, entries);
+      return false;
+    }
+    const payload: Record<string, SyncRecord[]> = {};
+    const byKey = new Map<string, SyncOutboxEntry>();
+    // 로컬에 없어 만들 수 없는 줄과, 서버가 받지 않을 모양의 줄(옛 빌드가 남긴 것) — 보내지 않고 대기열에서 뺀다.
+    const skipped: SyncOutboxEntry[] = [];
+    let malformed = 0;
+    for (const entry of entries) {
+      const record: SyncRecord | null =
+        entry.op === "delete"
+          ? { id: entry.id, encrypted_payload: "", updated_at: entry.deletedAt, deleted_at: entry.deletedAt }
+          : await options.build(vault, entry.kind, entry.id);
+      if (!record || !isPushableSyncRecord(record)) {
+        malformed += record ? 1 : 0;
+        skipped.push(entry);
+        continue;
+      }
+      (payload[entry.kind] ??= []).push(record);
+      byKey.set(`${entry.kind}\0${entry.id}`, entry);
+    }
+    if (!alive()) {
+      return false;
+    }
+    if (malformed > 0) {
+      console.warn("[sync] dropped records the server would reject", { count: malformed });
+    }
+    if (skipped.length > 0) {
+      await options.markSent(vault, skipped);
+    }
+    if (byKey.size === 0) {
+      return false;
+    }
+    const entriesOf = (sent: SyncPushEntry[]) =>
+      sent.flatMap((item) => byKey.get(`${item.kind}\0${item.record.id}`) ?? []);
+    const result = await pushSyncRecordsInBatches(payload, {
+      serverKey: options.serverKey,
+      send: (batch) => sendBatch(vault, batch),
+      onSent: async (sent) => {
+        if (alive()) {
+          await options.markSent(vault, entriesOf(sent));
+        }
+      },
+    });
+    if (result.tooLarge.length > 0 && alive()) {
+      await options.markSent(vault, entriesOf(result.tooLarge));
+      options.onError?.(
+        new SyncTooLargeError(
+          vault,
+          result.tooLarge.map((item) => ({ kind: item.kind, id: item.record.id, bytes: item.bytes })),
+        ),
+        vault,
+      );
+    }
+    return result.batches > 0;
+  }
+
+  async function pull(vault: SyncVault, alive: () => boolean): Promise<void> {
+    const key = syncVaultKey(vault);
+    const cursor = await options.cursor(vault);
+    const epoch = vault.kind === "personal" ? options.personalEpoch() : null;
+    const usable = cursor !== null && cursor.epoch === epoch && !forceFull.has(key);
+    const headers: Record<string, string> = {};
+    if (usable) {
+      headers["If-None-Match"] = formatSyncRevisionEtag(cursor.revision);
+    }
+    const since = usable ? String(cursor.revision) : "";
+    const path =
+      vault.kind === "personal"
+        ? `/sync?since=${since}&epoch=${epoch ?? ""}`
+        : vault.kind === "team"
+          ? `${vaultPath(vault)}?since=${since}`
+          : vaultPath(vault);
+    const response = await send({ method: "GET", path, headers });
+    if (response.status === 304) {
+      return;
+    }
+    if (!isOk(response.status)) {
+      throw classify(response, vault);
+    }
+    let answer: SyncRemoteAnswer;
+    if (isChangesAnswer(response.body)) {
+      answer = {
+        records: response.body.records,
+        full: response.body.full,
+        cursor: { revision: response.body.revision, epoch },
+      };
+    } else {
+      const revision = parseSyncRevisionEtag(response.etag) ?? (vault.kind === "personal" ? watchRevision : null);
+      answer = {
+        records: snapshotRecords(response.body),
+        full: true,
+        cursor: revision === null ? null : { revision, epoch },
+      };
+    }
+    if (!alive()) {
+      return;
+    }
+    const changed = await options.applyRemote(vault, answer, writable(vault));
+    forceFull.delete(key);
+    if (changed) {
+      options.onChanged?.(vault);
+    }
+  }
+
+  async function pass(alive: () => boolean): Promise<void> {
+    const all = dirtyAll;
+    const teams = dirtyTeams || all;
+    const vaults = all ? null : [...dirtyVaults.values()];
+    const onlyEdited = all ? new Set<string>() : new Set(editOnly);
+    const stateAfter = nextTeamsState;
+    dirtyAll = false;
+    dirtyTeams = false;
+    dirtyVaults.clear();
+    editOnly.clear();
+    nextTeamsState = null;
+
+    if (teams) {
+      await refreshTeams(alive, all);
+    }
+    for (const vault of vaults ?? allVaults()) {
+      if (!alive()) {
+        return;
+      }
+      if (!isOpen(vault) || outdated.has(syncVaultKey(vault))) {
+        continue;
+      }
+      try {
+        if ((await options.cursor(vault)) === null) {
+          // 처음 맞추는 볼트는 받기부터 — 서버와 같은 로컬 레코드를 다시 올리지 않고, 서버가 더 새로운 것은 받는다.
+          await pull(vault, alive);
+          await push(vault, alive);
+        } else if ((await push(vault, alive)) || !onlyEdited.has(syncVaultKey(vault))) {
+          await pull(vault, alive);
+        }
+        // 받은 통째 답에서 서버에 없던 로컬 레코드가 올릴 것이 됐는데 이 판에서 못 올렸다 — 다음 판에 올린다.
+        if (alive() && (await options.outbox(vault)).length > 0) {
+          markVault(vault);
+        }
+      } catch (error) {
+        if (error instanceof TeamGoneError) {
+          // 팀에서 빠졌거나 팀이 지워졌다 — 팀 목록이 알려 준다(빠진 팀의 로컬 데이터는 applyTeams 가 지운다).
+          dirtyTeams = true;
+          continue;
+        }
+        if (error instanceof OutdatedError) {
+          outdated.add(syncVaultKey(vault));
+          options.onStopped?.({ reason: "outdated", vault });
+          continue;
+        }
+        throw error;
+      }
+    }
+    if (stateAfter !== null) {
+      teamsState = stateAfter;
+    }
+  }
+
+  /** 감시 답을 커서와 견줘 맞출 볼트를 적는다. 다른 것이 있으면 true. */
+  async function compare(answer: WatchAnswer): Promise<boolean> {
+    let changed = false;
+    if (typeof answer.revision === "number") {
+      watchRevision = answer.revision;
+      const personal = await options.cursor(PERSONAL_VAULT);
+      if (personal?.revision !== answer.revision || personal.epoch !== options.personalEpoch()) {
+        markVault(PERSONAL_VAULT);
+        changed = true;
+      }
+    }
+    if (typeof answer.teamsState !== "string") {
+      return changed;
+    }
+    if (answer.teamsRevision !== teamsRevision) {
+      dirtyTeams = true;
+      changed = true;
+    }
+    for (const teamId of openTeams.keys()) {
+      const state = answer.teams?.[teamId];
+      if (!state) {
+        dirtyTeams = true;
+        changed = true;
+        continue;
+      }
+      const team: SyncVault = { kind: "team", teamId };
+      const mine: SyncVault = { kind: "teamMine", teamId };
+      if (!outdated.has(syncVaultKey(team)) && (await options.cursor(team))?.revision !== state.revision) {
+        markVault(team);
+        changed = true;
+      }
+      if (!outdated.has(syncVaultKey(mine)) && (await options.cursor(mine))?.revision !== state.privateRevision) {
+        markVault(mine);
+        changed = true;
+      }
+    }
+    if (changed) {
+      nextTeamsState = answer.teamsState;
+    } else {
+      teamsState = answer.teamsState;
+    }
+    return changed;
+  }
+
+  /** 감시 한 번. 바뀐 것이 있으면 "changed", 없거나 시간이 다 됐으면 "unchanged", 깨웠으면 "woken". */
+  async function watchOnce(): Promise<"changed" | "unchanged" | "woken"> {
+    const personal = await options.cursor(PERSONAL_VAULT);
+    const headers: Record<string, string> = {};
+    if (personal && personal.epoch === options.personalEpoch()) {
+      headers["If-None-Match"] = formatSyncRevisionEtag(personal.revision);
+    }
+    const controller = new AbortController();
+    const parent = runAbort?.signal;
+    const onParentAbort = () => controller.abort();
+    parent?.addEventListener("abort", onParentAbort);
+    let woken = false;
+    const timer = setTimeout(() => controller.abort(), timing.watchTimeoutMs);
+    const wake = () => {
+      woken = true;
+      controller.abort();
+    };
+    interrupt = wake;
+    let response: SyncHttpResponse;
+    try {
+      response = await options.send({
+        method: "GET",
+        // teams 칸을 주지 않으면 서버는 개인 것만 기다리고 팀 쪽은 답에 싣지 않는다(팀을 끈 기기).
+        path: teamsEnabled() ? `/sync/watch?teams=${encodeURIComponent(teamsState)}` : "/sync/watch",
+        headers,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (controller.signal.aborted) {
+        return woken ? "woken" : "unchanged";
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onParentAbort);
+      if (interrupt === wake) {
+        interrupt = null;
+      }
+    }
+    if (woken) {
+      return "woken";
+    }
+    if (response.status === 304) {
+      return "unchanged";
+    }
+    if (response.status === 404) {
+      // 감시를 모르는 아주 옛 서버 — 잠시 뒤 개인 볼트를 받는다(예전 30초 폴링).
+      await pause(timing.noWatchPollMs);
+      markVault(PERSONAL_VAULT);
+      return "changed";
+    }
+    if (!isOk(response.status)) {
+      throw classify(response, null);
+    }
+    return (await compare(response.body as WatchAnswer)) ? "changed" : "unchanged";
+  }
+
+  async function run(gen: number): Promise<void> {
+    const alive = () => running && gen === generation;
+    let failures = 0;
+    let quickAnswers = 0;
+    /** 감시를 기다리지 않고 잇달아 돈 판의 수. 감시가 기다렸거나(그대로) 이 기기가 깨우면 0 이 된다. */
+    let passesInARow = 0;
+    const stopWith = (stop: SyncStop) => {
+      if (alive()) {
+        running = false;
+        generation += 1;
+        runAbort?.abort();
+        options.onStopped?.(stop);
+      }
+      releaseSettled();
+    };
+    while (alive()) {
+      try {
+        if (hasDirty()) {
+          isSettled = false;
+          if (passesInARow >= BACK_TO_BACK_PASSES) {
+            // 쉬는 동안 기다리던 쪽(settled)을 풀어 준다 — 판이 실패할 때와 같다(지금 동기화가 끝없이 기다리지 않게).
+            releaseWaiters();
+            await pause(timing.retryMs[Math.min(passesInARow - BACK_TO_BACK_PASSES, timing.retryMs.length - 1)]);
+            if (!alive()) {
+              break;
+            }
+          }
+          passesInARow += 1;
+          await pass(alive);
+          failures = 0;
+          if (!hasDirty() && alive()) {
+            options.onIdle?.();
+          }
+          continue;
+        }
+        releaseSettled();
+        const started = Date.now();
+        const outcome = await watchOnce();
+        if (outcome !== "changed") {
+          // 감시가 기다렸거나 이 기기가 깨웠다 — 되풀이가 아니다.
+          passesInARow = 0;
+        }
+        if (outcome !== "unchanged") {
+          quickAnswers = 0;
+          continue;
+        }
+        if (Date.now() - started < timing.quickAnswerMs) {
+          // 서버(또는 앞단)가 기다려 주지 않는다 — 다음 감시를 늦춘다.
+          const delay = timing.retryMs[Math.min(quickAnswers, timing.retryMs.length - 1)];
+          quickAnswers += 1;
+          await pause(Math.min(delay, timing.noWatchPollMs));
+        } else {
+          quickAnswers = 0;
+        }
+      } catch (error) {
+        if (!alive()) {
+          break;
+        }
+        if (error instanceof SyncStopError) {
+          stopWith(error.stop);
+          return;
+        }
+        options.onError?.(error, null);
+        const delay = timing.retryMs[Math.min(failures, timing.retryMs.length - 1)];
+        failures += 1;
+        // 실패한 판 뒤에는 아래에서 쉰다 — 잇달아 돈 판으로 세지 않는다.
+        passesInARow = 0;
+        isSettled = false;
+        releaseWaiters();
+        await pause(delay);
+        dirtyAll = true;
+        teamsState = "";
+        nextTeamsState = null;
+      }
+    }
+    releaseSettled();
+  }
+
+  return {
+    start() {
+      if (running) {
+        return;
+      }
+      running = true;
+      generation += 1;
+      runAbort = new AbortController();
+      dirtyAll = true;
+      teamsState = "";
+      nextTeamsState = null;
+      outdated.clear();
+      isSettled = false;
+      void run(generation);
+    },
+    stop() {
+      if (!running) {
+        return;
+      }
+      running = false;
+      generation += 1;
+      runAbort?.abort();
+      interrupt?.();
+      releaseSettled();
+    },
+    wake(reason, vault) {
+      if (!running) {
+        return;
+      }
+      if (reason === "localEdit" && vault) {
+        const key = syncVaultKey(vault);
+        if (!dirtyVaults.has(key)) {
+          dirtyVaults.set(key, vault);
+          editOnly.add(key);
+        }
+      } else {
+        dirtyAll = true;
+      }
+      isSettled = false;
+      interrupt?.();
+    },
+    settled() {
+      if (!running || (isSettled && !hasDirty())) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => settledWaiters.push(resolve));
+    },
+  };
+}

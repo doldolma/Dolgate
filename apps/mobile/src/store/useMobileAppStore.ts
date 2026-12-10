@@ -1,6 +1,10 @@
 import { Buffer } from 'buffer';
 import { create } from 'zustand';
-import { createJSONStorage, persist } from 'zustand/middleware';
+import {
+  persist,
+  type PersistStorage,
+  type StorageValue,
+} from 'zustand/middleware';
 import { AppState } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {
@@ -35,8 +39,8 @@ import type {
   SshHostRecord,
   RdpHostRecord,
   VncHostRecord,
-  SyncPayloadV2,
   SyncStatus,
+  SyncStop,
   TailnetPayload,
   VncImageQuality,
   VaultCacheOwner,
@@ -52,13 +56,13 @@ import {
   removeGroupFrom,
   renameGroupIn,
 } from '@dolssh/shared-core';
-import {
-  buildSyncOutboxPayload,
-  enqueueManySyncOutbox,
-  removeSyncOutbox,
-  type SyncOutboxEntry,
-} from '../lib/sync-outbox';
-import { mergeSyncedState } from '../lib/sync-merge';
+import { enqueueManySyncOutbox, type SyncOutboxEntry } from '../lib/sync-outbox';
+import { readServerInfo, serverInfoReader } from '../lib/server-info';
+import { createMobileSync, type MobileSync } from './mobile-sync';
+import { APP_VERSION } from '../lib/app-metadata';
+import { isMobileDeveloperModeOn } from '../lib/developer-mode';
+import { personalSyncRecordLabel, type StoredSyncPosition } from './personal-vault-sync';
+import { deletionTimesAfter, settleStampedRecords } from '../lib/write-times';
 import {
   createProxyAutocompleteExchange,
   type ProxyAutocompleteExchange,
@@ -74,8 +78,6 @@ import {
   normalizeJumpHostIds,
   resolveSshHostTailnetId,
   type ConnectionFailureLayer,
-  isVaultEpochRejectionCode,
-  parseSyncRevisionEtag,
   getAwsEc2HostSshPort,
   isAwsEc2WindowsPlatform,
   isAwsHostKeySecurityError,
@@ -94,12 +96,11 @@ import {
   resolveVaultDescriptorState,
   unwrapVaultDek,
   wrapVaultDek,
-  abortableSleep,
-  startSyncWatchLoop,
-  SYNC_WATCH_FALLBACK_POLL_MS,
+  SyncRejectedError,
+  SyncTooLargeError,
+  writeTimeAfter,
+  type ServerInfoRead,
   type ServerInfoResponse,
-  type SyncWatchLoop,
-  type SyncWatchOutcome,
 } from '@dolssh/shared-core';
 import { fromByteArray, toByteArray } from 'base64-js';
 import {
@@ -107,32 +108,19 @@ import {
   clearStoredAwsProfiles,
   clearStoredAwsSsoTokens,
   clearStoredTailnets,
-  buildHostMutationSyncPayload,
   buildKnownHostRecord,
-  buildLocalStateSyncPayload,
   clearStoredAuthSession,
   clearStoredSecrets,
+  clearStoredTeamSecrets,
   changeRemoteAccountPassword,
   createDefaultMobileSettings,
   createDefaultSyncStatus,
   createLocalId,
   createRandomStateToken,
   createUnauthenticatedState,
-  decodeAwsProfiles,
-  decodeGroups,
-  decodeKnownHosts,
-  isSyncRecordDecryptError,
-  decodeManagedSecrets,
-  decodeSnippets,
-  decodeSupportedHosts,
-  decodeSyncTombstones,
-  decodeTailnets,
   deleteRemoteAccount,
   deriveSecretMetadata,
   fetchExchangeSession,
-  fetchServerInfo,
-  fetchSyncSnapshot,
-  watchSyncChanges,
   getSettingsValidationMessage,
   clearStoredVaultDek,
   loadStoredAwsProfiles,
@@ -142,7 +130,7 @@ import {
   logoutRemoteSession,
   mergePromptedSecrets,
   MobileServerPublicKeyInfo,
-  postSyncSnapshot,
+  describeOversizedSyncRecords,
   postVaultReset,
   postVaultSetup,
   putVaultRewrap,
@@ -160,6 +148,9 @@ import {
   loadStoredAuthSession,
   loadStoredSecrets,
   ApiError,
+  isSessionServer,
+  sessionIssuerServerUrl,
+  type IssuedAuthSession,
 } from '../lib/mobile';
 import {
   getAuthCallbackStateErrorMessage,
@@ -181,9 +172,11 @@ import {
   resumeDroppedActiveSession,
 } from '../lib/session-resume';
 import {
+  AwsKeyRejectedError,
   type AwsSsoBrowserLoginPrompt,
   resolveAwsSessionForHost,
   type ResolvedAwsSessionResult,
+  verifyAwsStaticKey,
 } from '../lib/aws-session';
 import {
   assertSsmManagedInstance,
@@ -192,9 +185,15 @@ import {
   startSsmShellSession,
 } from '../lib/aws-ssm-direct';
 import { appendSessionBanner } from '../lib/terminal-banner';
+import { compareText } from '../lib/text-compare';
 import { AwsSftpHostKeyChallengeError, connectAwsSftp } from '../lib/aws-sftp';
 import { openAwsSsoBrowser } from '../lib/aws-sso-bridge';
 import { closeInAppBrowser, openInAppBrowser } from '../lib/in-app-browser';
+import { fetchTeams } from '../lib/team-api';
+import {
+  compareVaultResetTeams,
+  type VaultResetTeam,
+} from '../lib/vault-reset-teams';
 import {
   cancelSyncedTailnetStart,
   closeSyncedTailnets,
@@ -276,6 +275,38 @@ import {
   type RemoteDesktopSlice,
   type RemoteDesktopSliceState,
 } from './remoteDesktopSlice';
+import {
+  awsProfilesForHost,
+  connectSecretForHost,
+  findHost,
+  findPersonalHost,
+  findPersonalSecret,
+  hostsInVaultOf,
+  knownHostsForHost,
+  listHosts,
+  listVaults,
+  personalKnownHosts,
+  secretForHost,
+  snippetsForHost,
+  tailnetsForHost,
+  teamAwsDeviceKeySlot,
+  teamAwsKeyMissing,
+  teamAwsKeyToEnter,
+  teamIdOfHost,
+  withTrustedKnownHost,
+} from './vault-catalog';
+import {
+  createTeamSync,
+  persistTeamVaultsOnChange,
+  type TeamSync,
+  type TeamSyncSlice,
+} from './team-sync';
+import { createTeamVaultStore } from './team-vault-storage';
+import {
+  createTeamHistory,
+  type SftpCounts,
+  type TeamHistory,
+} from './team-history';
 
 // shared-core 는 코드만 돌려주므로, 사용자에게 보일 문구는 이 앱에서 만들어 던진다.
 function assertVaultPassphrase(passphrase: string): void {
@@ -314,6 +345,8 @@ const SESSION_SNAPSHOT_FLUSH_MS = 750;
  */
 const SESSION_ACTIVITY_THROTTLE_MS = 30_000;
 const STARTUP_REFRESH_TIMEOUT_MS = 3_000;
+/** 초기화 확인 창이 서버의 팀 목록을 기다리는 시간. 넘으면 이 폰이 아는 팀으로 알린다. */
+const VAULT_RESET_TEAMS_TIMEOUT_MS = 4_000;
 const MOBILE_TAILNET_START_TIMEOUT_MS = 3 * 60 * 1_000;
 
 function canonicalizeRdpFingerprint(value: string | null | undefined): string {
@@ -890,12 +923,12 @@ interface MobileAppState {
   syncStatus: SyncStatus;
   groups: GroupRecord[];
   /**
-   * 아직 서버에 밀지 못한 변경.
-   *
-   * 쓰기는 **로컬에 먼저** 반영하고 여기 쌓은 뒤 밀어 본다. 오프라인·로그아웃이면 큐에
-   * 남았다가 다음 기회에 나간다 — 데스크톱이 로컬 DB 에 쓰고 나중에 동기화하는 것과 같다.
+   * 아직 서버에 올리지 못한 지움. 고친 것은 따로 적지 않는다 — '서버에 있는 시각' 표(syncPosition)와 시각이 다른 로컬
+   * 레코드가 올릴 것이다. 지운 레코드는 로컬에 없어 셀 근거가 없으므로 여기 남는다(오프라인에서 지워도 다음에 올라간다).
    */
   syncOutbox: SyncOutboxEntry[];
+  /** 개인 볼트의 동기화 위치(커서·'서버에 있는 시각' 표) — 로컬 목록과 같은 저장에 든다. */
+  syncPosition: StoredSyncPosition | null;
   hosts: HostRecord[];
   awsProfiles: ManagedAwsProfilePayload[];
   tailnets: TailnetPayload[];
@@ -906,6 +939,18 @@ interface MobileAppState {
   snippets: SnippetRecord[];
   knownHosts: KnownHostRecord[];
   secretMetadata: SecretMetadataRecord[];
+  /**
+   * 내 팀들 — 팀마다 받은 것을 따로 담는다(store/team-sync.ts). 위의 개인 칸과 섞지 않는다: 개인 동기화는 목록을
+   * 통째로 올리므로 섞으면 팀 것이 개인 볼트로 샌다. 둘을 함께 찾는 것은 vault-catalog.ts 다.
+   */
+  teamVaults: TeamSyncSlice['teamVaults'];
+  /** 팀마다 받은 비밀값과 내 자격 증명. 저장은 키체인이다(앱 저장소에 남기지 않는다). */
+  teamSecrets: TeamSyncSlice['teamSecrets'];
+  /**
+   * AWS 가 거절한, 이 기기에서 넣은 팀 정적 AWS 키(프로필 id). 실패 화면이 '키 넣기'를 다시 낸다. 옛 키는 지우지
+   * 않고 새 키가 확인될 때 갈아 끼운다. 메모리에만 둔다 — 다시 붙는 데 성공하거나 새 키를 넣으면 지운다.
+   */
+  teamAwsKeyRejections: Record<string, true>;
   sessions: MobileSessionRecord[];
   sftpSessions: MobileSftpSessionRecord[];
   /** 열려 있는 원격 파일 편집기. 한 번에 하나만 띄운다. */
@@ -924,13 +969,6 @@ interface MobileAppState {
   pendingRdpCertificatePrompt: PendingRdpCertificatePromptState | null;
   pendingCredentialPrompt: PendingCredentialPromptState | null;
   pendingCredentialRetry: PendingCredentialRetryState | null;
-  /**
-   * 큐를 밀다 **연달아** 실패한 횟수와 마지막 이유.
-   *
-   * 한 번 실패는 흔하다(잠깐 끊김). 사람에게 알릴 값어치가 있는 것은 다시 시도해도 안 될
-   * 때다. 예전에는 이유를 통째로 삼켜서, 영영 안 올라가는 계정도 화면상으로는 "최신" 이었다.
-   */
-  syncOutboxFailure: { count: number; message: string } | null;
   pendingInteractiveAuthPrompt: PendingInteractiveAuthPromptState | null;
   /** 세션·SFTP 레코드 ID 별 연결 진행. 붙는 중에만 값이 있다. */
   connectionViews: Record<string, MobileConnectionViewState>;
@@ -950,6 +988,11 @@ interface MobileAppState {
   setupVault: (passphrase: string) => Promise<void>;
   unlockVault: (passphrase: string) => Promise<void>;
   resetVault: () => Promise<void>;
+  /**
+   * 동기화 암호를 초기화하면 빠질 팀들(초기화 확인 창의 안내). 서버 목록을 먼저 본다 — 혼자인 팀을 가리고, 이 폰이 아직 모르는
+   * 팀도 알린다. 잠겨 있어도 된다(접근 토큰만 쓴다). 못 읽으면 이 폰이 아는 팀이고 혼자인지는 모른다.
+   */
+  listTeamsLeftOnVaultReset: () => Promise<VaultResetTeam[]>;
   migrateVault: (passphrase: string) => Promise<void>;
   deferVaultMigration: () => void;
   changeVaultPassphrase: (
@@ -993,6 +1036,15 @@ interface MobileAppState {
     enabled: boolean,
   ) => Promise<void>;
   toggleHostFavorite: (hostId: string) => Promise<void>;
+  /**
+   * 그 팀 호스트가 쓰는 팀 정적 AWS 프로필에 이 기기의 키를 넣는다(실패 화면의 '키 넣기'). STS 로 확인해 맞을 때만
+   * 저장한다 — 틀리면 던지고 아무것도 남기지 않는다. AWS 가 거절한 옛 키는 이때 갈아 끼운다. 다시 붙는 것은 부르는
+   * 쪽이 한다.
+   */
+  saveTeamAwsKey: (
+    hostId: string,
+    key: { accessKeyId: string; secretAccessKey: string },
+  ) => Promise<void>;
   deleteHost: (hostId: string) => Promise<void>;
   /**
    * 그룹을 새로 만든다. 호스트가 없는 빈 그룹으로 시작한다 — 홈 목록은 호스트가 0개인
@@ -1202,6 +1254,34 @@ const runtimeSftpSessions = new Map<string, SftpRuntimeSession>();
 const terminalSubscriptionGenerations = new Map<string, number>();
 const pendingSessionConnections = new Set<string>();
 const pendingSftpConnections = new Set<string>();
+/**
+ * 붙는 중인 터미널·SFTP 흐름을 밖에서 멈추는 길(세션 id 별) — 팀에서 빠질 때 쓴다. 아직 런타임이 없는 연결(호스트 키·자격
+ * 증명 창이나 느린 서버를 기다리는 중)에는 런타임을 닫는 길이 닿지 않아, 창이 풀리면 셸을 열고 '연결됨'으로 덮었다. 흐름이
+ * 시작할 때 걸고 끝날 때 뗀다.
+ */
+const connectAborts = new Map<string, () => void>();
+
+/**
+ * 붙는 흐름 하나에 멈춤을 건다. 멈추면 흐름의 표시를 켜고, 엔진이 아직 붙는 중이면(다이얼·인증·창 기다림) 그 자리에서
+ * 거둔다 — 느린 서버가 뒤늦게 답해도 로그인하지 않는다. 돌려준 함수로 뗀다(같은 id 로 뒤에 건 것은 건드리지 않는다).
+ */
+function registerConnectAbort(
+  recordId: string,
+  markAborted: () => void,
+): () => void {
+  const abort = () => {
+    markAborted();
+    void getEngine()
+      .cancelConnect(recordId)
+      .catch(() => undefined);
+  };
+  connectAborts.set(recordId, abort);
+  return () => {
+    if (connectAborts.get(recordId) === abort) {
+      connectAborts.delete(recordId);
+    }
+  };
+}
 type PendingTailnetConnection = {
   requestId: string;
   tailnetId: string;
@@ -1224,31 +1304,68 @@ const runtimeSnapshotFlushTimers = new Map<
 let runtimeSubscriptionCounter = 0;
 
 let initializePromise: Promise<void> | null = null;
-let syncPromise: Promise<void> | null = null;
-// 진행 중 syncPromise 가 캡처한 볼트 세대. 세대가 다르면 그 결과는 버려질 예정이므로
-// 새 호출자는 기다렸다가 새로 돈다(잠금해제 직후의 pull 이 stale dedup 으로 유실 방지).
-let syncPromiseGeneration = 0;
 let offlineRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
 let offlineRecoveryAttempt = 0;
 let offlineRecoveryInFlight = false;
 let offlineRecoveryKey: string | null = null;
+// 서버 기다리기. 앱을 켤 때 토큰 갱신이 서버의 판정을 받지 못했고(연결 실패·시간 초과·5xx·앞단 프록시의
+// 429·404·HTML) 오프라인 임대도 끝났을 때다. 로그인 화면을 보이되 아무것도 지우지 않고, 저장 세션으로 뒤에서
+// 다시 묻다가 서버가 받아 주면 저절로 로그인 상태로 돌아온다(데스크톱 auth-service 의 enterServerWait 와 같다).
+// 로그인 화면이라 auth.session 은 비어 있으므로 다시 물을 세션은 여기 따로 든다.
+let serverWait: { session: AuthSession; serverUrl: string } | null = null;
+let serverWaitTimer: ReturnType<typeof setTimeout> | null = null;
+let serverWaitAttempt = 0;
 let secureStateRestoreVersion = 0;
 // 진행 중인 비밀 복원. pull 이 복원보다 먼저 도착하면 그 시점의 secretsByRef 가 비어 있어,
 // 병합이 "로컬에 없다" 고 보고 서버 것으로 Keychain 을 덮어쓴다 — 아직 안 올린 비밀이
 // 저장소에서 지워진다. 적용 전에 이 프라미스를 기다려 그 경합을 없앤다.
 let secureStateRestorePromise: Promise<void> | null = null;
-// 마지막으로 서버와 맞춘 리비전(ETag). 폴링의 If-None-Match 로 보내 변경 없으면 304 로
-// 조기 종료한다. 메모리에만 두고, 로그아웃/계정교체 시 초기화한다.
-let lastSyncRevision: string | null = null;
-// 볼트 전이(설정/잠금해제/초기화/세대 교체) 세대 토큰. in-flight sync 는 시작 시점의
-// 값을 캡처하고, 완료 시 달라져 있으면 결과를 버린다 — 잠긴 상태에서 시작된 sync 가
-// 방금 잠금해제/재설정된 상태를 덮어쓰는 레이스를 막는다.
-let vaultSyncGeneration = 0;
-// 다른 기기의 변경을 기다리는 루프(포그라운드에서만 돈다) + 포그라운드 리스너 정리 함수.
-let syncWatchLoop: SyncWatchLoop | null = null;
-// 서버가 변경 대기(GET /sync/watch)를 지원하는가 — 서버 URL 별로 기억한다. 동기화 때 읽는
-// /api/info 로 알게 되고, 대기 요청이 404 등을 받으면 지원하지 않는 것으로 바꾼다.
-let syncWatchSupport: { serverUrl: string; supported: boolean } | null = null;
+// 동기화 루프(store/mobile-sync.ts) — 로그인 + 볼트 풀림 + 비밀값 복원 끝 + 앱이 앞에 있을 때만 돈다. 스토어를 만들 때
+// 하나 생긴다.
+let mobileSync: MobileSync | null = null;
+// 팀 받기(store/team-sync.ts). 스토어를 만들 때 하나 생긴다 — 토큰 갱신 등 스토어 안의 것을 쓴다.
+let teamSync: TeamSync | null = null;
+// 팀 기록(store/team-history.ts) — 팀 호스트 접속의 시작·끝을 팀에 남긴다. 앱을 켤 때(initializeApp) 지켜보기 시작한다.
+let teamHistory: TeamHistory | null = null;
+/** 로그아웃 직전 팀 기록의 끝 줄을 올려 보는 시간. 못 올린 것은 버린다(팀 데이터와 함께). */
+const TEAM_HISTORY_LOGOUT_FLUSH_MS = 2000;
+// 팀 칸은 앱 상태의 한 값에 넣지 않고 팀마다 나눠 둔다(store/team-vault-storage.ts).
+let teamVaultStore = createTeamVaultStore(AsyncStorage);
+// 저장된 앱 상태를 못 읽어 기본값으로 시작했는가(안드로이드는 한 값이 2MB 를 넘으면 못 읽는다). 그러면 설정의 서버
+// 주소도 기본값이라, 어느 서버 것인지 모르는 옛 세션은 쓰지 않는다(initializeApp).
+let persistedStateUnreadable = false;
+
+/**
+ * 앱 상태 저장소 — 앱 상태는 한 키에, 팀 칸은 팀마다 따로 읽어 함께 돌려준다. 앱 상태를 못 읽어도 팀 칸은 읽는다(그 팀이 어느
+ * 계정 것인지는 initializeApp 이 세션으로 가린다). 옛 저장 모양(앱 상태 안의 teamVaults)은 그대로 돌려주고, 다음 쓰기가 옮긴다.
+ */
+function createAppStateStorage<S>(): PersistStorage<S> {
+  return {
+    getItem: async name => {
+      let value: StorageValue<S> | null = null;
+      try {
+        const raw = await AsyncStorage.getItem(name);
+        value = raw === null ? null : (JSON.parse(raw) as StorageValue<S>);
+      } catch (error) {
+        persistedStateUnreadable = true;
+        console.warn('Failed to read the persisted app state.', error);
+      }
+      const teamVaults = await teamVaultStore.load().catch(error => {
+        console.warn('Failed to read the persisted team vaults.', error);
+        return null;
+      });
+      if (teamVaults === null) {
+        return value;
+      }
+      return {
+        version: value?.version ?? 0,
+        state: { ...(value?.state ?? {}), teamVaults } as S,
+      };
+    },
+    setItem: (name, value) => AsyncStorage.setItem(name, JSON.stringify(value)),
+    removeItem: name => AsyncStorage.removeItem(name),
+  };
+}
 let appStateSubscription: { remove: () => void } | null = null;
 let pendingServerKeyResolver: ((accepted: boolean) => void) | null = null;
 let pendingCredentialResolver:
@@ -1371,11 +1488,6 @@ function getTailnetFailureMessage(
   return t('store.tailnetConnectFailed');
 }
 
-function stopSyncPolling(): void {
-  syncWatchLoop?.stop();
-  syncWatchLoop = null;
-}
-
 // pull 을 돌려도 되는 상태인지 — 인증 + 볼트가 잠금해제(v2) 또는 legacy(v1, 세션 키로 동기화
 // 가능). 데스크톱(App.tsx)과 동일 기준. 로그아웃/잠김/설정필요 상태에서는 폴링하지 않는다.
 function shouldPollSync(
@@ -1387,126 +1499,18 @@ function shouldPollSync(
   );
 }
 
-// 다른 기기의 변경을 기다리다 바뀌면 당긴다(서버 롱폴링). 서버가 대기를 모르면 30초마다
-// 당긴다 — 롱폴링 이전과 같다.
-function startSyncPolling(): void {
-  if (syncWatchLoop) {
-    return;
-  }
-  syncWatchLoop = startSyncWatchLoop({
-    watch: watchForSyncChanges,
-    onChange: async () => {
-      const state = useMobileAppStore.getState();
-      if (!shouldPollSync(state)) {
-        return true;
-      }
-      // 중복은 syncWithSession 의 syncPromise 가이드가 막는다. 오류는 syncStatus 에 남는다.
-      await state.syncNow().catch(() => undefined);
-      return useMobileAppStore.getState().syncStatus.status === 'ready';
-    },
-  });
-}
-
-function noteSyncWatchSupport(
-  serverUrl: string,
-  info: ServerInfoResponse | 'unsupported' | null,
-): void {
-  if (info === null) {
-    return;
-  }
-  syncWatchSupport = {
-    serverUrl,
-    supported: info !== 'unsupported' && info.capabilities?.sync?.watch === true,
-  };
-}
-
-async function resolveSyncWatchSupport(serverUrl: string): Promise<boolean> {
-  if (syncWatchSupport?.serverUrl !== serverUrl) {
-    // /api/info 가 아예 없는 서버는 확실한 구버전이다. 그 밖의 실패는 모르는 채로 둔다.
-    const info = await fetchServerInfo(serverUrl).catch(error =>
-      error instanceof ApiError &&
-      [404, 405, 501].includes(error.status ?? 0)
-        ? ('unsupported' as const)
-        : null,
-    );
-    noteSyncWatchSupport(serverUrl, info);
-  }
-  return (
-    syncWatchSupport?.serverUrl === serverUrl && syncWatchSupport.supported
-  );
-}
-
-/**
- * 한 번 기다린다 — 대기 루프의 watch.
- *
- * - 당길 수 없는 상태(로그아웃·잠김)면 요청 없이 쉬었다 'unchanged'.
- * - 서버가 대기를 모르거나 아직 모르면 30초 쉬었다 'changed'(예전 30초 폴링과 같다).
- * - 401 이면 'changed' — 당기기(syncNow)가 토큰을 갱신한다.
- * - 서버가 대기를 모른다고 하면(404 등) 옛 서버처럼 30초 폴링으로 물러선다.
- */
-async function watchForSyncChanges(
-  signal: AbortSignal,
-): Promise<SyncWatchOutcome> {
-  const state = useMobileAppStore.getState();
-  const session = state.auth.session;
-  const serverUrl = state.settings.serverUrl;
-  if (!session || !shouldPollSync(state)) {
-    await abortableSleep(SYNC_WATCH_FALLBACK_POLL_MS, signal).catch(
-      () => undefined,
-    );
-    return 'unchanged';
-  }
-  if (!(await resolveSyncWatchSupport(serverUrl))) {
-    await abortableSleep(SYNC_WATCH_FALLBACK_POLL_MS, signal);
-    return 'changed';
-  }
-  try {
-    const result = await watchSyncChanges(
-      serverUrl,
-      session.tokens.accessToken,
-      lastSyncRevision,
-      signal,
-    );
-    if (!result.changed) {
-      return 'unchanged';
-    }
-    // 이미 그 리비전을 적용했다면(자기 push 의 메아리) 당길 것이 없다.
-    return result.etag !== null && result.etag === lastSyncRevision
-      ? 'unchanged'
-      : 'changed';
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 401) {
-      return 'changed';
-    }
-    if (
-      error instanceof ApiError &&
-      [404, 405, 501].includes(error.status ?? 0)
-    ) {
-      // 서버가 대기를 모른다 — 옛 버전으로 되돌려졌다. 재시도만 하면 그동안 아무것도 당기지
-      // 않는다. 옛 서버처럼 30초 폴링으로 물러선다. 당길 때 /api/info 를 다시 읽으므로 서버가
-      // 다시 올라오면 롱폴링으로 돌아온다.
-      syncWatchSupport = { serverUrl, supported: false };
-      await abortableSleep(SYNC_WATCH_FALLBACK_POLL_MS, signal);
-      return 'changed';
-    }
-    throw error;
-  }
-}
-
-// 동기화 라이프사이클을 앱 수명 동안 한 번 설정한다: 포그라운드 복귀 시 즉시 pull + 변경 대기
-// 시작, 백그라운드로 가면 대기를 끊는다(배터리 — iOS 는 어차피 앱을 멈춘다).
-function ensureSyncPollingLifecycle(): void {
+// 동기화 라이프사이클을 앱 수명 동안 한 번 설정한다: 앞으로 오면 루프를 띄우고 한 판 맞추며, 뒤로 가면 루프를 멈춘다
+// (배터리 — iOS 는 어차피 앱을 멈춘다). 루프가 서 있는 동안은 감시 하나가 다른 기기의 변경을 기다린다.
+function ensureSyncLifecycle(): void {
   if (!appStateSubscription) {
     appStateSubscription = AppState.addEventListener('change', nextState => {
       if (nextState === 'active') {
         const state = useMobileAppStore.getState();
-        // 로그아웃 상태에서 포그라운드 복귀 시 유휴 타이머를 돌리지 않는다.
+        // 로그아웃·잠김 상태에서는 맞추지 않는다.
         if (shouldPollSync(state)) {
-          startSyncPolling();
-          // 비밀 복원이 실패한 채였다면 여기서 다시 시도한다. 그것이 안 풀리면 큐를
-          // 밀지 않으므로, 이 한 줄이 없으면 앱을 껐다 켜기 전엔 동기화가 멈춰 있다.
+          // 비밀 복원이 실패한 채였다면 여기서 다시 시도한다. 복원 전에는 루프가 서지 않으므로, 이 한 줄이 없으면 앱을
+          // 껐다 켜기 전엔 동기화가 멈춰 있다.
           state.ensureSecureStateRestored();
-          // 큐를 먼저 미는 것은 syncNow 가 보장한다(syncWithSession 앞머리).
           void state.syncNow().catch(() => undefined);
         }
         resumeDroppedActiveSession({
@@ -1533,7 +1537,7 @@ function ensureSyncPollingLifecycle(): void {
           }
         }
       } else {
-        stopSyncPolling();
+        mobileSync?.stop();
         // Pause all live remote desktop sessions on background
         const state = useMobileAppStore.getState();
         for (const rdSession of getLiveRemoteDesktopSessions(
@@ -1549,9 +1553,6 @@ function ensureSyncPollingLifecycle(): void {
       }
     });
   }
-  if (AppState.currentState === 'active') {
-    startSyncPolling();
-  }
 }
 
 // 서버 capability 불리언 → supported/unsupported/unknown 3-state. undefined(=서버 미응답)
@@ -1560,38 +1561,18 @@ function toServerSupport(cap: boolean | undefined): AwsProfilesServerSupport {
   return cap === true ? 'supported' : cap === false ? 'unsupported' : 'unknown';
 }
 
-// 스냅샷의 전체 레코드 수(tombstone 포함) — "서버가 진짜 비어 있는가" 판정에 쓴다.
-// 사용자가 데이터를 전부 삭제한 경우는 tombstone 이 남아 0 이 되지 않는다. 0 은 초기화
-// (hard delete) 직후나 서버 유실뿐이다.
-function countSyncPayloadRecords(payload: SyncPayloadV2): number {
-  return (
-    (payload.groups?.length ?? 0) +
-    (payload.hosts?.length ?? 0) +
-    (payload.secrets?.length ?? 0) +
-    (payload.knownHosts?.length ?? 0) +
-    (payload.portForwards?.length ?? 0) +
-    (payload.dnsOverrides?.length ?? 0) +
-    (payload.tailnets?.length ?? 0) +
-    (payload.preferences?.length ?? 0) +
-    (payload.awsProfiles?.length ?? 0) +
-    (payload.snippets?.length ?? 0) +
-    (payload.workspaces?.length ?? 0)
-  );
-}
-
+// 이름 정렬은 한 번 만든 collator 로 한다(lib/text-compare.ts — localeCompare 와 같은 결과, 많으면 훨씬 빠르다).
 function sortHosts(hosts: HostRecord[]): HostRecord[] {
-  return [...hosts].sort((left, right) =>
-    left.label.localeCompare(right.label),
-  );
+  return [...hosts].sort((left, right) => compareText(left.label, right.label));
 }
 
 function sortGroups(groups: GroupRecord[]): GroupRecord[] {
-  return [...groups].sort((left, right) => left.path.localeCompare(right.path));
+  return [...groups].sort((left, right) => compareText(left.path, right.path));
 }
 
 function sortKnownHosts(knownHosts: KnownHostRecord[]): KnownHostRecord[] {
   return [...knownHosts].sort((left, right) => {
-    const hostComparison = left.host.localeCompare(right.host);
+    const hostComparison = compareText(left.host, right.host);
     if (hostComparison !== 0) {
       return hostComparison;
     }
@@ -1756,6 +1737,14 @@ function vaultKdfDescriptorsEqual(
 
 // 저장된 세션에서 볼트 상태를 복원한다. E2EE(v2) 잠금해제는 서버 없이도 keychain 의
 // DEK 캐시(또는 동기화 암호 입력)만으로 가능해 오프라인 경로에서도 동작한다.
+/** 이 볼트 상태로 개인 데이터를 풀 수 있는가 — 잠금 해제됐거나, 옮길 필요가 없는 옛 v1 볼트. 아니면 게이트 화면이 뜬다. */
+function canDecryptVault(state: MobileVaultState): boolean {
+  return (
+    state.status === 'unlocked' ||
+    (state.status === 'legacy' && !state.migrationRequired)
+  );
+}
+
 async function resolveVaultStateForSession(
   session: AuthSession,
   currentVault: MobileVaultState,
@@ -2473,8 +2462,37 @@ function isOfflineLeaseActive(
   return new Date(session.offlineLease.expiresAt).getTime() > Date.now();
 }
 
-function isLikelyNetworkError(error: unknown): boolean {
-  return !(error instanceof ApiError) || typeof error.status !== 'number';
+/**
+ * 동기화 루프의 실패를 가른다. 끊김은 fetch 가 던진 것(RN 은 'Network request failed' TypeError)과 끊은 요청뿐이다 — 루프가 던지는
+ * 서버 오류(SyncHttpError: 5xx·429 등)는 서버의 답이고, 그 밖의 TypeError·SyntaxError 는 받은 것의 모양이 틀린 것이다(새 서버
+ * 형식 등 — 다시 해도 낫지 않는다).
+ */
+function classifySyncLoopError(error: unknown): 'network' | 'unreadable' | 'other' {
+  if (error instanceof Error && error.name === 'AbortError') {
+    return 'network';
+  }
+  if (error instanceof TypeError) {
+    return /network|fetch|timed? ?out|offline|connection/i.test(error.message) ? 'network' : 'unreadable';
+  }
+  if (error instanceof SyntaxError) {
+    return 'unreadable';
+  }
+  return 'other';
+}
+
+// 서버가 이 토큰을 거절했는가 — 401·403 만이다. 연결 실패·시간 초과·5xx·앞단 프록시의 429·404·413·HTML 은
+// 서버의 판정이 아니라서, 그것으로 로그아웃하거나 기기에 남은 것을 지우면 안 된다(데스크톱 auth-service 의
+// isUnconfirmedSessionError 와 같은 규칙). 앱 시작과 세션 복구에서만 쓴다 — 동기화 실패 길은
+// classifySyncLoopError 로 따로 판단한다.
+function isSessionRejectedError(error: unknown): boolean {
+  return (
+    error instanceof ApiError && (error.status === 401 || error.status === 403)
+  );
+}
+
+// 이 앱 버전으로는 세션을 줄 수 없다는 서버의 답(426)이다. 업데이트하면 남긴 토큰으로 이어진다.
+function isClientOutdatedError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 426;
 }
 
 function getUnknownErrorMessage(error: unknown): string {
@@ -2524,6 +2542,7 @@ function createEmptyProtectedState(): Pick<
   | 'vault'
   | 'groups'
   | 'syncOutbox'
+  | 'syncPosition'
   | 'hosts'
   | 'awsProfiles'
   | 'tailnets'
@@ -2531,6 +2550,9 @@ function createEmptyProtectedState(): Pick<
   | 'knownHosts'
   | 'secretMetadata'
   | 'secretsByRef'
+  | 'teamVaults'
+  | 'teamSecrets'
+  | 'teamAwsKeyRejections'
   | 'sessions'
   | 'sftpSessions'
   | 'sftpTransfers'
@@ -2544,6 +2566,7 @@ function createEmptyProtectedState(): Pick<
     vault: { status: 'none' },
     groups: [],
     syncOutbox: [],
+    syncPosition: null,
     hosts: [],
     awsProfiles: [],
     tailnets: [],
@@ -2551,6 +2574,9 @@ function createEmptyProtectedState(): Pick<
     knownHosts: [],
     secretMetadata: [],
     secretsByRef: {},
+    teamVaults: [],
+    teamSecrets: {},
+    teamAwsKeyRejections: {},
     sessions: [],
     sftpSessions: [],
     sftpTransfers: [],
@@ -2612,6 +2638,30 @@ function getKnownHostStatus(
   }
 
   return { status: 'untrusted', existing: null };
+}
+
+/**
+ * 요청 창에서 내가 넣은 비밀값 칸만 — 비운 칸으로 내 자격 증명의 다른 값을 지우지 않고, 팀 비밀값과 같은 칸(창이
+ * 미리 채워 돌려준 것)은 옮기지 않는다. 옮기면 팀이 바꿔도 내 낡은 사본이 먼저 쓰인다 — 데스크톱
+ * persistMyHostCredentials 와 같다.
+ */
+function typedSecretFields(
+  input: HostSecretInput,
+  team: LoadedManagedSecretPayload | undefined,
+): HostSecretInput {
+  const fields: HostSecretInput = {};
+  for (const field of [
+    'password',
+    'passphrase',
+    'privateKeyPem',
+    'certificateText',
+  ] as const) {
+    const value = input[field];
+    if (value && value !== team?.[field]) {
+      fields[field] = value;
+    }
+  }
+  return fields;
 }
 
 function disconnectRuntimeSession(sessionId: string): void {
@@ -2754,8 +2804,12 @@ export const useMobileAppStore = create<MobileAppState>()(
         // runtime teardown here so a new caller cannot clear credentials while
         // old-account sockets or Tailnet authorization attempts remain alive.
         await disconnectAllRuntimeSessions();
+        mobileSync?.stop();
         const tasks: Array<Promise<unknown>> = [
           clearStoredSecrets(),
+          clearStoredTeamSecrets(),
+          // 팀 기록의 대기열도 그 계정·서버의 것이다 — 다른 계정이나 서버로 보내지 않는다.
+          teamHistory?.purge() ?? Promise.resolve(),
           clearStoredAwsProfiles(),
           clearStoredAwsSsoTokens(),
           clearStoredTailnets(),
@@ -2767,6 +2821,8 @@ export const useMobileAppStore = create<MobileAppState>()(
         await Promise.allSettled(tasks);
       };
 
+      // 세션을 뒤에서 되살리는 두 루프(오프라인 복구·서버 기다리기)를 함께 멈춘다. 로그인·로그아웃·서버
+      // 바꾸기·앱 시작처럼 세션 경계가 바뀌는 곳이 모두 이것을 부르므로, 서버 기다리기도 여기서 끝낸다.
       const clearOfflineRecoveryLoop = () => {
         if (offlineRecoveryTimer) {
           clearTimeout(offlineRecoveryTimer);
@@ -2775,15 +2831,19 @@ export const useMobileAppStore = create<MobileAppState>()(
         offlineRecoveryAttempt = 0;
         offlineRecoveryInFlight = false;
         offlineRecoveryKey = null;
+        if (serverWaitTimer) {
+          clearTimeout(serverWaitTimer);
+          serverWaitTimer = null;
+        }
+        serverWait = null;
+        serverWaitAttempt = 0;
       };
 
-      // 계정/서버 경계가 바뀌면 이전 대상에 속한 조건부 GET 표식과 진행 중 sync 결과를
-      // 함께 무효화한다. syncPromise 자체를 비우면 이전 promise의 finally가 새 promise를
-      // 지울 수 있으므로 generation guard로 결과만 폐기한다.
+      // 계정/서버 경계가 바뀌면 동기화 루프를 멈춘다(다음 루프는 새 문맥으로 선다). 받는 중이던 것은 루프가 버린다.
       const invalidateSyncRuntime = () => {
-        lastSyncRevision = null;
-        vaultSyncGeneration += 1;
-        stopSyncPolling();
+        mobileSync?.stop();
+        // 계정·서버가 바뀌면(로그아웃 포함) 서버 정보도 새로 읽는다.
+        serverInfoReader.clear();
       };
 
       const clearPromptState = () => {
@@ -2807,7 +2867,6 @@ export const useMobileAppStore = create<MobileAppState>()(
           pendingRdpCertificatePrompt: null,
           pendingCredentialPrompt: null,
           pendingCredentialRetry: null,
-          syncOutboxFailure: null,
           pendingInteractiveAuthPrompt: null,
           pendingStartupCommandPrompt: null,
           connectionViews: {},
@@ -2843,7 +2902,6 @@ export const useMobileAppStore = create<MobileAppState>()(
           pendingRdpCertificatePrompt: null,
           pendingCredentialPrompt: null,
           pendingCredentialRetry: null,
-          syncOutboxFailure: null,
           pendingInteractiveAuthPrompt: null,
           pendingStartupCommandPrompt: null,
           connectionViews: {},
@@ -2883,6 +2941,305 @@ export const useMobileAppStore = create<MobileAppState>()(
             throw error;
           }
         };
+
+      // 팀은 E2EE(v2) 볼트가 풀려 있을 때만 받는다 — 팀 키가 내 개인 DEK 로 감싸여 있다. 옛 v1 볼트는 팀이 없다.
+      teamSync = createTeamSync({
+        getState: () => get(),
+        setState: patch => set(patch),
+        send: request =>
+          mobileSync
+            ? mobileSync.request(request)
+            : Promise.reject(new Error(t('store.onlineOnly'))),
+        onLocalEdit: vault => {
+          set(state => ({ syncStatus: { ...state.syncStatus, pendingPush: true } }));
+          mobileSync?.wake('localEdit', vault);
+        },
+        onTeamForgotten: (teamId, hostIds) => {
+          // 그 팀에는 더 올릴 수 없다 — 끝 줄도 남기지 않는다(데스크톱 기록 화면이 빠진 때를 끝으로 그린다).
+          teamHistory?.forgetTeam(teamId);
+          void closeTeamHostConnections(hostIds).catch(error => {
+            console.warn('Failed to close team host connections.', error);
+          });
+        },
+      });
+
+      teamHistory = createTeamHistory({
+        subscribe: listener => useMobileAppStore.subscribe(listener),
+        send: (teamId, events) =>
+          teamSync?.sendTeamEvents(teamId, events) ??
+          Promise.resolve('not-open'),
+        storage: AsyncStorage,
+      });
+
+      // 이 판에서 못 올린 레코드(너무 큼·거절)를 알렸다 — 판이 끝났다고 그 알림을 지우지 않는다(다음 판까지 둔다).
+      let droppedInPass = false;
+      // 이어진 실패 수 — 한 번 실패는 흔하다(잠깐 끊김). 다시 해도 안 될 때 화면에 오류를 보인다(예전 폰과 같다).
+      let failuresInARow = 0;
+
+      /** 서버 정보로 이 서버가 무엇을 아는지 상태에 적는다(AWS·E2EE 등). 못 읽었으면(null) 앞서 안 것을 그대로 둔다. */
+      const applyServerInfoStatus = (read: ServerInfoRead | null) => {
+        if (!read) {
+          return;
+        }
+        const info = read.kind === 'info' ? (read.info as ServerInfoResponse) : null;
+        set(state => ({
+          syncStatus: {
+            ...state.syncStatus,
+            awsProfilesServerSupport: toServerSupport(info?.capabilities?.sync?.awsProfiles),
+            awsSsmServerSupport: toServerSupport(info?.capabilities?.sessions?.awsSsm),
+            awsSftpServerSupport: toServerSupport(info?.capabilities?.sessions?.awsSftp),
+            vaultE2eeServerSupport:
+              info?.capabilities?.vault?.e2ee === true ? 'supported' : info ? 'unsupported' : 'unknown',
+            dataFloorServerSupport: info ? toServerSupport(info.capabilities?.sync?.dataFloor) : 'unknown',
+          },
+        }));
+      };
+
+      /** 받기가 실패했다(끊김) — 오프라인 임대가 살아 있으면 옛처럼 오프라인으로 넘기고 오프라인 복구에 맡긴다. */
+      const enterOfflineFromSync = (session: AuthSession, error: unknown) => {
+        mobileSync?.stop();
+        set(state => ({
+          auth: {
+            status: 'offline-authenticated',
+            session,
+            offline: buildOfflineState(session, t('store.usingCache')),
+            errorMessage: null,
+          },
+          syncStatus: {
+            ...state.syncStatus,
+            status: 'paused',
+            errorMessage:
+              error instanceof Error && error.message
+                ? error.message
+                : t('store.networkUnavailable'),
+          },
+        }));
+        scheduleOfflineRecoveryRetry(session, get().settings.serverUrl, {
+          reset: true,
+        });
+      };
+
+      const handleSyncLoopError = (error: unknown) => {
+        if (error instanceof SyncTooLargeError) {
+          droppedInPass = true;
+          const local = get();
+          const labelOf = (kind: string, id: string) => {
+            const value =
+              kind === 'secrets'
+                ? findPersonalSecret(local, id)
+                : kind === 'hosts'
+                  ? findPersonalHost(local, id)
+                  : (local[kind as 'groups' | 'knownHosts'] as Array<{ id: string }> | undefined)?.find(
+                      record => record.id === id,
+                    );
+            return personalSyncRecordLabel(value, id);
+          };
+          set(state => ({
+            syncStatus: {
+              ...state.syncStatus,
+              status: 'error',
+              pendingPush: true,
+              errorMessage: describeOversizedSyncRecords(
+                error.records.map(record => ({ label: labelOf(record.kind, record.id), bytes: record.bytes })),
+              ),
+            },
+          }));
+          return;
+        }
+        if (error instanceof SyncRejectedError) {
+          console.warn('[sync] the server refused records', { status: error.status, count: error.records.length });
+          droppedInPass = true;
+          set(state => ({
+            syncStatus: { ...state.syncStatus, status: 'error', pendingPush: true, errorMessage: t('store.syncFailed') },
+          }));
+          return;
+        }
+        const kind = classifySyncLoopError(error);
+        const session = get().auth.session;
+        if (kind === 'network' && session && isOfflineLeaseActive(session)) {
+          enterOfflineFromSync(session, error);
+          return;
+        }
+        if (kind === 'unreadable') {
+          // 받은 것의 모양이 틀렸다 — 다시 해도 같다. 바로 알린다(앱을 올리면 풀린다).
+          set(state => ({
+            syncStatus: { ...state.syncStatus, status: 'error', errorMessage: t('store.syncPayloadUnreadable') },
+          }));
+          return;
+        }
+        failuresInARow += 1;
+        set(state => ({
+          syncStatus: {
+            ...state.syncStatus,
+            pendingPush: state.syncStatus.pendingPush,
+            // 한 번 실패는 흔하다(잠깐 끊김) — 루프가 곧 다시 한다. 다시 해도 안 되면 그때 보인다.
+            ...(failuresInARow >= 2
+              ? { status: 'error' as const, errorMessage: getSyncFailureMessage(error, 'sync') }
+              : {}),
+          },
+        }));
+      };
+
+      /**
+       * 받은 레코드를 지금 볼트 키로 못 푼다(또는 서버가 볼트 세대를 거절했다). 세션을 갱신해 최신 볼트 판정으로 다시 본다 — 다른
+       * 기기에서 동기화 암호를 바꿨으면 잠금(새 암호)으로, 판정이 이 키를 그대로 증명하면 키가 아니라 데이터가 깨진 것이다.
+       */
+      const handleSyncKeyChanged = async () => {
+        const before = get().vault;
+        const session = get().auth.session;
+        let reconciled: MobileVaultState | null = null;
+        if (session) {
+          try {
+            const refreshed = await acceptAuthSession(
+              await refreshAuthSession(get().settings.serverUrl, session),
+            );
+            reconciled = await resolveStoredVaultState(refreshed);
+            set({
+              auth: { status: 'authenticated', session: refreshed, offline: null, errorMessage: null },
+            });
+          } catch {
+            // 다시 판정할 근거가 없다(끊김 등) — 상태를 바꾸지 않는다. 앞으로 올 때 다시 맞춘다.
+          }
+        }
+        const sameKey =
+          reconciled?.status === 'unlocked' &&
+          before.status === 'unlocked' &&
+          reconciled.dekBase64 === before.dekBase64;
+        set(state => ({
+          ...(reconciled ? { vault: reconciled } : {}),
+          syncStatus: {
+            ...state.syncStatus,
+            status: 'error',
+            pendingPush: true,
+            errorMessage: sameKey ? t('store.syncDecryptFailed') : t('store.vaultResetElsewhere'),
+          },
+        }));
+      };
+
+      const handleSyncLoopStop = async (stop: SyncStop) => {
+        if (stop.reason === 'auth') {
+          await expireAuthSession();
+          return;
+        }
+        if (stop.reason === 'keyChanged') {
+          await handleSyncKeyChanged();
+          return;
+        }
+        // 이 앱 버전으로는 개인 볼트를 다룰 수 없다(426).
+        set(state => ({
+          syncStatus: {
+            ...state.syncStatus,
+            status: 'error',
+            pendingPush: true,
+            errorMessage: t('store.syncPayloadUnreadable'),
+          },
+        }));
+      };
+
+      mobileSync = createMobileSync({
+        getState: () => get(),
+        setState: patch => set(patch),
+        teams: teamSync,
+        appVersion: APP_VERSION,
+        // 개발자 모드가 꺼진 폰은 팀을 묻지 않는다(팀을 모르는 옛 서버와 같다). 받아 둔 팀 데이터는 그대로 두고, 화면은
+        // 볼트 목록(vault-catalog)에서 가린다.
+        teamsEnabled: () => isMobileDeveloperModeOn(get().settings),
+        access: () => {
+          const state = get();
+          const session = state.auth.status === 'authenticated' ? state.auth.session : null;
+          // 뒤에서는 띄우지 않는다 — 감시를 붙잡지 않는다(배터리, iOS 는 어차피 멈춘다). 뒤로 가면 라이프사이클이 멈춘다.
+          if (!session || !state.secureStateReady || !canDecryptVault(state.vault) || AppState.currentState === 'background') {
+            return null;
+          }
+          let vaultKeyBase64: string;
+          try {
+            vaultKeyBase64 = resolveVaultKeyForPush(session);
+          } catch {
+            return null;
+          }
+          return {
+            userId: session.user.id,
+            serverUrl: state.settings.serverUrl,
+            accessToken: session.tokens.accessToken,
+            vaultKeyBase64,
+            vaultEpoch: resolveVaultEpochForPush(),
+          };
+        },
+        refreshAccessToken: async () => {
+          const session = get().auth.session;
+          if (!session) {
+            return null;
+          }
+          try {
+            const refreshed = await acceptAuthSession(
+              await refreshAuthSession(get().settings.serverUrl, session),
+            );
+            set({ auth: { status: 'authenticated', session: refreshed, offline: null, errorMessage: null } });
+            return refreshed.tokens.accessToken;
+          } catch (error) {
+            // 서버가 토큰을 거절한 것만 로그인 만료다. 끊김은 던져 다시 하게 한다.
+            if (isSessionRejectedError(error)) {
+              return null;
+            }
+            throw error;
+          }
+        },
+        readServerInfo: serverUrl => serverInfoReader.read(serverUrl),
+        dataFloor: () => resolveMobileSyncDataFloor(get().hosts),
+        canPush: kind => kind !== 'awsProfiles' || get().syncStatus.awsProfilesServerSupport !== 'unsupported',
+        saveSecrets: secretsByRef => saveStoredSecrets(secretsByRef),
+        saveAwsProfiles: profiles => saveStoredAwsProfiles(profiles),
+        saveTailnets: tailnets => saveStoredTailnets(tailnets),
+        commitPersonal: write => {
+          const state = get();
+          const hosts = write.records.hosts ?? state.hosts;
+          const secretsByRef = write.records.secretsByRef ?? state.secretsByRef;
+          set({
+            ...write.records,
+            ...(write.records.hosts || write.records.secretsByRef
+              ? { secretMetadata: deriveSecretMetadata(hosts, secretsByRef) }
+              : {}),
+            ...(write.syncOutbox ? { syncOutbox: write.syncOutbox } : {}),
+            syncPosition: write.syncPosition,
+          });
+          const tailnets = write.records.tailnets;
+          const session = get().auth.session;
+          if (tailnets && session) {
+            void configureSyncedTailnets({
+              serverUrl: get().settings.serverUrl,
+              userId: session.user.id,
+              tailnets,
+            }).catch(error => {
+              console.warn('Failed to configure synced Tailnets.', error);
+            });
+          }
+        },
+        onServerInfo: read => applyServerInfoStatus(read),
+        onSyncing: () => {
+          // 새 루프(계정·서버·볼트가 바뀜) — 앞선 루프의 실패 수는 잇지 않는다.
+          failuresInARow = 0;
+          droppedInPass = false;
+          set(state => ({ syncStatus: { ...state.syncStatus, status: 'syncing', errorMessage: null } }));
+        },
+        onIdle: () => {
+          const dropped = droppedInPass;
+          droppedInPass = false;
+          failuresInARow = 0;
+          const now = new Date().toISOString();
+          set(state => ({
+            syncStatus: dropped
+              ? { ...state.syncStatus, pendingPush: false, lastSuccessfulSyncAt: now }
+              : { ...state.syncStatus, status: 'ready', pendingPush: false, errorMessage: null, lastSuccessfulSyncAt: now },
+          }));
+          // 팀이 열렸으면 기다리던 팀 기록을 올린다.
+          teamHistory?.kick();
+        },
+        onChanged: () => undefined,
+        onError: error => handleSyncLoopError(error),
+        onStopped: stop => {
+          void handleSyncLoopStop(stop);
+        },
+      });
 
       const resolveAuthGate = (
         nextState: Partial<
@@ -2944,6 +3301,10 @@ export const useMobileAppStore = create<MobileAppState>()(
 
           clearOfflineRecoveryLoop();
           const refreshed = await acceptAuthSession(received);
+          // 앱을 막 켜서 볼트가 아직 정해지지 않았다. 캐시된 DEK 로 먼저 정하고 비밀 복원을 기다려야, 못 보낸 대기열이
+          // 남아 있을 때 첫 동기화가 그것을 민다 — 안 그러면 첫 밀기가 '볼트 잠김'으로 미뤄지고, 서버에 바뀐 것이 없으면
+          // 다음 회차가 오지 않아 대기열이 남는다(실제 앱에서 봄). 오프라인·서버 기다리기에서 돌아올 때와 같은 방법이다.
+          const vault = await resolveStoredVaultState(refreshed);
           set(state => ({
             auth: {
               status: 'authenticated',
@@ -2951,45 +3312,74 @@ export const useMobileAppStore = create<MobileAppState>()(
               offline: null,
               errorMessage: null,
             },
+            vault,
             syncStatus: {
               ...state.syncStatus,
               errorMessage: null,
             },
           }));
-          await syncWithSession(refreshed);
+          await finishSecureStateRestore();
+          await startSyncForSession(refreshed);
         } catch (error) {
           if (!isSessionRecoveryContextCurrent(session, serverUrl)) {
             return;
           }
 
-          if (isLikelyNetworkError(error) && isOfflineLeaseActive(session)) {
-            const offlineVaultState = await resolveStoredVaultState(session);
-            set({
-              auth: {
-                status: 'offline-authenticated',
-                session,
-                offline: buildOfflineState(session, t('store.restoredOffline')),
-                errorMessage: null,
-              },
-              vault: offlineVaultState,
-              syncStatus: {
-                ...get().syncStatus,
-                status: 'paused',
-                errorMessage:
-                  error instanceof Error
-                    ? error.message
-                    : t('store.networkUnavailable'),
-              },
-            });
-            scheduleOfflineRecoveryRetry(session, serverUrl, {
-              immediate: true,
-              reset: true,
-            });
+          // 서버가 토큰을 거절한 것(401·403)만 로그아웃 사유다. 연결 실패·시간 초과·5xx·앞단 프록시의
+          // 429·404·HTML 은 서버의 판정이 아니어서 아무것도 지우지 않는다. 예전에는 상태 번호만 있으면 여기서
+          // 키체인과 저장된 호스트·대기열까지 지워, 오프라인에서 고치고 못 보낸 것이 영영 사라졌다(실측).
+          if (!isSessionRejectedError(error)) {
+            if (isClientOutdatedError(error)) {
+              // 이 앱 버전으로는 세션을 못 준다(426). 오프라인으로 넘기면 동기화가 조용히 멈추므로 로그인
+              // 화면에 안내만 하고, 지우지도 다시 묻지도 않는다. 업데이트하면 남긴 토큰으로 이어진다.
+              clearOfflineRecoveryLoop();
+              set({
+                auth: {
+                  ...createUnauthenticatedState(),
+                  errorMessage:
+                    error instanceof Error
+                      ? error.message
+                      : t('store.sessionRestoreFailed'),
+                },
+                authGateResolved: true,
+                bootstrapping: false,
+              });
+              return;
+            }
+
+            if (isOfflineLeaseActive(session)) {
+              const offlineVaultState = await resolveStoredVaultState(session);
+              set({
+                auth: {
+                  status: 'offline-authenticated',
+                  session,
+                  offline: buildOfflineState(
+                    session,
+                    t('store.restoredOffline'),
+                  ),
+                  errorMessage: null,
+                },
+                vault: offlineVaultState,
+                syncStatus: {
+                  ...get().syncStatus,
+                  status: 'paused',
+                  errorMessage:
+                    error instanceof Error
+                      ? error.message
+                      : t('store.networkUnavailable'),
+                },
+              });
+              scheduleOfflineRecoveryRetry(session, serverUrl, {
+                immediate: true,
+                reset: true,
+              });
+              return;
+            }
+
+            enterServerWait(session, serverUrl);
             return;
           }
 
-          const shouldClearStoredAuthSession =
-            error instanceof ApiError && error.status === 401;
           clearOfflineRecoveryLoop();
           secureStateRestoreVersion += 1;
           set({
@@ -3006,12 +3396,180 @@ export const useMobileAppStore = create<MobileAppState>()(
             secureStateReady: true,
             bootstrapping: false,
           });
-          void clearPersistedSecureState({
-            clearStoredAuthSession: shouldClearStoredAuthSession,
-          });
+          // 거절된 토큰이니 저장 세션도 지운다(401·403 둘 다 — 데스크톱과 같다).
+          void clearPersistedSecureState();
         } finally {
           finishStartupRefreshTiming?.();
         }
+      };
+
+      // 서버가 남긴 토큰을 거절했다(401·403). 그때 비로소 로그아웃하고 이 기기의 것을 지운다 — 오프라인 복구와
+      // 서버 기다리기가 함께 쓴다.
+      const logOutRejectedSession = async () => {
+        await clearPersistedSecureState();
+        clearOfflineRecoveryLoop();
+        secureStateRestoreVersion += 1;
+        set({
+          auth: {
+            ...createUnauthenticatedState(),
+            errorMessage: t('store.sessionExpiredSignIn'),
+          },
+          syncStatus: {
+            ...createDefaultSyncStatus(),
+            status: 'error',
+            errorMessage: t('store.sessionExpired'),
+          },
+          ...createEmptyProtectedState(),
+          authGateResolved: true,
+          secureStateReady: true,
+          bootstrapping: false,
+        });
+      };
+
+      const enterServerWait = (session: AuthSession, serverUrl: string) => {
+        clearOfflineRecoveryLoop();
+        serverWait = { session, serverUrl };
+        set(state => ({
+          auth: {
+            ...createUnauthenticatedState(),
+            errorMessage: t('store.serverWaitOfflineExpired'),
+          },
+          syncStatus: {
+            ...state.syncStatus,
+            status: 'paused',
+          },
+          authGateResolved: true,
+          bootstrapping: false,
+        }));
+        scheduleServerWaitRetry();
+      };
+
+      const scheduleServerWaitRetry = () => {
+        if (!serverWait) {
+          return;
+        }
+        if (serverWaitTimer) {
+          clearTimeout(serverWaitTimer);
+        }
+        const delay =
+          OFFLINE_RECOVERY_RETRY_DELAYS_MS[
+            Math.min(
+              serverWaitAttempt,
+              OFFLINE_RECOVERY_RETRY_DELAYS_MS.length - 1,
+            )
+          ];
+        serverWaitTimer = setTimeout(() => {
+          serverWaitTimer = null;
+          void retryWhileAwaitingServer();
+        }, delay);
+      };
+
+      const retryWhileAwaitingServer = async () => {
+        const waiting = serverWait;
+        if (!waiting) {
+          return;
+        }
+        if (get().settings.serverUrl !== waiting.serverUrl) {
+          // 기다리는 사이 서버 주소가 바뀌었다. 이 토큰은 옛 서버의 것이라 새 서버로 보내지 않는다.
+          clearOfflineRecoveryLoop();
+          return;
+        }
+        // 사용자가 로그인을 시작했으면 이번 차례는 건너뛴다. 그 로그인이 끝나면 기다리기도 끝난다.
+        const isUserSigningIn = () =>
+          Boolean(get().pendingBrowserLoginState) ||
+          get().auth.status !== 'unauthenticated';
+        if (isUserSigningIn()) {
+          serverWaitAttempt += 1;
+          scheduleServerWaitRetry();
+          return;
+        }
+
+        try {
+          const received = await refreshAuthSession(
+            waiting.serverUrl,
+            waiting.session,
+          );
+          if (serverWait !== waiting) {
+            // 묻는 사이에 기다리기가 끝났다(로그인·서버 바꾸기 등). 이 결과는 쓰지 않는다.
+            return;
+          }
+          if (isUserSigningIn()) {
+            serverWaitAttempt += 1;
+            scheduleServerWaitRetry();
+            return;
+          }
+          clearOfflineRecoveryLoop();
+          const refreshed = await acceptAuthSession(received);
+          // 기다리는 동안 볼트는 정해지지 않았다(로그인 화면). 캐시된 DEK 로 먼저 정해 둬야 아래 동기화가 남긴
+          // 대기열을 이번 회차에 민다 — 안 그러면 첫 밀기가 '볼트 잠김'으로 미뤄지고, 서버에 바뀐 것이 없으면
+          // 다음 회차가 오지 않아 대기열이 그대로 남는다(실제 앱에서 봄). 오프라인 길과 같은 방법이다.
+          const vault = await resolveStoredVaultState(refreshed);
+          set(state => ({
+            auth: {
+              status: 'authenticated',
+              session: refreshed,
+              offline: null,
+              errorMessage: null,
+            },
+            vault,
+            syncStatus: {
+              ...state.syncStatus,
+              errorMessage: null,
+            },
+          }));
+          await finishSecureStateRestore();
+          await startSyncForSession(refreshed);
+        } catch (error) {
+          if (serverWait !== waiting) {
+            return;
+          }
+          if (isSessionRejectedError(error)) {
+            await logOutRejectedSession();
+            return;
+          }
+          if (isClientOutdatedError(error)) {
+            clearOfflineRecoveryLoop();
+            set(state => ({
+              auth: {
+                ...state.auth,
+                errorMessage:
+                  error instanceof Error
+                    ? error.message
+                    : state.auth.errorMessage,
+              },
+            }));
+            return;
+          }
+          serverWaitAttempt += 1;
+          scheduleServerWaitRetry();
+        }
+      };
+
+      // 첫 동기화 전에 비밀 복원이 끝나기를 기다린다 — 비밀이 준비되기 전의 밀기는 건너뛰므로, 기다리지 않으면
+      // 이번 회차에 남긴 대기열을 못 민다. 앱을 막 켰으면 이미 도는 복원을 기다리고, 서버 기다리기 동안
+      // auth.session 이 비어 복원이 아무것도 안 하고 끝났으면 다시 읽는다.
+      const finishSecureStateRestore = async () => {
+        await secureStateRestorePromise?.catch(() => undefined);
+        if (!get().secureStateReady) {
+          get().ensureSecureStateRestored();
+          await secureStateRestorePromise?.catch(() => undefined);
+        }
+      };
+
+      // 다른 계정으로 로그인하기 전에 앞 계정이 이 기기에 남긴 것을 지운다(키체인·저장된 호스트·대기열·팀·DEK).
+      // 서버 기다리기와 426 은 앞 계정의 것을 지우지 않고 남기므로, 지우지 않으면 앞 계정의 대기열이 새 계정으로
+      // 올라간다.
+      const clearLocalAccountData = async () => {
+        clearOfflineRecoveryLoop();
+        invalidateSyncRuntime();
+        secureStateRestoreVersion += 1;
+        await clearPersistedSecureState();
+        await clearStoredVaultDek().catch(() => undefined);
+        set({
+          ...createEmptyProtectedState(),
+          syncStatus: createDefaultSyncStatus(),
+          secureStateReady: true,
+        });
       };
 
       const restoreStoredSecureStateInBackground = async (
@@ -3068,6 +3626,13 @@ export const useMobileAppStore = create<MobileAppState>()(
             secretMetadata: deriveSecretMetadata(state.hosts, secretsByRef),
             secureStateReady: true,
           }));
+          // 루프는 여기서 세우지 않는다 — 앱을 막 켰으면 토큰 갱신이 아직 도는 중이다. 갱신이 끝나면 startSyncForSession 이
+          // 이 복원을 기다렸다가 세운다(포그라운드 복귀도 같은 길).
+          // 팀 비밀값도 키체인에서 읽어 온다 — 오프라인에서도 팀 호스트에 붙게. 실패해도 개인 복원은 끝났고,
+          // 다음 팀 받기가 다시 채운다.
+          await teamSync?.restoreSecrets().catch(error => {
+            console.warn('Failed to restore team secrets.', error);
+          });
 
           // 여기서 콜드스타트 자동 재연결을 시도했다가 되돌렸다. 교착이 생긴다:
           // 접속은 resolvePtyTerminalGridSize() 로 터미널 그리드를 기다리는데, 화면은 세션이
@@ -3124,7 +3689,7 @@ export const useMobileAppStore = create<MobileAppState>()(
               errorMessage: null,
             },
           }));
-          await syncWithSession(refreshed);
+          await startSyncForSession(refreshed);
           const postRecoveryAuth = get().auth;
           if (
             !postRecoveryAuth.session ||
@@ -3143,25 +3708,9 @@ export const useMobileAppStore = create<MobileAppState>()(
             return 'stop';
           }
 
-          if (error instanceof ApiError && error.status === 401) {
-            await clearPersistedSecureState();
-            clearOfflineRecoveryLoop();
-            secureStateRestoreVersion += 1;
-            set({
-              auth: {
-                ...createUnauthenticatedState(),
-                errorMessage: t('store.sessionExpiredSignIn'),
-              },
-              syncStatus: {
-                ...createDefaultSyncStatus(),
-                status: 'error',
-                errorMessage: t('store.sessionExpired'),
-              },
-              ...createEmptyProtectedState(),
-              authGateResolved: true,
-              secureStateReady: true,
-              bootstrapping: false,
-            });
+          // 403 도 거절이다 — 예전에는 401 만 보고 403 이면 끝없이 다시 물었다.
+          if (isSessionRejectedError(error)) {
+            await logOutRejectedSession();
             return 'stop';
           }
 
@@ -3338,6 +3887,35 @@ export const useMobileAppStore = create<MobileAppState>()(
         };
       };
 
+      /**
+       * 앱을 켤 때 저장 세션을 그 세션을 준 서버와 맞춘다(lib/mobile 의 IssuedAuthSession).
+       * - 설정의 서버와 다르면 저장된 앱 상태를 못 읽어 기본값으로 시작한 것이다(서버를 바꾸면 세션이 지워진다) — 설정을 세션의
+       *   서버로 되돌린다.
+       * - 어느 서버 것인지 모르는 옛 세션은 지금 설정의 서버로 한 번 묶는다. 다만 앱 상태를 못 읽었으면 그 서버도 기본값일 수
+       *   있어 쓰지 않는다(지우고 로그인부터) — 다른 서버로 토큰이 가지 않게.
+       */
+      const bindStoredSessionToServer = async (
+        session: AuthSession,
+      ): Promise<AuthSession | null> => {
+        const issuer = sessionIssuerServerUrl(session);
+        if (issuer) {
+          if (!isSessionServer(session, get().settings.serverUrl)) {
+            set(state => ({ settings: { ...state.settings, serverUrl: issuer } }));
+          }
+          return session;
+        }
+        if (persistedStateUnreadable) {
+          await clearStoredAuthSession().catch(() => undefined);
+          return null;
+        }
+        const bound: IssuedAuthSession = {
+          ...session,
+          issuerServerUrl: normalizeServerUrl(get().settings.serverUrl),
+        };
+        await saveStoredAuthSession(bound).catch(() => undefined);
+        return bound;
+      };
+
       // 모든 온라인 세션 수신 경로가 같은 epoch floor와 Keychain 저장 규칙을 탄다.
       // 다른 계정의 세션이면 이전 계정의 DEK를 먼저 제거해 floor에 섞이지 않게 한다.
       const acceptAuthSession = async (
@@ -3346,7 +3924,7 @@ export const useMobileAppStore = create<MobileAppState>()(
         const currentUserId = get().auth.session?.user.id;
         if (currentUserId && currentUserId !== session.user.id) {
           await clearStoredVaultDek().catch(() => undefined);
-          vaultSyncGeneration += 1;
+          mobileSync?.stop();
           set({ vault: { status: 'none' } });
         }
         const accepted = applyVaultEpochFloor(session);
@@ -3381,237 +3959,22 @@ export const useMobileAppStore = create<MobileAppState>()(
         set({ auth: { ...auth, session: synthesized } });
       };
 
-      // push 응답의 리비전은 "직전 pull 리비전 + 1"일 때만 저장한다. 그보다 크면 내 push
-      // 이전에 다른 기기의 변경이 끼어 있다는 뜻 — 그대로 저장하면 다음 폴링이 304 로 그
-      // 변경들을 영영 건너뛴다. 옛 ETag 를 유지해 다음 폴링이 200 전체를 받게 한다.
-      const storePushedRevision = (pushedRevision: string | null) => {
-        if (!pushedRevision) {
-          return;
-        }
-        const pushed = parseSyncRevisionEtag(pushedRevision);
-        const lastPulled = parseSyncRevisionEtag(lastSyncRevision);
-        if (
-          pushed !== null &&
-          lastPulled !== null &&
-          pushed <= lastPulled + 1
-        ) {
-          lastSyncRevision = pushedRevision;
-        }
-      };
-
-      // 서버가 push 를 볼트 세대 문제로 거부(409)했을 때의 공통 처리. 두 code 모두
-      // "이 DEK 세대로는 더 못 간다" 신호다:
-      //  - vault_dek_mismatch: DEK 세대 불일치(초기화 후 재설정 완료, v1 재생성 포함)
-      //  - vault_reset: 볼트 삭제 직후(재설정 전) — 재시도해도 영원히 실패하는 hot loop 방지
-      // 캐시를 먼저 지우지 않고 세션을 갱신해 재판정한다: 최신 descriptor 의
-      // epoch/verifier 가 정확히 결정한다 — 진짜 세대 교체면 locked 경로가 캐시를
-      // 정리하고, 마이그레이션 창(pre-seed DEK 유효)이면 verifier 일치로 재입력 없이
-      // 이어진다. refresh 실패 시 상태를 바꾸지 않는다(비파괴 — 다음 폴링이 재시도).
-      // 처리했으면 true.
-      const handleVaultDekMismatchError = async (
-        error: unknown,
-      ): Promise<boolean> => {
-        if (
-          !(error instanceof ApiError) ||
-          !isVaultEpochRejectionCode(error.code)
-        ) {
-          return false;
-        }
-        // 볼트 세대의 경계 — 이전 세대의 ETag 로 304 를 받지 않게 지운다.
-        lastSyncRevision = null;
-        let nextVault: MobileVaultState | null = null;
-        const session = get().auth.session;
-        if (session) {
-          try {
-            const refreshed = await acceptAuthSession(
-              await refreshAuthSession(get().settings.serverUrl, session),
-            );
-            nextVault = await resolveStoredVaultState(refreshed);
-            set({
-              auth: {
-                status: 'authenticated',
-                session: refreshed,
-                offline: null,
-                errorMessage: null,
-              },
-            });
-          } catch {
-            // refresh 실패(네트워크 등) — 재판정 근거가 없으니 상태를 바꾸지 않는다.
-          }
-        }
-        if (nextVault && nextVault.status !== get().vault.status) {
-          // 볼트 전이(unlocked→locked 등) — in-flight sync 가 옛 상태를 되살리지 못하게.
-          vaultSyncGeneration += 1;
-        }
-        set(state => ({
-          ...(nextVault ? { vault: nextVault } : {}),
-          syncStatus: {
-            ...state.syncStatus,
-            pendingPush: true,
-            status: 'error',
-            errorMessage: error.message || t('store.vaultResetElsewhere'),
-          },
-        }));
-        return true;
-      };
-
+      // push 응답의 리비전을 엔진에 알린다. 통째 길에서는 "직전 pull 리비전 + 1"일 때만 들인다 — 그보다 크면 내 push
+      // 이전에 다른 기기의 변경이 끼어 있다는 뜻이라, 들이면 다음 폴링이 304 로 그 변경들을 영영 건너뛴다. 바뀐 것만
+      // 받기를 쓰는 동안은 들이지 않는다(다음 받기가 내 올리기의 메아리를 알아보고 적용을 건너뛴다).
       /**
-       * 못 민 로컬 변경을 서버로 올린다.
-       *
-       * **바뀐 레코드만 보낸다.** 데스크톱(sync-service)은 밀 것이 있으면 로컬 전체
-       * 스냅샷을 올리는데, 그 규칙은 여기서 쓰면 안 된다 — 모바일은 아는 종류만 남기고
-       * 버리므로(decodeSupportedHosts: ssh·ec2·rdp·vnc) 폰의 로컬은 계정의 부분집합이다.
-       * 전체 스냅샷으로 밀면 serial·warpgate·ECS 호스트가 서버에서 지워진다.
-       *
-       * 페이로드는 **지금 로컬 상태에서 다시 만든다**(buildSyncOutboxPayload). 큐가 값을
-       * 들고 있지 않으므로 같은 레코드를 여러 번 고쳐도 마지막 값 하나만 나간다.
-       *
-       * **던지지 않는다.** 오프라인·로그아웃·서버 오류면 큐를 그대로 두고 이유만 남긴다.
+       * 로컬을 먼저 바꾼 뒤 부른다 — 지움은 지움 대기열에 적고(고친 것은 '서버에 있는 시각' 표가 센다) 루프를 깨워 올린다.
+       * 오프라인이면 남았다가 다시 닿으면 올라간다.
        */
-      const runSyncOutboxDrain = async (): Promise<
-        'pushed' | 'skipped' | 'failed'
-      > => {
-        const queued = get().syncOutbox;
-        if (queued.length === 0) {
-          return 'skipped';
-        }
-        if (!get().auth.session) {
-          return 'skipped';
-        }
-        // 비밀은 Keychain 에서 **뒤늦게** 복원된다(secureStateReady 가 그때 켜진다).
-        // 그 전에 밀면 secrets 항목이 보낼 것을 못 찾아 큐에서 조용히 빠지고, 호스트만
-        // 올라가고 비밀번호는 영영 안 올라간다. 복원될 때까지 기다린다 — 다음 회차가 민다.
-        if (!get().secureStateReady) {
-          return 'skipped';
-        }
-
-        const local = get();
-        const { payload, drained } = buildSyncOutboxPayload(queued, {
-          hosts: local.hosts,
-          groups: local.groups,
-          knownHosts: local.knownHosts,
-          secretsByRef: local.secretsByRef,
-        });
-
-        try {
-          await callWithFreshAccessToken(async accessToken => {
-            const currentSession = get().auth.session;
-            if (!currentSession) {
-              throw new Error(t('store.onlineOnly'));
-            }
-            const pushedRevision = await postSyncSnapshot(
-              get().settings.serverUrl,
-              accessToken,
-              buildHostMutationSyncPayload(
-                payload,
-                resolveVaultKeyForPush(currentSession),
-              ),
-              resolveVaultEpochForPush(),
-              resolveMobileSyncDataFloor(get().hosts),
-            );
-            storePushedRevision(pushedRevision);
-          });
-        } catch (error) {
-          // 볼트 세대 문제는 재시도해도 영원히 실패한다 — 공통 처리가 상태를 정리한다.
-          // 그 밖의 실패(네트워크 등)는 큐를 그대로 두고 다음 기회를 기다린다.
-          await handleVaultDekMismatchError(error).catch(() => undefined);
-          // **이유를 남긴다.** 예전에는 여기서 통째로 삼켰고, 그래서 영영 안 올라가는 계정도
-          // 화면상으로는 "최신" 이었다. 조용한 실패가 제일 나쁜 결말이다.
-          const message =
-            error instanceof Error && error.message.trim()
-              ? error.message
-              : t('store.syncFailed');
-          set(state => {
-            const count = (state.syncOutboxFailure?.count ?? 0) + 1;
-            return {
-              syncOutboxFailure: { count, message },
-              syncStatus: {
-                ...state.syncStatus,
-                pendingPush: true,
-                // 한 번 실패는 흔하다(잠깐 끊김) — 다음 회차가 조용히 다시 민다.
-                // 다시 시도해도 안 되면 그때는 상태에 드러내야 한다. 안 그러면 밀기가
-                // 계속 실패해도 당기기만 되면 화면이 "최신" 이라고 말한다.
-                ...(count >= 2
-                  ? { status: 'error' as const, errorMessage: message }
-                  : {}),
-              },
-            };
-          });
-          return 'failed';
-        }
-
-        // 미는 동안 사용자가 또 고쳤을 수 있다. 그 항목은 남겨야 한다.
-        set(state => {
-          const next = removeSyncOutbox(state.syncOutbox, drained);
-          const cleared = next.length === 0;
-          return {
-            syncOutbox: next,
-            syncStatus: {
-              ...state.syncStatus,
-              pendingPush: !cleared,
-              // 다 올렸으면 앞선 실패 표시를 걷는다. 안 걷으면 이미 해결된 오류가 화면에
-              // 남고, 당기기가 없는 회차에서는 마지막 동기화 시각도 안 움직인다.
-              ...(cleared && state.syncStatus.status === 'error'
-                ? { status: 'ready' as const, errorMessage: null }
-                : {}),
-              ...(cleared
-                ? { lastSuccessfulSyncAt: new Date().toISOString() }
-                : {}),
-            },
-            syncOutboxFailure: null,
-          };
-        });
-        return 'pushed';
-      };
-
-      /**
-       * 밀기는 **한 번에 하나만** 돈다.
-       *
-       * 드레인을 부르는 곳이 여럿이라(큐에 넣을 때·당기기 전·수동) 겹칠 수 있었다. 겹치면
-       * 같은 레코드가 두 번 올라가고, 실패 카운트가 한 회차에 두 번 올라 "한 번 실패는 넘긴다"
-       * 는 규칙이 무너진다.
-       *
-       * 도는 동안 들어온 요청은 깃발만 세우고 끝난 뒤 한 번 더 돈다 — 그 사이 큐에 들어온
-       * 항목이 다음 폴링(30초)까지 기다리지 않게. 실패한 회차 뒤에는 다시 돌지 않는다(즉시
-       * 재시도는 같은 이유로 또 실패하고 카운트만 올린다).
-       */
-      let syncOutboxDrain: Promise<void> | null = null;
-      let syncOutboxDrainAgain = false;
-
-      const drainSyncOutbox = async (): Promise<void> => {
-        if (syncOutboxDrain) {
-          syncOutboxDrainAgain = true;
-          return syncOutboxDrain;
-        }
-        syncOutboxDrain = (async () => {
-          try {
-            for (;;) {
-              syncOutboxDrainAgain = false;
-              const outcome = await runSyncOutboxDrain();
-              if (outcome !== 'pushed') {
-                return;
-              }
-              if (!syncOutboxDrainAgain || get().syncOutbox.length === 0) {
-                return;
-              }
-            }
-          } finally {
-            syncOutboxDrain = null;
-          }
-        })();
-        return syncOutboxDrain;
-      };
-
-      /** 로컬을 먼저 바꾸고 큐에 넣은 뒤 밀어 본다. 오프라인이면 큐에 남는다. */
       const enqueueAndDrain = (entries: SyncOutboxEntry[]) => {
-        set(state => {
-          const next = enqueueManySyncOutbox(state.syncOutbox, entries);
-          return {
-            syncOutbox: next,
-            syncStatus: { ...state.syncStatus, pendingPush: next.length > 0 },
-          };
-        });
-        void drainSyncOutbox();
+        const deletions = entries.filter(entry => entry.op === 'delete');
+        set(state => ({
+          ...(deletions.length > 0
+            ? { syncOutbox: enqueueManySyncOutbox(state.syncOutbox, deletions) }
+            : {}),
+          syncStatus: { ...state.syncStatus, pendingPush: true },
+        }));
+        mobileSync?.pushPersonal();
       };
 
       /**
@@ -3625,9 +3988,27 @@ export const useMobileAppStore = create<MobileAppState>()(
        * 넣는다. SSH·원격 데스크톱 두 저장 경로가 이 순서를 각자 적어 두고 있었다.
        */
       const persistHostAndSecret = async (
-        record: HostRecord,
-        nextSecret: LoadedManagedSecretPayload | null,
+        draftRecord: HostRecord,
+        draftSecret: LoadedManagedSecretPayload | null,
       ) => {
+        // 고치는 것이면 그 레코드의 앞선 시각보다 뒤로 적는다 — 시계가 빠른 다른 기기가 쓴
+        // 레코드에 지지 않게(그대로 적으면 서버가 받지 않고, 다음 받기가 편집을 덮는다).
+        const record: HostRecord = {
+          ...draftRecord,
+          updatedAt: writeTimeAfter(
+            draftRecord.updatedAt,
+            findPersonalHost(get(), draftRecord.id)?.updatedAt,
+          ),
+        };
+        const nextSecret: LoadedManagedSecretPayload | null = draftSecret
+          ? {
+              ...draftSecret,
+              updatedAt: writeTimeAfter(
+                draftSecret.updatedAt,
+                findPersonalSecret(get(), draftSecret.secretRef)?.updatedAt,
+              ),
+            }
+          : null;
         const nextHosts = sortHosts([
           ...get().hosts.filter(host => host.id !== record.id),
           record,
@@ -3659,13 +4040,14 @@ export const useMobileAppStore = create<MobileAppState>()(
       // the algorithm, and a host with both Ed25519 and ECDSA on file would
       // otherwise fail whenever it picks the one that was left out.
       const trustedHostKeysFor = (
+        hostId: string,
         hostname: string,
         port: number,
         tailnetId?: string | null,
       ): string[] => {
         const normalizedTailnetId = tailnetId?.trim() || undefined;
-        return get()
-          .knownHosts.filter(
+        return knownHostsForHost(get(), hostId)
+          .filter(
             record =>
               (record.tailnetId?.trim() || undefined) === normalizedTailnetId &&
               record.host === hostname &&
@@ -3705,7 +4087,7 @@ export const useMobileAppStore = create<MobileAppState>()(
 
         let resolved: EngineJumpTarget | undefined;
         for (const jumpHostId of chain) {
-          const jumpHostRecord = get().hosts.find(
+          const jumpHostRecord = hostsInVaultOf(get(), host.id).find(
             record => record.id === jumpHostId,
           );
           if (!jumpHostRecord) {
@@ -3734,6 +4116,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             username: jumpHost.username,
             credential,
             trustedHostKeysBase64: trustedHostKeysFor(
+              jumpHost.id,
               jumpHost.hostname,
               jumpHost.port,
               jumpHost.tailnetId,
@@ -3755,7 +4138,10 @@ export const useMobileAppStore = create<MobileAppState>()(
         challenge: EngineInteractiveChallenge,
         recordId?: string,
       ): Promise<EngineInteractiveAnswer | null> => {
-        const hopLabel = formatInteractiveHop(challenge.hop, get().hosts);
+        const hopLabel = formatInteractiveHop(
+          challenge.hop,
+          hostsInVaultOf(get(), host.id),
+        );
         if (recordId) {
           patchConnectionView(recordId, { interactiveAuthPending: true });
         }
@@ -3813,6 +4199,8 @@ export const useMobileAppStore = create<MobileAppState>()(
         resolved: ResolvedAwsSessionResult;
         terminalSize: { cols: number; rows: number };
         accessToken: string;
+        /** 팀에서 빠져 밖에서 멈췄는지. 멈췄으면 연 것을 닫고 false 를 돌려준다(호출부가 물러나지 않는다). */
+        isAborted: () => boolean;
         markClosed: () => void;
         markDropped: () => void;
       }): Promise<boolean> => {
@@ -3839,7 +4227,7 @@ export const useMobileAppStore = create<MobileAppState>()(
         }
         const attempt = async (
           accessToken: string,
-        ): Promise<'connected' | 'auth-rejected' | 'failed'> => {
+        ): Promise<'connected' | 'auth-rejected' | 'failed' | 'aborted'> => {
           // 셸까지 열려야 런타임으로 등록한다. 그 전에 실패하면 dispose 가 책임질 것이 없으므로,
           // 여기서 직접 닫아야 한다.
           let connection: EngineConnection | null = null;
@@ -3878,7 +4266,11 @@ export const useMobileAppStore = create<MobileAppState>()(
               credential: { type: 'key', privateKey: key.privateKeyPem },
               size: terminalSize,
               wsProxy,
-              trustedHostKeysBase64: trustedHostKeysFor(identity, sshPort),
+              trustedHostKeysBase64: trustedHostKeysFor(
+                host.id,
+                identity,
+                sshPort,
+              ),
               onServerKey: async info =>
                 resolveKnownHostTrust(
                   host,
@@ -3893,6 +4285,10 @@ export const useMobileAppStore = create<MobileAppState>()(
               shellIntegration: shellIntegrationEnabled(get),
               onClosed: input.markClosed,
             });
+            if (input.isAborted()) {
+              await closeSshRuntimeResources(connection, shell, null);
+              return 'aborted';
+            }
             runtimeSessions.set(sessionRecordId, {
               kind: 'ssh',
               recordId: sessionRecordId,
@@ -3927,6 +4323,10 @@ export const useMobileAppStore = create<MobileAppState>()(
             // 여기서는 전송이 서버의 웹소켓이라 그냥 두면 서버 쪽 SSM 세션이 살아 있는 채로 남는다.
             if (connection) {
               await connection.disconnect().catch(() => undefined);
+            }
+            // 멈춰서 실패한 것(거둔 연결·거부한 키)은 인스턴스 탓이 아니다 — 기억하지 않는다.
+            if (input.isAborted()) {
+              return 'aborted';
             }
             // 호스트 키 문제는 폴백하지 않는다 — 폴백해 버리면 사용자가 신뢰한 뒤 SSH 로 붙을
             // 기회가 사라진다(직접 경로와 같은 판단).
@@ -3980,6 +4380,8 @@ export const useMobileAppStore = create<MobileAppState>()(
         sessionRecordId: string;
         resolved: ResolvedAwsSessionResult;
         terminalSize: { cols: number; rows: number };
+        /** 팀에서 빠져 밖에서 멈췄는지. 멈췄으면 연 것을 닫고 조용히 끝낸다(SSM 셸로 물러나지 않는다). */
+        isAborted: () => boolean;
         markClosed: () => void;
         markDropped: () => void;
       }): Promise<void> => {
@@ -4055,6 +4457,11 @@ export const useMobileAppStore = create<MobileAppState>()(
                 region: resolved.region,
                 instanceId: host.awsInstanceId,
               });
+              // 키를 올리고 포워드를 여는 사이 멈췄으면 붙지 않는다 — 인스턴스에 로그인이 남지 않게.
+              if (input.isAborted()) {
+                await forward.stop().catch(() => undefined);
+                return;
+              }
               const connection = await engine.connect({
                 connectionId: sessionRecordId,
                 host: '127.0.0.1',
@@ -4062,7 +4469,11 @@ export const useMobileAppStore = create<MobileAppState>()(
                 username: sshUsername,
                 credential: { type: 'key', privateKey: key.privateKeyPem },
                 size: terminalSize,
-                trustedHostKeysBase64: trustedHostKeysFor(identity, sshPort),
+                trustedHostKeysBase64: trustedHostKeysFor(
+                  host.id,
+                  identity,
+                  sshPort,
+                ),
                 onServerKey: async info =>
                   resolveKnownHostTrust(
                     host,
@@ -4077,6 +4488,15 @@ export const useMobileAppStore = create<MobileAppState>()(
                 shellIntegration: shellIntegrationEnabled(get),
                 onClosed: input.markClosed,
               });
+              if (input.isAborted()) {
+                await closeSshRuntimeResources(
+                  connection,
+                  shell,
+                  null,
+                  forward,
+                );
+                return;
+              }
 
               runtimeSessions.set(sessionRecordId, {
                 kind: 'ssh',
@@ -4112,6 +4532,13 @@ export const useMobileAppStore = create<MobileAppState>()(
             } catch (error) {
               const message =
                 error instanceof Error ? error.message : String(error);
+              // 멈춰서 실패한 것은 물러날 일도, 기억할 일도 아니다(인스턴스 탓이 아니다).
+              if (input.isAborted()) {
+                if (forward) {
+                  await forward.stop().catch(() => undefined);
+                }
+                return;
+              }
               // 호스트 키 문제는 폴백하지 않는다 — 폴백해 버리면 사용자가 신뢰한 뒤 SSH 로
               // 붙을 기회가 사라진다.
               if (isAwsHostKeySecurityError(message)) {
@@ -4134,6 +4561,9 @@ export const useMobileAppStore = create<MobileAppState>()(
         }
 
         // SSM 셸로 폴백. 윈도우 인스턴스는 애초에 여기로 온다.
+        if (input.isAborted()) {
+          return;
+        }
         try {
           const token = await startSsmShellSession({
             credentials: resolved.credentials,
@@ -4157,6 +4587,10 @@ export const useMobileAppStore = create<MobileAppState>()(
             },
             onClosed: input.markClosed,
           });
+          if (input.isAborted()) {
+            await shell.close().catch(() => undefined);
+            return;
+          }
 
           console.info(
             `[mobile-aws] direct connected=ssm-shell fellBack=${sshFailure !== null}`,
@@ -4217,8 +4651,13 @@ export const useMobileAppStore = create<MobileAppState>()(
         info: MobileServerPublicKeyInfo,
         recordId?: string,
       ): Promise<boolean> => {
+        // 어느 볼트에도 없는 호스트 — 붙는 사이 팀에서 빠졌거나 지워졌다 — 의 키는 받지 않는다. 그 연결은 이제 누구의
+        // 것도 아니다(묻지도 않는다).
+        if (!findHost(get(), host.id)) {
+          return false;
+        }
         const { status, existing } = getKnownHostStatus(
-          get().knownHosts,
+          knownHostsForHost(get(), host.id),
           info,
           host.tailnetId,
         );
@@ -4260,6 +4699,23 @@ export const useMobileAppStore = create<MobileAppState>()(
         if (!accepted) {
           return false;
         }
+        // 팀 호스트의 키는 개인 볼트에 남기지 않는다 — 남기면 개인 동기화로 팀 것이 샌다. 내 개인 칸에 둔다(같은 자리는
+        // 갈아 끼운다). 찾을 때 내 것이 먼저라 다음에는 묻지 않는다 — 데스크톱 TeamKnownHostRepository 와 같다.
+        const teamId = teamIdOfHost(get(), host.id);
+        if (teamId) {
+          teamSync?.updateHostPrefs(teamId, host.id, prefs => ({
+            ...prefs,
+            knownHosts: withTrustedKnownHost(
+              prefs.knownHosts,
+              buildKnownHostRecord(info, null, host.tailnetId),
+            ),
+          }));
+          return true;
+        }
+        // 창이 떠 있는 사이 볼트에서 사라졌다(팀에서 빠짐·지움) — 마지막 안전장치로 거부한다.
+        if (!findPersonalHost(get(), host.id)) {
+          return false;
+        }
 
         const trustedRecord = buildKnownHostRecord(
           info,
@@ -4267,7 +4723,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           host.tailnetId,
         );
         const nextKnownHosts = sortKnownHosts(
-          get().knownHosts.filter(record => record.id !== trustedRecord.id),
+          personalKnownHosts(get()).filter(
+            record => record.id !== trustedRecord.id,
+          ),
         );
         const mergedKnownHosts = sortKnownHosts([
           ...nextKnownHosts,
@@ -4338,14 +4796,35 @@ export const useMobileAppStore = create<MobileAppState>()(
         }
         promptedSecretsByHostId.delete(hostId);
 
-        const host = get().hosts.find(item => item.id === hostId);
+        // 팀 호스트에서 물어서 넣은 것은 내 자격 증명으로 둔다(내 개인 칸) — 팀 비밀값은 고치지 않는다. 다음에는
+        // 내 것이 먼저라 묻지 않는다.
+        const teamId = teamIdOfHost(get(), hostId);
+        if (teamId) {
+          const teamHost = findHost(get(), hostId);
+          const typed = typedSecretFields(
+            prompted,
+            teamHost && isSshHostRecord(teamHost) && teamHost.secretRef
+              ? secretForHost(get(), hostId, teamHost.secretRef)
+              : undefined,
+          );
+          if (Object.keys(typed).length > 0) {
+            await teamSync?.updateHostCredentials(teamId, hostId, current => ({
+              ...current,
+              ...typed,
+            }));
+          }
+          return;
+        }
+
+        // 개인 호스트만 여기서 저장한다 — 팀 호스트를 이 길로 쓰면 팀 것이 개인 볼트로 샌다.
+        const host = findPersonalHost(get(), hostId);
         if (!host || !isSshHostRecord(host)) {
           return;
         }
 
         const secretRef = host.secretRef ?? createLocalId('secret');
         const merged = mergePromptedSecrets(
-          get().secretsByRef[secretRef],
+          findPersonalSecret(get(), secretRef),
           { ...host, secretRef },
           prompted,
         );
@@ -4361,7 +4840,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           const record: HostRecord = {
             ...host,
             secretRef,
-            updatedAt: new Date().toISOString(),
+            updatedAt: writeTimeAfter(new Date().toISOString(), host.updatedAt),
           };
           nextHosts = sortHosts([
             ...nextHosts.filter(item => item.id !== hostId),
@@ -4407,10 +4886,25 @@ export const useMobileAppStore = create<MobileAppState>()(
         if (username === host.username.trim()) {
           return;
         }
+        // 팀 호스트는 내 자격 증명의 사용자 이름으로 둔다(내 개인 칸). 키체인 칸은 곧바로 바뀌므로 이번 시도도
+        // refreshSshHost 가 그 이름을 얹어 읽는다.
+        const teamId = teamIdOfHost(get(), host.id);
+        if (teamId) {
+          void teamSync?.updateHostCredentials(teamId, host.id, current => ({
+            ...current,
+            username,
+          }));
+          return;
+        }
+        // 개인 호스트만 고친다 — 팀 호스트를 이 길로 쓰면 팀 것이 개인 볼트로 샌다.
+        const stored = findPersonalHost(get(), host.id);
+        if (!stored) {
+          return;
+        }
         const record: HostRecord = {
           ...host,
           username,
-          updatedAt: new Date().toISOString(),
+          updatedAt: writeTimeAfter(new Date().toISOString(), stored.updatedAt),
         };
         const nextHosts = sortHosts([
           ...get().hosts.filter(item => item.id !== host.id),
@@ -4431,7 +4925,7 @@ export const useMobileAppStore = create<MobileAppState>()(
        * 알 수 없다.
        */
       const refreshSshHost = <T extends SshHostRecord>(host: T): T => {
-        const next = get().hosts.find(item => item.id === host.id);
+        const next = findHost(get(), host.id);
         return next && isSshHostRecord(next) ? (next as T) : host;
       };
 
@@ -4464,9 +4958,8 @@ export const useMobileAppStore = create<MobileAppState>()(
         host: SshHostRecord,
         override?: HostSecretInput | null,
       ): Promise<HostSecretInput | null> => {
-        const existing = host.secretRef
-          ? get().secretsByRef[host.secretRef]
-          : undefined;
+        // 팀 호스트면 내 자격 증명이 먼저, 비운 칸은 팀 비밀값이다. 둘 다 없으면 묻는다.
+        const existing = connectSecretForHost(get(), host);
         const promptBase: HostSecretInput = {
           password: existing?.password,
           passphrase: existing?.passphrase,
@@ -4641,6 +5134,76 @@ export const useMobileAppStore = create<MobileAppState>()(
           flushSessionSnapshot(sessionId, { periodic: true });
         }, SESSION_SNAPSHOT_FLUSH_MS);
         runtimeSnapshotFlushTimers.set(sessionId, timer);
+      };
+
+      /**
+       * 이 기기에 키가 없는 팀 정적 AWS 프로필이면 무엇을 넣어야 하는지 — 붙어 보기 전에 SDK 오류 대신 말한다(데스크톱과
+       * 같다). 실패 화면은 이때 '키 넣기'를 단다.
+       */
+      const teamAwsKeyMissingMessage = (hostId: string): string | null => {
+        const missing = teamAwsKeyMissing(get(), hostId);
+        return missing
+          ? t('aws.teamKeyMissing', { profile: missing.profileName })
+          : null;
+      };
+
+      const clearTeamAwsKeyRejection = (profileId: string) => {
+        if (!get().teamAwsKeyRejections[profileId]) {
+          return;
+        }
+        set(state => {
+          const { [profileId]: _cleared, ...rest } = state.teamAwsKeyRejections;
+          return { teamAwsKeyRejections: rest };
+        });
+      };
+
+      /**
+       * 세 접속 길(터미널·SFTP·원격 데스크톱)의 AWS 자격 증명 풀기. AWS 가 이 기기에서 넣은 팀 키를 거절하면 그 사실을
+       * 남기고(실패 화면이 '키 넣기'를 다시 낸다) 무엇이 거절됐는지 말하는 오류로 바꾼다 — AWS 원문 문장은 연결 실패
+       * 분류가 'AWS 인증 만료'로 바꿔 버려 코드만 붙인다. 키가 받아들여지면 남긴 표시를 지운다. 옛 키는 지우지 않는다.
+       * 개인 프로필의 키는 데스크톱에서 넣고 개인 동기화로 오므로(폰에는 고칠 자리가 없다) 데스크톱에서 바꾸라고 한다.
+       */
+      const resolveAwsSessionOfHost = async (
+        hostId: string,
+        input: Parameters<typeof resolveAwsSessionForHost>[0],
+      ): Promise<ResolvedAwsSessionResult> => {
+        const deviceKey = () => teamAwsDeviceKeySlot(get(), hostId);
+        try {
+          const resolved = await resolveAwsSessionForHost(input);
+          const accepted = deviceKey();
+          if (accepted) {
+            clearTeamAwsKeyRejection(accepted.profileId);
+          }
+          return resolved;
+        } catch (error) {
+          if (!(error instanceof AwsKeyRejectedError)) {
+            throw error;
+          }
+          if (findPersonalHost(get(), hostId)) {
+            throw new Error(
+              t('aws.personalKeyRejected', {
+                profile: error.profileName,
+                code: error.code,
+              }),
+            );
+          }
+          const rejected = deviceKey();
+          if (rejected?.profileId !== error.profileId) {
+            throw error;
+          }
+          set(state => ({
+            teamAwsKeyRejections: {
+              ...state.teamAwsKeyRejections,
+              [rejected.profileId]: true,
+            },
+          }));
+          throw new Error(
+            t('aws.teamKeyRejected', {
+              profile: rejected.profileName,
+              code: error.code,
+            }),
+          );
+        }
       };
 
       const markSessionState = (
@@ -4825,7 +5388,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           await startSyncedTailnet({
             requestId,
             tailnetId: input.resolution.tailnetId,
-            tailnets: get().tailnets,
+            tailnets: tailnetsForHost(get(), input.hostId),
             timeoutMs: MOBILE_TAILNET_START_TIMEOUT_MS,
             onStatus: status => {
               setConnectionProgress(
@@ -4886,9 +5449,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             }
             throw new Error(t('store.tailnetBrowserOpenFailed'));
           }
-          const currentHost = get().hosts.find(
-            host => host.id === input.hostId,
-          );
+          const currentHost = findHost(get(), input.hostId);
           // **처음 정할 때와 같은 규칙으로 다시 정해야 한다.** 여기서 대상의 tailnetId 를 직접
           // 읽으면, 첫 홉의 tailnet 으로 노드를 올려놓고 대상 기준으로 검사하게 된다 — 대상에
           // 설정이 없는 경유 구성에서는 그 둘이 언제나 달라서 붙을 때마다 "설정이 변경되었습니다"
@@ -4896,9 +5457,12 @@ export const useMobileAppStore = create<MobileAppState>()(
           const currentResolution = currentHost
             ? resolveSyncedTailnetRoute(
                 {
-                  tailnetId: resolveSshHostTailnetId(currentHost, get().hosts),
+                  tailnetId: resolveSshHostTailnetId(
+                    currentHost,
+                    hostsInVaultOf(get(), currentHost.id),
+                  ),
                 },
-                get().tailnets,
+                tailnetsForHost(get(), currentHost.id),
               )
             : {
                 kind: 'missing' as const,
@@ -5004,7 +5568,7 @@ export const useMobileAppStore = create<MobileAppState>()(
         hostId: string,
         sourceSessionId?: string,
       ): Promise<string | null> => {
-        const host = get().hosts.find(item => item.id === hostId);
+        const host = findHost(get(), hostId);
         if (!host || (!isSshHostRecord(host) && !isAwsEc2HostRecord(host))) {
           return null;
         }
@@ -5062,10 +5626,21 @@ export const useMobileAppStore = create<MobileAppState>()(
         pendingSftpConnections.add(sftpSessionRecord.id);
         let pendingConnection: MobileSftpConnection | null = null;
         let closedDuringConnect = false;
+        // 팀에서 빠져 밖에서 멈춘 것(closeTeamHostConnections). 이때는 아무 상태도 쓰지 않는다 — 닫은 쪽이 남긴 까닭이
+        // 남아야 한다. 끊김(closedDuringConnect)과 따로 두는 것은, 끊긴 뒤의 오류는 지금처럼 보여야 해서다.
+        let aborted = false;
+        const releaseAbort = registerConnectAbort(sftpSessionRecord.id, () => {
+          aborted = true;
+          closedDuringConnect = true;
+        });
 
         try {
           if (isAwsEc2HostRecord(host)) {
-            await connectAwsSftpSessionRecord(sftpSessionRecord, host);
+            await connectAwsSftpSessionRecord(
+              sftpSessionRecord,
+              host,
+              () => aborted,
+            );
             return;
           }
 
@@ -5086,6 +5661,9 @@ export const useMobileAppStore = create<MobileAppState>()(
             host,
             options?.credentialOverride,
           );
+          if (aborted) {
+            return;
+          }
           if (!credentials) {
             markSftpSessionState(
               sftpSessionRecord.id,
@@ -5110,6 +5688,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           }
 
           const validationMessage = await validateEngineCredential(security);
+          if (aborted) {
+            return;
+          }
           if (validationMessage) {
             markSftpSessionState(
               sftpSessionRecord.id,
@@ -5123,8 +5704,13 @@ export const useMobileAppStore = create<MobileAppState>()(
           // "tailnet 안의 베스천을 거쳐 사내 LAN 호스트로" 가 안 된다 — 판정은 shared-core 가
           // 데스크톱과 같은 규칙으로 한다.
           const tailnetResolution = resolveSyncedTailnetRoute(
-            { tailnetId: resolveSshHostTailnetId(host, get().hosts) },
-            get().tailnets,
+            {
+              tailnetId: resolveSshHostTailnetId(
+                host,
+                hostsInVaultOf(get(), host.id),
+              ),
+            },
+            tailnetsForHost(get(), host.id),
           );
           if (tailnetResolution.kind === 'missing') {
             markSftpSessionState(
@@ -5188,6 +5774,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             ...(tailnet ? { tailnet } : {}),
             ...(jumpChain ? { jump: jumpChain } : {}),
             trustedHostKeysBase64: trustedHostKeysFor(
+              host.id,
               host.hostname,
               host.port,
               host.tailnetId,
@@ -5257,7 +5844,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           }));
         } catch (error) {
           await disposeRuntimeSftpSession(sftpSessionRecord.id);
-          if (error instanceof TailnetPreparationCancelledError) {
+          if (aborted || error instanceof TailnetPreparationCancelledError) {
             return;
           }
           if (isAuthExpiredError(error)) {
@@ -5291,6 +5878,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             interactiveAuthPending: false,
           });
         } finally {
+          releaseAbort();
           if (pendingConnection) {
             try {
               await pendingConnection.close();
@@ -5303,6 +5891,8 @@ export const useMobileAppStore = create<MobileAppState>()(
       const connectAwsSftpSessionRecord = async (
         sftpSessionRecord: MobileSftpSessionRecord,
         host: AwsEc2HostRecord,
+        /** 팀에서 빠져 밖에서 멈췄는지(connectSftpSessionRecord 가 건 것). 멈췄으면 상태를 쓰지 않고 연 것을 닫는다. */
+        isAborted: () => boolean,
       ) => {
         let accessToken = get().auth.session?.tokens.accessToken;
         if (!accessToken) {
@@ -5315,11 +5905,16 @@ export const useMobileAppStore = create<MobileAppState>()(
           markSftpSessionState(sftpSessionRecord.id, 'error', disabledReason);
           return;
         }
+        const keyMissing = teamAwsKeyMissingMessage(host.id);
+        if (keyMissing) {
+          markSftpSessionState(sftpSessionRecord.id, 'error', keyMissing);
+          return;
+        }
 
         let awsSftpServerSupport = get().syncStatus.awsSftpServerSupport;
         if (awsSftpServerSupport === 'unknown') {
           try {
-            const serverInfo = await fetchServerInfo(get().settings.serverUrl);
+            const serverInfo = await readServerInfo(get().settings.serverUrl);
             awsSftpServerSupport = toServerSupport(
               serverInfo.capabilities.sessions.awsSftp,
             );
@@ -5339,6 +5934,9 @@ export const useMobileAppStore = create<MobileAppState>()(
               },
             }));
           } catch {}
+        }
+        if (isAborted()) {
+          return;
         }
 
         if (awsSftpServerSupport === 'unsupported') {
@@ -5387,9 +5985,9 @@ export const useMobileAppStore = create<MobileAppState>()(
         let retriedAuth = false;
         while (!resolvedSession) {
           try {
-            resolvedSession = await resolveAwsSessionForHost({
+            resolvedSession = await resolveAwsSessionOfHost(host.id, {
               host,
-              profiles: get().awsProfiles,
+              profiles: awsProfilesForHost(get(), host.id),
               serverUrl: get().settings.serverUrl,
               authAccessToken: accessToken,
               presentLoginPrompt: prompt => {
@@ -5425,8 +6023,8 @@ export const useMobileAppStore = create<MobileAppState>()(
           region: resolvedSession.region,
           instanceId: host.awsInstanceId,
         });
-        let trustedHostKeysBase64 = get()
-          .knownHosts.filter(
+        let trustedHostKeysBase64 = knownHostsForHost(get(), host.id)
+          .filter(
             record => record.host === knownHostName && record.port === sshPort,
           )
           .map(record => record.publicKeyBase64);
@@ -5434,6 +6032,9 @@ export const useMobileAppStore = create<MobileAppState>()(
 
         let hostKeyAttempts = 0;
         while (hostKeyAttempts < 2) {
+          if (isAborted()) {
+            return;
+          }
           const payload: AwsSftpCreateSessionRequest = {
             hostId: host.id,
             label: host.label,
@@ -5455,6 +6056,12 @@ export const useMobileAppStore = create<MobileAppState>()(
               accessToken,
               payload,
             });
+            if (isAborted()) {
+              try {
+                await connection.close();
+              } catch {}
+              return;
+            }
             runtimeSftpSessions.set(sftpSessionRecord.id, {
               recordId: sftpSessionRecord.id,
               hostId: host.id,
@@ -5464,6 +6071,10 @@ export const useMobileAppStore = create<MobileAppState>()(
             const listing = await connection.listDirectory(
               sftpSessionRecord.currentPath || '.',
             );
+            // 그 사이 멈췄으면 런타임은 닫는 쪽이 이미 닫았다.
+            if (isAborted()) {
+              return;
+            }
             const now = new Date().toISOString();
             set(state => ({
               sftpSessions: patchSftpSessionRecord(
@@ -5484,6 +6095,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           } catch (error) {
             if (error instanceof AwsSftpHostKeyChallengeError) {
               const accepted = await resolveKnownHostTrust(host, error.info);
+              if (isAborted()) {
+                return;
+              }
               if (!accepted) {
                 markSftpSessionState(
                   sftpSessionRecord.id,
@@ -5492,8 +6106,8 @@ export const useMobileAppStore = create<MobileAppState>()(
                 );
                 return;
               }
-              trustedHostKeysBase64 = get()
-                .knownHosts.filter(
+              trustedHostKeysBase64 = knownHostsForHost(get(), host.id)
+                .filter(
                   record =>
                     record.host === knownHostName && record.port === sshPort,
                 )
@@ -5592,13 +6206,23 @@ export const useMobileAppStore = create<MobileAppState>()(
         hostId: string,
         fingerprint: string,
       ) => {
-        const current = get().hosts.find(item => item.id === hostId);
+        // 팀 호스트는 내 개인 칸에 고정한다 — 팀 레코드는 고치지 않는다(데스크톱과 같다). 견줄 때도 내 것이 먼저다.
+        const teamId = teamIdOfHost(get(), hostId);
+        if (teamId) {
+          teamSync?.updateHostPrefs(teamId, hostId, prefs => ({
+            ...prefs,
+            rdpCertificateFingerprint: fingerprint,
+          }));
+          return;
+        }
+        // 개인 호스트만 고정한다 — 팀 호스트를 이 길로 쓰면 팀 것이 개인 볼트로 샌다.
+        const current = findPersonalHost(get(), hostId);
         if (!current || !isRdpHostRecord(current)) return;
 
         const record: RdpHostRecord = {
           ...current,
           certificateFingerprint: fingerprint,
-          updatedAt: new Date().toISOString(),
+          updatedAt: writeTimeAfter(new Date().toISOString(), current.updatedAt),
         };
         set(state => ({
           hosts: sortHosts([
@@ -5625,7 +6249,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           throw new Error(t('session.rdpCertificateMissing'));
         }
 
-        const current = get().hosts.find(item => item.id === hostId);
+        const current = findHost(get(), hostId);
         if (!current || !isRdpHostRecord(current)) {
           await nativeTrustCertificate(rdId, false).catch(() => undefined);
           return;
@@ -5703,9 +6327,8 @@ export const useMobileAppStore = create<MobileAppState>()(
           }
           assertRuntimeCurrent();
 
-          const secret = host.secretRef
-            ? get().secretsByRef[host.secretRef]
-            : undefined;
+          // 팀 호스트면 내 자격 증명(사용자 이름·도메인·비밀번호)이 먼저다.
+          const secret = connectSecretForHost(get(), host);
           if (host.secretRef && !secret) {
             throw new Error(t('session.remoteDesktopCredentialsUnavailable'));
           }
@@ -5726,7 +6349,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             protocol === 'vnc' ? host.sshTunnelHostId?.trim() : undefined;
 
           if (protocol === 'vnc' && sshTunnelHostId) {
-            const tunnelHostRecord = get().hosts.find(
+            const tunnelHostRecord = hostsInVaultOf(get(), host.id).find(
               item => item.id === sshTunnelHostId,
             );
             if (!tunnelHostRecord || !isSshHostRecord(tunnelHostRecord)) {
@@ -5764,8 +6387,13 @@ export const useMobileAppStore = create<MobileAppState>()(
             if (validationMessage) throw new Error(validationMessage);
 
             const route = resolveSyncedTailnetRoute(
-              { tailnetId: resolveSshHostTailnetId(tunnelHost, get().hosts) },
-              get().tailnets,
+              {
+                tailnetId: resolveSshHostTailnetId(
+                  tunnelHost,
+                  hostsInVaultOf(get(), tunnelHost.id),
+                ),
+              },
+              tailnetsForHost(get(), tunnelHost.id),
             );
             if (route.kind === 'missing') {
               throw new Error(t('store.tailnetMissing'));
@@ -5824,6 +6452,7 @@ export const useMobileAppStore = create<MobileAppState>()(
                 onBanner: banner => patchConnectionView(rdId, { banner }),
                 onHopProgress: hop => patchConnectionView(rdId, { hop }),
                 trustedHostKeysBase64: trustedHostKeysFor(
+                  tunnelHost.id,
                   tunnelHost.hostname,
                   tunnelHost.port,
                   tunnelHost.tailnetId,
@@ -5850,7 +6479,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           } else {
             const route = resolveSyncedTailnetRoute(
               { tailnetId: host.tailnetId?.trim() || undefined },
-              get().tailnets,
+              tailnetsForHost(get(), host.id),
             );
             if (route.kind === 'missing') {
               throw new Error(t('store.tailnetMissing'));
@@ -5912,12 +6541,13 @@ export const useMobileAppStore = create<MobileAppState>()(
               });
               const awsSsm = host.awsSsm;
               const explicitProfileId = awsSsm.profileId?.trim() || null;
+              const profiles = awsProfilesForHost(get(), host.id);
               const profile = explicitProfileId
-                ? get().awsProfiles.find(item => item.id === explicitProfileId)
-                : get().awsProfiles.find(
-                    item => item.name === awsSsm.profileName,
-                  );
+                ? profiles.find(item => item.id === explicitProfileId)
+                : profiles.find(item => item.name === awsSsm.profileName);
               if (!profile) throw new Error(t('aws.profileNotFound'));
+              const keyMissing = teamAwsKeyMissingMessage(host.id);
+              if (keyMissing) throw new Error(keyMissing);
 
               const awsHost: AwsEc2HostRecord = {
                 id: `rdp-ssm:${host.id}`,
@@ -5937,9 +6567,9 @@ export const useMobileAppStore = create<MobileAppState>()(
               let retriedAuth = false;
               while (!resolvedSession) {
                 try {
-                  resolvedSession = await resolveAwsSessionForHost({
+                  resolvedSession = await resolveAwsSessionOfHost(host.id, {
                     host: awsHost,
-                    profiles: get().awsProfiles,
+                    profiles: awsProfilesForHost(get(), host.id),
                     serverUrl: get().settings.serverUrl,
                     authAccessToken: accessToken,
                     presentLoginPrompt: prompt => {
@@ -6253,7 +6883,11 @@ export const useMobileAppStore = create<MobileAppState>()(
         }
       };
 
-      const closeRemoteDesktopSession = async (rdId: string) => {
+      /** 원격 데스크톱을 닫는다. notice 를 주면 탭을 남겨 그 까닭을 보인다(팀에서 빠짐). */
+      const closeRemoteDesktopSession = async (
+        rdId: string,
+        notice?: string,
+      ) => {
         get().updateRemoteDesktopSession(rdId, {
           status: 'disconnecting',
           connectionStatusMessage: t('session.remoteDesktopDisconnecting'),
@@ -6268,11 +6902,104 @@ export const useMobileAppStore = create<MobileAppState>()(
           await rejectPendingRdpCertificateForSession(rdId);
         }
         get().updateRemoteDesktopSession(rdId, {
-          status: 'closed',
+          ...(notice
+            ? { status: 'error', errorMessage: notice }
+            : { status: 'closed' }),
           connectionStatusMessage: null,
           lastDisconnectedAt: new Date().toISOString(),
         });
         clearConnectionView(rdId);
+      };
+
+      /**
+       * 그 호스트들에 떠 있는 창을 거둔다 — 팀에서 빠질 때. 남겨 두면 그 창으로 연결이 이어진다. 호스트 키는 거부로,
+       * 자격 증명·대화형 인증은 취소로 푼다(답을 기다리던 흐름이 그 자리에서 접는다). 인증이 깨진 뒤 다시 묻는 창도 닫는다.
+       */
+      const dismissConnectPromptsFor = (hostIds: ReadonlySet<string>) => {
+        const state = get();
+        if (
+          state.pendingServerKeyPrompt &&
+          hostIds.has(state.pendingServerKeyPrompt.hostId)
+        ) {
+          void state.rejectServerKeyPrompt();
+        }
+        if (
+          state.pendingCredentialPrompt &&
+          hostIds.has(state.pendingCredentialPrompt.hostId)
+        ) {
+          state.cancelCredentialPrompt();
+        }
+        if (
+          state.pendingInteractiveAuthPrompt &&
+          hostIds.has(state.pendingInteractiveAuthPrompt.hostId)
+        ) {
+          state.cancelInteractiveAuthPrompt();
+        }
+        if (
+          state.pendingCredentialRetry &&
+          hostIds.has(state.pendingCredentialRetry.hostId)
+        ) {
+          state.cancelCredentialRetry();
+        }
+      };
+
+      /**
+       * 팀을 이 기기에서 잊기 직전 — 그 팀 호스트의 연결(터미널·SFTP·원격 데스크톱, 붙는 중·끊겨 다시 붙기를 기다리는
+       * 것까지)을 닫고 탭에 까닭을 남긴다. 팀에서 빠진 사람의 접근을 바로 끊는다(데스크톱 team-connections.ts 와 같다).
+       * '오류'로 남기므로 앞으로 와도 다시 붙지 않는다.
+       */
+      const closeTeamHostConnections = async (hostIds: ReadonlySet<string>) => {
+        const notice = t('teamHistory.connectionsClosed');
+        const state = get();
+        // 붙는 중인 흐름부터 멈추고 그 호스트에 떠 있는 창을 거둔다. 아직 런타임이 없는 연결에는 아래 닫기가 닿지 않아,
+        // 창이 풀리면 셸을 열고 '연결됨'으로 덮었다. 멈춘 흐름은 상태를 쓰지 않으므로 아래에 남기는 까닭이 그대로 남는다.
+        for (const session of [...state.sessions, ...state.sftpSessions]) {
+          if (hostIds.has(session.hostId)) {
+            connectAborts.get(session.id)?.();
+          }
+        }
+        dismissConnectPromptsFor(hostIds);
+        await Promise.all([
+          ...state.sessions
+            .filter(
+              session =>
+                hostIds.has(session.hostId) && session.status !== 'closed',
+            )
+            .map(async session => {
+              await cancelPendingTailnetConnection(session.id);
+              await disposeRuntimeSession(session.id);
+              markSessionState(session.id, 'error', notice);
+            }),
+          ...state.sftpSessions
+            .filter(
+              session =>
+                hostIds.has(session.hostId) && session.status !== 'closed',
+            )
+            .map(async session => {
+              await cancelPendingTailnetConnection(session.id);
+              await disposeRuntimeSftpSession(session.id);
+              markSftpSessionState(session.id, 'error', notice);
+            }),
+          ...getLiveRemoteDesktopSessions(state.remoteDesktopSessions)
+            .filter(session => hostIds.has(session.hostId))
+            .map(session => closeRemoteDesktopSession(session.id, notice)),
+        ]);
+      };
+
+      /** 팀 호스트 SFTP 줄의 숫자를 센다 — 실패도 센다(데스크톱과 같은 칸). 팀 호스트가 아니면 세지 않는다. */
+      const countedSftp = async <T>(
+        sftpSessionId: string,
+        counts: SftpCounts,
+        run: () => Promise<T>,
+      ): Promise<T> => {
+        try {
+          const result = await run();
+          teamHistory?.countSftp(sftpSessionId, counts);
+          return result;
+        } catch (error) {
+          teamHistory?.countSftp(sftpSessionId, { errorCount: 1 });
+          throw error;
+        }
       };
 
       const connectSessionRecord = async (
@@ -6357,6 +7084,11 @@ export const useMobileAppStore = create<MobileAppState>()(
         let pendingBackgroundListenerId: number | null = null;
         let pendingStartupFlusher: StartupCommandFlusher | null = null;
         let closedDuringConnect = false;
+        // 팀에서 빠지면 밖에서 멈춘다(closeTeamHostConnections). 멈춘 흐름은 상태를 쓰지 않는다 — 닫은 쪽이 남긴 까닭이
+        // 남아야 한다. 그래서 기다린 뒤 상태를 쓰는 자리마다 먼저 본다.
+        const releaseAbort = registerConnectAbort(sessionRecord.id, () => {
+          closedDuringConnect = true;
+        });
         try {
           if (
             host.authType !== 'password' &&
@@ -6375,6 +7107,9 @@ export const useMobileAppStore = create<MobileAppState>()(
             host,
             credentialOverride,
           );
+          if (closedDuringConnect) {
+            return;
+          }
           if (!credentials) {
             markSessionState(
               sessionRecord.id,
@@ -6400,6 +7135,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           }
 
           const validationMessage = await validateEngineCredential(security);
+          if (closedDuringConnect) {
+            return;
+          }
           if (validationMessage) {
             markSessionState(sessionRecord.id, 'error', validationMessage);
             return;
@@ -6409,8 +7147,13 @@ export const useMobileAppStore = create<MobileAppState>()(
           // "tailnet 안의 베스천을 거쳐 사내 LAN 호스트로" 가 안 된다 — 판정은 shared-core 가
           // 데스크톱과 같은 규칙으로 한다.
           const tailnetResolution = resolveSyncedTailnetRoute(
-            { tailnetId: resolveSshHostTailnetId(host, get().hosts) },
-            get().tailnets,
+            {
+              tailnetId: resolveSshHostTailnetId(
+                host,
+                hostsInVaultOf(get(), host.id),
+              ),
+            },
+            tailnetsForHost(get(), host.id),
           );
           if (tailnetResolution.kind === 'missing') {
             markSessionState(
@@ -6513,6 +7256,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           const terminalSize = await resolvePtyTerminalGridSize();
           // 홉의 자격증명이 없으면 여기서 물어본다 — 아직 붙기 전이라 물어볼 자리가 있다.
           const jumpChain = await resolveJumpChain(host);
+          if (closedDuringConnect) {
+            return;
+          }
           const connection = await engine.connect({
             connectionId: sessionRecord.id,
             host: host.hostname,
@@ -6523,6 +7269,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             ...(jumpChain ? { jump: jumpChain } : {}),
             size: terminalSize,
             trustedHostKeysBase64: trustedHostKeysFor(
+              host.id,
               host.hostname,
               host.port,
               host.tailnetId,
@@ -6593,7 +7340,10 @@ export const useMobileAppStore = create<MobileAppState>()(
             pendingStartupFlusher = startupFlusher;
           };
 
-          const startupPlan = resolveStartupCommand(host, get().snippets);
+          const startupPlan = resolveStartupCommand(
+            host,
+            snippetsForHost(get(), host.id),
+          );
           if (startupPlan.kind === 'command') {
             beginStartupCommand(startupPlan.command);
           } else if (startupPlan.kind === 'variables') {
@@ -6722,6 +7472,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             });
           }
         } finally {
+          releaseAbort();
           if (pendingConnection) {
             await closeSshRuntimeResources(
               pendingConnection,
@@ -6740,17 +7491,28 @@ export const useMobileAppStore = create<MobileAppState>()(
           retriedAuth?: boolean;
         },
       ) => {
+        // 팀에서 빠지면 밖에서 멈춘다(SSH 흐름과 같다). 멈춘 흐름은 상태를 쓰지 않고, 그 사이 연 것은 닫는다.
+        let aborted = false;
+        const releaseAbort = registerConnectAbort(sessionRecord.id, () => {
+          aborted = true;
+        });
+        const isAborted = () => aborted;
         try {
           let accessToken = get().auth.session?.tokens.accessToken;
           if (!accessToken) {
             await expireAuthSession();
             return;
           }
+          const keyMissing = teamAwsKeyMissingMessage(host.id);
+          if (keyMissing) {
+            markSessionState(sessionRecord.id, 'error', keyMissing);
+            return;
+          }
 
           let awsSsmServerSupport = get().syncStatus.awsSsmServerSupport;
           if (awsSsmServerSupport === 'unknown') {
             try {
-              const serverInfo = await fetchServerInfo(
+              const serverInfo = await readServerInfo(
                 get().settings.serverUrl,
               );
               awsSsmServerSupport = toServerSupport(
@@ -6773,6 +7535,9 @@ export const useMobileAppStore = create<MobileAppState>()(
               }));
             } catch {}
           }
+          if (aborted) {
+            return;
+          }
 
           // **서버 프록시를 켠 호스트만 서버 능력에 묶인다.** 직접 붙는 호스트는 서버가
           // SSM 을 못 해도 상관없다 — 기기가 직접 AWS 를 부른다.
@@ -6794,9 +7559,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           let retriedAuth = options?.retriedAuth === true;
           while (!resolvedSession) {
             try {
-              resolvedSession = await resolveAwsSessionForHost({
+              resolvedSession = await resolveAwsSessionOfHost(host.id, {
                 host,
-                profiles: get().awsProfiles,
+                profiles: awsProfilesForHost(get(), host.id),
                 serverUrl: get().settings.serverUrl,
                 authAccessToken: accessToken,
                 presentLoginPrompt: prompt => {
@@ -6826,6 +7591,9 @@ export const useMobileAppStore = create<MobileAppState>()(
             }
           }
           const terminalSize = await resolvePtyTerminalGridSize();
+          if (aborted) {
+            return;
+          }
 
           // **서버 프록시를 끈 호스트는 기기에서 직접 붙는다.**
           //
@@ -6844,6 +7612,7 @@ export const useMobileAppStore = create<MobileAppState>()(
                 sessionRecordId: sessionRecord.id,
                 resolved: resolvedSession,
                 terminalSize,
+                isAborted,
                 markClosed: () => {
                   void disposeRuntimeSession(sessionRecord.id);
                   markSessionState(sessionRecord.id, 'closed');
@@ -6860,6 +7629,9 @@ export const useMobileAppStore = create<MobileAppState>()(
               });
             } catch (error) {
               await disposeRuntimeSession(sessionRecord.id);
+              if (aborted) {
+                return;
+              }
               // 데스크톱과 같은 분류를 지난다 — 코어·SDK 원문("undefined is not a function",
               // Go 의 "context deadline exceeded" 등)을 그대로 띄우면 사용자가 할 수 있는 것이
               // 없다. 분류되지 않은 것은 원문을 남긴다(유일한 단서다).
@@ -6891,6 +7663,7 @@ export const useMobileAppStore = create<MobileAppState>()(
               resolved: resolvedSession,
               terminalSize,
               accessToken,
+              isAborted,
               markClosed: () => {
                 void disposeRuntimeSession(sessionRecord.id);
                 markSessionState(sessionRecord.id, 'closed');
@@ -6907,6 +7680,10 @@ export const useMobileAppStore = create<MobileAppState>()(
             })
           ) {
             pendingSessionConnections.delete(sessionRecord.id);
+            return;
+          }
+          // 멈춘 흐름은 서버의 SSM 셸 릴레이로 물러나지 않는다.
+          if (aborted) {
             return;
           }
 
@@ -7161,6 +7938,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           };
         } catch (error) {
           disconnectRuntimeSession(sessionRecord.id);
+          if (aborted) {
+            return;
+          }
           if (isAuthExpiredError(error)) {
             await expireAuthSession();
             return;
@@ -7176,19 +7956,22 @@ export const useMobileAppStore = create<MobileAppState>()(
               : t('store.ssmConnectFailed'),
           );
         } finally {
+          releaseAbort();
           pendingSessionConnections.delete(sessionRecord.id);
         }
       };
 
-      const syncWithSession = async (
+      /**
+       * 이 세션으로 동기화를 연다 — 볼트를 풀 수 있는지 정하고(못 풀면 잠금·설정 화면), 비밀값 복원을 기다린 뒤 루프를 띄워 한 판
+       * 맞추고 기다린다. 받기·올리기·실패 다시 하기·다른 기기의 변경 기다리기는 루프가 한다(store/mobile-sync.ts).
+       */
+      const startSyncForSession = async (
         sessionOverride?: AuthSession | null,
-        options?: {
-          context?: 'login' | 'sync';
-        },
-      ) => {
-        const activeSession = sessionOverride ?? get().auth.session ?? null;
-        if (!activeSession) {
+      ): Promise<void> => {
+        const session = sessionOverride ?? get().auth.session ?? null;
+        if (!session) {
           clearOfflineRecoveryLoop();
+          mobileSync?.stop();
           set({
             auth: createUnauthenticatedState(),
             syncStatus: createDefaultSyncStatus(),
@@ -7196,575 +7979,65 @@ export const useMobileAppStore = create<MobileAppState>()(
           });
           return;
         }
-
-        if (syncPromise) {
-          if (syncPromiseGeneration === vaultSyncGeneration) {
-            // 같은 세대의 진행 중 sync — 결과를 공유한다.
-            return syncPromise;
-          }
-          // 진행 중 sync 는 이전 세대에서 시작돼 결과가 버려질 예정이다(아래 staleness
-          // 가드). 끝나길 기다렸다가 현재 세대로 새로 돈다 — 잠금해제/설정 직후의 pull
-          // 이 stale dedup 으로 유실되지 않게 한다.
-          await syncPromise.catch(() => undefined);
-          return syncWithSession(sessionOverride, options);
-        }
-
-        syncPromiseGeneration = vaultSyncGeneration;
-        syncPromise = (async () => {
-          // 시작 시점의 볼트 세대를 캡처한다. 진행 중 잠금해제/설정/초기화가 일어나면
-          // (세대 증가) 이 sync 의 결과는 낡은 것이므로 상태를 덮지 않고 버린다.
-          const startedGeneration = vaultSyncGeneration;
-          const isStaleSync = () => vaultSyncGeneration !== startedGeneration;
-
-          let currentSession = activeSession;
-          try {
-            // **당기기 전에 큐부터 민다.** 순서를 여기서 보장한다 — pull 을 부르는 곳이
-            // 여럿이라(30초 폴링·포그라운드 복귀·수동·로그인) 호출부마다 지키게 했더니
-            // 폴링이 빠졌고, 앱을 켜 둔 채 네트워크가 돌아오면 큐가 영영 안 밀렸다.
-            //
-            // 밀지 못해도 **막지 않는다.** 밀기가 막히는 이유가 볼트가 아직 확정되지 않아서일
-            // 수 있고(그 확정을 pull 이 한다), 그때 pull 까지 멈추면 서로를 기다리다 동기화가
-            // 통째로 죽는다. 못 민 변경은 아래에서 다시 얹어 지킨다.
-            await drainSyncOutbox();
-
-            set(state => ({
-              syncStatus: {
-                ...state.syncStatus,
-                status: 'syncing',
-                errorMessage: null,
-              },
-            }));
-
-            const serverInfoPromise = fetchServerInfo(
-              get().settings.serverUrl,
-            ).catch(() => null);
-
-            let snapshot;
-            try {
-              snapshot = await fetchSyncSnapshot(
-                get().settings.serverUrl,
-                currentSession.tokens.accessToken,
-                lastSyncRevision,
-              );
-            } catch (error) {
-              if (error instanceof ApiError && error.status === 401) {
-                currentSession = await acceptAuthSession(
-                  await refreshAuthSession(
-                    get().settings.serverUrl,
-                    currentSession,
-                  ),
-                );
-                set({
-                  auth: {
-                    status: 'authenticated',
-                    session: currentSession,
-                    offline: null,
-                    errorMessage: null,
-                  },
-                });
-                snapshot = await fetchSyncSnapshot(
-                  get().settings.serverUrl,
-                  currentSession.tokens.accessToken,
-                  lastSyncRevision,
-                );
-              } else {
-                throw error;
-              }
-            }
-            const serverInfo = await serverInfoPromise;
-            noteSyncWatchSupport(get().settings.serverUrl, serverInfo);
-
-            // 당기기가 성공했다고 **밀 것이 없어진 것은 아니다.** 아웃박스에 남아 있으면
-            // pendingPush 를 그대로 세워 둔다 — 여기서 false 로 덮으면 올라가지 않은 변경이
-            // 있는데도 화면이 "최신" 이라고 말하고, 그 상태로 로그아웃하면 큐째로 사라진다
-            // (로그아웃은 다른 계정으로 밀려 나가지 않게 큐를 비운다).
-            const pendingOutbox = get().syncOutbox.length > 0;
-            const readySyncStatus: SyncStatus = {
-              status: 'ready',
-              pendingPush: pendingOutbox,
-              // 남은 것이 있으면 왜 못 밀었는지도 지우지 않는다.
-              errorMessage: pendingOutbox
-                ? (get().syncStatus.errorMessage ?? null)
-                : null,
-              lastSuccessfulSyncAt: new Date().toISOString(),
-              awsProfilesServerSupport: toServerSupport(
-                serverInfo?.capabilities.sync.awsProfiles,
-              ),
-              awsSsmServerSupport: toServerSupport(
-                serverInfo?.capabilities.sessions.awsSsm,
-              ),
-              awsSftpServerSupport: toServerSupport(
-                serverInfo?.capabilities.sessions.awsSftp,
-              ),
-              vaultE2eeServerSupport:
-                serverInfo?.capabilities.vault?.e2ee === true
-                  ? 'supported'
-                  : serverInfo
-                    ? 'unsupported'
-                    : 'unknown',
-              dataFloorServerSupport: serverInfo
-                ? toServerSupport(serverInfo.capabilities.sync.dataFloor)
-                : 'unknown',
-            };
-            const authenticatedAuth: AuthState = {
-              status: 'authenticated',
-              session: currentSession,
-              offline: null,
-              errorMessage: null,
-            };
-
-            // 304(변경 없음): 서버 sync 데이터가 마지막 동기화 이후 그대로다. 초기화는
-            // 리비전을 bump 하므로 304 면 볼트도 안 바뀐 것 — 로컬/볼트를 그대로 두고
-            // 동기화 상태만 갱신한다(전체 복호화·적용 생략).
-            if (snapshot.notModified) {
-              if (isStaleSync()) {
-                return;
-              }
-              const currentState = get();
-              if (currentState.secureStateReady) {
-                if (isStaleSync()) {
-                  return;
-                }
-                await configureSyncedTailnets({
-                  serverUrl: currentState.settings.serverUrl,
-                  userId: currentSession.user.id,
-                  tailnets: currentState.tailnets,
-                }).catch(error => {
-                  console.warn('Failed to restore synced Tailnets.', error);
-                });
-              }
-              if (isStaleSync()) {
-                return;
-              }
-              clearOfflineRecoveryLoop();
-              set({
-                secureStateReady: true,
-                auth: authenticatedAuth,
-                syncStatus: readySyncStatus,
-              });
-              ensureSyncPollingLifecycle();
-              return;
-            }
-            // 주의: lastSyncRevision 은 여기서 설정하지 않는다. 아직 볼트가 잠겨 있어
-            // 디코드하지 못하는 경우가 있는데(신규 기기), 여기서 revision 을 저장하면
-            // 잠금해제 후 폴링이 304 를 받아 디코드를 건너뛰고 워크스페이스가 빈 채로
-            // 남는다. 실제로 디코드·적용에 성공한 뒤에만(아래 성공 경로) 저장한다.
-            const snapshotEtag = snapshot.etag;
-            // notModified 는 위에서 반환했으므로 판별 유니온이 payload 를 non-null 로 좁힌다.
-            const payload = snapshot.payload;
-
-            // 볼트 상태 결정 — epoch/verifier 판정(applyVaultCacheDecision) 하나로
-            // 로컬 unlocked(hot)·키체인 복원(cold)을 구분 없이 처리한다. 자기 재설정
-            // 직후의 낡은 descriptor 는 epoch 규칙이 무시한다.
-            const previousVault = get().vault;
-            const vaultState = await resolveVaultStateForSession(
-              currentSession,
-              previousVault,
-              get().settings.serverUrl,
-            );
-
-            // 설정·잠금해제가 필요한 상태에서는 데이터를 복호화할 수 없다 — 게이트
-            // 화면(RootNavigator)이 뜨고, 해제 후 syncNow 로 이어서 내려받는다.
-            if (
-              (vaultState.status !== 'legacy' &&
-                vaultState.status !== 'unlocked') ||
-              (vaultState.status === 'legacy' && vaultState.migrationRequired)
-            ) {
-              if (isStaleSync()) {
-                return;
-              }
-              clearOfflineRecoveryLoop();
-              set({
-                vault: vaultState,
-                secureStateReady: true,
-                auth: authenticatedAuth,
-                syncStatus: readySyncStatus,
-              });
-              return;
-            }
-
-            const vaultKeyBase64 =
-              vaultState.status === 'unlocked'
-                ? vaultState.dekBase64
-                : requireLegacyVaultKey(currentSession);
-
-            let nextHosts: ReturnType<typeof sortHosts>;
-            let nextGroups: GroupRecord[];
-            let nextAwsProfiles: ManagedAwsProfilePayload[];
-            let nextTailnets: TailnetPayload[];
-            let nextSnippets: SnippetRecord[];
-            let nextKnownHosts: KnownHostRecord[];
-            let nextSecretsByRef: Record<string, LoadedManagedSecretPayload>;
-            try {
-              nextHosts = sortHosts(
-                decodeSupportedHosts(payload, vaultKeyBase64),
-              );
-              nextGroups = sortGroups(decodeGroups(payload, vaultKeyBase64));
-              nextAwsProfiles = decodeAwsProfiles(payload, vaultKeyBase64);
-              nextTailnets = decodeTailnets(payload, vaultKeyBase64);
-              nextSnippets = decodeSnippets(payload, vaultKeyBase64);
-              nextKnownHosts = decodeKnownHosts(payload, vaultKeyBase64);
-              nextSecretsByRef = decodeManagedSecrets(payload, vaultKeyBase64);
-            } catch (decodeError) {
-              if (vaultState.status !== 'unlocked') {
-                throw decodeError;
-              }
-              clearOfflineRecoveryLoop();
-              // 복호화 실패 — 세대 교체(다른 기기의 초기화 후 재설정)일 수도, 데이터
-              // 손상일 수도 있다. 세션을 갱신해 최신 descriptor 의 epoch/verifier 로
-              // 재판정한다(비파괴 — refresh 실패 시 상태를 바꾸지 않고 다음 폴링이
-              // 재시도한다). 진짜 세대 교체면 재판정이 캐시를 정리하고 잠근다.
-              let reconciled: MobileVaultState = vaultState;
-              let reconciledAuth = authenticatedAuth;
-              try {
-                const refreshed = await acceptAuthSession(
-                  await refreshAuthSession(
-                    get().settings.serverUrl,
-                    currentSession,
-                  ),
-                );
-                reconciled = await resolveStoredVaultState(refreshed);
-                reconciledAuth = {
-                  status: 'authenticated',
-                  session: refreshed,
-                  offline: null,
-                  errorMessage: null,
-                };
-              } catch {
-                // 재판정 근거 없음 — 상태 유지.
-              }
-              if (isStaleSync()) {
-                return;
-              }
-              if (reconciled.status === 'unlocked') {
-                // 재판정 후에도 verifier 가 이 DEK 를 증명한다(세대 그대로) — 원인은
-                // DEK 가 아니라 이 응답 자체다. 재잠금해 봐야 같은 DEK 를 다시 받을
-                // 뿐이므로(무한 재입력 루프) 오류로 표시한다.
-                //
-                // 복호화 실패와 그 외를 구분해서 말한다. 응답 모양이 안 맞아 던진 것까지
-                // "손상"이라고 하면 사용자는 복구 불가능한 문제로 오해하고, 원인 추적도
-                // 암호 쪽으로 헛돈다(실제로 그랬다) — 그쪽은 앱을 올리면 풀린다.
-                set({
-                  vault: reconciled,
-                  secureStateReady: true,
-                  auth: reconciledAuth,
-                  syncStatus: {
-                    ...readySyncStatus,
-                    status: 'error',
-                    errorMessage: isSyncRecordDecryptError(decodeError)
-                      ? t('store.syncDecryptFailed')
-                      : t('store.syncPayloadUnreadable'),
-                  },
-                });
-                // 이 상태에서도 폴링은 계속 돌아야 한다. 서버가 고쳐졌는데 앱이 다시 물어보지
-                // 않으면 그 실행 내내 오류 화면에 갇힌다 — 타이머도 포그라운드 복귀 리스너도
-                // 여기서만 만들어지므로, 안 부르면 앱을 죽였다 켜기 전까지 재시도가 없다.
-                ensureSyncPollingLifecycle();
-                return;
-              }
-              // 여기 도달 = unlocked → locked/none 전이(세대 교체 확정). in-flight
-              // 작업이 옛 unlocked 상태를 되살리지 못하게 세대를 올린다.
-              vaultSyncGeneration += 1;
-              set({
-                vault: reconciled,
-                secureStateReady: true,
-                auth: reconciledAuth,
-                syncStatus: {
-                  ...readySyncStatus,
-                  status: 'error',
-                  errorMessage: t('store.vaultResetElsewhere'),
-                },
-              });
-              // 잠금해제 뒤 스스로 이어받게 폴링은 살려 둔다(잠긴 동안의 pull 은 게이트에서
-              // 조용히 끝난다).
-              ensureSyncPollingLifecycle();
-              return;
-            }
-            if (isStaleSync()) {
-              // 복호화는 성공했지만 그 사이 볼트 세대가 바뀌었다(잠금해제/설정/초기화)
-              // — 이 결과는 이전 세대의 것이므로 적용하지 않는다. ETag 도 저장하지
-              // 않아 새 세대의 첫 pull 이 304 로 가려지지 않는다.
-              return;
-            }
-
-            // **비밀 복원이 끝나기 전에는 이 스냅샷을 손대지 않는다.**
-            //
-            // 아래 경로들은 전부 로컬 상태를 읽거나 쓴다 — 빈 서버 복구는 로컬을 통째로
-            // 재업로드하고, 적용은 로컬과 병합한다. 그 시점 secretsByRef 가 비어 있으면
-            // **호스트만 올라가고 비밀번호는 빠진 채** 리비전이 올라가고, 게다가 여기서
-            // `secureStateReady: true` 가 켜져 밀기 가드까지 무력화된다. 실제로 그렇게 잃었다.
-            if (!get().secureStateReady && secureStateRestorePromise) {
-              await secureStateRestorePromise.catch(() => undefined);
-            }
-            if (!get().secureStateReady) {
-              // 복원이 실패했다. 이 회차는 통째로 건너뛴다 — ensureSecureStateRestored 가
-              // 포그라운드 복귀에서 다시 시도하고, 그때 이 회차가 다시 돈다.
-              return;
-            }
-
-            // 서버가 진짜 비어 있는데(tombstone 조차 0 = 초기화 직후/서버 유실) 로컬에
-            // 데이터가 있으면, 빈 스냅샷을 적용해 로컬을 비우는 대신 로컬을 재업로드한다
-            // — 데스크톱 runBootstrap 과 같은 자연 복구 규칙. 재설정 직후 복구 push 가
-            // 실패했더라도 다음 폴링이 이 경로로 스스로 치유한다.
-            const localState = get();
-            const hasLocalDataToRecover =
-              localState.hosts.length > 0 ||
-              localState.groups.length > 0 ||
-              localState.knownHosts.length > 0 ||
-              localState.awsProfiles.length > 0 ||
-              localState.tailnets.length > 0 ||
-              Object.keys(localState.secretsByRef).length > 0;
-            if (
-              countSyncPayloadRecords(payload) === 0 &&
-              hasLocalDataToRecover
-            ) {
-              const recoveryRevision = await postSyncSnapshot(
-                get().settings.serverUrl,
-                currentSession.tokens.accessToken,
-                buildLocalStateSyncPayload(
-                  {
-                    hosts: localState.hosts,
-                    groups: localState.groups,
-                    knownHosts: localState.knownHosts,
-                    secrets: Object.values(localState.secretsByRef),
-                    awsProfiles: localState.awsProfiles,
-                    tailnets: localState.tailnets,
-                  },
-                  vaultKeyBase64,
-                ),
-                vaultState.status === 'unlocked' ? vaultState.epoch : null,
-                resolveMobileSyncDataFloor(get().hosts),
-              );
-              if (isStaleSync()) {
-                return;
-              }
-              storePushedRevision(recoveryRevision);
-              clearOfflineRecoveryLoop();
-              set({
-                vault: vaultState,
-                secureStateReady: true,
-                auth: authenticatedAuth,
-                syncStatus: readySyncStatus,
-              });
-              if (
-                vaultState.status === 'unlocked' ||
-                vaultState.status === 'legacy'
-              ) {
-                ensureSyncPollingLifecycle();
-              }
-              return;
-            }
-
-            if (isStaleSync()) {
-              return;
-            }
-            // 원격 스냅샷은 **한 입구로만** 적용한다. 종류마다 따로 덮어쓰면 아직 못 올린
-            // 로컬 변경이 조용히 사라질 수 있고, 실제로 secrets 에서 그렇게 잃었다.
-            // 규칙은 레코드마다 더 최신인 쪽 — 못 올린 변경은 정의상 최신이라 살아남는다.
-            const localBeforeApply = get();
-            const mergedState = mergeSyncedState({
-              hosts: {
-                local: localBeforeApply.hosts,
-                remote: {
-                  live: nextHosts,
-                  tombstones: decodeSyncTombstones(payload.hosts),
-                },
-              },
-              groups: {
-                local: localBeforeApply.groups,
-                remote: {
-                  live: nextGroups,
-                  tombstones: decodeSyncTombstones(payload.groups),
-                },
-              },
-              knownHosts: {
-                local: localBeforeApply.knownHosts,
-                remote: {
-                  live: nextKnownHosts,
-                  tombstones: decodeSyncTombstones(payload.knownHosts),
-                },
-              },
-              secrets: {
-                local: Object.values(localBeforeApply.secretsByRef),
-                remote: {
-                  live: Object.values(nextSecretsByRef),
-                  tombstones: decodeSyncTombstones(payload.secrets),
-                },
-              },
-            });
-            const mergedHosts = sortHosts(mergedState.hosts);
-            const mergedGroups = sortGroups(mergedState.groups);
-            const mergedKnownHosts = mergedState.knownHosts;
-            const mergedSecretsByRef = Object.fromEntries(
-              mergedState.secrets.map(record => [record.secretRef, record]),
-            );
-            // 서버에 없고 삭제된 적도 없는 로컬 레코드는 아직 안 올라간 것이다. 큐에 다시
-            // 넣어 스스로 회복하게 한다 — 큐 항목이 어쩌다 사라져도(로컬 저장 직후 앱이
-            // 죽는 등) 올라가지도 지워지지도 않는 유령 레코드가 남지 않는다.
-            // 이미 큐에 있으면 enqueue 가 합치므로 중복되지 않는다.
-            if (mergedState.unpushed.length > 0) {
-              // **큐에 넣기만 한다.** 여기서 밀면 그 밀기가 아직 반영 전인 로컬을 읽는다 —
-              // 큐에 남아 있던 다른 항목까지 함께 나가면서, 서버에 더 최신 값이 있는
-              // 레코드를 옛 값으로 되돌린다(서버 upsert 는 타임스탬프를 비교하지 않는다).
-              // 다음 회차가 밀면 그때는 병합된 로컬을 읽는다.
-              set(state => {
-                const next = enqueueManySyncOutbox(
-                  state.syncOutbox,
-                  mergedState.unpushed.map(entry => ({
-                    kind: entry.kind,
-                    id: entry.id,
-                    op: 'upsert' as const,
-                  })),
-                );
-                return {
-                  syncOutbox: next,
-                  syncStatus: {
-                    ...state.syncStatus,
-                    pendingPush: next.length > 0,
-                  },
-                };
-              });
-            }
-
-            await updateSecretsState(mergedSecretsByRef, mergedHosts);
-
-            if (isStaleSync()) {
-              return;
-            }
-            await saveStoredAwsProfiles(nextAwsProfiles);
-            if (isStaleSync()) {
-              return;
-            }
-            await saveStoredTailnets(nextTailnets);
-            if (isStaleSync()) {
-              return;
-            }
-            await configureSyncedTailnets({
-              serverUrl: get().settings.serverUrl,
-              userId: currentSession.user.id,
-              tailnets: nextTailnets,
-            }).catch(error => {
-              console.warn('Failed to configure synced Tailnets.', error);
-            });
-            if (isStaleSync()) {
-              return;
-            }
-            // v1(레거시) 키를 DEK 캐시에 선저장(pre-seeding) — 나중에 이 계정이 어느
-            // 기기에서든 E2EE 로 전환돼도(DEK 동일 → verifier 일치) 이 기기는 암호
-            // 재입력 없이 잠금이 풀린 상태로 이어진다.
-            if (vaultState.status === 'legacy') {
-              void saveStoredVaultDek(
-                vaultKeyBase64,
-                currentSession.vaultBootstrap.epoch ?? 0,
-                createVaultCacheOwner(currentSession, get().settings.serverUrl),
-              ).catch(() => undefined);
-            }
+        const authenticated: AuthState = {
+          status: 'authenticated',
+          session,
+          offline: null,
+          errorMessage: null,
+        };
+        // 서버가 무엇을 아는지 먼저 적는다 — 볼트를 못 풀어 루프가 서지 않아도 화면이 쓴다(E2EE 전환 안내 등). 동기화를 시작할
+        // 때마다 새로 한 번 읽는다(서버를 올렸을 수 있다). 루프·팀 기록·AWS 세션은 이 값을 함께 쓴다(다시 묻지 않는다).
+        serverInfoReader.invalidate(get().settings.serverUrl);
+        applyServerInfoStatus(
+          await serverInfoReader.read(get().settings.serverUrl).catch(() => null),
+        );
+        // 볼트 상태는 받은 것이 아니라 세션의 descriptor·키체인으로 정한다. 이미 풀려 있으면 묻지 않는다.
+        if (!canDecryptVault(get().vault)) {
+          const vaultState = await resolveVaultStateForSession(
+            session,
+            get().vault,
+            get().settings.serverUrl,
+          );
+          if (!canDecryptVault(vaultState)) {
+            // 볼트를 풀 수 없다(새 기기·잠김·설정 필요) — 게이트 화면이 뜨고, 풀면 다시 부른다. 맞출 것이 없으니 '준비됨'이다.
+            mobileSync?.stop();
             clearOfflineRecoveryLoop();
-            set({
-              vault: vaultState,
-              groups: mergedGroups,
-              hosts: mergedHosts,
-              awsProfiles: nextAwsProfiles,
-              tailnets: nextTailnets,
-              snippets: nextSnippets,
-              knownHosts: sortKnownHosts(mergedKnownHosts),
-              secureStateReady: true,
-              auth: authenticatedAuth,
-              syncStatus: readySyncStatus,
-            });
-            // Keychain과 runtime 구성까지 적용된 뒤에만 revision을 저장한다. 중간 저장이
-            // 실패했는데 304로 가려지면 해당 보안 설정을 다시 받을 기회가 사라진다.
-            if (snapshotEtag) {
-              lastSyncRevision = snapshotEtag;
-            }
-            // 인증 + 동기화 성공 — 포그라운드 폴링을 시작한다(잠금해제 상태에서만 pull).
-            if (
-              vaultState.status === 'unlocked' ||
-              vaultState.status === 'legacy'
-            ) {
-              ensureSyncPollingLifecycle();
-            }
-          } catch (error) {
-            if (isStaleSync()) {
-              // 세대가 바뀐 sync 의 실패는 무의미하다 — 상태를 건드리지 않는다.
-              return;
-            }
-            if (await handleVaultDekMismatchError(error)) {
-              return;
-            }
-            if (
-              isLikelyNetworkError(error) &&
-              isOfflineLeaseActive(currentSession)
-            ) {
-              const previousVault = get().vault;
-              const offlineVaultState =
-                previousVault.status === 'unlocked'
-                  ? previousVault
-                  : await resolveStoredVaultState(currentSession);
-              set({
-                auth: {
-                  status: 'offline-authenticated',
-                  session: currentSession,
-                  offline: buildOfflineState(
-                    currentSession,
-                    t('store.usingCache'),
-                  ),
-                  errorMessage: null,
-                },
-                vault: offlineVaultState,
-                syncStatus: {
-                  ...get().syncStatus,
-                  status: 'paused',
-                  errorMessage:
-                    error instanceof Error
-                      ? error.message
-                      : t('store.networkUnavailable'),
-                },
-              });
-              scheduleOfflineRecoveryRetry(
-                currentSession,
-                get().settings.serverUrl,
-                {
-                  reset: true,
-                },
-              );
-              return;
-            }
-
-            if (error instanceof ApiError && error.status === 401) {
-              await clearPersistedSecureState();
-              clearOfflineRecoveryLoop();
-              set({
-                auth: {
-                  ...createUnauthenticatedState(),
-                  errorMessage: t('store.sessionExpiredSignIn'),
-                },
-                syncStatus: {
-                  ...createDefaultSyncStatus(),
-                  status: 'error',
-                  errorMessage: t('store.sessionExpired'),
-                },
-                ...createEmptyProtectedState(),
-              });
-              return;
-            }
-
             set(state => ({
-              syncStatus: {
-                ...state.syncStatus,
-                status: 'error',
-                errorMessage: getSyncFailureMessage(
-                  error,
-                  options?.context ?? 'sync',
-                ),
-              },
+              vault: vaultState,
+              secureStateReady: true,
+              auth: authenticated,
+              syncStatus: { ...state.syncStatus, status: 'ready', errorMessage: null },
             }));
-          } finally {
-            syncPromise = null;
+            return;
           }
-        })();
-
-        return syncPromise;
+          set({ vault: vaultState });
+        }
+        clearOfflineRecoveryLoop();
+        if (get().auth.status !== 'authenticated' || get().auth.session !== session) {
+          set({ auth: authenticated });
+        }
+        // 비밀값(키체인) 복원이 끝나기 전에는 맞추지 않는다 — 비밀값 없이 견주면 '서버에만 있다'로 보고 받은 것으로 덮는다.
+        // 복원 중이면 기다리고, 실패한 채면 이번은 건너뛴다(포그라운드 복귀가 복원을 다시 하고 이리로 온다).
+        if (!get().secureStateReady && secureStateRestorePromise) {
+          await secureStateRestorePromise.catch(() => undefined);
+        }
+        if (!get().secureStateReady) {
+          return;
+        }
+        const vault = get().vault;
+        if (vault.status === 'legacy') {
+          // v1(레거시) 키를 DEK 캐시에 선저장한다 — 나중에 이 계정이 어느 기기에서든 E2EE 로 전환돼도(DEK 동일 → verifier
+          // 일치) 이 기기는 암호 재입력 없이 잠금이 풀린 상태로 이어진다.
+          void saveStoredVaultDek(
+            requireLegacyVaultKey(session),
+            session.vaultBootstrap.epoch ?? 0,
+            createVaultCacheOwner(session, get().settings.serverUrl),
+          ).catch(() => undefined);
+        }
+        ensureSyncLifecycle();
+        mobileSync?.ensure();
+        mobileSync?.wake('foreground');
+        await mobileSync?.settled();
       };
 
       const clearPrompts = clearPromptState;
@@ -7894,9 +8167,12 @@ export const useMobileAppStore = create<MobileAppState>()(
 
       // 로그아웃·회원 탈퇴가 공유하는 로컬 정리 — keychain 자격증명과 메모리 상태를 모두 비운다.
       const resetToSignedOutState = async () => {
+        mobileSync?.stop();
         await Promise.allSettled([
           clearStoredAuthSession(),
           clearStoredSecrets(),
+          clearStoredTeamSecrets(),
+          teamHistory?.purge() ?? Promise.resolve(),
           clearStoredAwsProfiles(),
           clearStoredAwsSsoTokens(),
           clearStoredTailnets(),
@@ -7915,6 +8191,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           knownHosts: [],
           secretMetadata: [],
           secretsByRef: {},
+          teamVaults: [],
+          teamSecrets: {},
+          teamAwsKeyRejections: {},
           sessions: [],
           sftpSessions: [],
           sftpEditor: null,
@@ -7928,13 +8207,13 @@ export const useMobileAppStore = create<MobileAppState>()(
           // 큐도 계정과 함께 비운다. 남겨 두면 다음에 **다른 계정**으로 로그인했을 때
           // 그 계정으로 밀려 나간다 — 삭제 항목은 로컬 레코드 없이도 스스로 밀린다.
           syncOutbox: [],
+          syncPosition: null,
           pendingBrowserLoginState: null,
           pendingAwsSsoLogin: null,
           pendingServerKeyPrompt: null,
           pendingRdpCertificatePrompt: null,
           pendingCredentialPrompt: null,
           pendingCredentialRetry: null,
-          syncOutboxFailure: null,
           pendingInteractiveAuthPrompt: null,
           pendingStartupCommandPrompt: null,
           connectionViews: {},
@@ -7976,12 +8255,16 @@ export const useMobileAppStore = create<MobileAppState>()(
         syncStatus: createDefaultSyncStatus(),
         groups: [],
         syncOutbox: [],
+        syncPosition: null,
         hosts: [],
         awsProfiles: [],
         tailnets: [],
         snippets: [],
         knownHosts: [],
         secretMetadata: [],
+        teamVaults: [],
+        teamSecrets: {},
+        teamAwsKeyRejections: {},
         sessions: [],
         sftpSessions: [],
         sftpEditor: null,
@@ -8009,7 +8292,6 @@ export const useMobileAppStore = create<MobileAppState>()(
         pendingRdpCertificatePrompt: null,
         pendingCredentialPrompt: null,
         pendingCredentialRetry: null,
-        syncOutboxFailure: null,
         pendingInteractiveAuthPrompt: null,
         pendingStartupCommandPrompt: null,
         connectionViews: {},
@@ -8024,12 +8306,17 @@ export const useMobileAppStore = create<MobileAppState>()(
               authGateResolved: false,
               secureStateReady: false,
             });
+            // 팀 호스트 접속을 팀 기록에 남기기 시작한다. 앞선 실행이 끝을 못 적은 줄은 여기서 닫힌다.
+            teamHistory?.start();
 
             try {
               const finishStoredAuthLoadTiming =
                 beginStartupTiming('stored auth load');
-              const storedSession = await loadStoredAuthSession();
+              const loadedSession = await loadStoredAuthSession();
               finishStoredAuthLoadTiming?.();
+              const storedSession = loadedSession
+                ? await bindStoredSessionToServer(loadedSession)
+                : null;
               if (!storedSession) {
                 clearOfflineRecoveryLoop();
                 secureStateRestoreVersion += 1;
@@ -8121,13 +8408,24 @@ export const useMobileAppStore = create<MobileAppState>()(
           }));
 
           try {
-            const session = await acceptAuthSession(
-              await fetchExchangeSession(
-                get().settings.serverUrl,
-                payload.code,
-              ),
+            const exchanged = await fetchExchangeSession(
+              get().settings.serverUrl,
+              payload.code,
             );
+            // 이 기기에 남은 데이터의 주인(저장 세션)과 다른 계정으로 들어왔다. 서버 기다리기·426 은 앞 계정의
+            // 것을 지우지 않고 남기므로, 그대로 두면 앞 계정의 호스트·대기열이 새 계정으로 올라간다. 먼저 지운다.
+            const previous = await loadStoredAuthSession().catch(() => null);
+            if (previous && previous.user.id !== exchanged.user.id) {
+              await clearLocalAccountData();
+            }
+            const session = await acceptAuthSession(exchanged);
             clearOfflineRecoveryLoop();
+            // 같은 계정으로 다시 들어왔다(서버 기다리기·426 뒤) — 남긴 대기열을 이번 회차에 밀도록 캐시된 DEK 로
+            // 볼트를 먼저 정한다(서버 기다리기의 복구와 같다).
+            const keptVault =
+              previous && previous.user.id === exchanged.user.id
+                ? await resolveStoredVaultState(session)
+                : null;
             set({
               auth: {
                 status: 'authenticated',
@@ -8135,9 +8433,11 @@ export const useMobileAppStore = create<MobileAppState>()(
                 offline: null,
                 errorMessage: null,
               },
+              ...(keptVault ? { vault: keptVault } : {}),
               pendingBrowserLoginState: null,
             });
-            await syncWithSession(session, { context: 'login' });
+            await finishSecureStateRestore();
+            await startSyncForSession(session);
           } catch (error) {
             set({
               auth: {
@@ -8226,6 +8526,9 @@ export const useMobileAppStore = create<MobileAppState>()(
         },
         logout: async () => {
           clearOfflineRecoveryLoop();
+          // 팀 호스트 연결의 끝 줄을 팀 기록에 올려 본다(최대 2초) — 팀 받기를 내려놓기 전에. 못 올린 것은 아래
+          // 정리(resetToSignedOutState)가 팀 데이터와 함께 버린다.
+          await teamHistory?.finishBeforeLogout(TEAM_HISTORY_LOGOUT_FLUSH_MS);
           invalidateSyncRuntime();
           secureStateRestoreVersion += 1;
           clearPrompts();
@@ -8371,9 +8674,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           assertVaultOperationContext(operationContext);
 
           const dekBase64 = fromByteArray(dek);
-          // 볼트 세대의 경계 — 이전 세대의 ETag 를 버리고, in-flight sync 를 무효화한다.
-          lastSyncRevision = null;
-          vaultSyncGeneration += 1;
+          // 볼트 세대의 경계 — 돌던 루프를 멈춘다(새 키·세대로 다시 선다). 새 세대의 첫 받기는 통째라, 이 기기에 남은 로컬
+          // 데이터(초기화 전의 것)는 서버에 없는 것으로 잡혀 새 DEK 로 다시 올라간다 — 데스크톱과 같은 자연 복구.
+          mobileSync?.stop();
           set({
             vault: {
               status: 'unlocked',
@@ -8406,63 +8709,6 @@ export const useMobileAppStore = create<MobileAppState>()(
           await persistSynthesizedVaultDescriptor();
           assertVaultOperationContext(operationContext);
 
-          // 초기화(reset) 전의 로컬 데이터가 남아 있으면(자연 복구 경로) 첫 pull 이
-          // 빈 서버 스냅샷으로 로컬을 비우기 전에 새 DEK 로 재암호화해 올린다 —
-          // 데스크톱의 "로컬 보존 → 첫 push 재업로드"와 같은 시맨틱.
-          const local = get();
-          const hasLocalData =
-            local.hosts.length > 0 ||
-            local.groups.length > 0 ||
-            local.knownHosts.length > 0 ||
-            local.awsProfiles.length > 0 ||
-            local.tailnets.length > 0 ||
-            Object.keys(local.secretsByRef).length > 0;
-          if (hasLocalData) {
-            try {
-              const pushedRevision = await callWithFreshAccessToken(
-                accessToken =>
-                  postSyncSnapshot(
-                    operationContext.serverUrl,
-                    accessToken,
-                    buildLocalStateSyncPayload(
-                      {
-                        hosts: local.hosts,
-                        groups: local.groups,
-                        knownHosts: local.knownHosts,
-                        secrets: Object.values(local.secretsByRef),
-                        awsProfiles: local.awsProfiles,
-                        tailnets: local.tailnets,
-                      },
-                      dekBase64,
-                    ),
-                    epoch,
-                    resolveMobileSyncDataFloor(get().hosts),
-                  ),
-                operationContext,
-              );
-              storePushedRevision(pushedRevision);
-            } catch (error) {
-              assertVaultOperationContext(operationContext);
-              // 복구 push 실패 — 여기서 pull 로 이어가면 빈 서버 스냅샷이 로컬을 통째로
-              // 비워버린다(복구 원본 소실). pull 을 중단하고 오류로 표시한다 — 다음
-              // 폴링의 "빈 서버 + 로컬 데이터 → 재업로드" 규칙이 스스로 재시도한다.
-              set(state => ({
-                syncStatus: {
-                  ...state.syncStatus,
-                  status: 'error',
-                  pendingPush: true,
-                  errorMessage:
-                    error instanceof Error
-                      ? error.message
-                      : t('store.reuploadFailed'),
-                },
-              }));
-              ensureSyncPollingLifecycle();
-              return;
-            }
-          }
-          assertVaultOperationContext(operationContext);
-
           // 세션 descriptor 를 v2(새 epoch/verifier)로 갱신해 저장 세션과 캐시를 맞춘다.
           // 갱신 전에 낡은 descriptor 가 와도 epoch 규칙(내 epoch 보다 낮으면 무시)이
           // 방금 만든 DEK 를 보호한다. 실패해도 다음 refresh 에서 따라오므로 무해하다.
@@ -8486,7 +8732,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             } catch {}
           }
           assertVaultOperationContext(operationContext);
-          await syncWithSession();
+          await startSyncForSession();
         },
         // 동기화 암호 입력(새 기기 로그인) — 암호가 틀리면 GCM 인증 실패로 unwrap 이
         // 던져진다. 성공하면 DEK 를 keychain 에 캐시해 재입력을 없앤다.
@@ -8527,10 +8773,8 @@ export const useMobileAppStore = create<MobileAppState>()(
             await refreshSessionAndResolveVault().catch(() => undefined);
             throw new Error(t('store.vaultKeyVerifyFailed'));
           }
-          // 볼트 세대의 경계 — 이전 세대의 ETag 로 304 를 받아 새 스냅샷을 놓치지 않게
-          // 리셋하고, in-flight sync 가 잠긴 상태를 되살리지 못하게 세대를 올린다.
-          lastSyncRevision = null;
-          vaultSyncGeneration += 1;
+          // 볼트 세대의 경계 — 돌던 루프를 멈춘다(새 키로 다시 선다).
+          mobileSync?.stop();
           set({
             vault: {
               status: 'unlocked',
@@ -8577,7 +8821,50 @@ export const useMobileAppStore = create<MobileAppState>()(
             ).catch(() => undefined);
           }
           assertVaultOperationContext(operationContext);
-          await syncWithSession();
+          await startSyncForSession();
+        },
+        listTeamsLeftOnVaultReset: async () => {
+          // 이 폰이 아는 팀은 찾기 입구로 읽는다(팀 칸을 날로 읽지 않는다 — vault-catalog-boundary.test.ts).
+          const onThisPhone = (): VaultResetTeam[] =>
+            listVaults(get())
+              .flatMap(vault =>
+                vault.id !== null && vault.name !== null
+                  ? [{ name: vault.name, soleMember: null }]
+                  : [],
+              )
+              .sort(compareVaultResetTeams);
+          const auth = get().auth;
+          if (auth.status !== 'authenticated' || !auth.session) {
+            return onThisPhone();
+          }
+          const serverUrl = get().settings.serverUrl;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            // 오래 기다리지 않는다 — 확인 창이 그동안 뜨지 않는다. 못 읽으면 이 폰이 아는 팀으로 알린다.
+            const teams = await Promise.race([
+              callWithFreshAccessToken(accessToken =>
+                fetchTeams(serverUrl, accessToken),
+              ),
+              new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(
+                  () => reject(new Error('timeout')),
+                  VAULT_RESET_TEAMS_TIMEOUT_MS,
+                );
+              }),
+            ]);
+            return teams
+              .map(team => ({
+                name: team.name,
+                soleMember: team.memberCount <= 1,
+              }))
+              .sort(compareVaultResetTeams);
+          } catch {
+            return onThisPhone();
+          } finally {
+            if (timer) {
+              clearTimeout(timer);
+            }
+          }
         },
         // 기존(v1) 유저의 E2EE 전환 — 서버가 알고 있던 기존 DEK 를 사용자가 정한
         // 동기화 암호로 감싸 올리고, 서버는 같은 트랜잭션에서 원문을 삭제한다.
@@ -8638,7 +8925,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             session,
             operationContext.serverUrl,
           );
-          vaultSyncGeneration += 1;
+          mobileSync?.stop();
           set({
             vault: {
               status: 'unlocked',
@@ -8686,7 +8973,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             });
           } catch {}
           assertVaultOperationContext(operationContext);
-          await syncWithSession();
+          await startSyncForSession();
         },
         deferVaultMigration: () => {
           const vault = get().vault;
@@ -8736,10 +9023,8 @@ export const useMobileAppStore = create<MobileAppState>()(
                 vaultBootstrap: { version: 0 as const, epoch },
               }
             : null;
-          // 초기화로 서버 리비전이 bump 됐다 — 옛 ETag 를 버려 재설정 후 첫 pull 이
-          // 전체를 받게 하고, in-flight sync 가 옛 상태를 되살리지 못하게 세대를 올린다.
-          lastSyncRevision = null;
-          vaultSyncGeneration += 1;
+          // 초기화로 볼트 세대가 바뀌었다 — 돌던 루프를 멈춘다. 재설정 뒤 새 세대의 첫 받기는 통째다(커서의 세대가 다르다).
+          mobileSync?.stop();
           set(state => ({
             vault: { status: 'setup-required', epoch },
             ...(resetSession
@@ -8753,6 +9038,9 @@ export const useMobileAppStore = create<MobileAppState>()(
             resetSession
               ? saveStoredAuthSession(resetSession)
               : Promise.resolve(),
+            // 서버는 볼트를 초기화한 사람을 모든 팀에서 뺐다 — 팀 키도 옛 DEK 로 감싼 것이라 못 연다. 폰의 팀
+            // 것도 지운다(다시 들어오려면 링크로). 팀마다 빠진 팀과 같이 닫으므로 그 팀 기록 대기열도 버려진다.
+            teamSync?.purge() ?? Promise.resolve(),
           ]);
           assertVaultOperationContext(operationContext);
         },
@@ -8870,7 +9158,8 @@ export const useMobileAppStore = create<MobileAppState>()(
           assertVaultOperationContext(operationContext);
         },
         flushSyncOutbox: async () => {
-          await drainSyncOutbox();
+          mobileSync?.pushPersonal();
+          await mobileSync?.settled();
         },
         ensureSecureStateRestored: () => {
           const state = get();
@@ -8886,11 +9175,12 @@ export const useMobileAppStore = create<MobileAppState>()(
           void secureStateRestorePromise;
         },
         syncNow: async () => {
-          await syncWithSession();
+          await startSyncForSession();
         },
         updateSettings: async (input: Partial<MobileSettings>) => {
+          const previousSettings = get().settings;
           const nextSettings: MobileSettings = {
-            ...get().settings,
+            ...previousSettings,
             ...input,
           };
 
@@ -8927,6 +9217,12 @@ export const useMobileAppStore = create<MobileAppState>()(
             await Promise.allSettled([
               clearStoredAuthSession(),
               clearStoredSecrets(),
+              // 팀 것(팀 칸·팀 비밀값·키체인의 팀 칸)과 팀 기록 대기열도 그 서버·계정의 것이다 — 로그아웃처럼 지운다.
+              // 서버는 로그인 화면에서만 바꾸는데, 서버 기다리기(enterServerWait)는 다시 붙으려고 팀 것을 남겨
+              // 둔 채 그 화면을 띄운다. 남기면 다음 계정이 앞 계정의 팀 호스트를 보고, 남은 팀 비밀값으로 붙을 수 있다. 팀
+              // 받기의 지우기는 키체인에 쓰던 것을 기다린 뒤 지운다 — 늦게 끝난 쓰기가 옛 비밀값을 되살리지 못한다.
+              teamSync?.purge() ?? Promise.resolve(),
+              teamHistory?.purge() ?? Promise.resolve(),
               clearStoredAwsProfiles(),
               clearStoredAwsSsoTokens(),
               clearStoredTailnets(),
@@ -8950,6 +9246,8 @@ export const useMobileAppStore = create<MobileAppState>()(
               knownHosts: [],
               secretMetadata: [],
               secretsByRef: {},
+              // 팀 칸·팀 비밀값은 위의 팀 받기 지우기가 비웠다.
+              teamAwsKeyRejections: {},
               sessions: [],
               sftpSessions: [],
               sftpEditor: null,
@@ -8961,7 +9259,7 @@ export const useMobileAppStore = create<MobileAppState>()(
               // 큐도 서버와 함께 비운다. 남겨 두면 옛 서버의 변경이 **새 서버**로 밀려
               // 나간다 — 삭제 항목은 로컬 레코드 없이도 스스로 밀린다.
               syncOutbox: [],
-              syncOutboxFailure: null,
+              syncPosition: null,
               pendingBrowserLoginState: null,
               pendingAwsSsoLogin: null,
             });
@@ -8970,6 +9268,10 @@ export const useMobileAppStore = create<MobileAppState>()(
           set({
             settings: nextSettings,
           });
+          // 개발자 모드를 바꾸면 팀을 묻기 시작하거나 그만 묻게 루프를 깨운다. 화면은 볼트 목록(vault-catalog)이 바로 따른다.
+          if (isMobileDeveloperModeOn(nextSettings) !== isMobileDeveloperModeOn(previousSettings)) {
+            mobileSync?.wake('reconnect');
+          }
         },
         // 호스트 생성·수정 — push-first: 서버 반영에 성공한 다음에만 로컬 상태를 바꾼다.
         // (sync pull 이 로컬 hosts 를 통째로 교체하므로 로컬 선반영은 다음 pull 에서
@@ -8989,7 +9291,7 @@ export const useMobileAppStore = create<MobileAppState>()(
 
           const now = new Date().toISOString();
           const existing = input.hostId
-            ? get().hosts.find(host => host.id === input.hostId)
+            ? findPersonalHost(get(), input.hostId)
             : undefined;
           if (input.hostId && (!existing || !isSshHostRecord(existing))) {
             throw new Error(t('store.hostToEditNotFound'));
@@ -9088,7 +9390,7 @@ export const useMobileAppStore = create<MobileAppState>()(
               ? {
                   secretRef,
                   label:
-                    get().secretsByRef[secretRef]?.label ??
+                    findPersonalSecret(get(), secretRef)?.label ??
                     `${record.label} credentials`,
                   ...(input.authType === 'password'
                     ? { password }
@@ -9106,7 +9408,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             throw new Error(getSecureStateLoadingMessage());
           }
           const existing = input.hostId
-            ? get().hosts.find(item => item.id === input.hostId)
+            ? findPersonalHost(get(), input.hostId)
             : undefined;
           if (input.hostId && !existing) {
             throw new Error(t('store.hostToEditNotFound'));
@@ -9147,7 +9449,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             input.credentialMode ??
             (previous?.secretRef ? 'preserve' : 'replace');
           const previousSecret = previous?.secretRef
-            ? get().secretsByRef[previous.secretRef]
+            ? findPersonalSecret(get(), previous.secretRef)
             : undefined;
           // RDP 는 계정이 자격증명에 딸린다 — 저장된 것이 없으면 비밀번호 없이는 만들 것이
           // 없다. 반대로 이미 있으면 계정만 바꾸는 것도 교체다(비밀번호는 아래에서 잇는다).
@@ -9265,7 +9567,7 @@ export const useMobileAppStore = create<MobileAppState>()(
               ? {
                   secretRef,
                   label:
-                    get().secretsByRef[secretRef]?.label ??
+                    findPersonalSecret(get(), secretRef)?.label ??
                     `${record.label} credentials`,
                   kind: input.kind,
                   ...(mergedUsername ? { username: mergedUsername } : {}),
@@ -9279,15 +9581,39 @@ export const useMobileAppStore = create<MobileAppState>()(
         },
         // 즐겨찾기 토글 — 데스크톱과 같은 host.favorite 필드를 뒤집는다. saveHost 와 같은
         // 경로(로컬 먼저 → 아웃박스)를 쓴다. 시크릿은 건드리지 않으므로 호스트만 큐에 넣는다.
+        saveTeamAwsKey: async (hostId, key) => {
+          const slot = teamAwsKeyToEnter(get(), hostId);
+          if (!slot) {
+            return;
+          }
+          const trimmed = {
+            accessKeyId: key.accessKeyId.trim(),
+            secretAccessKey: key.secretAccessKey.trim(),
+          };
+          // 맞는 키만 남긴다 — 틀린 키를 두면 다음 접속이 또 뜻 없는 확인 실패로 끝난다. 거절된 옛 키도 새 키가
+          // 확인될 때에만 갈아 끼운다.
+          await verifyAwsStaticKey(trimmed, slot.region);
+          await teamSync?.setAwsKey(slot.teamId, slot.profileId, trimmed);
+          clearTeamAwsKeyRejection(slot.profileId);
+        },
         toggleHostFavorite: async (hostId: string) => {
-          const host = get().hosts.find(item => item.id === hostId);
+          // 팀 호스트의 별표는 내 개인 칸에 둔다 — 팀 레코드는 고치지 않는다(데스크톱과 같다).
+          const teamId = teamIdOfHost(get(), hostId);
+          if (teamId) {
+            teamSync?.updateHostPrefs(teamId, hostId, prefs => ({
+              ...prefs,
+              favorite: prefs.favorite === true ? null : true,
+            }));
+            return;
+          }
+          const host = findPersonalHost(get(), hostId);
           if (!host) {
             throw new Error(t('store.hostToEditNotFound'));
           }
           const record: HostRecord = {
             ...host,
             favorite: host.favorite === true ? false : true,
-            updatedAt: new Date().toISOString(),
+            updatedAt: writeTimeAfter(new Date().toISOString(), host.updatedAt),
           };
 
           // 즐겨찾기는 목록에서 곧바로 반응해야 한다. 로컬을 먼저 바꾸고 큐에 넣는다.
@@ -9305,14 +9631,14 @@ export const useMobileAppStore = create<MobileAppState>()(
           hostId: string,
           enabled: boolean,
         ) => {
-          const host = get().hosts.find(item => item.id === hostId);
+          const host = findPersonalHost(get(), hostId);
           if (!host || host.kind !== 'aws-ec2') {
             throw new Error(t('store.hostToEditNotFound'));
           }
           const record: HostRecord = {
             ...host,
             awsSsmServerProxyEnabled: enabled ? true : undefined,
-            updatedAt: new Date().toISOString(),
+            updatedAt: writeTimeAfter(new Date().toISOString(), host.updatedAt),
           };
 
           const nextHosts = sortHosts([
@@ -9326,13 +9652,18 @@ export const useMobileAppStore = create<MobileAppState>()(
           enqueueAndDrain([{ kind: 'hosts', id: hostId, op: 'upsert' }]);
         },
         deleteHost: async (hostId: string) => {
-          const host = get().hosts.find(item => item.id === hostId);
+          const host = findPersonalHost(get(), hostId);
           if (!host) {
             return;
           }
 
-          // **로컬 먼저.** 오프라인이어도 지워지고, 큐가 다음 기회에 서버로 나른다.
-          const deletedAt = new Date().toISOString();
+          // **로컬 먼저.** 오프라인이어도 지워지고, 큐가 다음 기회에 서버로 나른다. 지운 시각도
+          // 그 레코드의 앞선 시각보다 뒤로 — 시계가 빠른 다른 기기가 쓴 레코드라면 그대로 적은
+          // 지움은 서버가 받지 않아 되살아난다.
+          const deletedAt = writeTimeAfter(
+            new Date().toISOString(),
+            host.updatedAt,
+          );
           const nextHosts = get().hosts.filter(item => item.id !== hostId);
           set({
             hosts: nextHosts,
@@ -9351,20 +9682,22 @@ export const useMobileAppStore = create<MobileAppState>()(
         // 그룹 이름을 바꾸면 그 아래 호스트의 groupName(경로 문자열)이 전부 다시 쓰이므로
         // 바뀐 것만 골라 큐에 넣는다(updatedAt 대조).
         quickConnectSsh: async (input: ParsedQuickSshCommand) => {
-          const existing = findExistingQuickSshHost(input, get().hosts);
+          // 같은 주소의 호스트는 어느 볼트에 있든 그것으로 붙는다(데스크톱과 같다).
+          // 새로 만드는 것은 개인 볼트에 만든다.
+          const existing = findExistingQuickSshHost(input, listHosts(get()));
           if (existing) {
             return get().connectToHost(existing.id);
           }
 
           await get().saveHost({
-            label: buildQuickSshHostLabel(input, get().hosts, null),
+            label: buildQuickSshHostLabel(input, listHosts(get()), null),
             hostname: input.hostname,
             port: input.port,
             username: input.username,
             authType: 'password',
           });
           // saveHost 는 id 를 돌려주지 않는다. 같은 주소가 둘일 수 없으므로 다시 찾는다.
-          const created = findExistingQuickSshHost(input, get().hosts);
+          const created = findExistingQuickSshHost(input, listHosts(get()));
           return created ? get().connectToHost(created.id) : null;
         },
         createGroup: async (name: string, parentPath: string | null) => {
@@ -9396,36 +9729,46 @@ export const useMobileAppStore = create<MobileAppState>()(
           const removedGroupIds = before.groups
             .filter(record => !survivingIds.has(record.id))
             .map(record => record.id);
+          // 이 쓰기가 찍은 레코드를 각자 앞선 시각 뒤로 민다 — 시계가 빠른 다른 기기가 쓴
+          // 레코드에 지지 않게. 찍힌 것이 곧 바뀐 것이라 그것만 큐에 넣는다.
+          const groups = settleStampedRecords(
+            result.groups,
+            before.groups,
+            timestamp,
+          );
+          const hosts = settleStampedRecords(
+            result.hosts,
+            before.hosts,
+            timestamp,
+          );
 
           set({
-            groups: sortGroups(result.groups),
-            hosts: sortHosts(result.hosts),
+            groups: sortGroups(groups.records),
+            hosts: sortHosts(hosts.records),
             secretMetadata: deriveSecretMetadata(
-              result.hosts,
+              hosts.records,
               get().secretsByRef,
             ),
           });
           enqueueAndDrain([
-            ...result.groups
-              .filter(record => record.updatedAt === timestamp)
-              .map(record => ({
-                kind: 'groups' as const,
-                id: record.id,
-                op: 'upsert' as const,
-              })),
-            ...removedGroupIds.map(id => ({
+            ...groups.stampedIds.map(id => ({
               kind: 'groups' as const,
               id,
-              op: 'delete' as const,
-              deletedAt: timestamp,
+              op: 'upsert' as const,
             })),
-            ...result.hosts
-              .filter(record => record.updatedAt === timestamp)
-              .map(record => ({
-                kind: 'hosts' as const,
-                id: record.id,
-                op: 'upsert' as const,
-              })),
+            ...deletionTimesAfter(removedGroupIds, before.groups, timestamp).map(
+              entry => ({
+                kind: 'groups' as const,
+                id: entry.id,
+                op: 'delete' as const,
+                deletedAt: entry.deletedAt,
+              }),
+            ),
+            ...hosts.stampedIds.map(id => ({
+              kind: 'hosts' as const,
+              id,
+              op: 'upsert' as const,
+            })),
           ]);
         },
         removeGroup: async (path: string, mode: GroupRemoveMode) => {
@@ -9440,41 +9783,56 @@ export const useMobileAppStore = create<MobileAppState>()(
               timestamp,
             },
           );
+          // renameGroup 과 같다 — 찍힌 레코드와 지움의 시각을 각자 앞선 시각 뒤로.
+          const groups = settleStampedRecords(
+            result.groups,
+            before.groups,
+            timestamp,
+          );
+          const hosts = settleStampedRecords(
+            result.hosts,
+            before.hosts,
+            timestamp,
+          );
 
           set({
-            groups: sortGroups(result.groups),
-            hosts: sortHosts(result.hosts),
+            groups: sortGroups(groups.records),
+            hosts: sortHosts(hosts.records),
             secretMetadata: deriveSecretMetadata(
-              result.hosts,
+              hosts.records,
               get().secretsByRef,
             ),
           });
           enqueueAndDrain([
-            ...result.groups
-              .filter(record => record.updatedAt === timestamp)
-              .map(record => ({
-                kind: 'groups' as const,
-                id: record.id,
-                op: 'upsert' as const,
-              })),
-            ...result.removedGroupIds.map(id => ({
+            ...groups.stampedIds.map(id => ({
               kind: 'groups' as const,
               id,
-              op: 'delete' as const,
-              deletedAt: timestamp,
+              op: 'upsert' as const,
             })),
-            ...result.hosts
-              .filter(record => record.updatedAt === timestamp)
-              .map(record => ({
-                kind: 'hosts' as const,
-                id: record.id,
-                op: 'upsert' as const,
-              })),
-            ...result.removedHostIds.map(id => ({
+            ...deletionTimesAfter(
+              result.removedGroupIds,
+              before.groups,
+              timestamp,
+            ).map(entry => ({
+              kind: 'groups' as const,
+              id: entry.id,
+              op: 'delete' as const,
+              deletedAt: entry.deletedAt,
+            })),
+            ...hosts.stampedIds.map(id => ({
               kind: 'hosts' as const,
               id,
+              op: 'upsert' as const,
+            })),
+            ...deletionTimesAfter(
+              result.removedHostIds,
+              before.hosts,
+              timestamp,
+            ).map(entry => ({
+              kind: 'hosts' as const,
+              id: entry.id,
               op: 'delete' as const,
-              deletedAt: timestamp,
+              deletedAt: entry.deletedAt,
             })),
           ]);
         },
@@ -9498,7 +9856,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           if (getRemoteDesktopHandle(sessionId)) {
             return;
           }
-          const host = get().hosts.find(item => item.id === session.hostId);
+          const host = findHost(get(), session.hostId);
           if (!host || !(isRdpHostRecord(host) || isVncHostRecord(host))) {
             // 호스트를 지웠거나 종류가 바뀐 경우. 붙을 곳이 없으니 이유를 남긴다.
             get().updateRemoteDesktopSession(sessionId, {
@@ -9537,7 +9895,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             return null;
           }
 
-          const host = get().hosts.find(item => item.id === hostId);
+          const host = findHost(get(), hostId);
           if (!host) {
             return null;
           }
@@ -9649,9 +10007,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             return null;
           }
 
-          const host = get().hosts.find(
-            item => item.id === sourceSession.hostId,
-          );
+          const host = findHost(get(), sourceSession.hostId);
           if (!host) {
             return null;
           }
@@ -9734,7 +10090,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             return session.id;
           }
 
-          const host = get().hosts.find(item => item.id === session.hostId);
+          const host = findHost(get(), session.hostId);
           if (!host) {
             markSessionState(
               session.id,
@@ -10592,7 +10948,9 @@ export const useMobileAppStore = create<MobileAppState>()(
             return;
           }
           const path = joinRemotePath(sftpSession.currentPath, name);
-          await runtime.connection.mkdir(path);
+          await countedSftp(sftpSessionId, { mkdirCount: 1 }, () =>
+            runtime.connection.mkdir(path),
+          );
           await refreshSftpDirectory(sftpSessionId, sftpSession.currentPath);
         },
         renameSftpEntry: async (
@@ -10611,7 +10969,9 @@ export const useMobileAppStore = create<MobileAppState>()(
             parentRemotePath(sourcePath),
             nextName,
           );
-          await runtime.connection.rename(sourcePath, targetPath);
+          await countedSftp(sftpSessionId, { renameCount: 1 }, () =>
+            runtime.connection.rename(sourcePath, targetPath),
+          );
           await refreshSftpDirectory(sftpSessionId, sftpSession.currentPath);
         },
         chmodSftpEntry: async (
@@ -10626,7 +10986,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           if (!runtime || !sftpSession) {
             return;
           }
-          await runtime.connection.chmod(remotePath, parseUnixMode(mode));
+          await countedSftp(sftpSessionId, { chmodCount: 1 }, () =>
+            runtime.connection.chmod(remotePath, parseUnixMode(mode)),
+          );
           await refreshSftpDirectory(sftpSessionId, sftpSession.currentPath);
         },
         deleteSftpEntries: async (sftpSessionId: string, paths: string[]) => {
@@ -10644,7 +11006,9 @@ export const useMobileAppStore = create<MobileAppState>()(
                 path,
                 sftpSession.listing,
               );
-              await deleteRemoteEntryRecursive(runtime.connection, entry);
+              await countedSftp(sftpSessionId, { deleteCount: 1 }, () =>
+                deleteRemoteEntryRecursive(runtime.connection, entry),
+              );
             }
             await refreshSftpDirectory(sftpSessionId, sftpSession.currentPath);
           } catch (error) {
@@ -10809,7 +11173,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             );
             return;
           }
-          const current = get().hosts.find(item => item.id === prompt.hostId);
+          const current = findHost(get(), prompt.hostId);
           if (!current || !isRdpHostRecord(current)) {
             await nativeTrustCertificate(prompt.sessionId, false).catch(
               () => undefined,
@@ -10858,9 +11222,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           input: HostSecretInput & { username?: string },
         ) => {
           const prompt = get().pendingCredentialPrompt;
-          const host = prompt
-            ? get().hosts.find(item => item.id === prompt.hostId)
-            : undefined;
+          const host = prompt ? findHost(get(), prompt.hostId) : undefined;
           const username = input.username?.trim();
           if (!username) {
             throw new Error(t('credentialRetry.usernameRequired'));
@@ -10882,7 +11244,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           if (!pending) {
             return;
           }
-          const host = get().hosts.find(item => item.id === pending.hostId);
+          const host = findHost(get(), pending.hostId);
           if (!host || !isSshHostRecord(host)) {
             set({ pendingCredentialRetry: null });
             return;
@@ -10920,7 +11282,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           const sftpSession = get().sftpSessions.find(
             item => item.id === pending.target.recordId,
           );
-          const sftpHost = get().hosts.find(item => item.id === pending.hostId);
+          const sftpHost = findHost(get(), pending.hostId);
           if (
             !sftpSession ||
             !sftpHost ||
@@ -10959,7 +11321,7 @@ export const useMobileAppStore = create<MobileAppState>()(
     },
     {
       name: 'dolgate-mobile-store',
-      storage: createJSONStorage(() => AsyncStorage),
+      storage: createAppStateStorage(),
       partialize: state => ({
         settings: state.settings,
         terminalGrid: state.terminalGrid,
@@ -10969,6 +11331,8 @@ export const useMobileAppStore = create<MobileAppState>()(
         // 못 민 변경은 앱을 껐다 켜도 남아야 한다. 안 그러면 비행기 모드에서 고친 것이
         // 앱을 내리는 순간 사라진다.
         syncOutbox: state.syncOutbox,
+        // 개인 볼트의 동기화 위치 — 로컬 목록(hosts 등)과 같은 한 값에 들어 함께 바뀐다.
+        syncPosition: state.syncPosition,
         // 콜드스타트 첫 접속에도 스니펫이 필요하다 — pull 이 끝나기 전에 붙으면 startup
         // command 가 미해결로 건너뛰어진다.
         //
@@ -10976,6 +11340,7 @@ export const useMobileAppStore = create<MobileAppState>()(
         // 호스트의 startupCommand 와 같고, secrets 는 여전히 persist 하지 않는다.
         snippets: state.snippets,
         knownHosts: state.knownHosts,
+        // 받은 팀 것(teamVaults)은 여기 넣지 않는다 — 팀마다 따로 둔다(createAppStateStorage, store/team-vault-storage.ts).
         sessions: compactPersistedSessions(state.sessions),
         // 닫힌 RD 기록만 남는다 — 최근 세션에서 재연결할 근거다.
         remoteDesktopSessions: compactPersistedRemoteDesktopSessions(
@@ -11028,6 +11393,12 @@ export const useMobileAppStore = create<MobileAppState>()(
   ),
 );
 
+// 팀 칸이 바뀌면 그 팀만 따로 쓴다(createAppStateStorage 와 짝).
+persistTeamVaultsOnChange(
+  listener => useMobileAppStore.subscribe(listener),
+  vaults => teamVaultStore.save(vaults),
+);
+
 /**
  * 테스트에서 SFTP 런타임을 심는다. 편집기 동작(충돌 판정·저장 후 기준 갱신)은 이 런타임의
  * 연결을 지나므로, 실제 엔진을 띄우지 않고 검증하려면 주입할 자리가 필요하다.
@@ -11042,14 +11413,14 @@ export function registerSftpRuntimeForTests(
 
 export function resetMobileStoreRuntimeForTests(): void {
   resetSyncedTailnetRuntimeForTests();
+  teamVaultStore = createTeamVaultStore(AsyncStorage);
+  persistedStateUnreadable = false;
   initializePromise = null;
-  syncPromise = null;
-  syncPromiseGeneration = 0;
   secureStateRestoreVersion = 0;
-  lastSyncRevision = null;
-  vaultSyncGeneration = 0;
-  stopSyncPolling();
-  syncWatchSupport = null;
+  serverInfoReader.clear();
+  mobileSync?.stop();
+  teamSync?.end();
+  teamHistory?.resetRuntime();
   if (appStateSubscription) {
     appStateSubscription.remove();
     appStateSubscription = null;
@@ -11061,6 +11432,12 @@ export function resetMobileStoreRuntimeForTests(): void {
   offlineRecoveryAttempt = 0;
   offlineRecoveryInFlight = false;
   offlineRecoveryKey = null;
+  if (serverWaitTimer) {
+    clearTimeout(serverWaitTimer);
+    serverWaitTimer = null;
+  }
+  serverWait = null;
+  serverWaitAttempt = 0;
   const pendingRdpCertificate =
     useMobileAppStore.getState().pendingRdpCertificatePrompt;
   if (pendingRdpCertificate) {
@@ -11109,6 +11486,7 @@ export function resetMobileStoreRuntimeForTests(): void {
   }
   pendingSessionConnections.clear();
   pendingSftpConnections.clear();
+  connectAborts.clear();
   pendingTailnetConnections.clear();
   activeTailnetAuthorization = null;
   tailnetRequestCounter = 0;

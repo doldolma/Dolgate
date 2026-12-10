@@ -18,9 +18,12 @@ import type {
   ManagedAwsProfilePayload,
   RdpHostRecord,
   SshHostRecord,
+  SnippetRecord,
   SyncPayloadV2,
   SyncRecord,
   TailnetPayload,
+  TeamHostCredentials,
+  TeamHostPrefsRecord,
   VncHostRecord,
 } from "@dolssh/shared-core";
 import { fromByteArray, toByteArray } from "base64-js";
@@ -30,7 +33,6 @@ import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
   createUnauthenticatedState,
-  decodeSupportedHosts,
   resolveMobileSyncDataFloor,
 } from "../src/lib/mobile";
 import {
@@ -42,6 +44,12 @@ import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
 } from "../src/store/useMobileAppStore";
+import {
+  createTeamVaultStore,
+  TEAM_VAULTS_INDEX_KEY,
+} from "../src/store/team-vault-storage";
+import { listHosts, teamAwsKeyToEnter } from "../src/store/vault-catalog";
+import { STSClient } from "@aws-sdk/client-sts";
 
 const REPORTED_TEST_GRID = { cols: 57, rows: 46 };
 
@@ -344,6 +352,8 @@ function resetStore(
     sftpCopyBuffer: null,
     activeConnectionTab: null,
     secretsByRef: {},
+    teamVaults: [],
+    teamSecrets: {},
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
@@ -432,6 +442,53 @@ function createEncryptedRecord<T>(
   };
 }
 
+
+/**
+ * 동기화 루프가 새로 묻는 길(팀 목록·변경 감시)에 옛 서버처럼 답한다 — 이 시험들은 로그인·볼트를 보며, 각 시험의 fetch 흉내는
+ * 그 길을 모른다. 흉내가 답하지 못하면(던지면) 팀 목록은 404(팀을 모르는 서버), 감시는 끊을 때까지 기다린다.
+ */
+/** 앱이 보낸 요청의 경로 — 감시(롱폴)는 뺀다: 언제 걸리는지는 이 시험들이 보는 것이 아니다. */
+function requestPaths(mock: { mock: { calls: Array<[RequestInfo | URL, RequestInit?]> } }): string[] {
+  return mock.mock.calls
+    .map(([input]) => new URL(String(input)).pathname)
+    .filter(path => path !== "/sync/watch");
+}
+
+function withLoopDefaults(
+  inner: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+): typeof globalThis.fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const fallback = (): Promise<Response> | null => {
+      if (url.pathname === '/teams' && method === 'GET') {
+        return Promise.resolve(new Response('{"error":"not found"}', { status: 404 }));
+      }
+      if (url.pathname === '/sync/watch') {
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+          if (signal?.aborted) {
+            abort();
+          } else {
+            signal?.addEventListener('abort', abort);
+          }
+        });
+      }
+      return null;
+    };
+    try {
+      return await inner(input, init);
+    } catch (error) {
+      const answer = fallback();
+      if (answer) {
+        return answer;
+      }
+      throw error;
+    }
+  }) as typeof globalThis.fetch;
+}
+
 describe("useMobileAppStore auth and sync flows", () => {
   const originalFetch = globalThis.fetch;
   const fetchMock = jest.fn<
@@ -440,7 +497,7 @@ describe("useMobileAppStore auth and sync flows", () => {
   >();
 
   beforeAll(() => {
-    globalThis.fetch = fetchMock as typeof globalThis.fetch;
+    globalThis.fetch = withLoopDefaults(fetchMock);
   });
 
   afterAll(() => {
@@ -475,6 +532,226 @@ describe("useMobileAppStore auth and sync flows", () => {
     resetMobileStoreRuntimeForTests();
     await act(async () => {
       resetStore();
+    });
+  });
+
+  // 저장된 앱 상태를 못 읽어(안드로이드는 한 값이 2MB 를 넘으면 못 읽는다) 설정의 서버가 기본값으로 돌아갔을 때, 앱이 기본
+  // 서버로 갱신 토큰을 보내고 로그아웃됐다. 세션은 그 세션을 준 서버와 묶인다.
+  describe("세션은 그 세션을 준 서버와 묶인다", () => {
+    const SELF = "https://self.example.com";
+
+    async function settle(predicate: () => boolean): Promise<void> {
+      for (let index = 0; index < 50 && !predicate(); index += 1) {
+        await act(async () => {
+          await new Promise(resolve => setTimeout(resolve, 0));
+        });
+      }
+    }
+
+    function answerRefreshOnly(): void {
+      fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+        if (new URL(String(input)).pathname === "/auth/refresh") {
+          return createJsonResponse(createAuthSession());
+        }
+        // 그 밖의 요청은 붙들어 둔다 — 이 시험은 어디로 가는지만 본다.
+        return new Promise<Response>(() => undefined);
+      });
+    }
+
+    function failToReadAppState(): void {
+      asyncStorageMock.getItem.mockImplementation(async (key: string) => {
+        if (key === "dolgate-mobile-store") {
+          throw new Error("Row too big to fit into CursorWindow");
+        }
+        return null;
+      });
+    }
+
+    const origins = () =>
+      fetchMock.mock.calls.map(([input]) => new URL(String(input)).origin);
+
+    afterEach(() => {
+      asyncStorageMock.getItem.mockImplementation(async () => null);
+    });
+
+    it("앱 상태를 못 읽었으면 설정을 세션의 서버로 되돌리고, 다른 서버로는 아무것도 보내지 않는다", async () => {
+      mockStoredCredentials({
+        session: { ...createAuthSession(), issuerServerUrl: SELF } as AuthSession,
+      });
+      answerRefreshOnly();
+      failToReadAppState();
+
+      await act(async () => {
+        resetStore({ authGateResolved: false, secureStateReady: false });
+        await useMobileAppStore.persist.rehydrate();
+        await useMobileAppStore.getState().initializeApp();
+      });
+      await settle(() => origins().length > 0);
+
+      expect(useMobileAppStore.getState().settings.serverUrl).toBe(SELF);
+      expect(origins()).toContain(SELF);
+      expect(origins().every(origin => origin === SELF)).toBe(true);
+    });
+
+    it("어느 서버 것인지 모르는 옛 세션은, 앱 상태를 못 읽었으면 어디에도 보내지 않고 지운다", async () => {
+      mockStoredCredentials({ session: createAuthSession() });
+      answerRefreshOnly();
+      failToReadAppState();
+
+      await act(async () => {
+        resetStore({ authGateResolved: false, secureStateReady: false });
+        await useMobileAppStore.persist.rehydrate();
+        await useMobileAppStore.getState().initializeApp();
+      });
+      await settle(() => false);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(useMobileAppStore.getState().auth.status).toBe("unauthenticated");
+      expect(keychainMock.resetGenericPassword).toHaveBeenCalledWith(
+        expect.objectContaining({ service: "dolgate.mobile.auth-session" }),
+      );
+    });
+
+    it("옛 세션은 앱 상태를 읽었으면 지금 서버로 한 번 묶어 저장하고, 그 서버로 갱신한다", async () => {
+      mockStoredCredentials({ session: createAuthSession() });
+      // 오프라인으로 켠다(갱신 실패) — 묶은 것은 갱신과 상관없이 먼저 남아야 한다.
+      fetchMock.mockImplementation(async () => {
+        throw new TypeError("Network request failed");
+      });
+
+      await act(async () => {
+        resetStore({
+          authGateResolved: false,
+          secureStateReady: false,
+          settings: { ...createDefaultMobileSettings(), serverUrl: SELF },
+        });
+        await useMobileAppStore.getState().initializeApp();
+      });
+      await settle(() => origins().length > 0);
+
+      const savedSessions = keychainMock.setGenericPassword.mock.calls
+        .filter(([, , options]) => options?.service === "dolgate.mobile.auth-session")
+        .map(([, value]) => JSON.parse(value as string) as { issuerServerUrl?: string });
+      expect(savedSessions[0]?.issuerServerUrl).toBe(SELF);
+      expect(origins()).toContain(SELF);
+      expect(origins().every(origin => origin === SELF)).toBe(true);
+    });
+
+    it("나눠 둔 팀 칸은 다시 켤 때 읽어 온다 — 앱 상태를 못 읽어도, 다 읽기 전에는 지우지 않는다", async () => {
+      const team = {
+        id: "team-split",
+        name: "Split",
+        role: "member",
+        wrappedTeamDek: "wrapped",
+        state: "ready",
+        errorMessage: null,
+        hosts: [],
+        groups: [],
+        knownHosts: [],
+        awsProfiles: [],
+        tailnets: [],
+        snippets: [],
+        hostPrefs: [],
+      };
+      const disk = new Map<string, string>();
+      await createTeamVaultStore({
+        getItem: async key => disk.get(key) ?? null,
+        setItem: async (key, value) => {
+          disk.set(key, value);
+        },
+        removeItem: async key => {
+          disk.delete(key);
+        },
+      }).save([team as never]);
+      asyncStorageMock.getItem.mockImplementation(async (key: string) => {
+        if (key === "dolgate-mobile-store") {
+          throw new Error("Row too big to fit into CursorWindow");
+        }
+        return disk.get(key) ?? null;
+      });
+      asyncStorageMock.setItem.mockImplementation(async (key: string, value: string) => {
+        disk.set(key, value);
+      });
+      asyncStorageMock.removeItem.mockImplementation(async (key: string) => {
+        disk.delete(key);
+      });
+
+      // 앱이 막 켜졌을 때처럼 — 다 읽기 전이고, 저장 모듈은 아직 아무것도 쓰지 않았다.
+      await act(async () => {
+        useMobileAppStore.setState({ hydrated: false });
+      });
+      resetMobileStoreRuntimeForTests();
+      await act(async () => {
+        // 다 읽기 전의 빈 칸 — 이것을 쓰면 저장된 팀이 지워진다.
+        useMobileAppStore.setState({ teamVaults: [] });
+      });
+      // (잘못) 쓴다면 그것이 다 끝날 시간을 준 뒤 읽는다 — 읽기와 겹치면 곧이어 다시 써져 흔적이 사라진다.
+      await settle(() => false);
+      await act(async () => {
+        await useMobileAppStore.persist.rehydrate();
+      });
+      await settle(() => useMobileAppStore.getState().teamVaults.length > 0);
+
+      expect(useMobileAppStore.getState().teamVaults).toEqual([team]);
+      asyncStorageMock.setItem.mockImplementation(async () => null);
+      asyncStorageMock.removeItem.mockImplementation(async () => null);
+    });
+
+    it("옛 저장 모양(앱 상태 안의 팀 칸)은 다 읽은 뒤 팀마다 따로 옮겨 쓰고, 앱 상태 값에서는 뺀다", async () => {
+      const oldTeam = {
+        id: "team-old",
+        name: "Old",
+        role: "member",
+        wrappedTeamDek: "wrapped",
+        state: "ready",
+        errorMessage: null,
+        hosts: [
+          {
+            id: "old-host",
+            kind: "ssh",
+            label: "old",
+            hostname: "old.internal",
+            port: 22,
+            username: "ops",
+            authType: "password",
+            groupName: null,
+            createdAt: "2026-10-27T00:00:00.000Z",
+            updatedAt: "2026-10-27T00:00:00.000Z",
+          },
+        ],
+        groups: [],
+        knownHosts: [],
+        awsProfiles: [],
+        tailnets: [],
+        snippets: [],
+        hostPrefs: [],
+      };
+      asyncStorageMock.getItem.mockImplementation(async (key: string) =>
+        key === "dolgate-mobile-store"
+          ? JSON.stringify({ state: { teamVaults: [oldTeam] }, version: 0 })
+          : null,
+      );
+      const lastWrite = (key: string) =>
+        asyncStorageMock.setItem.mock.calls.filter(([written]) => written === key).at(-1)?.[1] as
+          | string
+          | undefined;
+
+      await act(async () => {
+        useMobileAppStore.setState({ hydrated: false });
+        await useMobileAppStore.persist.rehydrate();
+      });
+      await settle(() => lastWrite(TEAM_VAULTS_INDEX_KEY) !== undefined);
+
+      expect(useMobileAppStore.getState().teamVaults).toEqual([oldTeam]);
+      expect(
+        JSON.parse(lastWrite(TEAM_VAULTS_INDEX_KEY) ?? "{}").teams.map(
+          (entry: { id: string }) => entry.id,
+        ),
+      ).toEqual(["team-old"]);
+      expect(lastWrite("dolgate-mobile-team-vault:team-old:meta")).toBeDefined();
+      expect(JSON.parse(lastWrite("dolgate-mobile-store") ?? "{}").state).not.toHaveProperty(
+        "teamVaults",
+      );
     });
   });
 
@@ -646,8 +923,8 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(state.pendingBrowserLoginState).toBeNull();
     expect(state.syncStatus.status).toBe("ready");
     expect(
-      fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-    ).toEqual(["/auth/exchange", "/api/info", "/sync"]);
+      requestPaths(fetchMock),
+    ).toEqual(["/auth/exchange", "/api/info", "/teams", "/sync"]);
     // 로그인이 성공했어도 시트는 네이티브에 그대로 떠 있다 — 딥링크가 앱을 앞으로 끌어올릴
     // 뿐이라, 닫아주지 않으면 로그인 페이지가 홈 화면을 덮은 채 남는다.
     expect(inAppBrowserNative.closeBrowser).toHaveBeenCalled();
@@ -707,8 +984,8 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(state.auth.session?.tokens.accessToken).toBe("fresh-access-token");
     expect(state.syncStatus.status).toBe("ready");
     expect(
-      fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-    ).toEqual(["/api/info", "/sync", "/auth/refresh", "/sync"]);
+      requestPaths(fetchMock),
+    ).toEqual(["/api/info", "/teams", "/sync", "/auth/refresh", "/sync"]);
   });
 
   it("changes the account password and persists the updated password state", async () => {
@@ -1097,8 +1374,8 @@ describe("useMobileAppStore auth and sync flows", () => {
       "fresh-access-token",
     );
     expect(
-      fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-    ).toEqual(["/auth/refresh", "/api/info", "/sync"]);
+      requestPaths(fetchMock),
+    ).toEqual(["/auth/refresh", "/api/info", "/teams", "/sync"]);
 
     await act(async () => {
       resolveSyncSnapshot?.(createJsonResponse(buildEmptySyncPayload()));
@@ -1289,8 +1566,8 @@ describe("useMobileAppStore auth and sync flows", () => {
       expect(state.syncStatus.status).toBe("ready");
       expect(state.syncStatus.errorMessage).toBeNull();
       expect(
-        fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-      ).toEqual(["/auth/refresh", "/auth/refresh", "/api/info", "/sync"]);
+        requestPaths(fetchMock),
+      ).toEqual(["/auth/refresh", "/auth/refresh", "/api/info", "/teams", "/sync"]);
     } finally {
       jest.useRealTimers();
     }
@@ -1390,12 +1667,13 @@ describe("useMobileAppStore auth and sync flows", () => {
       expect(state.auth.session?.tokens.accessToken).toBe("fresh-access-token");
       expect(state.syncStatus.status).toBe("ready");
       expect(
-        fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
+        requestPaths(fetchMock),
       ).toEqual([
         "/auth/refresh",
         "/auth/refresh",
         "/auth/refresh",
         "/api/info",
+        "/teams",
         "/sync",
       ]);
     } finally {
@@ -1444,7 +1722,8 @@ describe("useMobileAppStore auth and sync flows", () => {
       if (path === "/sync") {
         syncAttempt += 1;
         if (syncAttempt === 1) {
-          throw new Error("Network request failed");
+          // RN 의 fetch 는 끊기면 TypeError('Network request failed') 를 던진다.
+          throw new TypeError("Network request failed");
         }
         return createJsonResponse(buildEmptySyncPayload());
       }
@@ -1473,9 +1752,10 @@ describe("useMobileAppStore auth and sync flows", () => {
       expect(state.auth.status).toBe("authenticated");
       expect(state.auth.session?.tokens.accessToken).toBe("fresh-access-token");
       expect(state.syncStatus.status).toBe("ready");
+      // 다시 이어 동기화를 시작하면 서버 정보를 새로 한 번 읽는다(그사이 서버를 올렸을 수 있다).
       expect(
-        fetchMock.mock.calls.map(([input]) => new URL(String(input)).pathname),
-      ).toEqual(["/api/info", "/sync", "/auth/refresh", "/api/info", "/sync"]);
+        requestPaths(fetchMock),
+      ).toEqual(["/api/info", "/teams", "/sync", "/auth/refresh", "/api/info", "/teams", "/sync"]);
     } finally {
       jest.useRealTimers();
     }
@@ -1579,6 +1859,882 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(state.secretsByRef).toEqual({});
     expect(state.sessions).toHaveLength(0);
     expect(keychainMock.resetGenericPassword).toHaveBeenCalled();
+  });
+
+  // 앞단 점검 ②(2026-11-12): 앱을 켤 때 토큰 갱신이 서버의 판정을 받지 못하면(앞단 프록시의 502·429·HTML,
+  // 5xx, 연결 실패) 아무것도 지우지 않는다 — 예전에는 키체인과 저장된 호스트·대기열까지 지웠다(실측).
+  // 서버가 거절한 것(401·403)만 로그아웃 사유다.
+  describe("startup refresh without the server's verdict", () => {
+    const keyBase64 = Buffer.from(
+      "12345678901234567890123456789012",
+      "utf8",
+    ).toString("base64");
+    const waitingHost: SshHostRecord = {
+      id: "waiting-host",
+      kind: "ssh",
+      label: "Waiting SSH",
+      hostname: "waiting.example.com",
+      port: 22,
+      username: "deploy",
+      authType: "password",
+      secretRef: "secret-1",
+      createdAt: "2026-04-13T00:00:00.000Z",
+      updatedAt: "2026-04-13T00:00:00.000Z",
+    };
+    const waitingGroup: GroupRecord = {
+      id: "group-1",
+      path: "Servers",
+      name: "Servers",
+      createdAt: "2026-04-13T00:00:00.000Z",
+      updatedAt: "2026-04-13T00:00:00.000Z",
+    };
+    // 오프라인에서 고치고 아직 못 보낸 변경.
+    const pendingOutbox = [
+      { kind: "hosts" as const, id: "waiting-host", op: "upsert" as const },
+    ];
+    const storedSecrets: Record<string, LoadedManagedSecretPayload> = {
+      "secret-1": {
+        secretRef: "secret-1",
+        label: "Stored SSH secret",
+        password: "super-secret",
+        updatedAt: "2026-04-13T00:00:00.000Z",
+      },
+    };
+    const serverInfo = {
+      serverVersion: "test",
+      capabilities: { sync: { awsProfiles: true }, sessions: { awsSsm: true } },
+    };
+    const WAIT_MESSAGE = "다시 로그인이 필요합니다";
+
+    function sessionWithLease(
+      expiresInMs: number,
+      overrides?: Partial<AuthSession>,
+    ): AuthSession {
+      return createAuthSession({
+        vaultBootstrap: { keyBase64 },
+        offlineLease: {
+          token: "offline-token",
+          issuedAt: new Date(Date.now() - 3_600_000).toISOString(),
+          expiresAt: new Date(Date.now() + expiresInMs).toISOString(),
+          verificationPublicKeyPem: "public-key",
+        },
+        ...overrides,
+      });
+    }
+
+    // 앞단 nginx 가 서버 대신 준 HTML 페이지(서버가 죽었거나 다시 뜨는 중).
+    function proxyHtmlResponse(status: number): Response {
+      const html = `<html>\r\n<head><title>${status} Bad Gateway</title></head>\r\n<body>\r\n<center><h1>${status} Bad Gateway</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>`;
+      return {
+        ok: false,
+        status,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === "content-type" ? "text/html" : null,
+        },
+        json: async () => {
+          throw new SyntaxError("Unexpected token <");
+        },
+        text: async () => html,
+      } as unknown as Response;
+    }
+
+    function fetchedPaths(): string[] {
+      return fetchMock.mock.calls.map(
+        ([input]) => new URL(String(input)).pathname,
+      );
+    }
+
+    function refreshCount(): number {
+      return fetchedPaths().filter(path => path === "/auth/refresh").length;
+    }
+
+    // 서버에는 다른 기기가 올린 호스트가 하나 있다. 서버가 비어 있으면 '빈 서버면 로컬을 통째 다시 올리기' 길을 타
+    // 대기열이 그 길로 비워지는데, 그러면 복구 직후 첫 밀기가 미뤄지는 결함(실제 앱에서 봄)이 가려진다.
+    const serverHost: SshHostRecord = {
+      ...waitingHost,
+      id: "server-host",
+      label: "Server SSH",
+      hostname: "server.example.com",
+      secretRef: null,
+    };
+    // 가짜 서버는 계정마다 레코드를 들고, 올린 것을 기억해 다음 받기에 돌려준다 — 실제 서버처럼. 이 기기(user-1)는
+    // 오프라인으로 고치기 전에 서버와 맞춰 둔 상태다(호스트의 옛 판·그룹·비밀이 서버에 있다). 안 그러면 받기가
+    // '서버에 없는 로컬 것'을 지키려고 다시 대기열에 넣어, 대기열이 비었는지 볼 수 없다.
+    function fakeSyncServer(): (
+      path: string,
+      init?: RequestInit,
+    ) => Response | null {
+      const byUser: Record<string, Record<string, SyncRecord[]>> = {
+        "user-1": {
+          hosts: [
+            createEncryptedRecord("server-host", serverHost, keyBase64),
+            createEncryptedRecord(
+              "waiting-host",
+              {
+                ...waitingHost,
+                label: "Waiting SSH (before the offline edit)",
+                updatedAt: "2026-04-12T00:00:00.000Z",
+              },
+              keyBase64,
+              "2026-04-12T00:00:00.000Z",
+            ),
+          ],
+          groups: [createEncryptedRecord("group-1", waitingGroup, keyBase64)],
+          secrets: [
+            createEncryptedRecord(
+              "secret-1",
+              storedSecrets["secret-1"],
+              keyBase64,
+            ),
+          ],
+        },
+        "user-2": {},
+      };
+      return (path, init) => {
+        if (path === "/api/info") {
+          return createJsonResponse(serverInfo);
+        }
+        if (path !== "/sync") {
+          return null;
+        }
+        const authorization = String(
+          (init?.headers as Record<string, string> | undefined)
+            ?.authorization ?? "",
+        );
+        const records =
+          byUser[authorization.includes("other-access") ? "user-2" : "user-1"];
+        if (init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          for (const [kind, value] of Object.entries(body)) {
+            if (!Array.isArray(value)) {
+              continue;
+            }
+            const current = records[kind] ?? [];
+            for (const record of value as SyncRecord[]) {
+              const index = current.findIndex(item => item.id === record.id);
+              if (index >= 0) {
+                current[index] = record;
+              } else {
+                current.push(record);
+              }
+            }
+            records[kind] = current;
+          }
+          return createJsonResponse({ revision: 2 }, 202);
+        }
+        return createJsonResponse({ ...buildEmptySyncPayload(), ...records });
+      };
+    }
+    let serverAfterRecovery = fakeSyncServer();
+    beforeEach(() => {
+      serverAfterRecovery = fakeSyncServer();
+    });
+
+    async function startApp(
+      storedSession: AuthSession,
+      refresh: (attempt: number) => Response | Promise<Response>,
+      other: (path: string, init?: RequestInit) => Response | null = () =>
+        null,
+      options?: { secretsArriveAfterRefresh?: boolean; holdSecrets?: boolean },
+    ): Promise<() => void> {
+      mockStoredCredentials({
+        session: storedSession,
+        secretsByRef: storedSecrets,
+      });
+      // 키체인이 갱신 실패보다 늦게 답하는 순서. 기다리기에 들어가면 auth.session 이 비어, 시작 때의 비밀
+      // 복원이 아무것도 안 하고 끝난다(secureStateReady 가 false 로 남는다).
+      let releaseSecrets: () => void = () => undefined;
+      if (options?.secretsArriveAfterRefresh || options?.holdSecrets) {
+        const gate = new Promise<void>(resolve => {
+          releaseSecrets = resolve;
+        });
+        const stored = keychainMock.getGenericPassword.getMockImplementation();
+        keychainMock.getGenericPassword.mockImplementation(
+          async (args: { service: string }) => {
+            if (args.service === "dolgate.mobile.managed-secrets") {
+              await gate;
+            }
+            return stored?.(args);
+          },
+        );
+      }
+      let attempt = 0;
+      fetchMock.mockImplementation(async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/auth/refresh") {
+          attempt += 1;
+          return refresh(attempt);
+        }
+        const response = other(path, init);
+        if (response) {
+          return response;
+        }
+        throw new Error(`unexpected fetch path: ${path}`);
+      });
+      await act(async () => {
+        resetStore({
+          authGateResolved: false,
+          secureStateReady: false,
+          hosts: [waitingHost],
+          groups: [waitingGroup],
+        });
+        // 볼트는 앱을 막 켠 상태 그대로다(정해지지 않음). resetStore 는 볼트를 되돌리지 않아, 앞 시험이 남긴
+        // 볼트가 남으면 '기다리기에서 빠져나올 때 볼트를 먼저 정한다'를 시험이 못 본다(실제 앱에서는 'none').
+        useMobileAppStore.setState({
+          syncOutbox: pendingOutbox,
+          vault: { status: "none" },
+        });
+        await useMobileAppStore.getState().initializeApp();
+        await flushAsyncWorkDeep();
+      });
+      if (options?.secretsArriveAfterRefresh) {
+        await act(async () => {
+          releaseSecrets();
+          await flushAsyncWorkDeep();
+        });
+        expect(useMobileAppStore.getState().secureStateReady).toBe(false);
+      }
+      return releaseSecrets;
+    }
+
+    function expectNothingCleared(): void {
+      const state = useMobileAppStore.getState();
+      expect(state.hosts.map(host => host.id)).toEqual(["waiting-host"]);
+      expect(state.groups.map(group => group.id)).toEqual(["group-1"]);
+      expect(state.syncOutbox).toEqual(pendingOutbox);
+      // 키체인의 저장 세션·비밀값·팀 비밀·AWS 프로필·tailnet 을 지우는 것은 모두 resetGenericPassword 다.
+      // 팀 기록 대기열 지우기(purge)도 같은 정리 함수 안에서만 돈다. (removeItem 은 대기열이 비어 있기만 해도
+      // 평소에 불려 지움의 표지가 못 된다.)
+      expect(keychainMock.resetGenericPassword).not.toHaveBeenCalled();
+    }
+
+    function expectStoredSessionCleared(): void {
+      expect(keychainMock.resetGenericPassword).toHaveBeenCalledWith(
+        expect.objectContaining({ service: "dolgate.mobile.auth-session" }),
+      );
+    }
+
+    afterEach(() => {
+      useMobileAppStore.setState({ syncOutbox: [] });
+    });
+
+    const unconfirmed: Array<[string, () => Response]> = [
+      ["the proxy's 502 HTML", () => proxyHtmlResponse(502)],
+      ["the proxy's 503 HTML", () => proxyHtmlResponse(503)],
+      [
+        "a 500 from the server",
+        () => createJsonResponse({ error: "서버 오류가 발생했습니다." }, 500),
+      ],
+      [
+        "the proxy's 429",
+        () => createJsonResponse({ error: "too many requests" }, 429),
+      ],
+      ["the proxy's 404 HTML", () => proxyHtmlResponse(404)],
+      ["the proxy's 413 HTML", () => proxyHtmlResponse(413)],
+    ];
+
+    it.each(unconfirmed)(
+      "waits for the server and clears nothing on %s once the offline lease has ended",
+      async (_label, respond) => {
+        await startApp(sessionWithLease(-60_000), () => respond());
+
+        const state = useMobileAppStore.getState();
+        expect(state.auth.status).toBe("unauthenticated");
+        expect(state.auth.errorMessage).toContain(WAIT_MESSAGE);
+        expect(state.authGateResolved).toBe(true);
+        expectNothingCleared();
+      },
+    );
+
+    it.each(unconfirmed)(
+      "opens the offline cache and clears nothing on %s while the offline lease is valid",
+      async (_label, respond) => {
+        await startApp(sessionWithLease(60_000), () => respond());
+
+        expect(useMobileAppStore.getState().auth.status).toBe(
+          "offline-authenticated",
+        );
+        expectNothingCleared();
+      },
+    );
+
+    it("also waits instead of clearing when the server cannot be reached at all", async () => {
+      await startApp(sessionWithLease(-60_000), () => {
+        throw new Error("Network request failed");
+      });
+
+      const state = useMobileAppStore.getState();
+      expect(state.auth.status).toBe("unauthenticated");
+      expect(state.auth.errorMessage).toContain(WAIT_MESSAGE);
+      expectNothingCleared();
+    });
+
+    it("shows the status instead of the proxy's HTML page", async () => {
+      await startApp(sessionWithLease(60_000), () => proxyHtmlResponse(502));
+
+      const state = useMobileAppStore.getState();
+      expect(state.syncStatus.errorMessage).toBe("요청이 실패했습니다. (502)");
+    });
+
+    it("keeps asking while it waits and signs back in by itself once the server answers", async () => {
+      jest.useFakeTimers();
+      try {
+        const refreshed = sessionWithLease(3_600_000, {
+          tokens: {
+            accessToken: "fresh-access-token",
+            refreshToken: "refresh-token",
+            expiresInSeconds: 900,
+          },
+        });
+        await startApp(
+          sessionWithLease(-60_000),
+          attempt =>
+            attempt <= 2
+              ? proxyHtmlResponse(502)
+              : createJsonResponse(refreshed),
+          serverAfterRecovery,
+        );
+        expect(useMobileAppStore.getState().auth.status).toBe(
+          "unauthenticated",
+        );
+        expect(refreshCount()).toBe(1);
+
+        // 2초 뒤 두 번째 물음도 502 — 지우지 않고 계속 기다린다.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(2_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(2);
+        expect(useMobileAppStore.getState().auth.status).toBe(
+          "unauthenticated",
+        );
+        expectNothingCleared();
+
+        // 5초 뒤 세 번째 물음에 서버가 답한다 — 저절로 로그인하고 못 보낸 변경을 올린다.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(5_000);
+          await flushAsyncWorkDeep();
+          await flushAsyncWorkDeep();
+        });
+        const state = useMobileAppStore.getState();
+        expect(refreshCount()).toBe(3);
+        expect(state.auth.status).toBe("authenticated");
+        expect(state.auth.session?.tokens.accessToken).toBe(
+          "fresh-access-token",
+        );
+        expect(state.auth.errorMessage).toBeNull();
+        expect(keychainMock.resetGenericPassword).not.toHaveBeenCalled();
+        const pushes = fetchMock.mock.calls.filter(
+          ([input, init]) =>
+            new URL(String(input)).pathname === "/sync" &&
+            init?.method === "POST",
+        );
+        expect(pushes.length).toBeGreaterThan(0);
+        expect(state.syncOutbox).toHaveLength(0);
+
+        // 돌아온 뒤에는 더 묻지 않는다.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(30_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(3);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("signs out and clears this device when the server, back again, rejects the waiting token", async () => {
+      jest.useFakeTimers();
+      try {
+        await startApp(sessionWithLease(-60_000), attempt =>
+          attempt === 1
+            ? proxyHtmlResponse(502)
+            : createJsonResponse({ error: "인증에 실패했습니다." }, 401),
+        );
+        expectNothingCleared();
+
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(2_000);
+          await flushAsyncWorkDeep();
+        });
+        const state = useMobileAppStore.getState();
+        expect(state.auth.status).toBe("unauthenticated");
+        expect(state.hosts).toHaveLength(0);
+        expect(state.syncOutbox).toHaveLength(0);
+        expectStoredSessionCleared();
+
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(30_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(2);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("signs out and clears this device on 403 just like 401", async () => {
+      await startApp(sessionWithLease(60_000), () =>
+        createJsonResponse({ error: "forbidden" }, 403),
+      );
+
+      const state = useMobileAppStore.getState();
+      expect(state.auth.status).toBe("unauthenticated");
+      expect(state.hosts).toHaveLength(0);
+      expect(state.syncOutbox).toHaveLength(0);
+      expectStoredSessionCleared();
+    });
+
+    it("treats a 403 during offline recovery as a rejection instead of asking forever", async () => {
+      await startApp(sessionWithLease(60_000), attempt =>
+        attempt === 1
+          ? proxyHtmlResponse(502)
+          : createJsonResponse({ error: "forbidden" }, 403),
+      );
+      await act(async () => {
+        await flushAsyncWorkDeep();
+      });
+
+      const state = useMobileAppStore.getState();
+      expect(refreshCount()).toBe(2);
+      expect(state.auth.status).toBe("unauthenticated");
+      expect(state.hosts).toHaveLength(0);
+      expectStoredSessionCleared();
+    });
+
+    it("only explains an outdated app on 426 — even with a valid lease, without clearing or asking again", async () => {
+      jest.useFakeTimers();
+      try {
+        await startApp(sessionWithLease(60_000), () =>
+          createJsonResponse(
+            {
+              error:
+                "이 계정은 종단간 암호화가 적용되어 있습니다. 앱을 최신 버전으로 업데이트한 뒤 다시 시도해 주세요.",
+            },
+            426,
+          ),
+        );
+
+        const state = useMobileAppStore.getState();
+        expect(state.auth.status).toBe("unauthenticated");
+        expect(state.auth.errorMessage).toContain("업데이트");
+        expectNothingCleared();
+
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(60_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    async function signInWhileWaiting(exchanged: AuthSession): Promise<void> {
+      await startApp(
+        sessionWithLease(-60_000),
+        () => proxyHtmlResponse(502),
+        (path, init) =>
+          path === "/auth/exchange"
+            ? createJsonResponse(exchanged)
+            : serverAfterRecovery(path, init),
+      );
+      expect(useMobileAppStore.getState().auth.errorMessage).toContain(
+        WAIT_MESSAGE,
+      );
+      await act(async () => {
+        useMobileAppStore.setState({
+          pendingBrowserLoginState: "expected-state",
+        });
+      });
+      await act(async () => {
+        await useMobileAppStore
+          .getState()
+          .handleAuthCallbackUrl(
+            "dolgate://auth/callback?code=exchange-code&state=expected-state",
+          );
+        await flushAsyncWorkDeep();
+      });
+    }
+
+    it("keeps this device's data when the same account signs in while waiting", async () => {
+      jest.useFakeTimers();
+      try {
+        await signInWhileWaiting(
+          sessionWithLease(3_600_000, {
+            tokens: {
+              accessToken: "same-account-access",
+              refreshToken: "same-account-refresh",
+              expiresInSeconds: 900,
+            },
+          }),
+        );
+
+        const state = useMobileAppStore.getState();
+        expect(state.auth.status).toBe("authenticated");
+        expect(state.auth.session?.tokens.accessToken).toBe(
+          "same-account-access",
+        );
+        expect(keychainMock.resetGenericPassword).not.toHaveBeenCalledWith(
+          expect.objectContaining({ service: "dolgate.mobile.auth-session" }),
+        );
+        expect(state.hosts.map(host => host.id)).toContain("waiting-host");
+        // 기다리는 동안 남긴 호스트는 같은 계정으로 올라간다.
+        const pushedWaitingHost = fetchMock.mock.calls.some(
+          ([input, init]) =>
+            new URL(String(input)).pathname === "/sync" &&
+            init?.method === "POST" &&
+            String(init.body).includes("waiting-host"),
+        );
+        expect(pushedWaitingHost).toBe(true);
+
+        // 로그인 직후 첫 동기화가 남긴 대기열을 민다(다음 회차를 기다리지 않는다).
+        expect(state.syncOutbox).toHaveLength(0);
+
+        // 로그인으로 기다리기는 끝났다 — 남긴 토큰으로 더 묻지 않는다.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(30_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("clears the waiting account's data before another account signs in", async () => {
+      jest.useFakeTimers();
+      try {
+        await signInWhileWaiting(
+          sessionWithLease(3_600_000, {
+            user: { id: "user-2", email: "other@example.com" },
+            tokens: {
+              accessToken: "other-access",
+              refreshToken: "other-refresh",
+              expiresInSeconds: 900,
+            },
+          }),
+        );
+
+        const state = useMobileAppStore.getState();
+        expect(state.auth.status).toBe("authenticated");
+        expect(state.auth.session?.user.id).toBe("user-2");
+        expect(state.hosts.map(host => host.id)).not.toContain(
+          "waiting-host",
+        );
+        expect(state.groups).toHaveLength(0);
+        expect(state.syncOutbox).toHaveLength(0);
+        expect(keychainMock.resetGenericPassword).toHaveBeenCalledWith(
+          expect.objectContaining({ service: "dolgate.mobile.team-secrets" }),
+        );
+        expect(keychainMock.resetGenericPassword).toHaveBeenCalledWith(
+          expect.objectContaining({ service: "dolgate.mobile.vault-dek" }),
+        );
+        // 앞 계정의 것을 다 지운 뒤에 새 계정의 세션을 저장한다.
+        const cleared = keychainMock.resetGenericPassword.mock.calls.findIndex(
+          ([options]) =>
+            (options as { service?: string })?.service ===
+            "dolgate.mobile.auth-session",
+        );
+        expect(cleared).toBeGreaterThanOrEqual(0);
+        const savedNew = keychainMock.setGenericPassword.mock.calls.findIndex(
+          ([, password, options]) =>
+            (options as { service?: string })?.service ===
+              "dolgate.mobile.auth-session" &&
+            String(password).includes("user-2"),
+        );
+        expect(savedNew).toBeGreaterThanOrEqual(0);
+        expect(
+          keychainMock.resetGenericPassword.mock.invocationCallOrder[cleared],
+        ).toBeLessThan(
+          keychainMock.setGenericPassword.mock.invocationCallOrder[savedNew],
+        );
+        // 앞 계정의 대기열은 새 계정으로 올라가지 않았다.
+        const pushedWaitingHost = fetchMock.mock.calls.some(
+          ([input, init]) =>
+            new URL(String(input)).pathname === "/sync" &&
+            init?.method === "POST" &&
+            String(init.body).includes("waiting-host"),
+        );
+        expect(pushedWaitingHost).toBe(false);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("does not ask in the background while the user is signing in", async () => {
+      jest.useFakeTimers();
+      try {
+        await startApp(sessionWithLease(-60_000), () => proxyHtmlResponse(502));
+        await act(async () => {
+          useMobileAppStore.setState({
+            pendingBrowserLoginState: "expected-state",
+            auth: {
+              ...useMobileAppStore.getState().auth,
+              status: "authenticating",
+            },
+          });
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(30_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(1);
+        expectNothingCleared();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("stops asking and explains when the server answers 426 while waiting", async () => {
+      jest.useFakeTimers();
+      try {
+        await startApp(sessionWithLease(-60_000), attempt =>
+          attempt === 1
+            ? proxyHtmlResponse(502)
+            : createJsonResponse(
+                { error: "앱을 최신 버전으로 업데이트한 뒤 다시 시도해 주세요." },
+                426,
+              ),
+        );
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(2_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(2);
+        const state = useMobileAppStore.getState();
+        expect(state.auth.status).toBe("unauthenticated");
+        expect(state.auth.errorMessage).toContain("업데이트");
+        expectNothingCleared();
+
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(60_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(2);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("reads the secrets again after signing back in by itself, so what was left still goes up", async () => {
+      jest.useFakeTimers();
+      try {
+        const refreshed = sessionWithLease(3_600_000, {
+          tokens: {
+            accessToken: "fresh-access-token",
+            refreshToken: "refresh-token",
+            expiresInSeconds: 900,
+          },
+        });
+        await startApp(
+          sessionWithLease(-60_000),
+          attempt =>
+            attempt === 1
+              ? proxyHtmlResponse(502)
+              : createJsonResponse(refreshed),
+          serverAfterRecovery,
+          { secretsArriveAfterRefresh: true },
+        );
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(2_000);
+          await flushAsyncWorkDeep();
+          await flushAsyncWorkDeep();
+        });
+        expect(useMobileAppStore.getState().auth.status).toBe("authenticated");
+        expect(useMobileAppStore.getState().secureStateReady).toBe(true);
+        expect(useMobileAppStore.getState().syncOutbox).toHaveLength(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("reads the secrets again after the same account signs in while waiting", async () => {
+      jest.useFakeTimers();
+      try {
+        await startApp(
+          sessionWithLease(-60_000),
+          () => proxyHtmlResponse(502),
+          (path, init) =>
+            path === "/auth/exchange"
+              ? createJsonResponse(
+                  sessionWithLease(3_600_000, {
+                    tokens: {
+                      accessToken: "same-account-access",
+                      refreshToken: "same-account-refresh",
+                      expiresInSeconds: 900,
+                    },
+                  }),
+                )
+              : serverAfterRecovery(path, init),
+          { secretsArriveAfterRefresh: true },
+        );
+        await act(async () => {
+          useMobileAppStore.setState({
+            pendingBrowserLoginState: "expected-state",
+          });
+        });
+        await act(async () => {
+          await useMobileAppStore
+            .getState()
+            .handleAuthCallbackUrl(
+              "dolgate://auth/callback?code=exchange-code&state=expected-state",
+            );
+          await flushAsyncWorkDeep();
+        });
+        expect(useMobileAppStore.getState().secureStateReady).toBe(true);
+        expect(useMobileAppStore.getState().syncOutbox).toHaveLength(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("ignores a late answer for the waiting token once the user has signed in", async () => {
+      jest.useFakeTimers();
+      try {
+        let answerLate: (response: Response) => void = () => undefined;
+        await startApp(
+          sessionWithLease(-60_000),
+          attempt =>
+            attempt === 1
+              ? proxyHtmlResponse(502)
+              : new Promise<Response>(resolve => {
+                  answerLate = resolve;
+                }),
+          (path, init) =>
+            path === "/auth/exchange"
+              ? createJsonResponse(
+                  sessionWithLease(3_600_000, {
+                    tokens: {
+                      accessToken: "login-access",
+                      refreshToken: "login-refresh",
+                      expiresInSeconds: 900,
+                    },
+                  }),
+                )
+              : serverAfterRecovery(path, init),
+        );
+        // 2초 뒤 두 번째 물음이 나가 답을 기다린다.
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(2_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(2);
+
+        // 그 사이 사용자가 직접 로그인했다.
+        await act(async () => {
+          useMobileAppStore.setState({
+            pendingBrowserLoginState: "expected-state",
+          });
+        });
+        await act(async () => {
+          await useMobileAppStore
+            .getState()
+            .handleAuthCallbackUrl(
+              "dolgate://auth/callback?code=exchange-code&state=expected-state",
+            );
+          await flushAsyncWorkDeep();
+        });
+        expect(useMobileAppStore.getState().auth.session?.tokens.accessToken).toBe(
+          "login-access",
+        );
+
+        // 늦게 온 답이 옛 토큰을 거절해도, 막 로그인한 사람을 내보내거나 지우지 않는다.
+        await act(async () => {
+          answerLate(createJsonResponse({ error: "인증에 실패했습니다." }, 401));
+          await flushAsyncWorkDeep();
+        });
+        const state = useMobileAppStore.getState();
+        expect(state.auth.status).toBe("authenticated");
+        expect(state.auth.session?.tokens.accessToken).toBe("login-access");
+        expect(keychainMock.resetGenericPassword).not.toHaveBeenCalledWith(
+          expect.objectContaining({ service: "dolgate.mobile.auth-session" }),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    // 예전부터 있던 것(11-13 실제 앱에서 봄): 서버가 멀쩡해도, 못 보낸 대기열이 남은 채 앱을 켜면 첫 동기화가
+    // 볼트가 정해지기 전에 밀려다 미뤄져 그 회차에 안 올라갔다.
+    it("pushes what was left offline on the first sync when the app starts with the server up", async () => {
+      const refreshed = sessionWithLease(3_600_000, {
+        tokens: {
+          accessToken: "fresh-access-token",
+          refreshToken: "refresh-token",
+          expiresInSeconds: 900,
+        },
+      });
+      await startApp(
+        sessionWithLease(60_000),
+        () => createJsonResponse(refreshed),
+        serverAfterRecovery,
+      );
+
+      const state = useMobileAppStore.getState();
+      expect(state.auth.status).toBe("authenticated");
+      expect(state.syncOutbox).toHaveLength(0);
+      const pushedWaitingHost = fetchMock.mock.calls.some(
+        ([input, init]) =>
+          new URL(String(input)).pathname === "/sync" &&
+          init?.method === "POST" &&
+          String(init.body).includes("waiting-host"),
+      );
+      expect(pushedWaitingHost).toBe(true);
+    });
+
+    it("waits for the keychain secrets before that first push", async () => {
+      const refreshed = sessionWithLease(3_600_000, {
+        tokens: {
+          accessToken: "fresh-access-token",
+          refreshToken: "refresh-token",
+          expiresInSeconds: 900,
+        },
+      });
+      const releaseSecrets = await startApp(
+        sessionWithLease(60_000),
+        () => createJsonResponse(refreshed),
+        serverAfterRecovery,
+        { holdSecrets: true },
+      );
+      // 갱신은 끝났지만 키체인이 아직 답하지 않았다 — 비밀 없이 밀면 비밀값이 빠지므로 아직 밀지 않는다.
+      expect(useMobileAppStore.getState().auth.status).toBe("authenticated");
+      expect(
+        fetchMock.mock.calls.some(
+          ([input, init]) =>
+            new URL(String(input)).pathname === "/sync" &&
+            init?.method === "POST",
+        ),
+      ).toBe(false);
+
+      await act(async () => {
+        releaseSecrets();
+        await flushAsyncWorkDeep();
+        await flushAsyncWorkDeep();
+      });
+      expect(useMobileAppStore.getState().secureStateReady).toBe(true);
+      expect(useMobileAppStore.getState().syncOutbox).toHaveLength(0);
+    });
+
+    it("stops asking the old server once the server address changes while waiting", async () => {
+      jest.useFakeTimers();
+      try {
+        await startApp(sessionWithLease(-60_000), () => proxyHtmlResponse(502));
+        await act(async () => {
+          await useMobileAppStore
+            .getState()
+            .updateSettings({ serverUrl: "https://other.example.com" });
+        });
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(30_000);
+          await flushAsyncWorkDeep();
+        });
+        expect(refreshCount()).toBe(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 
   it("persists lightweight startup cache without secret metadata or terminal snapshots", async () => {
@@ -1769,13 +2925,8 @@ describe("useMobileAppStore auth and sync flows", () => {
         createEncryptedRecord(host.id, host, keyBase64),
       ),
     };
-
-    const decodedHosts = decodeSupportedHosts(payload, keyBase64);
-    expect(decodedHosts.map(host => [host.kind, host.label])).toEqual([
-      ["rdp", "Office Windows"],
-      ["vnc", "Lab Console"],
-    ]);
-    expect(resolveMobileSyncDataFloor(decodedHosts)).toBe(1);
+    // 옛 앱이 모르는 호스트 종류다 — 올릴 때 데이터 수준을 높여 단다.
+    expect(resolveMobileSyncDataFloor(remoteHosts)).toBe(1);
 
     fetchMock.mockImplementation(async input => {
       const requestPath = new URL(String(input)).pathname;
@@ -3340,6 +4491,1056 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(useMobileAppStore.getState().pendingServerKeyPrompt).toBeNull();
   });
 
+  // 팀 호스트(작업 8-2): 찾기 입구로 팀 볼트에서 찾고 그 팀의 비밀번호로 붙는다. 새 호스트 키를 받아들여도 개인
+  // 볼트에는 남기지 않는다 — 남기면 개인 동기화로 팀 것이 샌다(내 개인 칸에 남기는 것은 8-4).
+  it("connects a team host with its team password and keeps an accepted key out of the personal vault", async () => {
+    const host: SshHostRecord = {
+      id: "team-host-1",
+      kind: "ssh",
+      label: "Team SSH",
+      hostname: "team.example.com",
+      port: 22,
+      username: "ops",
+      authType: "password",
+      secretRef: "team-secret-1",
+      privateKeyPath: null,
+      certificatePath: null,
+      createdAt: "2026-10-27T00:00:00.000Z",
+      updatedAt: "2026-10-27T00:00:00.000Z",
+    };
+
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      useMobileAppStore.setState({
+        // 앞 시험이 남긴 개인 대기열과 섞이지 않게 비운다.
+        syncOutbox: [],
+        teamVaults: [
+          {
+            id: "team-1",
+            name: "Acme",
+            role: "member",
+            wrappedTeamDek: "wrapped",
+            state: "ready",
+            errorMessage: null,
+            hosts: [host],
+            groups: [],
+            knownHosts: [],
+            awsProfiles: [],
+            tailnets: [],
+            snippets: [],
+            hostPrefs: [],
+          },
+        ],
+        teamSecrets: {
+          "team-1": {
+            secretsByRef: {
+              "team-secret-1": {
+                secretRef: "team-secret-1",
+                label: "Team SSH credentials",
+                password: "team-pw",
+                updatedAt: "2026-10-27T00:00:00.000Z",
+              },
+            },
+            hostCredentials: {},
+          },
+        },
+      });
+    });
+
+    engineNative.connect.mockImplementationOnce(async (connectionId: string) => {
+      const decided = new Promise<boolean>(resolve => {
+        engineNative.respondHostKeyTrust.mockImplementationOnce(
+          async (_challengeId: string, trust: boolean) => {
+            resolve(trust);
+          },
+        );
+      });
+      DeviceEventEmitter.emit("GoSshEngine:connection", {
+        eventJson: JSON.stringify({
+          type: "hostKeyTrustChallenge",
+          sessionId: connectionId,
+          payload: {
+            challengeId: "hostkey-trust-team",
+            algorithm: "ssh-ed25519",
+            fingerprintSha256: "SHA256:team",
+            publicKeyBase64: "AAAAC3NzaC1lZDI1NTE5team",
+            mismatch: false,
+          },
+        }),
+      });
+      if (!(await decided)) {
+        throw new Error("connect: trusted host key is required");
+      }
+      return JSON.stringify({ id: connectionId });
+    });
+
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+    expect(useMobileAppStore.getState().pendingServerKeyPrompt).not.toBeNull();
+
+    await act(async () => {
+      await useMobileAppStore.getState().acceptServerKeyPrompt();
+      await flushAsyncWork();
+    });
+
+    expect(engineNative.respondHostKeyTrust).toHaveBeenCalledWith(
+      "hostkey-trust-team",
+      true,
+    );
+    expect(lastConnectRequest()).toEqual(
+      expect.objectContaining({
+        host: "team.example.com",
+        username: "ops",
+        authType: "password",
+        password: "team-pw",
+      }),
+    );
+    expect(useMobileAppStore.getState().knownHosts).toEqual([]);
+    expect(
+      useMobileAppStore
+        .getState()
+        .syncOutbox.some(entry => entry.kind === "knownHosts"),
+    ).toBe(false);
+  });
+
+  // ── 팀 호스트 — 내 개인 칸(작업 8-4) ─────────────────────────────────────────
+  // 자격 증명은 내 것 → 팀 것 → 묻기. 폰에서 생긴 내 것(호스트 키·물어서 넣은 비밀값·사용자 이름·별표)은 내 개인
+  // 칸에 남고 개인 볼트로 새지 않는다.
+
+  it("uses my credentials for a team host before its team password", async () => {
+    const host = teamSshHost();
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      setTeamVault({
+        hosts: [host],
+        knownHosts: [known],
+        secretsByRef: { "team-secret-1": teamSecret("team-pw") },
+        hostCredentials: { [host.id]: { username: "me", password: "my-pw" } },
+      });
+    });
+
+    await act(async () => {
+      await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+
+    expect(lastConnectRequest()).toEqual(
+      expect.objectContaining({ username: "me", password: "my-pw" }),
+    );
+  });
+
+  it("falls back to the team password when I only set my username", async () => {
+    const host = teamSshHost();
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      setTeamVault({
+        hosts: [host],
+        knownHosts: [known],
+        secretsByRef: { "team-secret-1": teamSecret("team-pw") },
+        hostCredentials: { [host.id]: { username: "me" } },
+      });
+    });
+
+    await act(async () => {
+      await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+
+    expect(lastConnectRequest()).toEqual(
+      expect.objectContaining({ username: "me", password: "team-pw" }),
+    );
+  });
+
+  it("asks for a team host password, uses the typed username this time, and keeps both as my credentials", async () => {
+    const host = teamSshHost({ secretRef: null });
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      setTeamVault({ hosts: [host], knownHosts: [known] });
+    });
+
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    expect(useMobileAppStore.getState().pendingCredentialPrompt).toEqual(
+      expect.objectContaining({ hostId: host.id, initialUsername: "ops" }),
+    );
+
+    await act(async () => {
+      await useMobileAppStore
+        .getState()
+        .submitCredentialPrompt({ username: "other", password: "typed" });
+      await flushAsyncWorkDeep();
+    });
+
+    // 이번 시도부터 고친 이름으로 나간다.
+    expect(lastConnectRequest()).toEqual(
+      expect.objectContaining({ username: "other", password: "typed" }),
+    );
+    const state = useMobileAppStore.getState();
+    expect(state.teamSecrets["team-1"].hostCredentials[host.id]).toEqual({
+      username: "other",
+      password: "typed",
+    });
+    // 내 칸에 올릴 것으로 남는다 — 쓴 시각을 적어 두면 루프가 서버에 있는 시각과 견줘 올린다.
+    expect(
+      Date.parse(state.teamVaults[0].credentialsUpdatedAt?.[host.id] ?? ""),
+    ).not.toBeNaN();
+    // 개인 볼트에는 아무것도 안 남는다.
+    expect(state.hosts).toEqual([]);
+    expect(state.secretsByRef).toEqual({});
+    expect(state.syncOutbox).toEqual([]);
+  });
+
+  it("saves a password asked for on a personal host after the host's last time when another device's clock ran ahead", async () => {
+    // 시계가 빠른 다른 기기가 막 고친 개인 호스트 — 붙은 뒤 자격 증명을 붙이며 호스트를 고칠 때 그 시각보다 뒤로 적어야
+    // 서버가 받는다(그대로 '지금'이면 자격 증명이 달린 호스트가 올라가지 않는다).
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const host: SshHostRecord = {
+      ...teamSshHost({ id: "personal-host-1", secretRef: null }),
+      updatedAt: future,
+    };
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(),
+        hosts: [host],
+        knownHosts: [known],
+      });
+    });
+
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    expect(useMobileAppStore.getState().pendingCredentialPrompt).toEqual(
+      expect.objectContaining({ hostId: host.id }),
+    );
+    await act(async () => {
+      await useMobileAppStore
+        .getState()
+        .submitCredentialPrompt({ username: "ops", password: "typed" });
+      await flushAsyncWorkDeep();
+    });
+
+    const state = useMobileAppStore.getState();
+    const saved = state.hosts.find(item => item.id === host.id) as SshHostRecord;
+    expect(saved.secretRef).toBeTruthy();
+    expect(state.secretsByRef[saved.secretRef as string]?.password).toBe("typed");
+    expect(Date.parse(saved.updatedAt)).toBeGreaterThan(Date.parse(future));
+  });
+
+  it("keeps only what I typed as my credentials, not the team values the prompt was filled with", async () => {
+    const host = teamSshHost();
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      // 팀 비밀값에 비밀번호가 없어 묻는다 — 창은 팀의 패스프레이즈를 미리 채워 함께 돌려준다.
+      setTeamVault({
+        hosts: [host],
+        knownHosts: [known],
+        secretsByRef: { "team-secret-1": teamSecretWithoutPassword() },
+      });
+    });
+
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    expect(useMobileAppStore.getState().pendingCredentialPrompt).toEqual(
+      expect.objectContaining({
+        initialValue: expect.objectContaining({ passphrase: "team-pass" }),
+      }),
+    );
+    await act(async () => {
+      await useMobileAppStore.getState().submitCredentialPrompt({
+        username: "ops",
+        password: "typed",
+        passphrase: "team-pass",
+      });
+      await flushAsyncWorkDeep();
+    });
+
+    // 팀 것과 같은 칸은 옮기지 않는다 — 옮기면 팀이 바꿔도 내 낡은 사본이 먼저 쓰인다(데스크톱과 같다).
+    expect(
+      useMobileAppStore.getState().teamSecrets["team-1"].hostCredentials[host.id],
+    ).toEqual({ password: "typed" });
+  });
+
+  it("keeps my other credentials when the prompt leaves a field empty", async () => {
+    const host = teamSshHost();
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      setTeamVault({
+        hosts: [host],
+        knownHosts: [known],
+        secretsByRef: { "team-secret-1": teamSecretWithoutPassword() },
+        hostCredentials: { [host.id]: { passphrase: "my-pass" } },
+      });
+    });
+
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    // 패스프레이즈 칸을 비우고 비밀번호만 넣었다.
+    await act(async () => {
+      await useMobileAppStore
+        .getState()
+        .submitCredentialPrompt({ username: "ops", password: "typed" });
+      await flushAsyncWorkDeep();
+    });
+
+    expect(
+      useMobileAppStore.getState().teamSecrets["team-1"].hostCredentials[host.id],
+    ).toEqual({ passphrase: "my-pass", password: "typed" });
+  });
+
+  it("remembers a team host key I trusted in my private slot, so the next connection does not ask", async () => {
+    const host = teamSshHost();
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      setTeamVault({
+        hosts: [host],
+        secretsByRef: { "team-secret-1": teamSecret("team-pw") },
+      });
+    });
+
+    // 엔진이 붙는 중에 호스트 키를 묻는다 — 저장된 키와 견주어 답한다.
+    const decisions: boolean[] = [];
+    const challengeOnConnect = () =>
+      engineNative.connect.mockImplementationOnce(
+        async (connectionId: string) => {
+          const decided = new Promise<boolean>(resolve => {
+            engineNative.respondHostKeyTrust.mockImplementationOnce(
+              async (_challengeId: string, trust: boolean) => {
+                decisions.push(trust);
+                resolve(trust);
+              },
+            );
+          });
+          DeviceEventEmitter.emit("GoSshEngine:connection", {
+            eventJson: JSON.stringify({
+              type: "hostKeyTrustChallenge",
+              sessionId: connectionId,
+              payload: {
+                challengeId: `hostkey-${decisions.length}`,
+                algorithm: "ssh-ed25519",
+                fingerprintSha256: "SHA256:mine",
+                publicKeyBase64: "AAAAC3NzaC1lZDI1NTE5mine",
+                mismatch: false,
+              },
+            }),
+          });
+          if (!(await decided)) {
+            throw new Error("connect: trusted host key is required");
+          }
+          return JSON.stringify({ id: connectionId });
+        },
+      );
+
+    challengeOnConnect();
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+    expect(useMobileAppStore.getState().pendingServerKeyPrompt).not.toBeNull();
+    await act(async () => {
+      await useMobileAppStore.getState().acceptServerKeyPrompt();
+      await flushAsyncWorkDeep();
+    });
+
+    const state = useMobileAppStore.getState();
+    expect(state.teamVaults[0].hostPrefs).toEqual([
+      expect.objectContaining({
+        id: host.id,
+        knownHosts: [
+          expect.objectContaining({
+            host: host.hostname,
+            port: host.port,
+            publicKeyBase64: "AAAAC3NzaC1lZDI1NTE5mine",
+          }),
+        ],
+      }),
+    ]);
+    expect(state.knownHosts).toEqual([]);
+    expect(state.syncOutbox).toEqual([]);
+
+    // 새로 붙으면(열린 세션을 다시 쓰지 않게 비운다) 내 개인 칸의 키로 바로 답한다 — 묻지 않는다.
+    act(() => {
+      useMobileAppStore.setState({ sessions: [] });
+    });
+    challengeOnConnect();
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    expect(useMobileAppStore.getState().pendingServerKeyPrompt).toBeNull();
+    expect(decisions).toEqual([true, true]);
+  });
+
+  it("keeps a team host favorite in my private slot", async () => {
+    const host = teamSshHost();
+    act(() => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      setTeamVault({ hosts: [host] });
+    });
+
+    await act(async () => {
+      await useMobileAppStore.getState().toggleHostFavorite(host.id);
+    });
+    let state = useMobileAppStore.getState();
+    expect(state.teamVaults[0].hostPrefs).toEqual([
+      expect.objectContaining({ id: host.id, favorite: true }),
+    ]);
+    expect(listHosts(state).find(item => item.id === host.id)?.favorite).toBe(true);
+    expect(state.hosts).toEqual([]);
+    expect(state.syncOutbox).toEqual([]);
+
+    await act(async () => {
+      await useMobileAppStore.getState().toggleHostFavorite(host.id);
+    });
+    state = useMobileAppStore.getState();
+    expect(state.teamVaults[0].hostPrefs[0].favorite).toBeNull();
+  });
+
+  // ── 팀 AWS 정적 키 — 이 기기에서 넣기(작업 8-4b) ─────────────────────────────────
+  // 팀 정적 프로필의 키는 기기마다 넣는다. 없으면 AWS 를 불러 보기 전에 무엇을 넣어야 하는지 말하고, 넣은 키는 STS 로
+  // 확인해 맞을 때만 이 기기의 키체인에 둔다(데스크톱 M3 와 같다).
+
+  /** 팀 정적 프로필(acme-static, 레코드에는 키가 없다)로 직접 붙는 팀 EC2 호스트. */
+  function setTeamAwsHost(): AwsEc2HostRecord {
+    const host: AwsEc2HostRecord = {
+      id: "team-ec2",
+      kind: "aws-ec2",
+      label: "Team EC2",
+      awsProfileId: "team-aws-static",
+      awsProfileName: "acme-static",
+      awsRegion: "ap-northeast-2",
+      awsInstanceId: "i-team",
+      createdAt: "2026-10-27T00:00:00.000Z",
+      updatedAt: "2026-10-27T00:00:00.000Z",
+    };
+    resetStore({
+      auth: createAuthenticatedState(),
+      hosts: [],
+      syncStatus: {
+        ...createDefaultSyncStatus(),
+        awsProfilesServerSupport: "supported",
+        awsSsmServerSupport: "unsupported",
+      },
+    });
+    setTeamVault({
+      hosts: [host],
+      awsProfiles: [
+        {
+          id: "team-aws-static",
+          name: "acme-static",
+          kind: "static",
+          region: "ap-northeast-2",
+          accessKeyId: "",
+          secretAccessKey: "",
+          updatedAt: "2026-10-27T00:00:00.000Z",
+        },
+      ],
+    });
+    return host;
+  }
+
+  /** 키체인의 팀 비밀값 칸에 마지막으로 쓴 것. */
+  function lastStoredTeamSecrets(): Record<string, { awsKeys?: unknown }> {
+    const calls = keychainMock.setGenericPassword.mock.calls.filter(
+      call =>
+        (call[2] as { service?: string } | undefined)?.service ===
+        "dolgate.mobile.team-secrets",
+    );
+    const last = calls[calls.length - 1];
+    return last ? JSON.parse(String(last[1])) : {};
+  }
+
+  it("says which team profile needs a key on this device before calling AWS", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = setTeamAwsHost();
+    });
+    const stsClients = (STSClient as unknown as jest.Mock).mock.calls.length;
+    mockSsmDirect.startSsmShellSession.mockClear();
+
+    let sessionId: string | null = null;
+    await act(async () => {
+      sessionId = await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+
+    const session = useMobileAppStore
+      .getState()
+      .sessions.find(item => item.id === sessionId);
+    expect(session?.status).toBe("error");
+    expect(session?.errorMessage).toBe(
+      '팀 프로필 "acme-static" 에 이 기기의 AWS 키가 없습니다. 키는 동기화되지 않아 기기마다 넣습니다.',
+    );
+    expect((STSClient as unknown as jest.Mock).mock.calls.length).toBe(
+      stsClients,
+    );
+    expect(mockSsmDirect.startSsmShellSession).not.toHaveBeenCalled();
+  });
+
+  it("says the same on SFTP for a team EC2 host without this device's key", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = setTeamAwsHost();
+    });
+    const stsClients = (STSClient as unknown as jest.Mock).mock.calls.length;
+
+    let sftpId: string | null = null;
+    await act(async () => {
+      sftpId = await useMobileAppStore.getState().openSftpForHost(host.id);
+      await flushAsyncWork();
+    });
+
+    expect(
+      useMobileAppStore
+        .getState()
+        .sftpSessions.find(item => item.id === sftpId),
+    ).toEqual(
+      expect.objectContaining({
+        status: "error",
+        errorMessage:
+          '팀 프로필 "acme-static" 에 이 기기의 AWS 키가 없습니다. 키는 동기화되지 않아 기기마다 넣습니다.',
+      }),
+    );
+    expect((STSClient as unknown as jest.Mock).mock.calls.length).toBe(
+      stsClients,
+    );
+  });
+
+  it("does not keep a team AWS key that STS rejects", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = setTeamAwsHost();
+    });
+    keychainMock.setGenericPassword.mockClear();
+    (STSClient as unknown as jest.Mock).mockImplementationOnce(() => ({
+      send: jest.fn(async () => {
+        throw Object.assign(
+          new Error("The security token included in the request is invalid."),
+          { name: "InvalidClientTokenId" },
+        );
+      }),
+      destroy: jest.fn(),
+    }));
+
+    await expect(
+      useMobileAppStore.getState().saveTeamAwsKey(host.id, {
+        accessKeyId: "AKIAWRONG",
+        secretAccessKey: "wrong",
+      }),
+    ).rejects.toThrow();
+
+    expect(
+      useMobileAppStore.getState().teamSecrets["team-1"].awsKeys,
+    ).toBeUndefined();
+    expect(lastStoredTeamSecrets()).toEqual({});
+  });
+
+  it("keeps a verified team AWS key only on this device and connects with it", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = setTeamAwsHost();
+    });
+    keychainMock.setGenericPassword.mockClear();
+
+    await act(async () => {
+      await useMobileAppStore.getState().saveTeamAwsKey(host.id, {
+        accessKeyId: " AKIAMINE ",
+        secretAccessKey: "mine-secret",
+      });
+    });
+
+    const key = { accessKeyId: "AKIAMINE", secretAccessKey: "mine-secret" };
+    let state = useMobileAppStore.getState();
+    expect(state.teamSecrets["team-1"].awsKeys).toEqual({
+      "team-aws-static": key,
+    });
+    expect(lastStoredTeamSecrets()["team-1"]?.awsKeys).toEqual({
+      "team-aws-static": key,
+    });
+    // 팀 레코드·개인 볼트·내 개인 칸 어디에도 안 들어간다.
+    expect(state.teamVaults[0].awsProfiles[0]).toMatchObject({
+      accessKeyId: "",
+      secretAccessKey: "",
+    });
+    expect(state.awsProfiles).toEqual([]);
+    expect(state.syncOutbox).toEqual([]);
+    // 내 칸에 올릴 자격 증명도 없다(쓴 시각을 적지 않았다).
+    expect(state.teamVaults[0].credentialsUpdatedAt ?? {}).toEqual({});
+
+    // 다시 붙으면 넣은 키로 AWS 를 부른다(관리 대상 확인에서 멈추게 둔다).
+    mockSsmDirect.assertSsmManagedInstance.mockRejectedValueOnce(
+      new Error("stop after the key is used"),
+    );
+    await act(async () => {
+      await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+    expect(mockSsmDirect.assertSsmManagedInstance).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        credentials: expect.objectContaining(key),
+        instanceId: "i-team",
+      }),
+    );
+    state = useMobileAppStore.getState();
+    expect(
+      state.sessions.find(item => item.hostId === host.id)?.errorMessage,
+    ).toContain("stop after the key is used");
+  });
+
+  // ── AWS 가 이 기기의 팀 키를 거절했을 때 — 같은 자리에서 다시 넣는다 ─────────────────────────────────────
+  // 폐기·교체된 키는 STS 가 거절한다(오류 코드로만 가린다). 키가 없을 때와 같이 '키 넣기'를 내고, 옛 키는 새 키가
+  // 확인될 때 갈아 끼운다. 거절 표시가 있어도 다시 붙을 때는 AWS 에 다시 묻는다.
+
+  const OLD_KEY = { accessKeyId: "AKIAOLD", secretAccessKey: "old-secret" };
+  const REJECTED =
+    '팀 프로필 "acme-static" 에 넣은 이 기기의 AWS 키를 AWS 가 받지 않았습니다(InvalidClientTokenId).';
+
+  /** 이 기기에서 넣어 둔 팀 키. */
+  function setDeviceAwsKey(key: {
+    accessKeyId: string;
+    secretAccessKey: string;
+  }): void {
+    useMobileAppStore.setState(state => ({
+      teamSecrets: {
+        ...state.teamSecrets,
+        "team-1": {
+          ...state.teamSecrets["team-1"],
+          awsKeys: { "team-aws-static": key },
+        },
+      },
+    }));
+  }
+
+  /** 다음 STS 확인 한 번을 그 오류로 끝낸다. */
+  function failNextSts(error: Error): void {
+    (STSClient as unknown as jest.Mock).mockImplementationOnce(() => ({
+      send: jest.fn(async () => {
+        throw error;
+      }),
+      destroy: jest.fn(),
+    }));
+  }
+
+  function awsError(name: string, message: string): Error {
+    return Object.assign(new Error(message), { name });
+  }
+
+  const INVALID_TOKEN = () =>
+    awsError(
+      "InvalidClientTokenId",
+      "The security token included in the request is invalid.",
+    );
+
+  it("says AWS rejected this device's team key and offers a new one, asking AWS again on the next try", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = setTeamAwsHost();
+      setDeviceAwsKey(OLD_KEY);
+    });
+    mockSsmDirect.assertSsmManagedInstance.mockClear();
+    failNextSts(INVALID_TOKEN());
+
+    let sessionId: string | null = null;
+    await act(async () => {
+      sessionId = await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+
+    let state = useMobileAppStore.getState();
+    expect(state.sessions.find(item => item.id === sessionId)).toEqual(
+      expect.objectContaining({ status: "error", errorMessage: REJECTED }),
+    );
+    expect(state.teamAwsKeyRejections).toEqual({ "team-aws-static": true });
+    expect(teamAwsKeyToEnter(state, host.id)).toEqual(
+      expect.objectContaining({ teamId: "team-1", profileId: "team-aws-static" }),
+    );
+    // 옛 키는 그대로 둔다 — 새 키가 확인될 때 갈아 끼운다.
+    expect(state.teamSecrets["team-1"].awsKeys).toEqual({
+      "team-aws-static": OLD_KEY,
+    });
+    expect(mockSsmDirect.assertSsmManagedInstance).not.toHaveBeenCalled();
+
+    // 관리자가 키를 다시 켰을 수 있다 — 다시 붙을 때는 AWS 에 다시 묻고, 받아들여지면 표시를 지운다.
+    const stsClients = (STSClient as unknown as jest.Mock).mock.calls.length;
+    mockSsmDirect.assertSsmManagedInstance.mockRejectedValueOnce(
+      new Error("stop after the key is used"),
+    );
+    await act(async () => {
+      await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+    state = useMobileAppStore.getState();
+    expect((STSClient as unknown as jest.Mock).mock.calls.length).toBe(
+      stsClients + 1,
+    );
+    expect(mockSsmDirect.assertSsmManagedInstance).toHaveBeenLastCalledWith(
+      expect.objectContaining({ credentials: expect.objectContaining(OLD_KEY) }),
+    );
+    expect(state.teamAwsKeyRejections).toEqual({});
+    expect(teamAwsKeyToEnter(state, host.id)).toBeNull();
+  });
+
+  it("says the same on SFTP when AWS rejects this device's team key", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = {
+        ...setTeamAwsHost(),
+        awsSshUsername: "ec2-user",
+        awsAvailabilityZone: "ap-northeast-2a",
+      };
+      useMobileAppStore.setState(state => ({
+        syncStatus: { ...state.syncStatus, awsSftpServerSupport: "supported" },
+        teamVaults: [{ ...state.teamVaults[0], hosts: [host] }],
+      }));
+      setDeviceAwsKey(OLD_KEY);
+    });
+    failNextSts(
+      awsError(
+        "SignatureDoesNotMatch",
+        "The request signature we calculated does not match the signature you provided.",
+      ),
+    );
+
+    let sftpId: string | null = null;
+    await act(async () => {
+      sftpId = await useMobileAppStore.getState().openSftpForHost(host.id);
+      await flushAsyncWork();
+    });
+
+    const state = useMobileAppStore.getState();
+    expect(state.sftpSessions.find(item => item.id === sftpId)).toEqual(
+      expect.objectContaining({
+        status: "error",
+        errorMessage:
+          '팀 프로필 "acme-static" 에 넣은 이 기기의 AWS 키를 AWS 가 받지 않았습니다(SignatureDoesNotMatch).',
+      }),
+    );
+    expect(state.teamAwsKeyRejections).toEqual({ "team-aws-static": true });
+  });
+
+  it("replaces a rejected team key only with one STS accepts, on this device only", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = setTeamAwsHost();
+      setDeviceAwsKey(OLD_KEY);
+    });
+    failNextSts(INVALID_TOKEN());
+    await act(async () => {
+      await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+    expect(useMobileAppStore.getState().teamAwsKeyRejections).toEqual({
+      "team-aws-static": true,
+    });
+    keychainMock.setGenericPassword.mockClear();
+
+    // 틀린 새 키는 저장하지 않는다 — 옛 키와 거절 표시가 그대로다.
+    failNextSts(INVALID_TOKEN());
+    await expect(
+      useMobileAppStore.getState().saveTeamAwsKey(host.id, {
+        accessKeyId: "AKIAWRONG",
+        secretAccessKey: "wrong",
+      }),
+    ).rejects.toThrow();
+    let state = useMobileAppStore.getState();
+    expect(state.teamSecrets["team-1"].awsKeys).toEqual({
+      "team-aws-static": OLD_KEY,
+    });
+    expect(state.teamAwsKeyRejections).toEqual({ "team-aws-static": true });
+    expect(lastStoredTeamSecrets()).toEqual({});
+
+    // 맞는 새 키는 옛 키와 갈아 끼우고 표시를 지운다. 이 기기 키체인에만 둔다.
+    const newKey = { accessKeyId: "AKIANEW", secretAccessKey: "new-secret" };
+    await act(async () => {
+      await useMobileAppStore.getState().saveTeamAwsKey(host.id, newKey);
+    });
+    state = useMobileAppStore.getState();
+    expect(state.teamSecrets["team-1"].awsKeys).toEqual({
+      "team-aws-static": newKey,
+    });
+    expect(lastStoredTeamSecrets()["team-1"]?.awsKeys).toEqual({
+      "team-aws-static": newKey,
+    });
+    expect(state.teamAwsKeyRejections).toEqual({});
+    expect(teamAwsKeyToEnter(state, host.id)).toBeNull();
+    expect(state.teamVaults[0].awsProfiles[0]).toMatchObject({
+      accessKeyId: "",
+      secretAccessKey: "",
+    });
+    expect(state.syncOutbox).toEqual([]);
+    // 내 칸에 올릴 자격 증명도 없다(쓴 시각을 적지 않았다).
+    expect(state.teamVaults[0].credentialsUpdatedAt ?? {}).toEqual({});
+
+    // 넣을 자리가 없으면(키가 있고 거절되지 않았다) 아무것도 하지 않는다 — AWS 도 부르지 않는다.
+    const stsClients = (STSClient as unknown as jest.Mock).mock.calls.length;
+    await act(async () => {
+      await useMobileAppStore.getState().saveTeamAwsKey(host.id, {
+        accessKeyId: "AKIAOTHER",
+        secretAccessKey: "other",
+      });
+    });
+    expect((STSClient as unknown as jest.Mock).mock.calls.length).toBe(
+      stsClients,
+    );
+    expect(useMobileAppStore.getState().teamSecrets["team-1"].awsKeys).toEqual({
+      "team-aws-static": newKey,
+    });
+  });
+
+  it("does not ask for a new key on other AWS failures or for a personal profile's rejected key", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = setTeamAwsHost();
+      setDeviceAwsKey(OLD_KEY);
+    });
+    failNextSts(new TypeError("Network request failed"));
+    const stsClients = () =>
+      (STSClient as unknown as jest.Mock).mock.calls.length;
+    let before = stsClients();
+
+    let sessionId: string | null = null;
+    await act(async () => {
+      sessionId = await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+    expect(stsClients()).toBe(before + 1);
+    let state = useMobileAppStore.getState();
+    const offline = state.sessions.find(item => item.id === sessionId);
+    expect(offline?.status).toBe("error");
+    expect(offline?.errorMessage).not.toContain("받지 않았습니다");
+    expect(state.teamAwsKeyRejections).toEqual({});
+    expect(teamAwsKeyToEnter(state, host.id)).toBeNull();
+
+    // 개인 정적 프로필의 키는 개인 볼트 것이다(데스크톱에서 고친다) — 다시 넣을 자리로 내밀지 않는다.
+    const personal: AwsEc2HostRecord = {
+      ...host,
+      id: "host-aws-mine",
+      awsProfileId: "profile-mine",
+      awsProfileName: "mine",
+    };
+    act(() => {
+      useMobileAppStore.setState({
+        hosts: [personal],
+        awsProfiles: [
+          {
+            id: "profile-mine",
+            name: "mine",
+            kind: "static",
+            region: "ap-northeast-2",
+            accessKeyId: "AKIAMINE",
+            secretAccessKey: "mine-secret",
+            updatedAt: "2026-10-28T00:00:00.000Z",
+          },
+        ],
+      });
+    });
+    failNextSts(INVALID_TOKEN());
+    before = stsClients();
+    await act(async () => {
+      sessionId = await useMobileAppStore.getState().connectToHost(personal.id);
+      await flushAsyncWork();
+    });
+    expect(stsClients()).toBe(before + 1);
+    state = useMobileAppStore.getState();
+    const mine = state.sessions.find(item => item.id === sessionId);
+    // 다시 로그인할 것이 없다 — 키를 바꿀 곳(데스크톱)을 말한다.
+    expect(mine).toEqual(
+      expect.objectContaining({
+        status: "error",
+        errorMessage:
+          'AWS 가 프로필 "mine" 의 키를 받지 않았습니다(InvalidClientTokenId). 데스크톱에서 이 프로필의 키를 바꿔 주세요.',
+      }),
+    );
+    expect(state.teamAwsKeyRejections).toEqual({});
+    expect(teamAwsKeyToEnter(state, personal.id)).toBeNull();
+  });
+
+  // ── AWS 가 개인 정적 프로필의 키를 거절했을 때 — 키는 데스크톱에서 넣고 개인 동기화로 온다 ─────────────────
+  const PERSONAL_STATIC = {
+    id: "profile-mine",
+    name: "mine",
+    kind: "static" as const,
+    region: "ap-northeast-2",
+    accessKeyId: "AKIAMINE",
+    secretAccessKey: "mine-secret",
+    updatedAt: "2026-10-28T00:00:00.000Z",
+  };
+
+  it("points to the desktop when AWS rejects a personal profile's key — on SFTP, for a wrong secret, and as a role's source", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = {
+        ...setTeamAwsHost(),
+        id: "host-aws-mine",
+        awsProfileId: "profile-mine",
+        awsProfileName: "mine",
+        awsSshUsername: "ec2-user",
+        awsAvailabilityZone: "ap-northeast-2a",
+      };
+      useMobileAppStore.setState(state => ({
+        syncStatus: { ...state.syncStatus, awsSftpServerSupport: "supported" },
+        hosts: [host],
+        awsProfiles: [
+          PERSONAL_STATIC,
+          {
+            id: "profile-mine-role",
+            name: "mine-role",
+            kind: "role",
+            region: "ap-northeast-2",
+            sourceProfileId: "profile-mine",
+            roleArn: "arn:aws:iam::123456789012:role/mine",
+            updatedAt: "2026-10-28T00:00:00.000Z",
+          },
+        ],
+      }));
+    });
+    failNextSts(
+      awsError(
+        "SignatureDoesNotMatch",
+        "The request signature we calculated does not match the signature you provided.",
+      ),
+    );
+
+    let sftpId: string | null = null;
+    await act(async () => {
+      sftpId = await useMobileAppStore.getState().openSftpForHost(host.id);
+      await flushAsyncWork();
+    });
+    let state = useMobileAppStore.getState();
+    expect(state.sftpSessions.find(item => item.id === sftpId)).toEqual(
+      expect.objectContaining({
+        status: "error",
+        errorMessage:
+          'AWS 가 프로필 "mine" 의 키를 받지 않았습니다(SignatureDoesNotMatch). 데스크톱에서 이 프로필의 키를 바꿔 주세요.',
+      }),
+    );
+
+    // role 은 원본 정적 프로필의 키로 붙는다 — 바꿀 것은 그 원본의 키다.
+    const role: AwsEc2HostRecord = {
+      ...host,
+      id: "host-aws-mine-role",
+      awsProfileId: "profile-mine-role",
+      awsProfileName: "mine-role",
+    };
+    act(() => {
+      useMobileAppStore.setState(current => ({
+        hosts: [...current.hosts, role],
+      }));
+    });
+    failNextSts(INVALID_TOKEN());
+    let sessionId: string | null = null;
+    await act(async () => {
+      sessionId = await useMobileAppStore.getState().connectToHost(role.id);
+      await flushAsyncWork();
+    });
+    state = useMobileAppStore.getState();
+    expect(state.sessions.find(item => item.id === sessionId)).toEqual(
+      expect.objectContaining({
+        status: "error",
+        errorMessage:
+          'AWS 가 프로필 "mine" 의 키를 받지 않았습니다(InvalidClientTokenId). 데스크톱에서 이 프로필의 키를 바꿔 주세요.',
+      }),
+    );
+    expect(state.teamAwsKeyRejections).toEqual({});
+    expect(teamAwsKeyToEnter(state, host.id)).toBeNull();
+    expect(teamAwsKeyToEnter(state, role.id)).toBeNull();
+  });
+
+  // 키를 기기마다 두기 전의 팀 레코드에 든 키 — 이 기기의 것도, 데스크톱 개인 볼트의 것도 아니라 지금 문구 그대로다.
+  it("leaves the message as it was when AWS rejects a key kept in an old team record", async () => {
+    let host!: AwsEc2HostRecord;
+    act(() => {
+      host = setTeamAwsHost();
+      useMobileAppStore.setState(state => ({
+        teamVaults: [
+          {
+            ...state.teamVaults[0],
+            awsProfiles: [
+              {
+                id: "team-aws-static",
+                name: "acme-static",
+                kind: "static",
+                region: "ap-northeast-2",
+                accessKeyId: "AKIARECORD",
+                secretAccessKey: "record-secret",
+                updatedAt: "2026-10-27T00:00:00.000Z",
+              },
+            ],
+          },
+        ],
+      }));
+    });
+    failNextSts(INVALID_TOKEN());
+
+    let sessionId: string | null = null;
+    await act(async () => {
+      sessionId = await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWork();
+    });
+    const state = useMobileAppStore.getState();
+    expect(state.sessions.find(item => item.id === sessionId)).toEqual(
+      expect.objectContaining({
+        status: "error",
+        errorMessage:
+          "AWS 인증이 만료되었습니다. 데스크톱에서 다시 로그인한 뒤 시도해 주세요.",
+      }),
+    );
+    expect(state.teamAwsKeyRejections).toEqual({});
+  });
+
+  it("runs a team host's startup snippet from its own team", async () => {
+    const host = teamSshHost({
+      startupCommand: { type: "snippet", snippetId: "team-snippet" },
+    });
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [], knownHosts: [] });
+      setTeamVault({
+        hosts: [host],
+        knownHosts: [known],
+        secretsByRef: { "team-secret-1": teamSecret("team-pw") },
+        snippets: [
+          {
+            id: "team-snippet",
+            label: "boot",
+            command: "echo team-boot",
+            createdAt: "2026-10-27T00:00:00.000Z",
+            updatedAt: "2026-10-27T00:00:00.000Z",
+          } as SnippetRecord,
+        ],
+      });
+    });
+
+    jest.useFakeTimers();
+    try {
+      engineNative.sendData.mockClear();
+      await act(async () => {
+        await useMobileAppStore.getState().connectToHost(host.id);
+        await jest.advanceTimersByTimeAsync(3_000);
+      });
+      const sent = engineNative.sendData.mock.calls.map(call =>
+        Buffer.from(String(call[1]), "base64").toString("utf8"),
+      );
+      expect(sent).toContain("echo team-boot\r");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("connects certificate SSH hosts with synced private key and certificate", async () => {
     const host: SshHostRecord = {
       id: "host-cert",
@@ -3994,3 +6195,79 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(useMobileAppStore.getState().sessions[0]?.status).toBe("connected");
   });
 });
+
+/** 팀 SSH 호스트 하나(팀 비밀값 team-secret-1 을 쓴다). */
+function teamSshHost(overrides: Partial<SshHostRecord> = {}): SshHostRecord {
+  return {
+    id: "team-host-1",
+    kind: "ssh",
+    label: "Team SSH",
+    hostname: "team.example.com",
+    port: 22,
+    username: "ops",
+    authType: "password",
+    secretRef: "team-secret-1",
+    privateKeyPath: null,
+    certificatePath: null,
+    createdAt: "2026-10-27T00:00:00.000Z",
+    updatedAt: "2026-10-27T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function teamSecret(password: string): LoadedManagedSecretPayload {
+  return {
+    secretRef: "team-secret-1",
+    label: "Team SSH credentials",
+    password,
+    updatedAt: "2026-10-27T00:00:00.000Z",
+  } as LoadedManagedSecretPayload;
+}
+
+/** 비밀번호가 없는 팀 비밀값 — 패스프레이즈(team-pass)만 든다. */
+function teamSecretWithoutPassword(): LoadedManagedSecretPayload {
+  return {
+    secretRef: "team-secret-1",
+    label: "Team SSH credentials",
+    passphrase: "team-pass",
+    updatedAt: "2026-10-27T00:00:00.000Z",
+  } as LoadedManagedSecretPayload;
+}
+
+/** 팀 하나(team-1)를 받아 둔 상태로 둔다. 개인 대기열은 비운다 — 앞 시험의 것과 섞이지 않게. */
+function setTeamVault(options: {
+  hosts: Array<SshHostRecord | AwsEc2HostRecord>;
+  knownHosts?: KnownHostRecord[];
+  awsProfiles?: ManagedAwsProfilePayload[];
+  snippets?: SnippetRecord[];
+  hostPrefs?: TeamHostPrefsRecord[];
+  secretsByRef?: Record<string, LoadedManagedSecretPayload>;
+  hostCredentials?: Record<string, TeamHostCredentials>;
+}): void {
+  useMobileAppStore.setState({
+    syncOutbox: [],
+    teamVaults: [
+      {
+        id: "team-1",
+        name: "Acme",
+        role: "member",
+        wrappedTeamDek: "wrapped",
+        state: "ready",
+        errorMessage: null,
+        hosts: options.hosts,
+        groups: [],
+        knownHosts: options.knownHosts ?? [],
+        awsProfiles: options.awsProfiles ?? [],
+        tailnets: [],
+        snippets: options.snippets ?? [],
+        hostPrefs: options.hostPrefs ?? [],
+      },
+    ],
+    teamSecrets: {
+      "team-1": {
+        secretsByRef: options.secretsByRef ?? {},
+        hostCredentials: options.hostCredentials ?? {},
+      },
+    },
+  });
+}

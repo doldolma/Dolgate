@@ -8,7 +8,7 @@ import {
   privateDecrypt,
   randomUUID,
 } from "node:crypto";
-import { AWS_PROFILE_REGION_OPTIONS } from "@shared";
+import { AWS_PROFILE_REGION_OPTIONS, isAwsKeyRejectedError } from "@shared";
 import type {
   AwsEc2InstanceSummary,
   AwsWindowsPasswordFailure,
@@ -37,6 +37,7 @@ import type {
   AwsExternalProfileImportResult,
   AwsProfileRegionUpdateInput,
   AwsProfileKind,
+  AwsProfileMissingKey,
   AwsProfileRenameInput,
   AwsSsoProfileAccountOption,
   AwsSsoProfilePrepareInput,
@@ -1304,6 +1305,35 @@ export function buildSshMetadataProbeCommands(): string[] {
   ];
 }
 
+/** 팀 볼트 하나의 관리 프로필. 볼트를 아는 쪽(main)이 채워 준다. */
+export interface TeamManagedAwsProfiles {
+  teamId: string;
+  payloads: ManagedAwsProfilePayload[];
+}
+
+/**
+ * 팀 프로필을 관리 설정 파일에 펼칠 때의 이름. 개인 프로필은 이름 그대로 펼치므로, 팀 것은 팀 ID 를
+ * 붙여 겹치지 않게 한다 — SDK 가 프로필 이름으로 받는 글자(`@`·`-`)만 쓴다. 화면에는 원래 이름을 보인다.
+ */
+export function teamAwsProfileName(teamId: string, name: string): string {
+  return `${name.trim()}@team-${teamId}`;
+}
+
+/**
+ * 프로필을 관리(만들기·고치기·이름 바꾸기·지우기·상세)할 팀 볼트. 주지 않으면 개인 볼트다 — 지금까지와 같다.
+ * 화면은 원래 이름으로 다루고, 펼친 설정 파일을 읽을 때만 `teamAwsProfileName` 으로 바꾼다.
+ */
+export interface AwsProfileVault {
+  teamId: string;
+  profiles: AwsProfileRepository;
+}
+
+/** 펼친 팀 이름(`이름@team-<id>`)을 화면의 원래 이름으로. 그 팀 것이 아니면 그대로 둔다. */
+function displayAwsProfileName(name: string, vault: AwsProfileVault): string {
+  const suffix = `@team-${vault.teamId}`;
+  return name.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
+}
+
 export class AwsService {
   private static readonly ECS_SERVICE_LIST_CACHE_TTL_MS = 5 * 60_000;
   private static readonly ECS_TASK_DEFINITION_CACHE_TTL_MS = 5 * 60_000;
@@ -1352,6 +1382,7 @@ export class AwsService {
   >();
   private managedProfilesReadyTask: Promise<void> | null = null;
   private hasBackfilledManagedSsoCache = false;
+  private teamProfileSource: () => TeamManagedAwsProfiles[] = () => [];
   private readonly profileRepository: AwsProfileRepository;
   private readonly awsProfileRootDir: string;
   private readonly externalAwsProfileRootDir: string;
@@ -1381,8 +1412,53 @@ export class AwsService {
     this.externalAwsProfileRootDir = externalAwsProfileRootDir;
   }
 
+  /**
+   * 팀 볼트의 관리 프로필을 어디서 읽을지. 펼치기와 접속 때의 id·이름 찾기가 개인 것 다음으로 본다.
+   * 프로필 관리(만들기·이름 바꾸기·지우기)는 지금처럼 개인 것만 다룬다.
+   */
+  setTeamProfileSource(source: () => TeamManagedAwsProfiles[]): void {
+    this.teamProfileSource = source;
+  }
+
   private getManagedProfilePayloads(): ManagedAwsProfilePayload[] {
     return this.profileRepository.listPayloads();
+  }
+
+  private findTeamManagedProfile(
+    matches: (payload: ManagedAwsProfilePayload, profileName: string) => boolean,
+  ): { payload: ManagedAwsProfilePayload; profileName: string } | null {
+    for (const team of this.teamProfileSource()) {
+      for (const payload of team.payloads) {
+        const profileName = teamAwsProfileName(team.teamId, payload.name);
+        if (matches(payload, profileName)) {
+          return { payload, profileName };
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 펼친 이름으로 관리 프로필의 id 만 찾는다. 개인 것은 메타데이터만 본다 — 아래
+   * findManagedProfileByProfileName 은 비밀값까지 꺼내야 결과가 나와서, 비밀값이 없거나 못 읽으면
+   * (스모크 시험의 가짜 AWS 세션이 그렇다) 있는 프로필을 "앱 전용 프로필 없음"으로 판정했다.
+   * 팀 것은 팀 목록에서 찾는다.
+   */
+  private findManagedProfileIdByProfileName(profileName: string): string | null {
+    return (
+      this.profileRepository.getMetadataByName(profileName)?.id ??
+      this.findTeamManagedProfile((_payload, name) => name === profileName)?.payload.id ??
+      null
+    );
+  }
+
+  /** 펼친 이름으로 관리 프로필을 찾는다 — 개인 것은 이름 그대로, 팀 것은 `teamAwsProfileName`. */
+  private findManagedProfileByProfileName(profileName: string): ManagedAwsProfilePayload | null {
+    return (
+      this.getManagedProfileByName(profileName) ??
+      this.findTeamManagedProfile((_payload, name) => name === profileName)?.payload ??
+      null
+    );
   }
 
   private isCacheEntryFresh(expiresAt: number): boolean {
@@ -1755,16 +1831,69 @@ export class AwsService {
     await this.managedProfilesReadyTask;
   }
 
-  private getManagedProfileByName(profileName: string): ManagedAwsProfilePayload | null {
-    const metadata = this.profileRepository.getMetadataByName(profileName);
+  private getManagedProfileByName(
+    profileName: string,
+    profiles: AwsProfileRepository = this.profileRepository,
+  ): ManagedAwsProfilePayload | null {
+    const metadata = profiles.getMetadataByName(profileName);
     if (!metadata) {
       return null;
     }
-    return this.profileRepository.getPayloadById(metadata.id);
+    return profiles.getPayloadById(metadata.id);
+  }
+
+  /** 관리할 볼트의 저장소. 볼트를 주지 않으면 개인이다. */
+  private profilesOf(vault?: AwsProfileVault): AwsProfileRepository {
+    return vault?.profiles ?? this.profileRepository;
+  }
+
+  /** 펼친 설정 파일에서의 이름. 개인 것은 이름 그대로, 팀 것은 `teamAwsProfileName`. */
+  private materializedNameOf(profileName: string, vault?: AwsProfileVault): string {
+    return vault ? teamAwsProfileName(vault.teamId, profileName) : profileName;
+  }
+
+  /**
+   * 이 기기의 키를 넣는 팀 정적 프로필(키는 동기화하지 않아 기기마다 넣는다 — 팀에는 설정만 간다). assume role 이면
+   * 같은 팀의 원본을 본다. 펼친 이름으로 찾는다 — 개인 것이거나 정적이 아니면 null.
+   */
+  private findTeamProfileKeyHolder(
+    profileName: string,
+  ): { missingKey: AwsProfileMissingKey; hasKey: boolean } | null {
+    for (const team of this.teamProfileSource()) {
+      const payload = team.payloads.find(
+        (item) => teamAwsProfileName(team.teamId, item.name) === profileName,
+      );
+      if (!payload) {
+        continue;
+      }
+      const keyHolder =
+        payload.kind === "role"
+          ? team.payloads.find((item) => item.id === payload.sourceProfileId)
+          : payload;
+      if (keyHolder?.kind !== "static") {
+        return null;
+      }
+      return {
+        missingKey: { teamId: team.teamId, profileId: keyHolder.id, profileName: keyHolder.name },
+        hasKey: Boolean(keyHolder.accessKeyId.trim() && keyHolder.secretAccessKey.trim()),
+      };
+    }
+    return null;
+  }
+
+  /** 이 기기에 키가 없어 붙을 수 없는 팀 정적 프로필. 개인 것이거나 키가 있으면 null. */
+  private findTeamProfileMissingKey(profileName: string): AwsProfileMissingKey | null {
+    const holder = this.findTeamProfileKeyHolder(profileName);
+    return holder && !holder.hasKey ? holder.missingKey : null;
   }
 
   resolveManagedProfileName(profileId: string | null | undefined): string | null {
-    return this.profileRepository.resolveNameById(profileId);
+    const personalName = this.profileRepository.resolveNameById(profileId);
+    if (personalName || !profileId) {
+      return personalName;
+    }
+    // id 는 볼트를 넘어 겹치지 않는다 — 개인에 없으면 팀 프로필이고, 펼친 이름으로 접속한다.
+    return this.findTeamManagedProfile((payload) => payload.id === profileId)?.profileName ?? null;
   }
 
   /**
@@ -1806,72 +1935,93 @@ export class AwsService {
   }
 
   async materializeManagedProfiles(): Promise<void> {
-    const payloads = this.getManagedProfilePayloads();
-    const sortedPayloads = [...payloads].sort((left, right) =>
-      left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
-    );
-    const profileNameById = new Map(
-      sortedPayloads.map((payload) => [payload.id, payload.name]),
-    );
     const configSections: string[] = [];
     const credentialSections: string[] = [];
     const writtenSsoSessions = new Set<string>();
 
-    for (const payload of sortedPayloads) {
-      if (payload.kind === "static") {
-        credentialSections.push(
-          `[${payload.name}]`,
-          `aws_access_key_id = ${payload.accessKeyId}`,
-          `aws_secret_access_key = ${payload.secretAccessKey}`,
-          "",
-        );
-        if (payload.region?.trim()) {
-          configSections.push(
-            payload.name === "default" ? "[default]" : `[profile ${payload.name}]`,
-            `region = ${payload.region.trim()}`,
-            "",
-          );
-        }
-        continue;
-      }
+    // 볼트 하나의 프로필을 펼친다. role 의 원본은 같은 볼트 안에서만 잇는다 — 팀 프로필이 개인 것을
+    // 원본으로 삼거나 그 반대가 되지 않게.
+    const appendVault = (
+      payloads: ManagedAwsProfilePayload[],
+      nameOf: (payload: ManagedAwsProfilePayload) => string,
+    ) => {
+      const sortedPayloads = [...payloads].sort((left, right) =>
+        left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
+      );
+      const profileNameById = new Map(
+        sortedPayloads.map((payload) => [payload.id, nameOf(payload)]),
+      );
 
-      if (payload.kind === "role") {
-        const sourceProfileName = profileNameById.get(payload.sourceProfileId);
-        if (!sourceProfileName) {
+      for (const payload of sortedPayloads) {
+        const name = nameOf(payload);
+        if (payload.kind === "static") {
+          // 이 기기에 키가 없는 팀 프로필이면 키 줄을 쓰지 않는다(빈 키로 붙지 않게).
+          if (payload.accessKeyId.trim() && payload.secretAccessKey.trim()) {
+            credentialSections.push(
+              `[${name}]`,
+              `aws_access_key_id = ${payload.accessKeyId}`,
+              `aws_secret_access_key = ${payload.secretAccessKey}`,
+              "",
+            );
+          }
+          if (payload.region?.trim()) {
+            configSections.push(
+              name === "default" ? "[default]" : `[profile ${name}]`,
+              `region = ${payload.region.trim()}`,
+              "",
+            );
+          }
           continue;
         }
+
+        if (payload.kind === "role") {
+          const sourceProfileName = profileNameById.get(payload.sourceProfileId);
+          if (!sourceProfileName) {
+            continue;
+          }
+          configSections.push(
+            name === "default" ? "[default]" : `[profile ${name}]`,
+            `role_arn = ${payload.roleArn}`,
+            `source_profile = ${sourceProfileName}`,
+            ...(payload.region?.trim() ? [`region = ${payload.region.trim()}`] : []),
+            "",
+          );
+          continue;
+        }
+
+        const ssoSessionName = this.buildManagedSsoSessionKey(
+          payload.ssoStartUrl,
+          payload.ssoRegion,
+        );
         configSections.push(
-          payload.name === "default" ? "[default]" : `[profile ${payload.name}]`,
-          `role_arn = ${payload.roleArn}`,
-          `source_profile = ${sourceProfileName}`,
+          name === "default" ? "[default]" : `[profile ${name}]`,
+          `sso_session = ${ssoSessionName}`,
+          `sso_account_id = ${payload.ssoAccountId}`,
+          `sso_role_name = ${payload.ssoRoleName}`,
           ...(payload.region?.trim() ? [`region = ${payload.region.trim()}`] : []),
           "",
         );
-        continue;
+        if (!writtenSsoSessions.has(ssoSessionName)) {
+          configSections.push(
+            `[sso-session ${ssoSessionName}]`,
+            `sso_region = ${payload.ssoRegion}`,
+            `sso_start_url = ${payload.ssoStartUrl}`,
+            `sso_registration_scopes = ${AWS_SSO_REGISTRATION_SCOPES}`,
+            "",
+          );
+          writtenSsoSessions.add(ssoSessionName);
+        }
       }
+    };
 
-      const ssoSessionName = this.buildManagedSsoSessionKey(
-        payload.ssoStartUrl,
-        payload.ssoRegion,
-      );
-      configSections.push(
-        payload.name === "default" ? "[default]" : `[profile ${payload.name}]`,
-        `sso_session = ${ssoSessionName}`,
-        `sso_account_id = ${payload.ssoAccountId}`,
-        `sso_role_name = ${payload.ssoRoleName}`,
-        ...(payload.region?.trim() ? [`region = ${payload.region.trim()}`] : []),
-        "",
-      );
-      if (!writtenSsoSessions.has(ssoSessionName)) {
-        configSections.push(
-          `[sso-session ${ssoSessionName}]`,
-          `sso_region = ${payload.ssoRegion}`,
-          `sso_start_url = ${payload.ssoStartUrl}`,
-          `sso_registration_scopes = ${AWS_SSO_REGISTRATION_SCOPES}`,
-          "",
-        );
-        writtenSsoSessions.add(ssoSessionName);
-      }
+    appendVault(this.getManagedProfilePayloads(), (payload) => payload.name);
+    // 팀 프로필은 개인 것 뒤에, 팀마다 겹치지 않는 이름으로 펼친다. SSO 세션은 시작 주소로 묶이므로
+    // 같은 SSO 를 쓰는 개인 프로필과 로그인을 함께 쓴다(로그인은 원래 사람마다다).
+    const teams = [...this.teamProfileSource()].sort((left, right) =>
+      left.teamId.localeCompare(right.teamId),
+    );
+    for (const team of teams) {
+      appendVault(team.payloads, (payload) => teamAwsProfileName(team.teamId, payload.name));
     }
 
     await mkdir(this.awsProfileRootDir, { recursive: true });
@@ -2257,8 +2407,12 @@ export class AwsService {
     );
   }
 
-  private async assertProfileNameAvailable(profileName: string): Promise<void> {
-    if (this.profileRepository.getMetadataByName(profileName)) {
+  private async assertProfileNameAvailable(
+    profileName: string,
+    profiles: AwsProfileRepository = this.profileRepository,
+  ): Promise<void> {
+    // 이름 겹침은 그 볼트 안에서만 본다 — 팀 것은 펼칠 때 팀 ID 가 붙어 개인 것과 겹치지 않는다.
+    if (profiles.getMetadataByName(profileName)) {
       throw new Error(t('aws.profile.duplicateName'));
     }
   }
@@ -2271,8 +2425,8 @@ export class AwsService {
     ssoAccountId: string;
     ssoRoleName: string;
     region?: string | null;
-  }): Promise<void> {
-    const existing = this.getManagedProfileByName(input.profileName);
+  }, profiles: AwsProfileRepository = this.profileRepository): Promise<void> {
+    const existing = this.getManagedProfileByName(input.profileName, profiles);
     const payload: ManagedAwsProfilePayload = {
       id: existing?.id ?? randomUUID(),
       kind: "sso",
@@ -2284,7 +2438,7 @@ export class AwsService {
       ssoRoleName: input.ssoRoleName.trim(),
       updatedAt: new Date().toISOString(),
     };
-    this.profileRepository.upsert(payload);
+    profiles.upsert(payload);
     await this.materializeManagedProfiles();
   }
 
@@ -2293,8 +2447,8 @@ export class AwsService {
     sourceProfileId: string;
     roleArn: string;
     region?: string | null;
-  }): Promise<void> {
-    const existing = this.getManagedProfileByName(input.profileName);
+  }, profiles: AwsProfileRepository = this.profileRepository): Promise<void> {
+    const existing = this.getManagedProfileByName(input.profileName, profiles);
     const payload: ManagedAwsProfilePayload = {
       id: existing?.id ?? randomUUID(),
       kind: "role",
@@ -2304,7 +2458,7 @@ export class AwsService {
       sourceProfileId: input.sourceProfileId,
       updatedAt: new Date().toISOString(),
     };
-    this.profileRepository.upsert(payload);
+    profiles.upsert(payload);
     await this.materializeManagedProfiles();
   }
 
@@ -2716,8 +2870,8 @@ export class AwsService {
     accessKeyId: string;
     secretAccessKey: string;
     region?: string | null;
-  }): Promise<void> {
-    const existing = this.getManagedProfileByName(input.profileName);
+  }, profiles: AwsProfileRepository = this.profileRepository): Promise<void> {
+    const existing = this.getManagedProfileByName(input.profileName, profiles);
     const payload: ManagedAwsProfilePayload = {
       id: existing?.id ?? randomUUID(),
       kind: "static",
@@ -2727,7 +2881,8 @@ export class AwsService {
       secretAccessKey: input.secretAccessKey.trim(),
       updatedAt: new Date().toISOString(),
     };
-    this.profileRepository.upsert(payload);
+    // 팀 볼트도 개인과 같이 키를 그 볼트에 둔다. 팀에 올리지 않는 것은 팀 동기화가 한다.
+    profiles.upsert(payload);
     await this.materializeManagedProfiles();
   }
 
@@ -2779,12 +2934,13 @@ export class AwsService {
     };
   }
 
-  async createProfile(input: AwsProfileCreateInput): Promise<void> {
+  async createProfile(input: AwsProfileCreateInput, vault?: AwsProfileVault): Promise<void> {
     if (isE2EFakeAwsSessionEnabled()) {
       return;
     }
 
     await this.ensureManagedProfilesReady();
+    const profiles = this.profilesOf(vault);
 
     if (input.kind === "static") {
       const profileName = normalizeAwsProfileName(input.profileName);
@@ -2799,7 +2955,7 @@ export class AwsService {
         throw new Error(t('aws.field.secretRequired'));
       }
 
-      await this.assertProfileNameAvailable(profileName);
+      await this.assertProfileNameAvailable(profileName, profiles);
       await this.validateStaticCredentials({
         accessKeyId,
         secretAccessKey,
@@ -2810,7 +2966,7 @@ export class AwsService {
         accessKeyId,
         secretAccessKey,
         region,
-      });
+      }, profiles);
       return;
     }
 
@@ -2818,25 +2974,27 @@ export class AwsService {
       const profileName = normalizeAwsProfileName(input.profileName);
       const roleArn = input.roleArn.trim();
       const region = input.region?.trim() || null;
+      // 원본은 같은 볼트 안에서만 찾는다 — 펼칠 때도 같은 볼트 안에서만 잇는다.
       const sourceProfile =
         (input.sourceProfileId
-          ? this.profileRepository.getPayloadById(input.sourceProfileId)
+          ? profiles.getPayloadById(input.sourceProfileId)
           : null) ??
         this.getManagedProfileByName(
           normalizeAwsProfileName(input.sourceProfileName, "source profile"),
+          profiles,
         );
 
       if (!roleArn) {
         throw new Error(t('aws.field.roleArnRequired'));
       }
 
-      await this.assertProfileNameAvailable(profileName);
+      await this.assertProfileNameAvailable(profileName, profiles);
       if (!sourceProfile) {
         throw new Error(t('aws.profile.sourceNotFound'));
       }
 
       await this.validateAssumeRoleWithSourceProfile({
-        sourceProfileName: sourceProfile.name,
+        sourceProfileName: this.materializedNameOf(sourceProfile.name, vault),
         roleArn,
         errorContext: "role-validation",
         fallbackMessage:
@@ -2848,7 +3006,7 @@ export class AwsService {
         sourceProfileId: sourceProfile.id,
         roleArn,
         region,
-      });
+      }, profiles);
       return;
     }
 
@@ -2862,7 +3020,7 @@ export class AwsService {
       throw new Error(t('aws.field.ssoRoleRequired'));
     }
 
-    await this.assertProfileNameAvailable(profileName);
+    await this.assertProfileNameAvailable(profileName, profiles);
     const preparation = await this.consumeSsoPreparation(input.preparationToken);
     if (preparation.profileName !== profileName) {
       await this.destroyTempAwsRoot(preparation.homeDir);
@@ -2908,6 +3066,7 @@ export class AwsService {
         requireSourceCache: true,
       });
 
+      // 팀 SSO 는 설정만 팀에 둔다. 로그인(SSO 캐시)은 이 기기 것이라 각자 한다.
       await this.saveSsoProfileValues({
         profileName,
         ssoSessionName: preparation.ssoSessionName,
@@ -2916,7 +3075,7 @@ export class AwsService {
         ssoAccountId,
         ssoRoleName,
         region: preparation.region,
-      });
+      }, profiles);
     } finally {
       await this.destroyTempAwsRoot(preparation.homeDir);
     }
@@ -2924,6 +3083,7 @@ export class AwsService {
 
   async prepareSsoProfile(
     input: AwsSsoProfilePrepareInput,
+    vault?: AwsProfileVault,
   ): Promise<AwsSsoProfilePrepareResult> {
     if (isE2EFakeAwsSessionEnabled()) {
       return {
@@ -2967,7 +3127,7 @@ export class AwsService {
       throw new Error(t('aws.field.ssoRegionRequired'));
     }
 
-    await this.assertProfileNameAvailable(profileName);
+    await this.assertProfileNameAvailable(profileName, this.profilesOf(vault));
 
     const ssoSessionName = await this.buildUniqueSsoSessionName(profileName);
     const tempRoot = await this.createTempAwsRoot();
@@ -3134,7 +3294,7 @@ export class AwsService {
   ): Promise<AwsProfileStatus> {
     const profileId =
       awsRootDir === this.awsProfileRootDir
-        ? this.profileRepository.getMetadataByName(profileName)?.id ?? null
+        ? this.findManagedProfileIdByProfileName(profileName)
         : null;
     if (
       awsRootDir === this.awsProfileRootDir &&
@@ -3164,6 +3324,21 @@ export class AwsService {
       };
     }
 
+    // 이 기기에 키가 없는 팀 정적 프로필은 붙을 수 없다. SDK 오류 대신 무엇을 넣어야 하는지 말한다.
+    const missingKey =
+      awsRootDir === this.awsProfileRootDir ? this.findTeamProfileMissingKey(profileName) : null;
+    if (missingKey) {
+      return {
+        id: profileId,
+        profileName,
+        available: true,
+        isSsoProfile: false,
+        isAuthenticated: false,
+        configuredRegion: (await this.readConfigValue(profileName, "region", awsRootDir)) || null,
+        errorMessage: t('aws.profile.teamKeyMissing', { profile: missingKey.profileName }),
+        missingKey,
+      };
+    }
 
     // isSsoProfile 은 source_profile 체인까지 따라가서 판정한다. assume role 프로필은 SSO 설정을
     // 자기 섹션이 아니라 source_profile 쪽에 두기 때문에, 자기 값만 보면 static 자격 증명
@@ -3191,7 +3366,28 @@ export class AwsService {
         accountId: identity.account,
         arn: identity.arn,
       };
-    } catch {
+    } catch (error) {
+      // AWS 가 이 기기에서 넣은 팀 키를 거절했으면 키가 없을 때와 같이 다시 넣을 곳을 준다 — 연결 실패 화면이 "키 넣기"를
+      // 낸다. 새 키는 저장할 때 STS 로 확인하고 갈아 끼운다.
+      const rejectedKey =
+        awsRootDir === this.awsProfileRootDir && isAwsKeyRejectedError(error)
+          ? this.findTeamProfileKeyHolder(profileName)
+          : null;
+      if (rejectedKey?.hasKey) {
+        return {
+          id: profileId,
+          profileName,
+          available: true,
+          isSsoProfile,
+          isAuthenticated: false,
+          configuredRegion: configuredRegion || null,
+          errorMessage: t('aws.profile.teamKeyRejected', {
+            profile: rejectedKey.missingKey.profileName,
+            code: (error as Error).name,
+          }),
+          missingKey: rejectedKey.missingKey,
+        };
+      }
       return {
         id: profileId,
         profileName,
@@ -3206,9 +3402,13 @@ export class AwsService {
     }
   }
 
-  async getProfileStatus(profileName: string): Promise<AwsProfileStatus> {
+  async getProfileStatus(profileName: string, vault?: AwsProfileVault): Promise<AwsProfileStatus> {
     await this.ensureManagedProfilesReady();
-    return this.getProfileStatusFromRoot(profileName, this.awsProfileRootDir);
+    const status = await this.getProfileStatusFromRoot(
+      this.materializedNameOf(profileName, vault),
+      this.awsProfileRootDir,
+    );
+    return vault ? { ...status, profileName } : status;
   }
 
   private async getProfileDetailsFromRoot(
@@ -3219,7 +3419,7 @@ export class AwsService {
 
     if (isE2EFakeAwsSessionEnabled()) {
       return {
-        id: this.profileRepository.getMetadataByName(normalizedProfileName)?.id ?? null,
+        id: this.findManagedProfileIdByProfileName(normalizedProfileName),
         profileName: normalizedProfileName,
         available: true,
         isSsoProfile: false,
@@ -3256,7 +3456,7 @@ export class AwsService {
     const values = snapshot.mergedValues;
     const managedProfile =
       awsRootDir === this.awsProfileRootDir
-        ? this.getManagedProfileByName(normalizedProfileName)
+        ? this.findManagedProfileByProfileName(normalizedProfileName)
         : null;
     const ssoSession = values.sso_session?.trim() || null;
     const ssoSessionValues = ssoSession
@@ -3289,6 +3489,11 @@ export class AwsService {
     } else if (accessKeyId || secretAccessKey) {
       kind = "static";
     }
+    // 팀 정적 프로필의 키는 기기마다라, 이 기기에 키가 없으면 펼친 파일에 키 줄이 없다 — 종류는 팀 기록에서 읽는다
+    // (설정 화면이 이 종류를 보고 키 넣기 단추를 낸다).
+    if (kind === "unknown" && managedProfile) {
+      kind = managedProfile.kind;
+    }
 
     return {
       ...status,
@@ -3311,9 +3516,26 @@ export class AwsService {
     };
   }
 
-  async getProfileDetails(profileName: string): Promise<AwsProfileDetails> {
+  async getProfileDetails(profileName: string, vault?: AwsProfileVault): Promise<AwsProfileDetails> {
     await this.ensureManagedProfilesReady();
-    return this.getProfileDetailsFromRoot(profileName, this.awsProfileRootDir);
+    const details = await this.getProfileDetailsFromRoot(
+      this.materializedNameOf(profileName, vault),
+      this.awsProfileRootDir,
+    );
+    if (!vault) {
+      return details;
+    }
+    // 화면은 원래 이름으로 다룬다 — 펼친 이름에 붙은 팀 꼬리를 뗀다.
+    return {
+      ...details,
+      profileName: displayAwsProfileName(details.profileName, vault),
+      sourceProfile: details.sourceProfile
+        ? displayAwsProfileName(details.sourceProfile, vault)
+        : details.sourceProfile,
+      referencedByProfileNames: details.referencedByProfileNames.map((name) =>
+        displayAwsProfileName(name, vault),
+      ),
+    };
   }
 
   async listExternalProfiles(): Promise<AwsProfileSummary[]> {
@@ -3324,17 +3546,17 @@ export class AwsService {
     return this.getProfileDetailsFromRoot(profileName, this.externalAwsProfileRootDir);
   }
 
-  async updateProfile(input: AwsProfileUpdateInput): Promise<void> {
+  async updateProfile(input: AwsProfileUpdateInput, vault?: AwsProfileVault): Promise<void> {
     if (isE2EFakeAwsSessionEnabled()) {
       return;
     }
 
     await this.ensureManagedProfilesReady();
+    const profiles = this.profilesOf(vault);
 
     const profileName = normalizeAwsProfileName(input.profileName);
     const accessKeyId = input.accessKeyId.trim();
     const secretAccessKey = input.secretAccessKey.trim();
-    const region = input.region?.trim() || null;
 
     if (!accessKeyId) {
       throw new Error(t('aws.field.accessKeyRequired'));
@@ -3343,10 +3565,13 @@ export class AwsService {
       throw new Error(t('aws.field.secretRequired'));
     }
 
-    const currentProfile = this.getManagedProfileByName(profileName);
+    const currentProfile = this.getManagedProfileByName(profileName, profiles);
     if (!currentProfile || currentProfile.kind !== "static") {
       throw new Error(t('aws.profile.accessKeyOnly'));
     }
+    // 리전을 보내지 않으면(키만 넣는 창) 지금 리전을 그대로 둔다 — 팀 것의 리전은 팀 설정이다.
+    const region =
+      input.region === undefined ? currentProfile.region ?? null : input.region?.trim() || null;
 
     await this.validateStaticCredentials({
       accessKeyId,
@@ -3358,15 +3583,16 @@ export class AwsService {
       accessKeyId,
       secretAccessKey,
       region,
-    });
+    }, profiles);
   }
 
-  async updateProfileRegion(input: AwsProfileRegionUpdateInput): Promise<void> {
+  async updateProfileRegion(input: AwsProfileRegionUpdateInput, vault?: AwsProfileVault): Promise<void> {
     if (isE2EFakeAwsSessionEnabled()) {
       return;
     }
 
     await this.ensureManagedProfilesReady();
+    const profiles = this.profilesOf(vault);
 
     const profileName = normalizeAwsProfileName(input.profileName);
     const region = input.region?.trim() || null;
@@ -3374,12 +3600,13 @@ export class AwsService {
       throw new Error(t('aws.region.unsupported'));
     }
 
-    const currentProfile = this.getManagedProfileByName(profileName);
+    const currentProfile = this.getManagedProfileByName(profileName, profiles);
     if (!currentProfile) {
       throw new Error(t('aws.profile.notFound'));
     }
 
-    this.profileRepository.upsert({
+    // 읽은 것에 이 기기의 키가 들어 있어 그대로 다시 쓴다(팀 것도 같다).
+    profiles.upsert({
       ...currentProfile,
       region,
       updatedAt: new Date().toISOString(),
@@ -3387,12 +3614,13 @@ export class AwsService {
     await this.materializeManagedProfiles();
   }
 
-  async renameProfile(input: AwsProfileRenameInput): Promise<void> {
+  async renameProfile(input: AwsProfileRenameInput, vault?: AwsProfileVault): Promise<void> {
     if (isE2EFakeAwsSessionEnabled()) {
       return;
     }
 
     await this.ensureManagedProfilesReady();
+    const profiles = this.profilesOf(vault);
 
     const profileName = normalizeAwsProfileName(input.profileName);
     const nextProfileName = normalizeAwsProfileName(
@@ -3403,14 +3631,14 @@ export class AwsService {
       throw new Error(t('aws.profile.sameName'));
     }
 
-    const currentProfile = this.getManagedProfileByName(profileName);
+    const currentProfile = this.getManagedProfileByName(profileName, profiles);
     if (!currentProfile) {
       throw new Error(t('aws.profile.notFound'));
     }
-    if (this.getManagedProfileByName(nextProfileName)) {
+    if (this.getManagedProfileByName(nextProfileName, profiles)) {
       throw new Error(t('aws.profile.duplicateName'));
     }
-    this.profileRepository.upsert({
+    profiles.upsert({
       ...currentProfile,
       name: nextProfileName,
       updatedAt: new Date().toISOString(),
@@ -3418,28 +3646,29 @@ export class AwsService {
     await this.materializeManagedProfiles();
   }
 
-  async deleteProfile(profileName: string): Promise<void> {
+  async deleteProfile(profileName: string, vault?: AwsProfileVault): Promise<void> {
     if (isE2EFakeAwsSessionEnabled()) {
       return;
     }
 
     await this.ensureManagedProfilesReady();
+    const profiles = this.profilesOf(vault);
 
     const normalizedProfileName = normalizeAwsProfileName(profileName);
-    const existingProfile = this.getManagedProfileByName(normalizedProfileName);
+    const existingProfile = this.getManagedProfileByName(normalizedProfileName, profiles);
     if (!existingProfile) {
       throw new Error(t('aws.profile.notFound'));
     }
-    this.profileRepository.remove(existingProfile.id);
+    profiles.remove(existingProfile.id);
     await this.materializeManagedProfiles();
   }
 
-  async login(profileName: string): Promise<void> {
+  async login(profileName: string, vault?: AwsProfileVault): Promise<void> {
     if (isE2EFakeAwsSessionEnabled()) {
       return;
     }
 
-    const status = await this.getProfileStatus(profileName);
+    const status = await this.getProfileStatus(profileName, vault);
     if (!status.isSsoProfile) {
       throw new Error(
         t('aws.auth.usesStoredCredentials'),
@@ -3450,7 +3679,7 @@ export class AwsService {
     // 토큰 캐시는 start URL·세션명으로 키가 잡히니, 체인 끝(실제 SSO 프로필)의 값으로 로그인해야
     // 이 프로필이 role 을 assume 할 때 쓰는 소스 자격 증명이 갱신된다.
     const documents = await loadAwsProfileDocuments(this.awsProfileRootDir);
-    const ssoChain = resolveAwsSsoChain(documents, profileName);
+    const ssoChain = resolveAwsSsoChain(documents, this.materializedNameOf(profileName, vault));
     if (!ssoChain?.startUrl || !ssoChain.ssoRegion) {
       throw new Error(t('aws.sso.configMissing'));
     }
@@ -3499,10 +3728,14 @@ export class AwsService {
     }
   }
 
-  async listRegions(profileName: string): Promise<string[]> {
+  /**
+   * 아래 찾기(지역·EC2·ECS·SSH 검사·Windows 비밀번호)는 가져오기 창이 부른다. vault 를 주면 그 팀의 프로필로 찾는다 — 펼친
+   * 이름(`teamAwsProfileName`)으로 부르는 것뿐이고, 팀 호스트에 붙을 때와 같은 자격 증명이다.
+   */
+  async listRegions(profileName: string, vault?: AwsProfileVault): Promise<string[]> {
     try {
       const output = await this.getEc2Client(
-        profileName,
+        this.materializedNameOf(profileName, vault),
         REGION_DISCOVERY_REGION,
       ).send(new DescribeRegionsCommand({}));
       const regions = (output.Regions ?? [])
@@ -3535,12 +3768,15 @@ export class AwsService {
    * - 부팅 직후 몇 분간 → 빈 값
    * - 키페어가 RSA 가 아니거나(ed25519) 다른 키페어의 개인키 → 복호화 실패
    */
-  async getWindowsPassword(input: {
-    profileName: string;
-    region: string;
-    instanceId: string;
-    privateKeyPem: string;
-  }): Promise<{ password: string | null; reason: AwsWindowsPasswordFailure | null }> {
+  async getWindowsPassword(
+    input: {
+      profileName: string;
+      region: string;
+      instanceId: string;
+      privateKeyPem: string;
+    },
+    vault?: AwsProfileVault,
+  ): Promise<{ password: string | null; reason: AwsWindowsPasswordFailure | null }> {
     const privateKeyPem = input.privateKeyPem.trim();
     if (!privateKeyPem) {
       return { password: null, reason: "no-key" };
@@ -3553,7 +3789,10 @@ export class AwsService {
 
     let ciphertext: string;
     try {
-      const output = await this.getEc2Client(input.profileName, input.region).send(
+      const output = await this.getEc2Client(
+        this.materializedNameOf(input.profileName, vault),
+        input.region,
+      ).send(
         new GetPasswordDataCommand({ InstanceId: input.instanceId }),
         { abortSignal: AbortSignal.timeout(30_000) },
       );
@@ -3585,10 +3824,12 @@ export class AwsService {
   async listEc2Instances(
     profileName: string,
     region: string,
+    vault?: AwsProfileVault,
   ): Promise<AwsEc2InstanceSummary[]> {
+    const sdkProfileName = this.materializedNameOf(profileName, vault);
     let payload: Ec2DescribeInstancesPayload;
     try {
-      const client = this.getEc2Client(profileName, region);
+      const client = this.getEc2Client(sdkProfileName, region);
       const reservations: NonNullable<
         Ec2DescribeInstancesPayload["Reservations"]
       > = [];
@@ -3612,7 +3853,7 @@ export class AwsService {
     const treatAllAsSsmReady = isE2EFakeAwsSessionEnabled();
     const ssmLookup = treatAllAsSsmReady
       ? null
-      : await this.loadSsmManagedInstanceLookup(profileName, region);
+      : await this.loadSsmManagedInstanceLookup(sdkProfileName, region);
     const instances: AwsEc2InstanceSummary[] = [];
     for (const reservation of payload.Reservations ?? []) {
       for (const instance of reservation.Instances ?? []) {
@@ -3717,9 +3958,10 @@ export class AwsService {
   async listEcsClusters(
     profileName: string,
     region: string,
+    vault?: AwsProfileVault,
   ): Promise<AwsEcsClusterListItem[]> {
     try {
-      const client = this.getEcsClient(profileName, region);
+      const client = this.getEcsClient(this.materializedNameOf(profileName, vault), region);
       const clusterArns: string[] = [];
       let nextToken: string | undefined;
       do {
@@ -5111,9 +5353,13 @@ export class AwsService {
 
   async inspectHostSshMetadata(
     input: AwsHostSshInspectionInput,
+    vault?: AwsProfileVault,
   ): Promise<AwsHostSshInspectionResult> {
     try {
-      const metadata = await this.loadHostSshMetadata(input);
+      const metadata = await this.loadHostSshMetadata({
+        ...input,
+        profileName: this.materializedNameOf(input.profileName, vault),
+      });
       return {
         sshPort: metadata.sshPort,
         recommendedUsername: metadata.recommendedUsername,

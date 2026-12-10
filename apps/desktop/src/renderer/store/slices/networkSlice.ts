@@ -168,6 +168,13 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
     loadContainersList,
   } = containersServices;
   const { connectTrustedHostPane, uploadFilesToHostPath } = sftpServices;
+  // 팀 볼트에 쓴 레코드는 볼트 표를 다시 읽어야 그 묶음에 보인다(메인의 바뀜 알림은 쓴 창에 오지 않는다).
+  // 팀이 없으면 읽지 않는다 — 개인 길은 지금과 같다.
+  const refreshVaultIndexWithTeams = async () => {
+    if (get().vaultIndex?.teams.length) {
+      await get().refreshVaultIndex();
+    }
+  };
 
   return {
     portForwards: [],
@@ -209,11 +216,15 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
                 next,
               ]),
             }));
+            // 팀 호스트의 규칙은 팀 볼트에 생긴다 — 볼트 표를 다시 읽어야 그 묶음에 보인다. 팀이 없으면 안 읽는다.
+            await refreshVaultIndexWithTeams();
           },
-    saveDnsOverride: async (overrideId, draft) => {
+    saveDnsOverride: async (overrideId, draft, vaultId) => {
             const next = overrideId
               ? await api.dnsOverrides.update(overrideId, draft)
-              : await api.dnsOverrides.create(draft);
+              : vaultId === undefined
+                ? await api.dnsOverrides.create(draft)
+                : await api.dnsOverrides.create(draft, vaultId);
             set((state) => ({
               dnsOverrides: sortDnsOverrides([
                 ...state.dnsOverrides.filter((override) => override.id !== next.id),
@@ -246,16 +257,19 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
             }));
             await syncOperationalData(set);
           },
-    saveSnippet: async (snippetId, draft) => {
+    saveSnippet: async (snippetId, draft, vaultId) => {
             const next = snippetId
               ? await api.snippets.update(snippetId, draft)
-              : await api.snippets.create(draft);
+              : vaultId === undefined
+                ? await api.snippets.create(draft)
+                : await api.snippets.create(draft, vaultId);
             set((state) => ({
               snippets: [
                 ...state.snippets.filter((entry) => entry.id !== next.id),
                 next,
               ].sort((left, right) => left.label.localeCompare(right.label)),
             }));
+            await refreshVaultIndexWithTeams();
             return next;
           },
     removeSnippet: async (snippetId) => {
@@ -286,7 +300,7 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
             }));
             await syncOperationalData(set);
           },
-    startPortForward: async (ruleId) => {
+    startPortForward: async (ruleId, attempt) => {
             const rule = get().portForwards.find((item) => item.id === ruleId);
             if (!rule) {
               return;
@@ -369,7 +383,7 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
                 return;
               }
             }
-            await startTrustedPortForward(set, get, ruleId);
+            await startTrustedPortForward(set, get, ruleId, attempt);
           },
     stopPortForward: async (ruleId) => {
             // 사용자가 직접 멈추면 진행 중 자동 재연결을 취소(의도적 종료).
@@ -419,6 +433,23 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
               ? findHostKeyPromptForSession(get(), sessionId)
               : get().pendingHostKeyPrompt;
             if (!pending) {
+              return;
+            }
+            // 물음의 호스트가 목록에서 사라졌다(붙는 사이 팀에서 빠짐·지움). 키를 두지 않고, 기다리는 연결에는 '아니오'로
+            // 답한다 — 신뢰로 풀면 빠진 팀 호스트에 붙거나 그 키가 개인 볼트로 간다. 볼트에 없는 홉(호스트 id 없음)은 그대로다.
+            if (
+              pending.probe.hostId &&
+              !get().hosts.some((host) => host.id === pending.probe.hostId)
+            ) {
+              set((state) => removeHostKeyPrompt(state, pending));
+              if (pending.liveChallengeId) {
+                await api.ssh
+                  .respondHostKeyTrust({
+                    challengeId: pending.liveChallengeId,
+                    trust: false,
+                  })
+                  .catch(() => undefined);
+              }
               return;
             }
             if (mode === "replace") {

@@ -129,6 +129,16 @@ export interface ServerInfoResponse {
        * 변경 대기(GET /sync/watch, 롱폴링)를 지원하는가. 없으면 30초 폴링으로 물러선다.
        */
       watch?: boolean;
+      /**
+       * 합친 감시(POST /sync/watch/all — 개인과 내 팀들을 한 요청으로 기다림)를 지원하는가. 없으면(옛 서버) 폰은
+       * 개인 감시와 팀마다 감시를 따로 붙잡는다.
+       */
+      watchAll?: boolean;
+      /**
+       * 바뀐 것만 받기(GET /sync/changes, GET /teams/:id/sync/changes)를 지원하는가. 없으면(옛 서버) 볼트를 통째로
+       * 받는다.
+       */
+      changes?: boolean;
     };
     sessions: {
       awsSsm: boolean;
@@ -142,6 +152,19 @@ export interface ServerInfoResponse {
     // 패스키(WebAuthn) 로그인 지원 여부. 도입 이전/미지원 서버 응답에는 없다.
     auth?: {
       webauthn: boolean;
+    };
+    // 팀 볼트 API(/teams, /invite)가 있는가. 도입 이전 서버 응답에는 없다.
+    teams?: {
+      enabled: boolean;
+      /**
+       * 팀 기록·녹화 API 와 그 한도(바이트). 없는 서버(옛 자체 호스팅)에서는 앱이 팀 기록·녹화를 올리지 않는다.
+       */
+      history?: {
+        replayMaxCount: number;
+        replayMaxBytes: number;
+        replayMaxBytesPerRecording: number;
+        segmentMaxBytes: number;
+      };
     };
   };
 }

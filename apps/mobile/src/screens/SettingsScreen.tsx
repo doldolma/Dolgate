@@ -17,6 +17,11 @@ import {
   View,
 } from "react-native";
 import { APP_VERSION } from "../lib/app-metadata";
+import {
+  DEVELOPER_MODE_TAP_GAP_MS,
+  DEVELOPER_MODE_TAPS,
+  isMobileDeveloperModeOn,
+} from "../lib/developer-mode";
 import { IosEdgeSwipeBack } from "../components/IosEdgeSwipeBack";
 import { SettingsGroup, SettingsRow } from "../components/SettingsList";
 import { openInAppBrowser } from "../lib/in-app-browser";
@@ -30,6 +35,7 @@ import type {
   SettingsSectionKey,
 } from "../navigation/RootNavigator";
 import { useScreenPadding } from "../lib/screen-layout";
+import { describeTeamsLeftOnVaultReset } from "../lib/vault-reset-teams";
 import { useMobileAppStore } from "../store/useMobileAppStore";
 import { useMobilePalette } from "../theme";
 import {
@@ -83,6 +89,9 @@ function SettingsContent({
   const secretMetadata = useMobileAppStore((state) => state.secretMetadata);
   const logout = useMobileAppStore((state) => state.logout);
   const deleteAccount = useMobileAppStore((state) => state.deleteAccount);
+  const listTeamsLeftOnVaultReset = useMobileAppStore(
+    (state) => state.listTeamsLeftOnVaultReset,
+  );
   const changeAccountPassword = useMobileAppStore(
     (state) => state.changeAccountPassword,
   );
@@ -90,6 +99,21 @@ function SettingsContent({
     (state) => state.changeVaultPassphrase,
   );
   const updateSettings = useMobileAppStore((state) => state.updateSettings);
+  // 개발자 모드 — 버전을 잇달아 7번 누르면 켜고 끈다(알리지 않는 길). 켜진 폰에서만 실험 중인 팀 기능이 보인다.
+  const developerMode = isMobileDeveloperModeOn(settings);
+  const versionTaps = useRef({ count: 0, at: 0 });
+  const onVersionTap = useCallback(() => {
+    const now = Date.now();
+    const count =
+      now - versionTaps.current.at <= DEVELOPER_MODE_TAP_GAP_MS
+        ? versionTaps.current.count + 1
+        : 1;
+    versionTaps.current = { count, at: now };
+    if (count >= DEVELOPER_MODE_TAPS) {
+      versionTaps.current = { count: 0, at: 0 };
+      void updateSettings({ developerMode: !developerMode });
+    }
+  }, [developerMode, updateSettings]);
   // 생략된 설정은 켜짐이다(shared-core 의 MobileSettings 주석 참고).
   const keepScreenAwake = settings.keepScreenAwake ?? true;
   const terminalAutocompleteEnabled =
@@ -98,6 +122,7 @@ function SettingsContent({
   const [serverUrlDraft, setServerUrlDraft] = useState(settings.serverUrl);
   const [savingServerUrl, setSavingServerUrl] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
+  const [readingTeamsForDelete, setReadingTeamsForDelete] = useState(false);
   const [accountPasswordOpen, setAccountPasswordOpen] = useState(false);
   const [currentAccountPasswordDraft, setCurrentAccountPasswordDraft] =
     useState("");
@@ -385,10 +410,21 @@ function SettingsContent({
     );
   };
 
-  const confirmDeleteAccount = (): void => {
+  const confirmDeleteAccount = async (): Promise<void> => {
+    // 탈퇴하면 서버가 모든 팀에서 빼고 혼자인 팀은 지운다 — 팀이 있으면 첫 확인 창에 함께 알린다(창은 뜬 뒤 못 고친다).
+    setReadingTeamsForDelete(true);
+    let teamsNote: string | null = null;
+    try {
+      teamsNote = describeTeamsLeftOnVaultReset(await listTeamsLeftOnVaultReset(), "accountDelete");
+    } catch {
+      teamsNote = null;
+    } finally {
+      setReadingTeamsForDelete(false);
+    }
+    const body = translate("settings.deleteAccount.confirmBody");
     Alert.alert(
       translate("settings.deleteAccount.confirmTitle"),
-      translate("settings.deleteAccount.confirmBody"),
+      teamsNote ? `${body}\n\n${teamsNote}` : body,
       [
         { text: translate("common.cancel"), style: "cancel" },
         {
@@ -499,14 +535,14 @@ function SettingsContent({
         <SettingsGroup>
           <SettingsRow
             align="center"
-            disabled={deletingAccount}
+            disabled={deletingAccount || readingTeamsForDelete}
             label={translate(
               deletingAccount
                 ? "settings.deleteAccount.deleting"
                 : "settings.deleteAccount.action",
             )}
             tone="danger"
-            onPress={confirmDeleteAccount}
+            onPress={() => void confirmDeleteAccount()}
           />
         </SettingsGroup>
       ) : null}
@@ -661,7 +697,23 @@ function SettingsContent({
           icon="information-circle-outline"
           label={translate("settings.version")}
           value={APP_VERSION}
+          onPress={onVersionTap}
         />
+        {developerMode ? (
+          <SettingsRow
+            icon="construct-outline"
+            label={translate("settings.developerMode.title")}
+            subtitle={translate("settings.developerMode.description")}
+            toggle={{
+              value: true,
+              onValueChange: (next) => {
+                if (!next) {
+                  void updateSettings({ developerMode: false });
+                }
+              },
+            }}
+          />
+        ) : null}
         {/* 이 그룹은 로그인 전(서버 설정) 화면에도 그려지므로, 로그인하지 않은 사용자도
             처리방침에 닿는다 — 5.1.1(i) 이 요구하는 "앱 안에서 쉽게 접근". */}
         <SettingsRow

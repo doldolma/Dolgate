@@ -71,6 +71,7 @@ export {
   PanelRight,
   Sparkles,
   Activity,
+  Calendar,
   Clock,
   Cpu,
   MemoryStick,
@@ -84,6 +85,19 @@ export {
   Plug,
   LogOut,
   Share2,
+  Link,
+  LogIn,
+  Crown,
+  UserMinus,
+  Lock,
+  User,
+  Users,
+  Smartphone,
+  TriangleAlert,
+  RotateCcw,
+  Server,
+  Globe,
+  ShieldCheck,
 } from 'lucide-react';
 
 export type { LucideIcon } from 'lucide-react';

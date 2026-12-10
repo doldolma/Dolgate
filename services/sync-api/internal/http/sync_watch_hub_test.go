@@ -6,16 +6,58 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"dolssh/services/sync-api/internal/store"
 )
 
 type fakeSyncRevisionReader struct {
-	mu        sync.Mutex
-	revisions map[string]int64
-	err       error
-	calls     int
+	mu         sync.Mutex
+	revisions  map[string]int64
+	teamValues map[store.TeamWatchKey]int64
+	err        error
+	calls      int
+	teamCalls  int
 }
 
-func (f *fakeSyncRevisionReader) GetSyncRevisions(_ context.Context, userIDs []string) (map[string]int64, error) {
+func (f *fakeSyncRevisionReader) GetTeamWatchValues(_ context.Context, teamIDs []string) (map[store.TeamWatchKey]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.teamCalls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	wanted := make(map[string]bool, len(teamIDs))
+	for _, teamID := range teamIDs {
+		wanted[teamID] = true
+	}
+	result := make(map[store.TeamWatchKey]int64)
+	for key, value := range f.teamValues {
+		if wanted[key.TeamID] {
+			result[key] = value
+		}
+	}
+	return result, nil
+}
+
+func (f *fakeSyncRevisionReader) setTeam(teamID string, userID string, value int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.teamValues[store.TeamWatchKey{TeamID: teamID, UserID: userID}] = value
+}
+
+func (f *fakeSyncRevisionReader) dropTeam(teamID string, userID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.teamValues, store.TeamWatchKey{TeamID: teamID, UserID: userID})
+}
+
+func (f *fakeSyncRevisionReader) teamCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.teamCalls
+}
+
+func (f *fakeSyncRevisionReader) GetSyncWatchValues(_ context.Context, userIDs []string) (map[string]int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -66,9 +108,9 @@ func TestSyncWatchHubNotifyWakesOnlyThatUser(t *testing.T) {
 	hub := NewSyncWatchHub(&fakeSyncRevisionReader{revisions: map[string]int64{}}, time.Hour)
 	defer hub.Close()
 
-	first, releaseFirst := hub.subscribe("alice", 3)
-	second, releaseSecond := hub.subscribe("alice", 3)
-	other, releaseOther := hub.subscribe("bob", 7)
+	first, releaseFirst := subscribeUserForTest(hub, "alice", 3)
+	second, releaseSecond := subscribeUserForTest(hub, "alice", 3)
+	other, releaseOther := subscribeUserForTest(hub, "bob", 7)
 	defer releaseOther()
 
 	hub.notify("alice")
@@ -82,7 +124,7 @@ func TestSyncWatchHubNotifyWakesOnlyThatUser(t *testing.T) {
 	releaseSecond()
 
 	// 깨운 뒤에 오는 대기자는 새 신호를 기다린다 — 닫힌 채널을 다시 받으면 바로 깨어 버린다.
-	next, releaseNext := hub.subscribe("alice", 4)
+	next, releaseNext := subscribeUserForTest(hub, "alice", 4)
 	defer releaseNext()
 	if isClosed(next) {
 		t.Fatal("a waiter arriving after the notify must wait for the next change")
@@ -95,9 +137,9 @@ func TestSyncWatchHubReleaseKeepsTheNewerEntry(t *testing.T) {
 	hub := NewSyncWatchHub(&fakeSyncRevisionReader{revisions: map[string]int64{}}, time.Hour)
 	defer hub.Close()
 
-	_, releaseOld := hub.subscribe("alice", 1)
+	_, releaseOld := subscribeUserForTest(hub, "alice", 1)
 	hub.notify("alice")
-	fresh, releaseFresh := hub.subscribe("alice", 2)
+	fresh, releaseFresh := subscribeUserForTest(hub, "alice", 2)
 	releaseOld()
 
 	hub.notify("alice")
@@ -117,11 +159,11 @@ func TestSyncWatchHubCheckWakesChangedAndDeletedUsers(t *testing.T) {
 	hub := NewSyncWatchHub(reader, 10*time.Millisecond)
 	defer hub.Close()
 
-	alice, releaseAlice := hub.subscribe("alice", 5)
+	alice, releaseAlice := subscribeUserForTest(hub, "alice", 5)
 	defer releaseAlice()
-	bob, releaseBob := hub.subscribe("bob", 9)
+	bob, releaseBob := subscribeUserForTest(hub, "bob", 9)
 	defer releaseBob()
-	carol, releaseCarol := hub.subscribe("carol", 2)
+	carol, releaseCarol := subscribeUserForTest(hub, "carol", 2)
 	defer releaseCarol()
 
 	// 다른 서버로 들어온 push 처럼, 알림 없이 DB 만 바뀐다.
@@ -141,9 +183,9 @@ func TestSyncWatchHubCheckUsesTheOldestRevision(t *testing.T) {
 	defer hub.Close()
 
 	// 최신 기기가 먼저 기다리고, 뒤처진 기기가 나중에 붙는다 — 기준이 3 으로 내려가야 한다.
-	current, releaseCurrent := hub.subscribe("alice", 4)
+	current, releaseCurrent := subscribeUserForTest(hub, "alice", 4)
 	defer releaseCurrent()
-	behind, releaseBehind := hub.subscribe("alice", 3)
+	behind, releaseBehind := subscribeUserForTest(hub, "alice", 3)
 	defer releaseBehind()
 
 	hub.checkOnce(hub.waitingSince())
@@ -162,7 +204,7 @@ func TestSyncWatchHubCheckRunsOnlyWhileSomeoneWaits(t *testing.T) {
 	hub := NewSyncWatchHub(reader, 5*time.Millisecond)
 	defer hub.Close()
 
-	_, release := hub.subscribe("alice", 1)
+	_, release := subscribeUserForTest(hub, "alice", 1)
 	deadline := time.Now().Add(time.Second)
 	for reader.callCount() == 0 {
 		if time.Now().After(deadline) {
@@ -191,7 +233,7 @@ func TestSyncWatchHubCheckRunsOnlyWhileSomeoneWaits(t *testing.T) {
 		t.Fatalf("expected no reads with nobody waiting, got %d more", after-calls)
 	}
 
-	woken, releaseAgain := hub.subscribe("alice", 0)
+	woken, releaseAgain := subscribeUserForTest(hub, "alice", 0)
 	defer releaseAgain()
 	waitClosed(t, woken, time.Second, "a new waiter (check restarted)")
 }
@@ -203,7 +245,7 @@ func TestSyncWatchHubCheckErrorKeepsWaiting(t *testing.T) {
 	hub := NewSyncWatchHub(reader, 5*time.Millisecond)
 	defer hub.Close()
 
-	changed, release := hub.subscribe("alice", 1)
+	changed, release := subscribeUserForTest(hub, "alice", 1)
 	defer release()
 	deadline := time.Now().Add(time.Second)
 	for reader.callCount() < 3 {
@@ -220,7 +262,7 @@ func TestSyncWatchHubCheckErrorKeepsWaiting(t *testing.T) {
 // 종료 때 대기자를 전부 풀어 준다. 그 뒤로 오는 대기자는 기다리지 않는다.
 func TestSyncWatchHubCloseReleasesEveryone(t *testing.T) {
 	hub := NewSyncWatchHub(&fakeSyncRevisionReader{revisions: map[string]int64{}}, time.Hour)
-	_, release := hub.subscribe("alice", 1)
+	_, release := subscribeUserForTest(hub, "alice", 1)
 	defer release()
 
 	hub.Close()
@@ -228,7 +270,7 @@ func TestSyncWatchHubCloseReleasesEveryone(t *testing.T) {
 	if !isClosed(hub.done()) {
 		t.Fatal("done must be closed after Close")
 	}
-	late, releaseLate := hub.subscribe("bob", 1)
+	late, releaseLate := subscribeUserForTest(hub, "bob", 1)
 	defer releaseLate()
 	if !isClosed(late) {
 		t.Fatal("a waiter arriving after Close must not block")
@@ -242,4 +284,89 @@ func TestJitterSyncWatchHoldStaysWithinTwentyPercent(t *testing.T) {
 			t.Fatalf("hold %v outside 20s..30s", hold)
 		}
 	}
+}
+
+// 팀 알림은 그 팀을 기다리는 멤버를 모두 깨우고, 다른 팀과 개인 볼트 대기자는 그대로 둔다.
+func TestSyncWatchHubTeamNotifyWakesOnlyThatTeam(t *testing.T) {
+	hub := NewSyncWatchHub(&fakeSyncRevisionReader{revisions: map[string]int64{}, teamValues: map[store.TeamWatchKey]int64{}}, time.Hour)
+	defer hub.Close()
+
+	alice, releaseAlice := subscribeTeamForTest(hub, "team-a", "alice", 3)
+	defer releaseAlice()
+	bob, releaseBob := subscribeTeamForTest(hub, "team-a", "bob", 3)
+	defer releaseBob()
+	other, releaseOther := subscribeTeamForTest(hub, "team-b", "alice", 1)
+	defer releaseOther()
+	personal, releasePersonal := subscribeUserForTest(hub, "alice", 7)
+	defer releasePersonal()
+
+	hub.notifyTeam("team-a")
+	if !isClosed(alice) || !isClosed(bob) {
+		t.Fatal("team members were not woken")
+	}
+	if isClosed(other) || isClosed(personal) {
+		t.Fatal("a team notification woke another vault")
+	}
+}
+
+// 개인 칸 알림은 그 팀을 기다리는 그 멤버만 깨운다.
+func TestSyncWatchHubTeamMemberNotifyWakesOnlyThatMember(t *testing.T) {
+	hub := NewSyncWatchHub(&fakeSyncRevisionReader{revisions: map[string]int64{}, teamValues: map[store.TeamWatchKey]int64{}}, time.Hour)
+	defer hub.Close()
+
+	alice, releaseAlice := subscribeTeamForTest(hub, "team-a", "alice", 3)
+	defer releaseAlice()
+	bob, releaseBob := subscribeTeamForTest(hub, "team-a", "bob", 3)
+	defer releaseBob()
+
+	hub.notifyTeamMember("team-a", "alice")
+	if !isClosed(alice) {
+		t.Fatal("the member was not woken")
+	}
+	if isClosed(bob) {
+		t.Fatal("another member was woken by someone else's private slot")
+	}
+}
+
+// 묶음 확인은 값이 바뀐 팀 대기자와 멤버가 아니게 된 대기자를 깨운다. 팀 대기자가 없으면 팀 값을 읽지 않는다.
+func TestSyncWatchHubCheckWakesChangedTeamWaitersAndFormerMembers(t *testing.T) {
+	reader := &fakeSyncRevisionReader{revisions: map[string]int64{"carol": 5}, teamValues: map[store.TeamWatchKey]int64{}}
+	reader.setTeam("team-a", "alice", 3)
+	reader.setTeam("team-a", "bob", 3)
+	reader.setTeam("team-b", "dave", 9)
+	hub := NewSyncWatchHub(reader, 10*time.Millisecond)
+	defer hub.Close()
+
+	personal, releasePersonal := subscribeUserForTest(hub, "carol", 5)
+	defer releasePersonal()
+	time.Sleep(50 * time.Millisecond)
+	if calls := reader.teamCallCount(); calls != 0 {
+		t.Fatalf("team values were read %d times with no team waiter", calls)
+	}
+
+	alice, releaseAlice := subscribeTeamForTest(hub, "team-a", "alice", 3)
+	defer releaseAlice()
+	bob, releaseBob := subscribeTeamForTest(hub, "team-a", "bob", 3)
+	defer releaseBob()
+	dave, releaseDave := subscribeTeamForTest(hub, "team-b", "dave", 9)
+	defer releaseDave()
+
+	reader.setTeam("team-a", "alice", 4)
+	reader.dropTeam("team-a", "bob")
+	waitClosed(t, alice, time.Second, "changed team waiter")
+	waitClosed(t, bob, time.Second, "former member")
+	time.Sleep(50 * time.Millisecond)
+	if isClosed(dave) || isClosed(personal) {
+		t.Fatal("an unchanged waiter was woken")
+	}
+}
+
+// subscribeUserForTest 는 사용자 묶음 하나를 기다린다(감시가 subscribeAll 로 거는 것 가운데 하나).
+func subscribeUserForTest(h *SyncWatchHub, userID string, since int64) (<-chan struct{}, func()) {
+	return h.subscribeKey(syncWatchKey{userID: userID}, since)
+}
+
+// subscribeTeamForTest 는 (팀, 멤버) 묶음 하나를 기다린다.
+func subscribeTeamForTest(h *SyncWatchHub, teamID string, userID string, since int64) (<-chan struct{}, func()) {
+	return h.subscribeKey(syncWatchKey{teamID: teamID, userID: userID}, since)
 }

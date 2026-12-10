@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { app, dialog, ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import { registerWindowUpdaterSettingsFilesIpcHandlers } from "./window-updater-settings-files";
+import { withVaults } from "../vault-catalog.test-support";
 
 vi.mock("electron", () => ({
   app: {
@@ -31,7 +32,7 @@ function getRegisteredHandler(channel: string) {
 }
 
 function createContext() {
-  return {
+  return withVaults({
     buildWindowState: vi.fn(),
     resolveWindowFromSender: vi.fn(),
     coreManager: {
@@ -50,6 +51,9 @@ function createContext() {
     settings: {
       get: vi.fn(),
       update: vi.fn(),
+    },
+    teams: {
+      applyDeveloperMode: vi.fn(),
     },
     authService: {
       resetServerVaultSupport: vi.fn(),
@@ -72,7 +76,7 @@ function createContext() {
       chmod: vi.fn(),
       delete: vi.fn(),
     },
-  } as any;
+  }) as any;
 }
 
 describe("registerWindowUpdaterSettingsFilesIpcHandlers", () => {
@@ -168,6 +172,23 @@ describe("registerWindowUpdaterSettingsFilesIpcHandlers", () => {
     await handler({}, { theme: "dark" });
 
     expect(ctx.authService.resetServerVaultSupport).not.toHaveBeenCalled();
+  });
+
+  it("tells teams when developer mode changes — and only then — so team sync and the screen follow without a restart", async () => {
+    const ctx = createContext();
+    ctx.settings.get.mockReturnValue({ serverUrl: "https://sync.example.com", developerMode: false });
+    ctx.settings.update.mockReturnValue({ serverUrl: "https://sync.example.com", developerMode: true });
+
+    registerWindowUpdaterSettingsFilesIpcHandlers(ctx);
+    const handler = getRegisteredHandler(ipcChannels.settings.update);
+
+    await handler({}, { developerMode: true });
+    expect(ctx.teams.applyDeveloperMode).toHaveBeenCalledExactlyOnceWith(true);
+
+    ctx.teams.applyDeveloperMode.mockClear();
+    ctx.settings.get.mockReturnValue({ serverUrl: "https://sync.example.com", developerMode: true });
+    await handler({}, { theme: "dark" });
+    expect(ctx.teams.applyDeveloperMode).not.toHaveBeenCalled();
   });
 
   it("opens a validated host in a new window and consumes its launch intent once", async () => {

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { DesktopApi, OpenSshProbeResult } from "@shared";
+import type { DesktopApi, OpenSshHostPreview, OpenSshProbeResult } from "@shared";
 import {
   OpenSshImportDialog,
   filterOpenSshImportHosts,
@@ -256,5 +256,50 @@ describe("OpenSSH import dialog", () => {
 
     pendingAdd.resolve(appendedProbeResult);
     await waitFor(() => expect(screen.getByText("db")).toBeInTheDocument());
+  });
+});
+
+// 가져오기는 개인으로만 한다(팀에는 가져온 뒤 공유) — 2026-11-25 사용자 결정. Vault 칸도, 팀으로 보낼 때의 공유 스위치도 없다.
+describe("OpenSSH import dialog — 개인으로만", () => {
+  function previewHost(key: string, identityFilePath: string | null): OpenSshHostPreview {
+    return {
+      key,
+      alias: key,
+      hostname: `${key}.example.test`,
+      port: 22,
+      username: "deploy",
+      authType: identityFilePath ? "privateKey" : "password",
+      identityFilePath,
+      sourceFilePath: "/conf/config",
+      sourceLine: 1,
+    };
+  }
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("has no Vault field or sharing switch, and imports into your own vault with the group it was given", async () => {
+    const api = installMockApi();
+    api.openssh.probeDefault.mockResolvedValue({
+      ...emptyProbeResult,
+      snapshotId: "snapshot-v",
+      hosts: [previewHost("web-1", "/keys/id_deploy"), previewHost("db", null)],
+    });
+    const onClose = vi.fn();
+    render(<OpenSshImportDialog open currentGroupPath="Servers" onClose={onClose} onImported={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "보이는 항목 모두 선택" }));
+
+    expect(screen.queryByRole("button", { name: "Vault" })).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
+    expect(screen.getByText("대상 그룹").parentElement!).toHaveTextContent("Servers");
+    fireEvent.click(screen.getByRole("button", { name: "가져오기" }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(api.openssh.importSelection).toHaveBeenCalledWith({
+      snapshotId: "snapshot-v",
+      selectedHostKeys: ["web-1", "db"],
+      groupPath: "Servers",
+    });
   });
 });

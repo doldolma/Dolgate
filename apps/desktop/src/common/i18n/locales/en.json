@@ -78,7 +78,9 @@
       "title": "Workspace details",
       "placeholder": "Select a Workspace to inspect its layout and panes."
     },
-    "hostMissingUsername": "{{label}} has no username. Set one on the host, then retry this pane."
+    "hostMissingUsername": "{{label}} has no username. Set one on the host, then retry this pane.",
+    "mixedVaults": "Personal and team hosts are mixed, so this can't be saved as a Workspace. Keep panes from one vault to save it.",
+    "mixedTeams": "Hosts from different teams are mixed, so this can't be saved as a Workspace. Keep panes from one vault to save it."
   },
   "homeAssets": {
     "menu": {
@@ -233,6 +235,8 @@
       "title": "Delete account",
       "warning": "<strong>All data stored on the server will be permanently deleted immediately</strong> — synced hosts, secrets, snippets, and account details. This cannot be recovered, and other signed-in devices will be signed out shortly.",
       "localNote": "Local data on this device (hosts, secrets, session replays, activity logs, AI keys) is deleted as well.",
+      "teamsLeave": "You'll also leave {{count}} team ({{names}}).",
+      "teamsLeave_other": "You'll also leave {{count}} teams ({{names}}).",
       "failed": "Could not delete the account.",
       "submitting": "Deleting…",
       "submit": "Delete"
@@ -277,6 +281,8 @@
       "diagnosticsCopyFailed": "Could not copy the diagnostics."
     },
     "hostPicker": {
+      "hostCount": "{{count}} host",
+      "hostCount_other": "{{count}} hosts",
       "emptyNoHosts": "No hosts to show.",
       "emptySearch": "No search results.",
       "emptyGroup": "No hosts here yet.",
@@ -511,8 +517,10 @@
       "containerDiscovery": "Container discovery"
     },
     "status": {
-      "stopped": "Stopped"
-    }
+      "stopped": "Stopped",
+      "notApplied": "Not applied"
+    },
+    "appliedBy": "{{vault}}'s override with the same name is applied instead"
   },
   "ai": {
     "provider": {
@@ -682,7 +690,8 @@
       "updateSubmit": "Update profile",
       "updateSubmitting": "Updating…",
       "profileName": "Profile name",
-      "currentAccessKey": "Currently stored access key: {{key}}"
+      "currentAccessKey": "Currently stored access key: {{key}}",
+      "createDescriptionTeam": "Saved to {{team}}. Every member uses this profile."
     },
     "region": {
       "title": "Change default region",
@@ -876,7 +885,8 @@
       "screenShare": "Screen sharing",
       "os": "OS",
       "portForward": "Forwarding",
-      "portForwardStarting": "{{count}} starting"
+      "portForwardStarting": "{{count}} starting",
+      "team": "Team"
     },
     "update": {
       "checking": "Checking GitHub Releases for a new version.",
@@ -909,7 +919,11 @@
       "selectSession": "Go to the {{title}} session"
     },
     "newTab": "New tab",
-    "newTabSearch": "Search Workspaces and hosts"
+    "newTabSearch": "Search Workspaces and hosts",
+    "developerMode": {
+      "on": "Developer mode is on. Experimental team features are visible.",
+      "turnOff": "Turn off"
+    }
   },
   "aws": {
     "ssm": {
@@ -966,7 +980,9 @@
       "notFound": "The selected AWS profile was not found.",
       "sameName": "The new profile name is the same as the current one.",
       "linkedNotFoundNamed": "The linked AWS profile \"{{label}}\" could not be found. Choose the profile again in the host settings.",
-      "linkedNotFound": "The linked AWS profile could not be found. Choose the profile again in the host settings."
+      "linkedNotFound": "The linked AWS profile could not be found. Choose the profile again in the host settings.",
+      "teamKeyMissing": "This device has no AWS key for the team profile \"{{profile}}\". Keys aren't synced, so add one on each device.",
+      "teamKeyRejected": "AWS rejected this device's key for the team profile \"{{profile}}\" ({{code}})."
     },
     "role": {
       "assumeDenied": "This role cannot be assumed with the selected source profile. Check the IAM permissions and the target role's trust policy.",
@@ -1193,7 +1209,7 @@
     "authRequestFailed": "The authentication request failed.",
     "authResponseInvalid": "The authentication response format is not valid.",
     "vaultStateRestoreFailed": "The sync vault state could not be restored.",
-    "offlineLeaseExpired": "The offline period ended while the server was unreachable. You'll be signed back in automatically once the server is reachable.",
+    "offlineLeaseExpired": "Please sign in again.",
     "passkeyRegisterUnavailable": "Passkey registration cannot be started.",
     "registrationLinkInvalid": "The registration link is not valid.",
     "callbackPortFailed": "Could not open the local sign-in callback port.",
@@ -1211,6 +1227,7 @@
     "shutdownSession": "The session was closed because the app is exiting.",
     "shutdownSftp": "The SFTP connection was closed because the app is exiting.",
     "shutdownContainers": "The Containers connection was closed because the app is exiting.",
+    "interruptedByAppExit": "Cut off because the app stopped unexpectedly.",
     "transferFailed": "The transfer failed.",
     "noReadPermission": "There is no permission to read the source file.",
     "noOverwritePermission": "There is no permission to overwrite or delete the existing item.",
@@ -1526,6 +1543,21 @@
       "forwardStarted": "Forwarding started",
       "forwardEnded": "Forwarding ended",
       "forwarding": "Forwarding"
+    },
+    "count": "{{count}} entries",
+    "loadingOlder": " · Loading older entries… back to {{date}}",
+    "period": {
+      "all": "All time",
+      "aria": "Period: {{range}}",
+      "relativeHint": "Counts back from now — new entries keep showing up.",
+      "absoluteHint": "Dates use this device's time zone."
+    },
+    "export": {
+      "exporting": "Exporting… {{count}} entries",
+      "stop": "Stop",
+      "saved": "Saved to {{file}}",
+      "failed": "Couldn't export — {{message}}",
+      "nothing": "No entries to export"
     }
   },
   "hostForm": {
@@ -1547,6 +1579,7 @@
       "addAria": "Add jump host",
       "addPlaceholder": "Add a jump host…",
       "description": "Connects through other SSH hosts (bastions). With several, they are traversed top to bottom — the first is reached directly from the client, the last sits right before the target.",
+      "empty": "Jump hosts must be SSH hosts in the same vault, and this vault has no other SSH host.",
       "tailnetOverridden": "The Tailscale network picked here is not used — the connection goes through {{tailnet}} on the first hop, {{jump}}.",
       "tailnetFromEntryHop": "Connects through {{tailnet}} on the first hop, {{jump}}."
     },
@@ -1596,7 +1629,8 @@
       "none": "Not used (regular network)",
       "empty": "No Tailscale network is registered yet. Add one in Settings → Network first. Each device registers its own.",
       "missingOption": "Tailscale network missing",
-      "missing": "The Tailscale network selected by this host is missing. Select 'Not used' to clear it, or register the network again."
+      "missing": "The Tailscale network selected by this host is missing. Select 'Not used' to clear it, or register the network again.",
+      "emptyTeam": "This team has no Tailscale network yet. Use Add to create one in the team."
     },
     "rdp": {
       "domain": "Domain",
@@ -1825,7 +1859,9 @@
       "exportMany": "Export… ({{count}})",
       "newSubgroup": "New subgroup",
       "rename": "Rename",
-      "exportGroup": "Export… ({{count}} items)"
+      "exportGroup": "Export… ({{count}} items)",
+      "share": "Share…",
+      "copyToVault": "Copy to vault…"
     },
     "error": {
       "groupCreateFailed": "Could not create the group.",
@@ -1843,7 +1879,14 @@
       "groupEmpty": "This group is empty. Deleting it removes it immediately.",
       "keepChildren": "Keep contents",
       "deleteChildren": "Delete contents too"
-    }
+    },
+    "vaultMenu": {
+      "invite": "Invite link",
+      "newHost": "New host",
+      "newGroup": "New group",
+      "manageTeam": "Manage team"
+    },
+    "dropCopy": "Copy"
   },
   "awsWizard": {
     "error": {
@@ -1923,11 +1966,16 @@
     "reset": {
       "warning": "Without the sync passphrase, data stored on the server cannot be recovered. Resetting deletes all server sync data and starts over. This cannot be undone.",
       "confirm": "Delete everything and start over",
-      "open": "Forgot the sync passphrase? Reset the data"
+      "open": "Forgot the sync passphrase? Reset the data",
+      "teamsLeave": "You'll also leave {{count}} team ({{names}}). Team data on this device is removed, and you'll need a new invite link to rejoin.",
+      "teamsLeave_other": "You'll also leave {{count}} teams ({{names}}). Team data on this device is removed, and you'll need a new invite link to rejoin.",
+      "teamsSoleDeleted": "Teams where you're the only member are deleted from the server too: {{names}}.",
+      "teamsSoleMaybe": "Teams where you're the only member are deleted from the server too."
     },
     "switchAccount": "Sign in with a different account (sign out)"
   },
   "hostDetail": {
+    "missingHost": "Missing host",
     "ago": {
       "justNow": "just now",
       "minutes": "{{count}}m ago",
@@ -2044,7 +2092,6 @@
     "quickSsh": "Save and connect over SSH",
     "host": {
       "connect": "Connect to {{label}}",
-      "containers": "{{label}} containers",
       "recent": "Recent"
     },
     "group": {
@@ -2168,7 +2215,9 @@
     "azUnknown": "Could not determine the availability zone.",
     "remoteHostUnknown": "Check the remote host address.",
     "hostsOverrideFailed": "Could not apply the hosts override.",
-    "ssmForwardStartFailed": "Could not start the AWS SSM port forward."
+    "ssmForwardStartFailed": "Could not start the AWS SSM port forward.",
+    "ruleInOtherVault": "You can't link to a port forwarding rule in another vault.",
+    "hostInOtherVault": "You can't move this rule to a host in another vault. Create it in that vault instead."
   },
   "aiService": {
     "apiKeyEmpty": "The API key is empty.",
@@ -2245,7 +2294,9 @@
     },
     "secret": {
       "deleteLinked": "Deleting this secret unlinks it from {{count}} hosts. The hosts themselves are kept. Continue?",
-      "delete": "Delete this secret?"
+      "delete": "Delete this secret?",
+      "deleteUnused": "Delete {{count}} credentials that no host uses?",
+      "deleteUnusedTeam": "Delete {{count}} credentials that no host uses from {{team}}? They are removed for every member of the team."
     },
     "key": {
       "installedAuthorizedKeys": "Installed a new SSH key in authorized_keys on instance {{label}}.",
@@ -2403,7 +2454,8 @@
       "copyPassword": "Copy password",
       "edit": "Edit",
       "copyPublicKey": "Copy public key",
-      "installOnHost": "Install on a host"
+      "installOnHost": "Install on a host",
+      "removeUnused": "Delete {{count}} unused credentials"
     },
     "keyCreated": "Created the SSH key {{label}}.",
     "keyCreateFailed": "Could not create the SSH key.",
@@ -2415,7 +2467,13 @@
     },
     "aboutToggle": "How credentials are stored",
     "aboutStorage": "Stored in your OS keychain",
-    "aboutSync": "Encrypted with your sync passphrase before upload, so the server only sees ciphertext"
+    "aboutSync": "Encrypted with your sync passphrase before upload, so the server only sees ciphertext",
+    "team": {
+      "aboutToggle": "About team credentials",
+      "shared": "Passwords and keys shared by {{team}} members",
+      "changesReachAll": "Changing or deleting one changes it for every member"
+    },
+    "removeUnusedFailed": "Could not delete the credentials."
   },
   "sshKeyInstall": {
     "generateTitle": "Generate and install a new SSH key",
@@ -2638,7 +2696,8 @@
     "edit": "Edit",
     "noResults": "No search results.",
     "addTitle": "New snippet",
-    "editTitle": "Edit snippet"
+    "editTitle": "Edit snippet",
+    "addAction": "Add snippet"
   },
   "sessionPane": {
     "dropPathFailed": "Could not read the dropped file paths.",
@@ -2788,7 +2847,11 @@
     "accountAuthRejected": "Account-based authentication uses this computer's login password. To connect with the separately configured VNC password instead, leave the account empty in the credentials.",
     "passwordRequired": "This server requires a password. Add one to the credentials.",
     "accountRequired": "This server requires an account name. Add one to the credentials.",
-    "passwordTruncated": "The password was rejected. VNC only uses the first 8 characters, so try one that is 8 characters or shorter."
+    "passwordTruncated": "The password was rejected. VNC only uses the first 8 characters, so try one that is 8 characters or shorter.",
+    "accountLocked": "The account is locked. Try again after it unlocks, or contact your administrator.",
+    "accountDisabled": "The account is disabled or has expired. Contact your administrator.",
+    "passwordExpired": "The password has expired or must be changed. Change it (or ask your administrator to), then try again.",
+    "logonDenied": "This account isn't allowed to sign in to this computer remotely. Ask your administrator to check its Remote Desktop permission and sign-in restrictions."
   },
   "knownHostsIpc": {
     "noSecrets": "There is no credential to save.",
@@ -2805,6 +2868,12 @@
     "sharedSecretUpdated": "Updated the shared secret.",
     "secretCreateFailed": "Could not create the new secret.",
     "hostSecretCreated": "Created a new host-only secret."
+  },
+  "logsExport": {
+    "title": "Export logs",
+    "plaintext": "Saved as decrypted plain text.",
+    "exported": "Exported {{count}} log entries to CSV.",
+    "invalid": "The log export request is invalid."
   },
   "connectStage": {
     "sshConfig": "Checking SSH settings",
@@ -2846,8 +2915,256 @@
     "initialFailed": "The initial sync failed.",
     "pausedOfflineUpload": "In offline mode changes are kept locally and synced later.",
     "pausedNeedsVaultUpload": "Enter the sync passphrase to sync your changes.",
+    "recordTooLarge": "\"{{name}}\" is too large to sync ({{size}}). Make it smaller or delete it to resume syncing.",
+    "recordsTooLarge": "\"{{name}}\" ({{size}}) and {{count}} more are too large to sync. Make them smaller or delete them to resume syncing.",
     "uploadFailed": "The sync upload failed.",
-    "fetchFailed": "Fetching the sync data failed."
+    "fetchFailed": "Fetching the sync data failed.",
+    "vaultKeyChanged": "The sync passphrase was changed on another device. Unlock with the new passphrase.",
+    "clientOutdated": "Update the app to sync this data."
+  },
+  "teams": {
+    "nameRequired": "Enter a team name.",
+    "inviteHoursRange": "Invite links can last from 1 hour to 30 days.",
+    "needsRejoin": "This device doesn't have this team's key. Join again with an invite link.",
+    "inviteOtherServer": "This invite link is for a different sync server.",
+    "inviteOtherTeam": "This invite link is for a different team.",
+    "needsUnlockedVault": "Sign in and enter your sync passphrase to use teams.",
+    "notOnDevice": "This team isn't on this device.",
+    "readOnly": "This team is read-only for you. You can't change its items.",
+    "contextChanged": "The team operation was cancelled because the account or server changed.",
+    "copied": "Copied {{hosts}} hosts to another vault.",
+    "myCredentialsTeamOnly": "My credentials are only for team hosts.",
+    "myCredentialsSaved": "Saved my credentials for a team host.",
+    "myCredentialsCleared": "Removed my credentials for a team host.",
+    "restored": "Restored {{count}} items in the team vault.",
+    "restoreGone": "This change is past the retention period and can't be restored.",
+    "connectionsClosed": {
+      "notice": "Closed because you are no longer in the team.",
+      "log": "No longer in {{team}} — closed {{count}} connections to its hosts."
+    },
+    "api": {
+      "inviteInvalid": "This invite link has expired or is invalid.",
+      "notFound": "Team not found.",
+      "ownerOnly": "Only the team owner can do this.",
+      "ownerMustTransfer": "While other members remain, transfer ownership before leaving.",
+      "vaultRequired": "Only accounts with a sync passphrase can use teams.",
+      "clientOutdated": "This team has items added in a newer version. Update the app and try again.",
+      "memberNotFound": "Not a member of this team.",
+      "alreadyMember": "Already a member of this team.",
+      "exists": "This team already exists.",
+      "replayNotFound": "Team recording not found.",
+      "replayDeleted": "This recording was removed by the team's recording limit.",
+      "adminOnly": "Only team admins can do this.",
+      "readOnly": "Read-only members can't change team data.",
+      "roleInvalid": "That role can't be given here.",
+      "replayForbidden": "Only team admins and the person who recorded it can view this recording."
+    },
+    "crossVault": {
+      "jumpHost": "A jump host must be in the same vault.",
+      "tunnelHost": "An SSH tunnel host must be in the same vault.",
+      "tailnet": "The tailnet must be in the same vault.",
+      "awsProfile": "The AWS profile must be in the same vault.",
+      "snippet": "The startup snippet must be in the same vault.",
+      "secret": "Saved credentials must be in the same vault."
+    },
+    "perPerson": {
+      "favorite": "Favorites apply only to you.",
+      "agentForwarding": "Applies only to you — teammates keep their own setting.",
+      "terminalTheme": "Applies only on this device."
+    },
+    "copy": {
+      "shareTitle": "Share to {{target}}",
+      "copyTitle": "Copy to {{target}}",
+      "share": "Share",
+      "copy": "Copy",
+      "root": "Top level",
+      "hostCount": "{{count}} hosts",
+      "groupCount": "{{count}} groups",
+      "vault": "Vault",
+      "group": "Group",
+      "shareSecrets": "Also share {{count}} passwords and SSH keys",
+      "shareSecretsHint": "When off, teammates enter their own the first time they connect. Yours goes to your own credentials.",
+      "members": "{{count}} members can see and use it.",
+      "keepsOriginal": "The original stays in {{source}}.",
+      "onlyMe": "Only you can see the copy.",
+      "alongWith": "Comes along: {{items}}",
+      "extra": {
+        "dependencyHosts": "jump/tunnel hosts {{count}}",
+        "knownHosts": "known hosts {{count}}",
+        "portForwards": "port forwards {{count}}",
+        "dnsOverrides": "DNS overrides {{count}}",
+        "snippets": "snippets {{count}}",
+        "awsProfiles": "AWS profiles {{count}}",
+        "tailnets": "Tailscale {{count}}"
+      },
+      "previewFailed": "Couldn't read what will be copied.",
+      "failed": "Couldn't copy.",
+      "workspaceCount": "{{count}} workspaces"
+    },
+    "myCredentials": {
+      "cardHint": "Applies only to you — when filled, you connect with these instead of the team's.",
+      "dialogHint": "Applies only to you. Blank fields use the team's.",
+      "empty": "When empty, you connect with the team's.",
+      "title": "{{host}} · My credentials",
+      "teamValue": "{{value}} (team)",
+      "teamAuth": "Team's ({{auth}})",
+      "account": "Account",
+      "domain": "Domain",
+      "clear": "Clear",
+      "saveFailed": "Couldn't save your credentials.",
+      "stored": {
+        "password": "Password",
+        "privateKey": "Private key",
+        "certificate": "Certificate",
+        "passphrase": "Passphrase"
+      }
+    },
+    "vault": {
+      "addTo": "{{action}} in {{vault}}"
+    },
+    "awsKey": {
+      "add": "Add key",
+      "dialogTitle": "{{profile}} · Key",
+      "saveFailed": "Couldn't save the key."
+    },
+    "viewerHint": "Viewer — you can view and connect only"
+  },
+  "teamsPanel": {
+    "empty": {
+      "title": "No teams yet.",
+      "stepCreate": "Create a team with ‘New team’",
+      "stepInvite": "Make an ‘Invite link’ and send it to your teammates",
+      "stepShare": "Drag hosts onto the team in the sidebar to share them"
+    },
+    "newTeam": "New team",
+    "joinWithLink": "Join with link",
+    "inviteLink": "Invite link",
+    "memberCount": "Members: {{count}}",
+    "sync": {
+      "outdated": "This team has items added in a newer version. Update the app to catch up.",
+      "error": "Couldn't sync: {{message}}"
+    },
+    "invites": {
+      "copy": "Copy link",
+      "copied": "Copied",
+      "copyFailed": "Couldn't copy the link.",
+      "revoke": "Revoke link",
+      "title": "{{name}}'s link",
+      "expires": "Expires {{when}}",
+      "joined": "Joined: {{count}}",
+      "label": "Invite links"
+    },
+    "members": {
+      "you": "you",
+      "actions": "Member actions",
+      "makeOwner": "Make owner",
+      "remove": "Remove",
+      "loadFailed": "Couldn't load the members.",
+      "joinedVia": "Joined via {{name}}'s link",
+      "label": "Members"
+    },
+    "danger": {
+      "leave": "Leave team",
+      "delete": "Delete team"
+    },
+    "nameDialog": {
+      "create": "Create"
+    },
+    "joinDialog": {
+      "next": "Next"
+    },
+    "invite": {
+      "title": "Invite to {{team}}",
+      "createAndCopy": "Create and copy",
+      "copied": "Link copied — it stays open for {{duration}}.",
+      "copyFailed": "Couldn't copy. Copy the link below yourself.",
+      "copyAgain": "Copy again",
+      "recopyHint": "While the link is live, you can copy it again from the invite links list.",
+      "duration": {
+        "hour1": "1 hour",
+        "day1": "1 day",
+        "day7": "7 days",
+        "day30": "30 days"
+      }
+    },
+    "remove": {
+      "title": "Remove {{email}}",
+      "body": "They leave the team, stop receiving its data, and their open connections to its hosts close. All of this team's invite links are revoked too.",
+      "done": "Removed — all invite links were revoked."
+    },
+    "makeOwner": {
+      "title": "Make {{email}} the owner",
+      "body": "Only the owner can rename or delete the team and change admins. You become an admin.",
+      "confirm": "Transfer"
+    },
+    "leave": {
+      "title": "Leave {{team}}",
+      "member": "The team's hosts, passwords and keys disappear from this device, and open connections to them close. You'll need a new invite link to come back.",
+      "owner": "As the owner, you hand the team over before you leave. Open connections to its hosts close when you leave.",
+      "last": "You're the last member. Leaving deletes the team and everything in it, and closes open connections to its hosts.",
+      "copyFirst": "Copy anything you want to keep to your personal vault first.",
+      "confirm": "Leave",
+      "transferAndLeave": "Hand over and leave",
+      "deleteAndLeave": "Delete and leave"
+    },
+    "delete": {
+      "title": "Delete {{team}}",
+      "others": "It also disappears for the other members ({{count}}), and everyone's open connections to its hosts close.",
+      "alone": "No one else is in this team. Open connections to its hosts close.",
+      "copyFirst": "Before you delete it, everyone should copy what they want to keep to their personal vault."
+    },
+    "counts": {
+      "groups": "Groups",
+      "hosts": "Hosts",
+      "secrets": "Passwords and keys",
+      "workspaces": "Workspaces"
+    },
+    "joinCard": {
+      "invitedBy": "Invited by {{email}} · members: {{count}}",
+      "what": "Joining adds this team to your sidebar and shares its hosts with every member. The server can't see the contents.",
+      "join": "Join",
+      "alreadyJoined": "You're already in this team.",
+      "goToTeam": "Go to team",
+      "otherServerTitle": "This team is on another server",
+      "otherServerBody": "This team is on {{host}}. Sign in to that server to join it.",
+      "expiredTitle": "Invite link expired",
+      "expiredBody": "It expired or was revoked. Ask a team member for a new link.",
+      "updateTitle": "Update required",
+      "updateBody": "This invite link uses a newer format. Update the app, then open it again.",
+      "invalidTitle": "Can't open this invite link",
+      "invalidBody": "The link is cut off or wrong. Paste the whole link you received.",
+      "failedTitle": "Couldn't check the invite",
+      "retry": "Try again",
+      "signedOutTitle": "Sign in to join",
+      "signedOutBody": "Teams need an account.",
+      "login": "Sign in",
+      "unsupportedVaultTitle": "New sync vault required",
+      "unsupportedVaultBody": "Teams work with the new vault locked by a sync passphrase. Move your vault, then open the link again.",
+      "serverUnsupportedTitle": "This server doesn't support teams",
+      "serverUnsupportedBody": "Update the sync server to use teams.",
+      "history": "Every member sees the activity of this team's hosts; terminal recordings are visible to admins and to whoever recorded them.",
+      "viewer": "You join as a Viewer — you can view and connect only.",
+      "developerModeOffTitle": "Teams aren't available",
+      "developerModeOffBody": "Teams aren't available in this version yet."
+    },
+    "actionFailed": "Couldn't finish the team action.",
+    "intro": "Share hosts and passwords with your team. The server can't read them.",
+    "about": {
+      "label": "What a team vault shares",
+      "edit": "Members and above can see and edit what's in the team. Viewers can only view and connect.",
+      "members": "The member list shows who joined, through whose link, and when.",
+      "ownKeys": "AWS static keys and Tailscale auth keys aren't synced — add them on each device. When you share your own, they're filled in on the device you shared from."
+    },
+    "hostCount": "Hosts: {{count}}",
+    "teamActions": "Team actions",
+    "listTitle": "Teams",
+    "roles": {
+      "label": "What each role can do",
+      "owner": "Also renames the team, transfers ownership and deletes the team.",
+      "admin": "Makes invite links, removes members, changes roles, restores changes and sees everyone's recordings.",
+      "member": "Edits and deletes hosts and shares into the team.",
+      "viewer": "Views and connects only. Can't change the team's items."
+    }
   },
   "shareChat": {
     "titleWith": "Chat history · {{title}}",
@@ -2903,7 +3220,11 @@
     "hideEmpty": "Hide empty groups",
     "favorites": "Favorites",
     "noGroups": "No groups created yet.",
-    "sortManual": "Custom"
+    "sortManual": "Custom",
+    "personalVault": "Personal",
+    "vaultMenu": "{{name}} menu",
+    "expandVault": "Expand {{name}}",
+    "collapseVault": "Collapse {{name}}"
   },
   "sessionStatusBar": {
     "latencyValue": "{{ms}}ms",
@@ -2988,7 +3309,14 @@
     "ssh": "This host has no saved SSH username yet. Enter one to continue the SSH connection. What you enter is saved on this host and reused from the next connection on.",
     "prompt": "Enter the username for {{label}}.",
     "saveFailed": "Could not save the username.",
-    "submit": "Save and continue"
+    "submit": "Save and continue",
+    "team": {
+      "sftp": "This host has no saved SSH username yet. Enter one to continue the SFTP connection. What you enter is saved in your own credentials, hidden from teammates, and reused from the next connection on.",
+      "containers": "This host has no saved SSH username yet. Enter one to continue the container connection. What you enter is saved in your own credentials, hidden from teammates, and reused from the next connection on.",
+      "containerShell": "This host has no saved SSH username yet. Enter one to continue the container shell connection. What you enter is saved in your own credentials, hidden from teammates, and reused from the next connection on.",
+      "portForward": "This host has no saved SSH username yet. Enter one to start port forwarding. What you enter is saved in your own credentials, hidden from teammates, and reused from the next connection on.",
+      "ssh": "This host has no saved SSH username yet. Enter one to continue the SSH connection. What you enter is saved in your own credentials, hidden from teammates, and reused from the next connection on."
+    }
   },
   "credentialRetry": {
     "prompt": "Check the credentials for {{label}} again.",
@@ -2998,7 +3326,17 @@
     "keyImportRequired": "Import a private key.",
     "certificateRequired": "Import an SSH certificate.",
     "retryFailed": "The retry failed.",
-    "retry": "Try again"
+    "retry": "Try again",
+    "passwordNeeded": "Enter the password for {{label}}.",
+    "jumpPasswordNeeded": "Enter the password for the jump host {{label}} — the connection to {{target}} goes through it.",
+    "tunnelPasswordNeeded": "Enter the password for the SSH tunnel host {{label}} — the connection to {{target}} goes through it.",
+    "vncPasswordNeeded": "Enter the VNC password for {{label}}.",
+    "vncPasswordRejected": "The password was not accepted. Enter it again.",
+    "vncPasswordTruncated": "VNC only uses the first 8 characters of a password. Enter one that is 8 characters or shorter.",
+    "vncAccountNeeded": "Enter the account and password for {{label}}.",
+    "vncAccountRejected": "The account or password was not accepted. To connect with the VNC password instead, leave the account empty.",
+    "rdpCredentialsNeeded": "Enter the account and password for {{label}}.",
+    "rdpCredentialsRejected": "The account or password was not accepted. Enter them again."
   },
   "opensshSvc": {
     "circularInclude": "Skipped a circular Include in {{path}}.",
@@ -3162,7 +3500,9 @@
     "keychainDetail": "On Linux auto-login sessions the keyring (GNOME Keyring/KWallet) may start locked. Sign out and sign in with your password, or unlock the keyring, then restart the app.",
     "ok": "OK",
     "newWindow": "New window",
-    "newWindowDescription": "Open a new Dolgate window"
+    "newWindowDescription": "Open a new Dolgate window",
+    "rendererReloaded": "The window's content stopped unexpectedly and was reloaded.",
+    "rendererGaveUp": "The window's content stopped unexpectedly several times within a minute, so it was not reloaded automatically. Reload it with Cmd/Ctrl+R."
   },
   "runtimeCoord": {
     "preparing": "Preparing the container runtime connection for {{label}}.",
@@ -3362,7 +3702,8 @@
     "closeTab": "Close {{title}}",
     "emptyInline": "No container screen is open.",
     "emptyTitle": "No container screen is open.",
-    "emptyDescription": "Right-click a host card and open its containers."
+    "emptyDescription": "Right-click a host card and open its containers.",
+    "hostGone": "This host is no longer available."
   },
   "tmuxPrompt": {
     "raw": "tmux command",
@@ -3697,6 +4038,8 @@
       "node": "This device"
     },
     "connect": "Connect",
+    "edit": "Edit",
+    "connectedWhileEditing": "This network connected while you were editing, so nothing was saved. Cancel, disconnect it, and edit again.",
     "tailnetMismatch": "This entry is for {{expected}} but it connected to {{actual}}. It looks like a different account was used — if that tailnet has a machine with the same name, you could reach the wrong one.",
     "stopTest": "Stop test",
     "removed": {
@@ -3804,7 +4147,8 @@
     "workspaceDetail": "Can't show this Workspace — {{label}}"
   },
   "hostDrawer": {
-    "kindNeedsServerUpdate": "Your sync server does not support {{kind}} hosts yet. Update the server to enable it."
+    "kindNeedsServerUpdate": "Your sync server does not support {{kind}} hosts yet. Update the server to enable it.",
+    "vault": "Vault"
   },
   "vnc": {
     "clipboardLossy": "This server only supports an ASCII clipboard — {{count}} character(s) became ?",
@@ -4083,5 +4427,107 @@
   "snippetDelete": {
     "body": "This snippet will be deleted. This cannot be undone.",
     "hostUsage": "It is the startup command for {{count}} hosts — those hosts will lose their startup command."
+  },
+  "teamReplay": {
+    "truncated": "The {{host}} recording went over the team's per-recording limit. Only the beginning is in the team; the rest is only on the recorder's device.",
+    "teamNotOpen": "This team isn't open on this device yet. Try again in a moment.",
+    "unsupported": "Update the app to view this.",
+    "stateLive": "Still recording — plays what had arrived when you opened it",
+    "stateCut": "The recorder's app stopped without finishing — plays up to where it stopped",
+    "statePartial": "Over the team's per-recording limit — only the beginning is in the team",
+    "inProgress": "In progress"
+  },
+  "teamLogs": {
+    "memberJoined": "{{email}} joined the team",
+    "memberLeft": "{{email}} left the team",
+    "memberLeftVaultReset": "{{email}} left the team by resetting their sync passphrase",
+    "memberLeftAccountDeleted": "{{email}} left the team by deleting their account",
+    "memberRemoved": "{{by}} removed {{email}} from the team",
+    "ownerChanged": "{{by}} made {{email}} the owner",
+    "ownerSucceeded": "{{email}} became the owner after the previous owner left",
+    "membersChanged": "The team's members changed",
+    "unreadable": "This entry can't be opened",
+    "replayDeleted": "Removed to stay within the team's recording limit",
+    "replayPending": "Still uploading — the recorder's app is sending it or is offline",
+    "loadFailed": "Couldn't load the team's history",
+    "loading": "Loading the team's history",
+    "emptyDescription": "Connections and changes in this team vault show up here.",
+    "memberJoinedAs": "{{email}} joined the team as {{role}}",
+    "roleChanged": "{{by}} changed {{email}}'s role to {{role}}",
+    "replayForbidden": "Only team admins and the person who recorded it can view this recording",
+    "memberLeftEnd": "Ended when this member left the team.",
+    "mobileNotRecorded": "Mobile connections are not recorded"
+  },
+  "teamChanges": {
+    "tabsLabel": "Log view",
+    "about": {
+      "label": "Changes and restore",
+      "body": "Edits and deletions in the team vault can be restored for the retention period (90 days by default).",
+      "together": "Restoring brings back what changed with it, and anything it uses (passwords, jump hosts and so on) if that was deleted.",
+      "admins": "Only admins see this."
+    },
+    "searchPlaceholder": "Name, member",
+    "loading": "Loading changes",
+    "loadFailed": "Couldn't load changes",
+    "emptyTitle": "Nothing to restore",
+    "emptyDescription": "Nothing in this team vault was edited or deleted within the retention period (90 days by default).",
+    "one": "the {{name}} {{kind}}",
+    "many": "{{count}} {{kind}}",
+    "kind": {
+      "groups": "group",
+      "hosts": "host",
+      "secrets": "password",
+      "portForwards": "port forward",
+      "dnsOverrides": "DNS override",
+      "knownHosts": "host key",
+      "snippets": "snippet",
+      "workspaces": "Workspace",
+      "tailnets": "tailnet",
+      "awsProfiles": "AWS profile"
+    },
+    "kinds": {
+      "groups": "groups",
+      "hosts": "hosts",
+      "secrets": "passwords",
+      "portForwards": "port forwards",
+      "dnsOverrides": "DNS overrides",
+      "knownHosts": "host keys",
+      "snippets": "snippets",
+      "workspaces": "Workspaces",
+      "tailnets": "tailnets",
+      "awsProfiles": "AWS profiles"
+    },
+    "title": {
+      "deleted": "Deleted {{what}}.",
+      "edited": "Edited {{what}}.",
+      "mixed": "Edited {{edited}} and deleted {{deleted}}."
+    },
+    "badge": {
+      "deleted": "Deleted",
+      "edited": "Edited"
+    },
+    "unreadable": "(can't open)",
+    "nowLabel": "now {{name}}",
+    "more": "and {{count}} more",
+    "changedLater": "Changed again later",
+    "changedLaterHint": "Restoring overwrites the later change. You'll be asked when you restore.",
+    "restore": "Restore",
+    "restored": "Restored",
+    "restoredHint": "Same as it is now",
+    "result": {
+      "restored": "Restored {{count}} — {{names}}",
+      "dependencies": "Came back with it: {{names}}",
+      "skippedOtherVault": "Skipped: {{names}} — another vault has the same item.",
+      "skippedUnreadable": "Skipped: {{names}} — this app can't open it.",
+      "nothing": "Already the same as now.",
+      "failed": "Couldn't restore"
+    },
+    "confirm": {
+      "title": "Restore {{what}}",
+      "lead": "Restoring overwrites what changed after it.",
+      "changedBy": "{{name}} — {{by}} changed it again at {{when}}",
+      "recreated": "{{name}} — made again after it",
+      "overwrite": "Overwrite and restore"
+    }
   }
 }

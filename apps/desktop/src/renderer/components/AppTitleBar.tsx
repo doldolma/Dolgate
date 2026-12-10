@@ -18,6 +18,7 @@ import type {
   TailnetStatus,
   TerminalTab,
   UpdateState,
+  VaultIndex,
 } from "@shared";
 import {
   describeRdpDrives,
@@ -37,7 +38,7 @@ import {
   DesktopWindowControls,
   type DesktopPlatform,
 } from "./DesktopWindowControls";
-import { listTailnets, snapshotTailnets } from "../services/desktop/tailnet";
+import { listTailnets, listTeamTailnets, snapshotTailnets } from "../services/desktop/tailnet";
 import {
   cidrPrefixLength,
   isAddressInCidr,
@@ -45,6 +46,7 @@ import {
 } from "../lib/ip-prefix";
 import { cn } from "../lib/cn";
 import { CHROME_TOGGLE_CLASS, CHROME_TOGGLE_ON_CLASS } from "./chrome-toggle";
+import { DeveloperModeLine, DeveloperModeVersionBadge } from "./DeveloperModeControl";
 import { rttColor } from "../lib/rtt";
 import { activePortForwardsForHost } from "../lib/port-forward-status";
 import { RdpMonitorPicker } from "./rdp/RdpMonitorPicker";
@@ -57,7 +59,6 @@ import {
 import { getVncCapabilities } from "../lib/vnc-capability-registry";
 import { listWorkspaceSessionIds } from "./terminal-workspace/terminalWorkspaceLayout";
 import {
-  Badge,
   Button,
   IconButton,
   Input,
@@ -251,6 +252,8 @@ type TitlebarDynamicItem =
       /** 원격 화면 세션에만 있는 메뉴를 위해 종류를 구분한다. */
       paneKind: "terminal" | "rdp" | "vnc";
       rttMs: number | null;
+      /** 팀 호스트 세션이면 그 팀 — 접속 기록과 녹화가 팀에 남는다. */
+      team: { id: string; name: string } | null;
     }
   | {
       kind: "workspace";
@@ -500,6 +503,22 @@ export function collectTailnetIdsInUse(
   return ids;
 }
 
+/** 화면에 떠 있는 팀 호스트들의 팀. 팀 호스트의 tailnet 은 그 팀 볼트에 있다(개인 목록에는 없다). */
+export function collectTeamIdsInUse(
+  tabs: Pick<TerminalTab, "hostId">[],
+  tmuxGroups: Pick<TmuxSessionGroup, "hostId">[],
+  teamIdByHostId: Readonly<Record<string, string>> | undefined,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const { hostId } of [...tabs, ...tmuxGroups]) {
+    const teamId = hostId ? teamIdByHostId?.[hostId] : undefined;
+    if (teamId) {
+      ids.add(teamId);
+    }
+  }
+  return ids;
+}
+
 function useTailnetPathLookup(
   tabs: TerminalTab[],
   tmuxGroups: TmuxSessionGroup[],
@@ -514,6 +533,11 @@ function useTailnetPathLookup(
     () => [...tailnetIdsInUse].sort().join(","),
     [tailnetIdsInUse],
   );
+  const teamIdByHostId = useAppStore((state) => state.vaultIndex?.teamIdByHostId);
+  const teamKey = useMemo(
+    () => [...collectTeamIdsInUse(tabs, tmuxGroups, teamIdByHostId)].sort().join(","),
+    [tabs, tmuxGroups, teamIdByHostId],
+  );
 
   const [labels, setLabels] = useState<Map<string, string>>(new Map());
   const [statuses, setStatuses] = useState<Map<string, TailnetStatus>>(
@@ -526,13 +550,20 @@ function useTailnetPathLookup(
       return;
     }
     let cancelled = false;
+    const teamIds = teamKey ? teamKey.split(",") : [];
     // 브리지가 없으면 이 함수들이 동기적으로 던진다 — Promise 로 감싸야 .catch 가 잡는다.
     void Promise.resolve()
-      .then(listTailnets)
-      .then((records) => {
+      .then(() =>
+        Promise.all([
+          listTailnets(),
+          // 팀 호스트의 tailnet 이름은 그 팀 볼트에 있다. 한 팀 것을 못 읽어도 나머지 이름은 보인다.
+          ...teamIds.map((teamId) => listTeamTailnets(teamId).catch(() => [])),
+        ]),
+      )
+      .then((lists) => {
         if (!cancelled) {
           setLabels(
-            new Map(records.map((record) => [record.id, record.label])),
+            new Map(lists.flat().map((record) => [record.id, record.label])),
           );
         }
       })
@@ -560,7 +591,7 @@ function useTailnetPathLookup(
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [tailnetKey]);
+  }, [tailnetKey, teamKey]);
 
   return useCallback(
     (host: HostRecord): TailnetPathInfo | null => {
@@ -715,6 +746,16 @@ export function shortenRouterName(name: string, max = 14): string {
  * 그런데 보여주는 자리가 레코드 값을 그대로 읽으면, 연결이 실제로 붙이는 폴더와 화면이 말하는
  * 폴더가 갈린다 — 어느 폴더가 원격에 열려 있는지는 틀리면 안 되는 정보다.
  */
+/** 호스트의 팀(개인 호스트면 null). */
+function teamOfHost(
+  vaultIndex: VaultIndex | null | undefined,
+  hostId: string | null | undefined,
+): { id: string; name: string } | null {
+  const teamId = hostId ? vaultIndex?.teamIdByHostId[hostId] : undefined;
+  const team = teamId ? vaultIndex?.teams.find((candidate) => candidate.id === teamId) : undefined;
+  return team ? { id: team.id, name: team.name } : null;
+}
+
 function useHostsWithLocalDrives(hosts: HostRecord[]): HostRecord[] {
   const drivesByHostId = useAppStore(
     (state) => state.settings?.rdpDrivesByHostId,
@@ -849,6 +890,12 @@ export function buildTabHoverInfo(
       ? (hosts.find((candidate) => candidate.id === tab.hostId) ?? null)
       : null;
     const kind = deriveSessionConnectionKind(tab, host);
+    if (item.team) {
+      rows.push({
+        label: t("titleBar.hover.team"),
+        value: item.team.name,
+      });
+    }
     // 연결할 때 감지한 운영체제. 뱃지는 마크가 있을 때만 바뀌므로(Windows·NAS 는 글자로 남는다)
     // 실제로 무엇을 잡았는지는 여기서만 볼 수 있다.
     if (host?.detectedOs) {
@@ -1355,6 +1402,7 @@ export function AppTitleBar({
   // 탭 툴팁이 말하는 공유 폴더는 연결이 실제로 붙이는 것과 같아야 한다 — 드라이브는 기기 로컬
   // 설정이라 레코드 값을 그대로 읽으면 둘이 갈린다.
   const hostsWithLocalDrives = useHostsWithLocalDrives(hosts);
+  const vaultIndex = useAppStore((state) => state.vaultIndex);
   const [isUpdateOpen, setIsUpdateOpen] = useState(false);
   const [isDetachHovering, setIsDetachHovering] = useState(false);
   const [tabDropPreview, setTabDropPreview] = useState<{
@@ -1536,6 +1584,7 @@ export function AppTitleBar({
               // RDP 탭에만 뜨는 메뉴가 있어 종류를 함께 싣는다.
               paneKind: tab.paneKind ?? "terminal",
               rttMs: tab.lastRttMs ?? null,
+              team: teamOfHost(vaultIndex, tab.hostId),
             } satisfies TitlebarDynamicItem;
           }
 
@@ -1608,7 +1657,7 @@ export function AppTitleBar({
           }
         })
         .filter((item): item is TitlebarDynamicItem => item !== null),
-    [activeWorkspaceTab, hosts, tabStrip, tabs, tmuxGroups, workspaces],
+    [activeWorkspaceTab, hosts, tabStrip, tabs, tmuxGroups, vaultIndex, workspaces],
   );
 
   // 세션 패널을 열 수 있는 대상. 세션 셸과 같은 계산을 써야 토글이 켜는 패널과 실제로 열리는
@@ -2364,6 +2413,7 @@ export function AppTitleBar({
                       onClick={() => onSelectSession(item.sessionId)}
                     >
                       <TabStatusDot state={item.dotState} />
+                      {/* 팀 호스트 세션인지는 탭에 표시하지 않는다 — 접속 기록·녹화가 팀에 남는다는 것은 탭 hover 에서 말한다. */}
                       <span className="truncate">{item.title}</span>
                     </TabButton>
                     <IconButton
@@ -2764,8 +2814,10 @@ export function AppTitleBar({
                     ) : null}
                   </div>
                 </div>
-                <Badge>{updateState.currentVersion}</Badge>
+                <DeveloperModeVersionBadge version={updateState.currentVersion} />
               </div>
+
+              <DeveloperModeLine />
 
               <div className="space-y-3 pb-4 text-[0.9rem] leading-[1.55] text-[var(--text-soft)]">
                 {!updateState.enabled ? (

@@ -128,6 +128,13 @@ type SyncGate struct {
 	// Revision 은 304 판정에만 쓴다. 데이터와 함께 내려주는 ETag 는 GetSyncSnapshot 이
 	// 같은 트랜잭션에서 다시 읽은 값이어야 한다.
 	Revision int64
+	// TeamsRevision 은 그 사람의 팀 목록 리비전이다(userRow.TeamsRevision).
+	TeamsRevision int64
+}
+
+// WatchValue 는 감시 묶음 확인이 사용자마다 견주는 값이다. 두 리비전은 오르기만 하므로 합이 바뀌면 둘 중 하나가 바뀐 것이다.
+func (g SyncGate) WatchValue() int64 {
+	return g.Revision + g.TeamsRevision
 }
 
 // WebAuthnCredential 은 사용자가 등록한 패스키 하나다. Data 는 인증(auth) 계층이 소유하는
@@ -237,6 +244,9 @@ type Store interface {
 	ApplyPushRecords(ctx context.Context, userID string, payload syncmodel.Payload, fence VaultPushFence) (int64, error)
 	// GetSyncSnapshot 은 revision + 모든 kind 를 단일 읽기 트랜잭션으로 읽어 일관 스냅샷을 준다.
 	GetSyncSnapshot(ctx context.Context, userID string) (int64, syncmodel.Payload, error)
+	// GetSyncChanges 는 since(앱이 마지막으로 받은 리비전) 뒤에 바뀐 레코드만 준다. epoch 은 앱이 아는 볼트
+	// 세대다. 바뀐 것만 줄 수 없으면(since·epoch 없음, 세대 다름, 리비전을 모르는 줄) 통째로 주고 Full 로 알린다.
+	GetSyncChanges(ctx context.Context, userID string, since *int64, epoch *int64) (SyncChanges, error)
 
 	// GetSyncDataFloor 는 이 계정의 데이터를 다루는 데 필요한 클라이언트 능력 수준이다.
 	// 0 = 아무 버전이나 괜찮음. 자세한 배경은 userRow.SyncDataFloor 주석에 있다.
@@ -244,12 +254,12 @@ type Store interface {
 	// RaiseSyncDataFloor 는 수준을 올리기만 한다(단조). 이미 같거나 높으면 아무 일도 없다.
 	RaiseSyncDataFloor(ctx context.Context, userID string, floor int) error
 
-	// GetSyncGate 는 /sync 게이트가 보는 값(존재 여부, 데이터 하한, 리비전)을 users 행 한 번으로
+	// GetSyncGate 는 /sync 게이트가 보는 값(존재 여부, 데이터 하한, 리비전, 팀 목록 리비전)을 users 행 한 번으로
 	// 읽는다. 행이 없으면 Exists 가 false 다 — 탈퇴한 사용자다.
 	GetSyncGate(ctx context.Context, userID string) (SyncGate, error)
-	// GetSyncRevisions 는 여러 사용자의 리비전을 한 번에 읽는다 — 롱폴링 대기자 묶음 확인용.
+	// GetSyncWatchValues 는 여러 사용자의 감시 값(SyncGate.WatchValue)을 한 번에 읽는다 — 롱폴링 대기자 묶음 확인용.
 	// 없는 사용자(탈퇴)는 결과에 키가 없다.
-	GetSyncRevisions(ctx context.Context, userIDs []string) (map[string]int64, error)
+	GetSyncWatchValues(ctx context.Context, userIDs []string) (map[string]int64, error)
 
 	// 유저 존재 확인 — 탈퇴 직후 잔여 access 토큰의 sync 재유입(데이터 부활) 차단용.
 	// "행 없음"은 (false, nil), 드라이버 에러만 err 로 돌려준다.
@@ -258,4 +268,7 @@ type Store interface {
 	// 회원 탈퇴 — 사용자의 모든 서버측 데이터(계정·인증·vault 키·기기 관찰·sync 레코드)를
 	// 단일 트랜잭션으로 즉시 hard delete 한다.
 	DeleteUserData(ctx context.Context, userID string) error
+
+	TeamStore
+	TeamHistoryStore
 }

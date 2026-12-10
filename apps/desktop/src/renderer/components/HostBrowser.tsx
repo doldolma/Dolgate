@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
+  canManageTeam,
   getHostSecretRef,
   getParentGroupPath,
   normalizeGroupPath,
   type ActivityLogRecord,
+  type GroupRemoveMode,
   type SavedWorkspaceRecord,
+  type SecretMetadataRecord,
 } from "@shared";
 import { cn } from "../lib/cn";
 import { DialogBackdrop } from "./DialogBackdrop";
@@ -28,10 +31,16 @@ import {
   Copy,
   Download,
   Folder,
+  FolderPlus,
+  Link,
   Pencil,
+  Plus,
+  Share2,
   SquareTerminal,
   Trash2,
+  Users,
 } from "../ui/icons";
+import { isTeamVaultId, PERSONAL_VAULT_ID } from "../store/utils";
 import { HomeSidebar } from "./host-browser/HomeSidebar";
 import { HostListPanel } from "./host-browser/HostListPanel";
 import { HostDetailPanel } from "./host-browser/HostDetailPanel";
@@ -53,6 +62,7 @@ import {
   getHostBrowserVisibleImportMenuLabels,
   HOST_BROWSER_IMPORT_MENU_LABELS,
   useHostBrowser,
+  type GroupDeleteTarget,
   type UseHostBrowserParams,
 } from "./host-browser/useHostBrowser";
 
@@ -188,8 +198,34 @@ export function HostBrowser({
   latestHosts.current = hb.hosts;
   const groupExportAssetKeys =
     contextMenu?.kind === "group"
-      ? hb.getAssetKeysInGroupTrees(contextMenu.groupPaths)
+      ? hb.getAssetKeysInGroupTrees(contextMenu.groupPaths, contextMenu.vaultId)
       : [];
+  // 볼트 줄 메뉴의 볼트. 다시 들어와야 하는 팀은 팀 키가 없어 쓸 수 없으니 "팀 관리" 만 남긴다.
+  // 볼트 사이 복사(공유) — 한 볼트의 호스트들·워크스페이스들·그룹들, 넣을 다른 볼트가 있을 때만 메뉴에 보인다.
+  const assetCopy =
+    contextMenu?.kind === "asset" ? hb.copySelectionOfAssets(contextMenuAssetKeys) : null;
+  const assetCopySourceVaultId = assetCopy?.sourceVaultId ?? null;
+  const showAssetCopy =
+    assetCopySourceVaultId !== null && hb.hasCopyTargetFrom(assetCopySourceVaultId);
+  const showGroupCopy =
+    contextMenu?.kind === "group" && hb.hasCopyTargetFrom(contextMenu.vaultId);
+  const contextMenuVault =
+    contextMenu?.kind === "vault"
+      ? (hb.vaults?.find((vault) => vault.id === contextMenu.vaultId) ?? null)
+      : null;
+  // 읽기 전용 팀에도 만들지 않는다(다시 들어와야 하는 팀처럼 "팀 관리" 만 남는다). 초대 링크는 관리자 이상만.
+  const contextMenuVaultWritable =
+    contextMenuVault?.blocked !== "needs-rejoin" && contextMenuVault?.readOnly !== true;
+  const contextMenuVaultInvitable =
+    contextMenuVault?.kind === "team" &&
+    contextMenuVault.blocked !== "needs-rejoin" &&
+    contextMenuVault.role !== null &&
+    canManageTeam(contextMenuVault.role);
+  // 읽기 전용 팀의 것은 고치고 지우고 복제하지 않는다 — 접속·볼트로 복사(꺼내기)·내보내기만 남는다.
+  const contextMenuAssetsReadOnly =
+    contextMenu?.kind === "asset" && contextMenuAssetKeys.some((key) => hb.isReadOnlyAsset(key));
+  const contextMenuGroupReadOnly =
+    contextMenu?.kind === "group" && hb.isReadOnlyVault(contextMenu.vaultId);
 
   function openAssets(assetKeys: readonly HomeAssetKey[]) {
     hb.setContextMenu(null);
@@ -240,11 +276,55 @@ export function HostBrowser({
     );
   }
 
+  /**
+   * 그룹들을 지운다. 실패하면 삭제 창에 무엇이 안 됐는지 띄운다 — 묻지 않고 지우던 길이었으면 그때 처음 창이 열려
+   * 다시 시도하거나 그만둘 수 있다.
+   */
+  async function removeGroups(target: GroupDeleteTarget, mode: GroupRemoveMode) {
+    try {
+      hb.setIsRemovingGroup(true);
+      for (const path of target.paths) {
+        await hb.removeGroupIn(path, mode, target.vaultId);
+      }
+      hb.setSelectedGroupPaths((current) =>
+        current.filter((path) => !target.paths.includes(path)),
+      );
+      hb.setGroupDeleteTarget(null);
+      hb.setGroupDeleteError(null);
+    } catch (error) {
+      hb.setGroupDeleteTarget(target);
+      hb.setGroupDeleteError(
+        error instanceof Error
+          ? error.message
+          : translate("hostBrowser.error.groupDeleteFailed"),
+      );
+    } finally {
+      hb.setIsRemovingGroup(false);
+    }
+  }
+
   function requestDeleteAssets(assetKeys: readonly HomeAssetKey[]) {
     const ordered = orderHomeAssetKeys(assetKeys, hb.visibleAssets);
-    const { hostIds, workspaceIds } = partitionHomeAssetKeys(ordered);
+    const { hostIds } = partitionHomeAssetKeys(ordered);
     hb.setContextMenu(null);
+    // 팀 호스트가 있으면 그 팀의 인증 정보를 먼저 읽고 창을 연다 — 개인 목록에는 팀 것이 없어 "안 쓰게 되는 인증
+    // 정보"를 셀 수 없었다(팀 비밀번호가 남았다). 이 기기 안의 읽기라 창이 늦게 뜨지 않는다.
+    const teamIds = hb.teamIdsOfHosts(hostIds);
+    if (teamIds.length > 0) {
+      void hb.loadTeamCredentials(teamIds).then((teamCredentials) => openDeleteDialog(ordered, teamCredentials));
+      return;
+    }
+    openDeleteDialog(ordered, []);
+  }
+
+  function openDeleteDialog(ordered: HomeAssetKey[], teamCredentials: SecretMetadataRecord[]) {
+    const { hostIds, workspaceIds } = partitionHomeAssetKeys(ordered);
     if (hostIds.length === 1 && workspaceIds.length === 0) {
+      hb.setHostDeleteTeamCredentials(teamCredentials);
+      // 칸은 창이 뜨는 첫 화면부터 맞게 켠다 — 팀 것을 읽고 나서 열면 hb 의 효과가 한 박자 늦게 켠다.
+      hb.setRemoveUnusedSecretsOnHostDelete(
+        hb.getUnusedLocalSecretRefsAfterHostDeletion(hostIds, teamCredentials).length > 0,
+      );
       hb.setHostDeleteTarget(hb.buildHostDeleteTarget(hostIds));
       hb.setHostDeleteError(null);
       return;
@@ -258,11 +338,10 @@ export function HostBrowser({
       }
       return;
     }
-    setMixedRemoveUnusedSecrets(
-      hb.getUnusedLocalSecretRefsAfterHostDeletion(hostIds).length > 0,
-    );
+    const unusedSecretRefs = hb.getUnusedLocalSecretRefsAfterHostDeletion(hostIds, teamCredentials);
+    setMixedRemoveUnusedSecrets(unusedSecretRefs.length > 0);
     mixedDeletedHostIds.current = new Set();
-    setMixedDeleteUnusedLocalSecretRefs(hb.getUnusedLocalSecretRefsAfterHostDeletion(hostIds));
+    setMixedDeleteUnusedLocalSecretRefs(unusedSecretRefs);
     setMixedDeleteAssetKeys(ordered);
     setMixedDeleteError(null);
   }
@@ -349,9 +428,15 @@ export function HostBrowser({
                   onSetSavedWorkspaceFavorite ?? (() => undefined)
                 }
                 onDelete={setWorkspaceDeleteTarget}
+                favoriteHint={
+                  hb.teamOfAsset(`workspace:${selectedWorkspace.id}`)
+                    ? translate("teams.perPerson.favorite")
+                    : null
+                }
+                readOnly={hb.isReadOnlyAsset(`workspace:${selectedWorkspace.id}`)}
               />
             ) : (
-              <HostDetailPanel hb={hb} tmuxPrefixKey={tmuxPrefixKey} />
+              <HostDetailPanel hb={hb} tmuxPrefixKey={tmuxPrefixKey} active={props.active} />
             ))}
           </ErrorBoundary>
         }
@@ -501,7 +586,7 @@ export function HostBrowser({
                   />
 
                   {/* 관리 */}
-                  {contextMenuHostIds.length === 1 ? (
+                  {contextMenuHostIds.length === 1 && !contextMenuAssetsReadOnly ? (
                     <button
                       type="button"
                       className={CTX_ITEM}
@@ -521,7 +606,7 @@ export function HostBrowser({
                         : translate("hostBrowser.menu.edit")}
                     </button>
                   ) : null}
-                  {contextMenuWorkspaces.length === 1 ? (
+                  {contextMenuWorkspaces.length === 1 && !contextMenuAssetsReadOnly ? (
                     <button
                       type="button"
                       className={CTX_ITEM}
@@ -539,20 +624,40 @@ export function HostBrowser({
                         : translate("homeAssets.menu.renameWorkspace")}
                     </button>
                   ) : null}
-                  <button
-                    type="button"
-                    className={CTX_ITEM}
-                    onClick={() => {
-                      void duplicateAssets(contextMenuAssetKeys);
-                    }}
-                  >
-                    <Copy className={CTX_ICON} aria-hidden />
-                    {contextMenuAssetKeys.length === 1
-                      ? translate("common.duplicate")
-                      : translate("hostBrowser.menu.copyMany", {
-                          count: contextMenuAssetKeys.length,
-                        })}
-                  </button>
+                  {contextMenuAssetsReadOnly ? null : (
+                    <button
+                      type="button"
+                      className={CTX_ITEM}
+                      onClick={() => {
+                        void duplicateAssets(contextMenuAssetKeys);
+                      }}
+                    >
+                      <Copy className={CTX_ICON} aria-hidden />
+                      {contextMenuAssetKeys.length === 1
+                        ? translate("common.duplicate")
+                        : translate("hostBrowser.menu.copyMany", {
+                            count: contextMenuAssetKeys.length,
+                          })}
+                    </button>
+                  )}
+                  {showAssetCopy && assetCopy ? (
+                    <button
+                      type="button"
+                      className={CTX_ITEM}
+                      onClick={() => {
+                        hb.setContextMenu(null);
+                        hb.requestVaultCopy({ ...assetCopy, target: null });
+                      }}
+                    >
+                      <Share2 className={CTX_ICON} aria-hidden />
+                      {/* 개인 것은 팀에 내놓는 것이라 "공유", 팀 것은 어디로든 사본이라 "볼트로 복사". */}
+                      {translate(
+                        assetCopySourceVaultId === PERSONAL_VAULT_ID
+                          ? "hostBrowser.menu.share"
+                          : "hostBrowser.menu.copyToVault",
+                      )}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className={CTX_ITEM}
@@ -566,59 +671,153 @@ export function HostBrowser({
                         })}
                   </button>
 
-                  <div
-                    role="separator"
-                    className="my-[0.35rem] h-px bg-[var(--border)]"
-                  />
+                  {contextMenuAssetsReadOnly ? null : (
+                    <>
+                      <div
+                        role="separator"
+                        className="my-[0.35rem] h-px bg-[var(--border)]"
+                      />
 
-                  <button
-                    type="button"
-                    className={CTX_DANGER}
-                    onClick={() => requestDeleteAssets(contextMenuAssetKeys)}
-                  >
-                    <Trash2
-                      className="h-[1.05rem] w-[1.05rem] shrink-0"
-                      aria-hidden
-                    />
-                    {contextMenuAssetKeys.length === 1
-                      ? translate("common.delete")
-                      : translate("homeAssets.menu.deleteMany", {
-                          count: contextMenuAssetKeys.length,
-                        })}
-                  </button>
+                      <button
+                        type="button"
+                        className={CTX_DANGER}
+                        onClick={() => requestDeleteAssets(contextMenuAssetKeys)}
+                      >
+                        <Trash2
+                          className="h-[1.05rem] w-[1.05rem] shrink-0"
+                          aria-hidden
+                        />
+                        {contextMenuAssetKeys.length === 1
+                          ? translate("common.delete")
+                          : translate("homeAssets.menu.deleteMany", {
+                              count: contextMenuAssetKeys.length,
+                            })}
+                      </button>
+                    </>
+                  )}
+                </>
+              ) : contextMenu.kind === "vault" ? (
+                <>
+                  {contextMenuVaultInvitable && hb.onOpenTeamInvite ? (
+                    <button
+                      type="button"
+                      className={CTX_ITEM}
+                      onClick={() => {
+                        hb.setContextMenu(null);
+                        hb.onOpenTeamInvite?.(contextMenu.vaultId);
+                      }}
+                    >
+                      <Link className={CTX_ICON} aria-hidden />
+                      {translate("hostBrowser.vaultMenu.invite")}
+                    </button>
+                  ) : null}
+                  {contextMenuVaultWritable && hb.onCreateHostInVault ? (
+                    <button
+                      type="button"
+                      className={CTX_ITEM}
+                      onClick={() => hb.createHostInVault(contextMenu.vaultId)}
+                    >
+                      <Plus className={CTX_ICON} aria-hidden />
+                      {translate("hostBrowser.vaultMenu.newHost")}
+                    </button>
+                  ) : null}
+                  {contextMenuVaultWritable ? (
+                    <button
+                      type="button"
+                      className={CTX_ITEM}
+                      onClick={() => hb.openCreateGroupInVault(contextMenu.vaultId)}
+                    >
+                      <FolderPlus className={CTX_ICON} aria-hidden />
+                      {translate("hostBrowser.vaultMenu.newGroup")}
+                    </button>
+                  ) : null}
+                  {isTeamVaultId(contextMenu.vaultId) && hb.onManageTeam ? (
+                    <>
+                      {contextMenuVaultWritable || contextMenuVaultInvitable ? (
+                        <div
+                          role="separator"
+                          className="my-[0.35rem] h-px bg-[var(--border)]"
+                        />
+                      ) : null}
+                      <button
+                        type="button"
+                        className={CTX_ITEM}
+                        onClick={() => {
+                          hb.setContextMenu(null);
+                          hb.onManageTeam?.(contextMenu.vaultId);
+                        }}
+                      >
+                        <Users className={CTX_ICON} aria-hidden />
+                        {translate("hostBrowser.vaultMenu.manageTeam")}
+                      </button>
+                    </>
+                  ) : null}
                 </>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    className="flex w-full items-center rounded-[10px] px-[0.9rem] py-[0.7rem] text-left text-[var(--text)] transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--surface-muted)_92%,transparent_8%)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
-                    disabled={contextMenu.groupPaths.length !== 1}
-                    onClick={() => {
-                      const targetGroupPath = contextMenu.groupPaths[0];
-                      hb.setContextMenu(null);
-                      if (!targetGroupPath) {
-                        return;
-                      }
-                      hb.openCreateSubgroupModal(targetGroupPath);
-                    }}
-                  >
-                    {translate("hostBrowser.menu.newSubgroup")}
-                  </button>
-                  <button
-                    type="button"
-                    className="flex w-full items-center rounded-[10px] px-[0.9rem] py-[0.7rem] text-left text-[var(--text)] transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--surface-muted)_92%,transparent_8%)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
-                    disabled={contextMenu.groupPaths.length !== 1}
-                    onClick={() => {
-                      const targetGroupPath = contextMenu.groupPaths[0];
-                      hb.setContextMenu(null);
-                      if (!targetGroupPath) {
-                        return;
-                      }
-                      hb.openRenameGroupModal(targetGroupPath);
-                    }}
-                  >
-                    {translate("hostBrowser.menu.rename")}
-                  </button>
+                  {/* 읽기 전용 팀의 그룹은 만들고 이름 바꾸고 지우지 않는다 — 볼트로 복사(꺼내기)·내보내기만. */}
+                  {contextMenuGroupReadOnly ? null : (
+                    <>
+                      <button
+                        type="button"
+                        className="flex w-full items-center rounded-[10px] px-[0.9rem] py-[0.7rem] text-left text-[var(--text)] transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--surface-muted)_92%,transparent_8%)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                        disabled={contextMenu.groupPaths.length !== 1}
+                        onClick={() => {
+                          const targetGroupPath = contextMenu.groupPaths[0];
+                          hb.setContextMenu(null);
+                          if (!targetGroupPath) {
+                            return;
+                          }
+                          hb.openCreateSubgroupModal(
+                            targetGroupPath,
+                            contextMenu.vaultId,
+                          );
+                        }}
+                      >
+                        {translate("hostBrowser.menu.newSubgroup")}
+                      </button>
+                      <button
+                        type="button"
+                        className="flex w-full items-center rounded-[10px] px-[0.9rem] py-[0.7rem] text-left text-[var(--text)] transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--surface-muted)_92%,transparent_8%)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                        disabled={contextMenu.groupPaths.length !== 1}
+                        onClick={() => {
+                          const targetGroupPath = contextMenu.groupPaths[0];
+                          hb.setContextMenu(null);
+                          if (!targetGroupPath) {
+                            return;
+                          }
+                          hb.openRenameGroupModal(
+                            targetGroupPath,
+                            contextMenu.vaultId,
+                          );
+                        }}
+                      >
+                        {translate("hostBrowser.menu.rename")}
+                      </button>
+                    </>
+                  )}
+                  {showGroupCopy ? (
+                    <button
+                      type="button"
+                      className="flex w-full items-center gap-[0.7rem] rounded-[10px] px-[0.9rem] py-[0.7rem] text-left text-[var(--text)] transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--surface-muted)_92%,transparent_8%)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
+                      disabled={contextMenu.groupPaths.length === 0}
+                      onClick={() => {
+                        hb.setContextMenu(null);
+                        hb.requestVaultCopy({
+                          sourceVaultId: contextMenu.vaultId,
+                          selection: { kind: "groups", groupPaths: contextMenu.groupPaths },
+                          target: null,
+                        });
+                      }}
+                    >
+                      <Share2 className={CTX_ICON} aria-hidden />
+                      {translate(
+                        contextMenu.vaultId === PERSONAL_VAULT_ID
+                          ? "hostBrowser.menu.share"
+                          : "hostBrowser.menu.copyToVault",
+                      )}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="flex w-full items-center gap-[0.7rem] rounded-[10px] px-[0.9rem] py-[0.7rem] text-left text-[var(--text)] transition-colors duration-150 hover:bg-[color-mix(in_srgb,var(--surface-muted)_92%,transparent_8%)] disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
@@ -635,24 +834,35 @@ export function HostBrowser({
                     })}
                   </button>
 
-                  <div
-                    role="separator"
-                    className="my-[0.35rem] h-px bg-[var(--border)]"
-                  />
+                  {contextMenuGroupReadOnly ? null : (
+                    <>
+                      <div
+                        role="separator"
+                        className="my-[0.35rem] h-px bg-[var(--border)]"
+                      />
 
-                  <button
-                    type="button"
-                    className="flex w-full items-center rounded-[10px] px-[0.9rem] py-[0.7rem] text-left text-[var(--danger-text)] transition-colors duration-150 hover:bg-[var(--danger-bg)]"
-                    onClick={() => {
-                      hb.setGroupDeleteTarget(
-                        hb.buildGroupDeleteTarget(contextMenu.groupPaths),
-                      );
-                      hb.setGroupDeleteError(null);
-                      hb.setContextMenu(null);
-                    }}
-                  >
-                    {translate("common.delete")}
-                  </button>
+                      <button
+                        type="button"
+                        className="flex w-full items-center rounded-[10px] px-[0.9rem] py-[0.7rem] text-left text-[var(--danger-text)] transition-colors duration-150 hover:bg-[var(--danger-bg)]"
+                        onClick={() => {
+                          const target = hb.buildGroupDeleteTarget(
+                            contextMenu.groupPaths,
+                            contextMenu.vaultId,
+                          );
+                          hb.setGroupDeleteError(null);
+                          hb.setContextMenu(null);
+                          // 함께 지워질 호스트·Workspace 가 없으면 남길지 물을 것이 없다 — 빈 하위 그룹까지 바로 지운다.
+                          if (target.hostCount + target.workspaceCount === 0) {
+                            void removeGroups(target, "delete-subtree");
+                            return;
+                          }
+                          hb.setGroupDeleteTarget(target);
+                        }}
+                      >
+                        {translate("common.delete")}
+                      </button>
+                    </>
+                  )}
                 </>
               )}
             </div>,
@@ -718,9 +928,10 @@ export function HostBrowser({
                     if (groupModalState.mode === "create") {
                       // parentPath 미지정(루트 + 버튼)이면 store가 currentGroupPath를 쓰고,
                       // 그룹 우클릭 "하위 그룹 생성"이면 그 그룹 아래에 만든다.
-                      await hb.onCreateGroup(
+                      await hb.createGroupIn(
                         hb.newGroupName,
                         groupModalState.parentPath,
+                        groupModalState.vaultId,
                       );
                     } else {
                       const nextGroupPath = normalizeGroupPath(
@@ -728,14 +939,16 @@ export function HostBrowser({
                           ? `${getParentGroupPath(groupModalState.path)}/${hb.newGroupName.trim()}`
                           : hb.newGroupName.trim(),
                       );
-                      await hb.onRenameGroup(
+                      await hb.renameGroupIn(
                         groupModalState.path,
                         hb.newGroupName,
+                        groupModalState.vaultId,
                       );
                       if (nextGroupPath) {
                         hb.applyGroupPathUiMutation(
                           groupModalState.path,
                           nextGroupPath,
+                          groupModalState.vaultId ?? PERSONAL_VAULT_ID,
                         );
                       }
                     }
@@ -788,23 +1001,21 @@ export function HostBrowser({
           onConfirm={async () => {
             try {
               hb.setIsRemovingHost(true);
-              for (const hostId of hostDeleteTarget.hostIds) {
-                await hb.onRemoveHost(hostId);
-              }
+              await hb.onRemoveHosts(hostDeleteTarget.hostIds);
             } catch (error) {
               hb.setHostDeleteError(
                 error instanceof Error
                   ? error.message
                   : translate("hostBrowser.error.hostDeleteFailed"),
               );
+              // 다시 누르거나 닫을 수 있어야 한다 — 지우는 중으로 남으면 창이 잠긴다.
+              hb.setIsRemovingHost(false);
               return;
             }
 
             try {
-              if (hb.removeUnusedSecretsOnHostDelete) {
-                for (const secretRef of hb.hostDeleteUnusedLocalSecretRefs) {
-                  await hb.onRemoveSecret(secretRef);
-                }
+              if (hb.removeUnusedSecretsOnHostDelete && hb.hostDeleteUnusedLocalSecretRefs.length > 0) {
+                await hb.onRemoveSecrets(hb.hostDeleteUnusedLocalSecretRefs);
               }
               hb.clearSelections();
               hb.setHostDeleteTarget(null);
@@ -890,29 +1101,9 @@ export function HostBrowser({
                     variant="secondary"
                     className="min-w-0 flex-1 whitespace-nowrap"
                     disabled={hb.isRemovingGroup}
-                    onClick={async () => {
-                      try {
-                        hb.setIsRemovingGroup(true);
-                        for (const path of groupDeleteTarget.paths) {
-                          await hb.onRemoveGroup(path, "reparent-descendants");
-                        }
-                        hb.setSelectedGroupPaths((current) =>
-                          current.filter(
-                            (path) => !groupDeleteTarget.paths.includes(path),
-                          ),
-                        );
-                        hb.setGroupDeleteTarget(null);
-                        hb.setGroupDeleteError(null);
-                      } catch (error) {
-                        hb.setGroupDeleteError(
-                          error instanceof Error
-                            ? error.message
-                            : translate("hostBrowser.error.groupDeleteFailed"),
-                        );
-                      } finally {
-                        hb.setIsRemovingGroup(false);
-                      }
-                    }}
+                    onClick={() =>
+                      void removeGroups(groupDeleteTarget, "reparent-descendants")
+                    }
                   >
                     {translate("hostBrowser.delete.keepChildren")}
                   </Button>
@@ -920,68 +1111,18 @@ export function HostBrowser({
                     variant="danger"
                     className="min-w-0 flex-1 whitespace-nowrap"
                     disabled={hb.isRemovingGroup}
-                    onClick={async () => {
-                      try {
-                        hb.setIsRemovingGroup(true);
-                        await hb.onRemoveGroup(
-                          groupDeleteTarget.paths[0],
-                          "delete-subtree",
-                        );
-                        for (const path of groupDeleteTarget.paths.slice(1)) {
-                          await hb.onRemoveGroup(path, "delete-subtree");
-                        }
-                        hb.setSelectedGroupPaths((current) =>
-                          current.filter(
-                            (path) => !groupDeleteTarget.paths.includes(path),
-                          ),
-                        );
-                        hb.setGroupDeleteTarget(null);
-                        hb.setGroupDeleteError(null);
-                      } catch (error) {
-                        hb.setGroupDeleteError(
-                          error instanceof Error
-                            ? error.message
-                            : translate("hostBrowser.error.groupDeleteFailed"),
-                        );
-                      } finally {
-                        hb.setIsRemovingGroup(false);
-                      }
-                    }}
+                    onClick={() => void removeGroups(groupDeleteTarget, "delete-subtree")}
                   >
                     {translate("hostBrowser.delete.deleteChildren")}
                   </Button>
                 </>
               ) : (
+                // 빈 그룹(하위 그룹만 있을 수 있다)은 묻지 않고 지운다 — 이 창은 그러다 실패했을 때만 열린다. 다시
+                // 누르면 처음과 같이 하위 그룹까지 지운다.
                 <Button
                   variant="danger"
                   disabled={hb.isRemovingGroup}
-                  onClick={async () => {
-                    try {
-                      hb.setIsRemovingGroup(true);
-                      await hb.onRemoveGroup(
-                        groupDeleteTarget.paths[0],
-                        "reparent-descendants",
-                      );
-                      for (const path of groupDeleteTarget.paths.slice(1)) {
-                        await hb.onRemoveGroup(path, "reparent-descendants");
-                      }
-                      hb.setSelectedGroupPaths((current) =>
-                        current.filter(
-                          (path) => !groupDeleteTarget.paths.includes(path),
-                        ),
-                      );
-                      hb.setGroupDeleteTarget(null);
-                      hb.setGroupDeleteError(null);
-                    } catch (error) {
-                      hb.setGroupDeleteError(
-                        error instanceof Error
-                          ? error.message
-                          : translate("hostBrowser.error.groupDeleteFailed"),
-                      );
-                    } finally {
-                      hb.setIsRemovingGroup(false);
-                    }
-                  }}
+                  onClick={() => void removeGroups(groupDeleteTarget, "delete-subtree")}
                 >
                   {translate("common.delete")}
                 </Button>
@@ -1015,13 +1156,25 @@ export function HostBrowser({
           onConfirm={async () => {
             const failedKeys: HomeAssetKey[] = [];
             setIsMixedDeleting(true);
-            for (const key of mixedDeleteAssetKeys) {
-              const ref = parseHomeAssetKey(key);
+            const targets = mixedDeleteAssetKeys.map((key) => ({ key, ref: parseHomeAssetKey(key) }));
+            // Host는 한 번에 지운다 — 함께 성공하거나 함께 실패한다.
+            const hostTargets = targets.filter(({ ref }) => ref.kind === "host");
+            if (hostTargets.length > 0) {
               try {
-                if (ref.kind === "host") {
-                  await hb.onRemoveHost(ref.id);
+                await hb.onRemoveHosts(hostTargets.map(({ ref }) => ref.id));
+                for (const { ref } of hostTargets) {
                   mixedDeletedHostIds.current.add(ref.id);
-                } else if (onRemoveSavedWorkspace) {
+                }
+              } catch {
+                failedKeys.push(...hostTargets.map(({ key }) => key));
+              }
+            }
+            for (const { key, ref } of targets) {
+              if (ref.kind === "host") {
+                continue;
+              }
+              try {
+                if (onRemoveSavedWorkspace) {
                   await onRemoveSavedWorkspace(ref.id);
                 } else {
                   failedKeys.push(key);
@@ -1036,18 +1189,19 @@ export function HostBrowser({
             const remainingRefs: string[] = [];
             let secretError: unknown;
             if (mixedRemoveUnusedSecrets) {
+              const unusedRefs: string[] = [];
               for (const secretRef of mixedDeleteUnusedLocalSecretRefs) {
                 const stillUsed = latestHosts.current.some((host) =>
                   !mixedDeletedHostIds.current.has(host.id) && getHostSecretRef(host) === secretRef,
                 );
-                if (stillUsed) {
-                  remainingRefs.push(secretRef);
-                  continue;
-                }
+                (stillUsed ? remainingRefs : unusedRefs).push(secretRef);
+              }
+              // 한 번에 지운다 — 하나씩 지우다 화면이 죽자 83개 중 11개만 지워지고 남았다.
+              if (unusedRefs.length > 0) {
                 try {
-                  await hb.onRemoveSecret(secretRef);
+                  await hb.onRemoveSecrets(unusedRefs);
                 } catch (error) {
-                  remainingRefs.push(secretRef);
+                  remainingRefs.push(...unusedRefs);
                   secretError = error;
                 }
               }

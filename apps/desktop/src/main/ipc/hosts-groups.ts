@@ -18,6 +18,8 @@ import { ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import type { MainIpcContext } from "./context";
 import { t } from '../i18n';
+import { PERSONAL_VAULT_ID } from "../vault-catalog";
+import { findCrossVaultReference } from "../vault-references";
 import { logMessage } from "../activity-log-message";
 
 /**
@@ -60,11 +62,32 @@ function normalizeSshDraftForPersistence(
 }
 
 export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
-  ipcMain.handle(ipcChannels.hosts.list, async () => ctx.hosts.list());
+  ipcMain.handle(ipcChannels.hosts.list, async () => ctx.vaults.listHosts());
 
   ipcMain.handle(
     ipcChannels.hosts.create,
-    async (event, draft: HostDraft, secrets?: HostSecretInput) => {
+    async (
+      event,
+      draft: HostDraft,
+      secrets?: HostSecretInput,
+      vaultId?: string | null,
+    ) => {
+      // 만들 볼트(없으면 개인). 팀이면 비밀값도 그 팀 볼트에 둔다 — 개인에 두면 팀원이 못 쓰고
+      // 내 개인 동기화로 올라간다.
+      const scope = vaultId ? ctx.vaults.getScope(vaultId) : ctx.vaults.personal;
+      if (!scope) {
+        throw new Error("Vault not found");
+      }
+      const teamScope = scope === ctx.vaults.personal ? null : scope;
+      // 다른 볼트를 가리키는 참조(점프·터널 호스트·tailnet·AWS 프로필·시작 스니펫·자격 증명)는 받지 않는다.
+      const crossReference = findCrossVaultReference(ctx.vaults, scope, draft);
+      if (crossReference) {
+        throw new Error(t(`teams.crossVault.${crossReference.kind}`));
+      }
+      const persist = (label: string, value: HostSecretInput) =>
+        teamScope
+          ? ctx.persistSecret(label, value, teamScope)
+          : ctx.persistSecret(label, value);
       const hostId = randomUUID();
       // RDP 도 비밀번호를 시크릿 저장소에 둔다. SSH 처럼 키/인증서까지 다루지는 않으므로
       // 관리형 키 해석 없이 비밀번호만 넣는다.
@@ -79,6 +102,14 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
         isSshHostDraft(draft) || isRdpDraft || isVncDraft
           ? (draft.secretRef ?? null)
           : null;
+      if (
+        teamScope &&
+        existingSecretRef &&
+        !teamScope.secretMetadata.getBySecretRef(existingSecretRef)
+      ) {
+        // 저장해 둔 내 자격 증명을 팀 호스트에 걸면 팀원은 못 쓰고, 팀 쪽에 개인 참조가 남는다.
+        throw new Error(t("teams.crossVault.secret"));
+      }
       const resolvedSecrets: HostSecretInput = isSshHostDraft(draft)
         ? {
             ...secrets,
@@ -87,25 +118,24 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
           }
         : {};
       const createdSecretRef = isSshHostDraft(draft)
-        ? await ctx.persistSecret(
-            ctx.describeHostLabel(draft),
-            resolvedSecrets,
-          )
+        ? await persist(ctx.describeHostLabel(draft), resolvedSecrets)
         : passwordKind && secrets?.password
-          ? await ctx.persistSecret(
+          ? await persist(
               ctx.describeHostLabel(draft),
               passwordSecrets(passwordKind, secrets),
             )
           : null;
       const secretRef = createdSecretRef ?? existingSecretRef;
       if (secretRef) {
+        // 이름도 남긴다 — 호스트를 지운 뒤에도 최근 로그가 id 대신 이름을 보인다.
         ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretSaved'), {
           hostId,
+          label: draft.label,
           secretRef,
         });
       }
       const persistedDraft = normalizeSshDraftForPersistence(draft, secretRef);
-      const record = ctx.hosts.create(hostId, persistedDraft, secretRef);
+      const record = ctx.vaults.createHost(scope.id, hostId, persistedDraft, secretRef);
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.hostCreated'), {
         hostId: record.id,
         label: record.label,
@@ -122,10 +152,21 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     ipcChannels.hosts.update,
     async (event, id: string, draft: HostDraft, secrets?: HostSecretInput) => {
-      const current = ctx.hosts.getById(id);
+      const current = ctx.vaults.getHost(id);
       if (!current) {
         throw new Error("Host not found");
       }
+      // 팀 호스트의 비밀값은 그 팀 볼트에 둔다(만들 때와 같다).
+      const vault = ctx.vaults.scopeOfHost(id);
+      const teamScope = vault === ctx.vaults.personal ? null : vault;
+      const crossReference = findCrossVaultReference(ctx.vaults, vault, draft, current);
+      if (crossReference) {
+        throw new Error(t(`teams.crossVault.${crossReference.kind}`));
+      }
+      const persist = (label: string, value: HostSecretInput) =>
+        teamScope
+          ? ctx.persistSecret(label, value, teamScope)
+          : ctx.persistSecret(label, value);
       const isRdpUpdate = isRdpHostDraft(draft) && isRdpHostRecord(current);
       const isVncUpdate = isVncHostDraft(draft) && isVncHostRecord(current);
       const passwordUpdateKind = isRdpUpdate
@@ -139,6 +180,14 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
             ? draft.secretRef
             : (current.secretRef ?? null)
           : null;
+      if (
+        teamScope &&
+        secretRef &&
+        secretRef !== (("secretRef" in current ? current.secretRef : null) ?? null) &&
+        !teamScope.secretMetadata.getBySecretRef(secretRef)
+      ) {
+        throw new Error(t("teams.crossVault.secret"));
+      }
       const shouldReuseCurrentSecretMaterial =
         Boolean(
           secrets &&
@@ -173,29 +222,29 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
           resolvedSecrets.privateKeyPem ||
           resolvedSecrets.certificateText)
       ) {
-        secretRef = await ctx.persistSecret(
-          ctx.describeHostLabel(draft),
-          resolvedSecrets,
-        );
+        secretRef = await persist(ctx.describeHostLabel(draft), resolvedSecrets);
         ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretUpdated'), {
           hostId: id,
+          label: draft.label,
           secretRef,
         });
       } else if (isSshHostDraft(draft) && secrets) {
         secretRef = isSshHostRecord(current) ? (current.secretRef ?? null) : null;
       } else if (passwordUpdateKind && secrets?.password) {
         // 새 비밀번호를 받은 경우에만 다시 저장한다. 비워 두면 기존 ref 를 그대로 유지한다.
-        secretRef = await ctx.persistSecret(
+        secretRef = await persist(
           ctx.describeHostLabel(draft),
           passwordSecrets(passwordUpdateKind, secrets),
         );
         ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretUpdated'), {
           hostId: id,
+          label: draft.label,
           secretRef,
         });
       }
       const persistedDraft = normalizeSshDraftForPersistence(draft, secretRef);
-      const record = ctx.hosts.update(id, persistedDraft, secretRef);
+      // 팀 호스트면 agent forwarding·테마는 내 칸으로 가고 나머지만 팀 레코드로 저장된다.
+      const record = ctx.vaults.updateHost(id, persistedDraft, secretRef);
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.hostUpdated'), {
         hostId: record.id,
         label: record.label,
@@ -209,16 +258,20 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(ipcChannels.hosts.remove, async (event, id: string) => {
-    const current = ctx.hosts.getById(id);
-    ctx.syncOutbox.upsertDeletion("hosts", id);
-    ctx.hosts.remove(id);
-    if (current) {
+  // 여러 개를 한 번에 받는다. 하나씩 부르면 지울 때마다 상태 파일 쓰기·동기화·창 알림이 한 바퀴씩 돌아서, 호스트
+  // 169개를 지우는 데 1분이 걸렸다. 기록은 호스트마다 남긴다.
+  ipcMain.handle(ipcChannels.hosts.remove, async (event, ids: string[]) => {
+    const removed = ctx.vaults.removeHosts(
+      Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [],
+    );
+    for (const { host, vaultId } of removed) {
+      // 지운 뒤에는 볼트를 찾을 수 없다 — 기록에 실어 팀 기록이 가른다.
       ctx.activityLogs.append("warn", "audit", logMessage('hostsIpc.hostDeleted'), {
-        hostId: current.id,
-        label: current.label,
-        kind: current.kind,
-        target: ctx.describeHostTarget(current),
+        vaultId,
+        hostId: host.id,
+        label: host.label,
+        kind: host.kind,
+        target: ctx.describeHostTarget(host),
       });
     }
     ctx.queueSync();
@@ -228,7 +281,17 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     ipcChannels.hosts.setFavorite,
     async (event, id: string, favorite: boolean) => {
-      const record = ctx.hosts.setFavorite(id, favorite);
+      const record = ctx.vaults.setHostFavorite(id, favorite);
+      ctx.queueSync();
+      ctx.emitWorkspaceChanged?.(event?.sender);
+      return record;
+    },
+  );
+
+  ipcMain.handle(
+    ipcChannels.hosts.setLoginUsername,
+    async (event, id: string, username: string) => {
+      const record = ctx.vaults.setHostLoginUsername(id, username);
       ctx.queueSync();
       ctx.emitWorkspaceChanged?.(event?.sender);
       return record;
@@ -238,7 +301,7 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     ipcChannels.hosts.setTerminalTheme,
     async (event, id: string, terminalThemeId: TerminalThemeId | null) => {
-      const record = ctx.hosts.setTerminalTheme(id, terminalThemeId);
+      const record = ctx.vaults.setHostTerminalTheme(id, terminalThemeId);
       ctx.queueSync();
       ctx.emitWorkspaceChanged?.(event?.sender);
       return record;
@@ -248,7 +311,7 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     ipcChannels.hosts.setDetectedOs,
     async (event, id: string, detectedOs: HostDetectedOs | null) => {
-      const record = ctx.hosts.setDetectedOs(id, detectedOs);
+      const record = ctx.vaults.setHostDetectedOs(id, detectedOs);
       ctx.queueSync();
       ctx.emitWorkspaceChanged?.(event?.sender);
       return record;
@@ -257,11 +320,26 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
 
   ipcMain.handle(ipcChannels.groups.list, async () => ctx.groups.list());
 
+  // 그룹은 볼트마다 따로 있다. vaultId 가 없거나 개인이면 지금과 같은 개인 저장소를 쓴다(옛 호출 그대로).
+  // 팀이면 그 팀 묶음의 저장소와 삭제 대기열로 — 그룹을 지우거나 옮길 때 함께 바뀌는 호스트·워크스페이스도
+  // 같은 볼트 안의 것이다(저장소가 자기 볼트 뿌리만 본다).
+  const groupVault = (vaultId?: string | null) => {
+    if (!vaultId || vaultId === PERSONAL_VAULT_ID) {
+      return { groups: ctx.groups, syncOutbox: ctx.syncOutbox };
+    }
+    const scope = ctx.vaults.getScope(vaultId);
+    if (!scope) {
+      throw new Error(t("teams.notOnDevice"));
+    }
+    return { groups: scope.groups, syncOutbox: scope.syncOutbox };
+  };
+
   ipcMain.handle(
     ipcChannels.groups.create,
-    async (event, name: string, parentPath?: string | null) => {
-      const group = ctx.groups.create(randomUUID(), name, parentPath);
+    async (event, name: string, parentPath?: string | null, vaultId?: string | null) => {
+      const group = groupVault(vaultId).groups.create(randomUUID(), name, parentPath);
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.groupCreated'), {
+        vaultId: vaultId ?? null,
         groupId: group.id,
         name: group.name,
         path: group.path,
@@ -275,18 +353,20 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
 
   ipcMain.handle(
     ipcChannels.groups.remove,
-    async (event, path: string, mode: GroupRemoveMode) => {
-      const result = ctx.groups.remove(path, mode);
+    async (event, path: string, mode: GroupRemoveMode, vaultId?: string | null) => {
+      const vault = groupVault(vaultId);
+      const result = vault.groups.remove(path, mode);
       for (const groupId of result.removedGroupIds) {
-        ctx.syncOutbox.upsertDeletion("groups", groupId);
+        vault.syncOutbox.upsertDeletion("groups", groupId);
       }
       for (const hostId of result.removedHostIds) {
-        ctx.syncOutbox.upsertDeletion("hosts", hostId);
+        vault.syncOutbox.upsertDeletion("hosts", hostId);
       }
       for (const workspaceId of result.removedWorkspaceIds) {
-        ctx.syncOutbox.upsertDeletion("workspaces", workspaceId);
+        vault.syncOutbox.upsertDeletion("workspaces", workspaceId);
       }
       ctx.activityLogs.append("warn", "audit", logMessage('hostsIpc.groupDeleted'), {
+        vaultId: vaultId ?? null,
         path,
         mode,
         removedGroupCount: result.removedGroupIds.length,
@@ -305,9 +385,15 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
 
   ipcMain.handle(
     ipcChannels.groups.move,
-    async (event, path: string, targetParentPath: string | null) => {
-      const result = ctx.groups.move(path, targetParentPath);
+    async (event, path: string, targetParentPath: string | null, vaultId?: string | null) => {
+      const vault = groupVault(vaultId);
+      const { removedGroupIds, ...result } = vault.groups.move(path, targetParentPath);
+      // 같은 경로라 하나로 합치며 뺀 그룹은 지우기처럼 지움 기록을 남긴다.
+      if (removedGroupIds.length > 0) {
+        vault.syncOutbox.upsertDeletions("groups", removedGroupIds);
+      }
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.groupMoved'), {
+        vaultId: vaultId ?? null,
         path,
         targetParentPath: targetParentPath ?? null,
         nextPath: result.nextPath,
@@ -320,10 +406,10 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
 
   ipcMain.handle(
     ipcChannels.groups.setOrder,
-    async (event, assignments: Array<{ id: string; sortRank: number }>) => {
+    async (event, assignments: Array<{ id: string; sortRank: number }>, vaultId?: string | null) => {
       // 삭제가 아니므로 outbox 툼스톤은 없다 — create/move/rename 과 같이 queueSync 가
       // 다음 push 에서 바뀐 레코드를 실어 간다.
-      const groups = ctx.groups.setSortRanks(assignments);
+      const groups = groupVault(vaultId).groups.setSortRanks(assignments);
       ctx.queueSync();
       ctx.emitWorkspaceChanged?.(event?.sender);
       return groups;
@@ -332,9 +418,15 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
 
   ipcMain.handle(
     ipcChannels.groups.rename,
-    async (event, path: string, name: string) => {
-      const result = ctx.groups.rename(path, name);
+    async (event, path: string, name: string, vaultId?: string | null) => {
+      const vault = groupVault(vaultId);
+      const { removedGroupIds, ...result } = vault.groups.rename(path, name);
+      // 같은 경로라 하나로 합치며 뺀 그룹은 지우기처럼 지움 기록을 남긴다.
+      if (removedGroupIds.length > 0) {
+        vault.syncOutbox.upsertDeletions("groups", removedGroupIds);
+      }
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.groupRenamed'), {
+        vaultId: vaultId ?? null,
         path,
         nextPath: result.nextPath,
         name,

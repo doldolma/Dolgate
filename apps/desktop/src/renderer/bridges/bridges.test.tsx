@@ -1,9 +1,10 @@
-import { render, waitFor } from '@testing-library/react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuthState } from '@shared';
 import { AuthBootstrapBridge } from './AuthBootstrapBridge';
 import { DesktopEventBridge } from './DesktopEventBridge';
 import { DesktopStateBridge } from './DesktopStateBridge';
+import { noteWindowVisible, usePageVisible } from '../controllers/usePageVisible';
 
 const mocks = vi.hoisted(() => {
   const listeners = {
@@ -279,6 +280,34 @@ describe('renderer bridges', () => {
     expect(onWindowState).not.toHaveBeenCalledWith({ isMaximized: true });
     expect(latestOnUpdateState).toHaveBeenCalledWith({ status: 'available' });
     expect(latestOnWindowState).toHaveBeenCalledWith({ isMaximized: true });
+  });
+
+  // 창을 내리면 메인이 창 상태로 알린다 — 주기적으로 서버에 묻는 화면들(usePageVisible)이 그것을 보고 쉰다.
+  it('passes whether the window is shown on to the screens that pause while it is not', async () => {
+    mocks.desktopApi.window.getState.mockResolvedValueOnce({ isMaximized: false, isFullScreen: false, isVisible: false });
+    const visible = renderHook(() => usePageVisible());
+    try {
+      render(
+        <DesktopStateBridge
+          loadSettings={vi.fn().mockResolvedValue(undefined)}
+          onLoginServerSettingsReady={vi.fn()}
+          onUpdateState={vi.fn()}
+          onWindowState={vi.fn()}
+        />,
+      );
+      await waitFor(() => expect(visible.result.current).toBe(false));
+
+      act(() => mocks.listeners.windowState?.({ isMaximized: false, isFullScreen: false, isVisible: true }));
+      expect(visible.result.current).toBe(true);
+      act(() => mocks.listeners.windowState?.({ isMaximized: false, isFullScreen: false, isVisible: false }));
+      expect(visible.result.current).toBe(false);
+      // 모르면(예전 모양) 보이는 것으로 둔다.
+      act(() => mocks.listeners.windowState?.({ isMaximized: true }));
+      expect(visible.result.current).toBe(true);
+    } finally {
+      act(() => noteWindowVisible(true));
+      visible.unmount();
+    }
   });
 
   it('bootstraps auth only once across rerenders', async () => {

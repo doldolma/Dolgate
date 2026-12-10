@@ -18,6 +18,7 @@ import {
   encodeStreamFrame,
 } from "./core-framing";
 import { resolveDesktopRepoRoot } from "./repo-root";
+import { HostGoneError } from "./host-gone-error";
 import { t } from "./i18n";
 import { logMessage } from "./activity-log-message";
 
@@ -1047,6 +1048,22 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "unknown error";
 }
 
+/**
+ * 코어가 오류에 실은 점프 깊이(대상에서 거꾸로 센 홉 수 — 그 점프 홉에서 실패했다). 없으면 0.
+ * 응답을 기다리던 요청(SFTP 접속 등)이 받는 Error 에 붙여 둔다 — 문구를 뜯지 않고 어느 홉인지 안다.
+ */
+export function jumpDepthOfCoreError(error: unknown): number {
+  const depth = (error as { jumpDepth?: unknown } | null)?.jumpDepth;
+  return typeof depth === "number" && Number.isInteger(depth) && depth > 0 ? depth : 0;
+}
+
+function withJumpDepth(error: Error, jumpDepth: unknown): Error {
+  if (typeof jumpDepth === "number" && Number.isInteger(jumpDepth) && jumpDepth > 0) {
+    Object.assign(error, { jumpDepth });
+  }
+  return error;
+}
+
 export class CoreManager {
   constructor(
     private readonly appendLog?: (entry: ActivityLogInput) => void,
@@ -1129,6 +1146,27 @@ export class CoreManager {
     string,
     PortForwardRuntimeRecord
   >();
+  /**
+   * 앱이 닫는 연결의 까닭(팀에서 빠짐 등) — 세션·SFTP·컨테이너 끝점·포워딩 규칙 id 마다. 닫힘 이벤트에
+   * `closedNotice` 로 실어 화면이 그 자리에 보이게 하고, 기록의 끊긴 까닭으로도 쓴다.
+   */
+  private readonly closeNotices = new Map<string, string>();
+  /**
+   * 붙는 중인 SFTP·컨테이너 끝점 — 코어가 '붙었다'고 답하기 전이라 위의 끝점 표에 아직 없다. 팀에서 빠지면 이것도 끊어야
+   * 한다(`closeHostConnections`). 끊었으면 notice 에 까닭을 둔다 — 붙는 요청은 그 까닭으로 끝나고, 늦게 '붙었다'가 와도
+   * 적지 않고 끊는다.
+   */
+  private readonly connectingEndpoints = new Map<
+    string,
+    { kind: "sftp" | "containers"; hostId: string; notice: string | null }
+  >();
+  /**
+   * 그 호스트가 아직 볼트에 있는지(메인이 단다). 다이얼 직전에 묻는다 — IPC 는 처음에 호스트를 찾고 시작하지만, AWS·키체인을
+   * 기다리는 사이 팀에서 빠지면 그 연결은 아직 어디에도 적히지 않아 닫기가 닿지 않는다. 모든 연결이 지나는 마지막 자리다.
+   */
+  private hostPresent: ((hostId: string) => boolean) | null = null;
+  /** 팀에서 빠져 닫은 호스트의 까닭 — 그 뒤 다이얼을 막을 때 같은 문구로 말한다. */
+  private readonly goneHostNotices = new Map<string, string>();
   private readonly pendingResponses = new Map<
     string,
     PendingResponse<Record<string, unknown>>
@@ -1373,10 +1411,19 @@ export class CoreManager {
       this.windows.delete(window);
       this.windowsByWebContentsId.delete(ownerWebContentsId);
       this.disconnectSessionsOwnedBy(ownerWebContentsId);
-      void this.disconnectSftpResourcesOwnedBy(ownerWebContentsId);
-      void this.releaseContainerSubscriptionsOwnedBy(ownerWebContentsId);
-      void this.stopContainerTunnelsOwnedBy(ownerWebContentsId);
+      this.releaseRendererResources(ownerWebContentsId);
     });
+  }
+
+  /**
+   * 그 창의 화면이 쥐고 있던 것(SFTP 연결·전송, 컨테이너 구독, 임시 터널)을 놓는다. 화면 프로세스만 죽어 같은 창을
+   * 다시 불러올 때도 부른다(renderer-recovery.ts) — 새 화면은 이것들을 모른다. 터미널 세션은 놓지 않는다: 새 화면이
+   * 부트스트랩에서 이 창의 탭으로 되찾는다(listTabs).
+   */
+  releaseRendererResources(ownerWebContentsId: number): void {
+    void this.disconnectSftpResourcesOwnedBy(ownerWebContentsId);
+    void this.releaseContainerSubscriptionsOwnedBy(ownerWebContentsId);
+    void this.stopContainerTunnelsOwnedBy(ownerWebContentsId);
   }
 
   runWithSessionOwner<T>(
@@ -1722,6 +1769,13 @@ export class CoreManager {
       windowsHide: true,
     });
 
+    // 코어가 죽은 뒤 그 죽음(exit)을 처리하기 전에 쓰면 EPIPE 가 난다 — 그 사이 stdin 은 아직 쓸 수 있는 것으로 보여
+    // writableCoreStdin 이 못 막는다. 받지 않으면 잡히지 않은 예외가 되어 Electron 기본 알림 창이 메인을 멈춘다(코어가 죽은
+    // 직후 RDP 통로 정리가 쓰다가 실제로 멈췄다). 정리는 아래 exit 처리기가 한다 — 여기서는 남기기만 한다.
+    this.process.stdin.on("error", (error: NodeJS.ErrnoException) => {
+      console.warn(`[ssh-core] input stream failed (${error.code ?? error.message}); the core is gone`);
+    });
+
     // tailnet 설정은 다른 어떤 요청보다 먼저 보낸다. 코어가 설정을 모르면 tailnet 을 지정한
     // 호스트 연결이 노드를 만들 수 없다. 같은 stdin 파이프라 순서가 곧 보장이고, 코어가 다시
     // 떠도(크래시·재시작) 여기를 다시 지나므로 매번 최신 설정으로 복구된다.
@@ -1807,6 +1861,7 @@ export class CoreManager {
       suppressReadyFailureEvent?: boolean;
     } = {},
   ): Promise<{ sessionId: string; ready?: Promise<void> }> {
+    this.assertHostStillPresent(payload.hostId);
     await this.start();
     // 세션 ID는 Electron 쪽에서 먼저 발급해서 탭과 SSH 세션을 동일한 식별자로 묶는다.
     const sessionId = randomUUID();
@@ -2089,18 +2144,36 @@ export class CoreManager {
     runtimeCommand: string | null;
     unsupportedReason: string | null;
   }> {
+    this.assertHostStillPresent(payload.hostId);
     await this.start();
     const { endpointId, hostId, ...connectPayload } = payload;
-    const response = await this.requestResponse<Record<string, unknown>>(
-      {
-        id: randomUUID(),
-        type: "containersConnect",
-        endpointId,
-        payload: connectPayload,
-      },
-      ["containersConnected"],
-      { timeoutMs: 120000 },
-    );
+    const connecting = { kind: "containers" as const, hostId, notice: null as string | null };
+    this.connectingEndpoints.set(endpointId, connecting);
+    let response: Record<string, unknown>;
+    try {
+      response = await this.requestResponse<Record<string, unknown>>(
+        {
+          id: randomUUID(),
+          type: "containersConnect",
+          endpointId,
+          payload: connectPayload,
+        },
+        ["containersConnected"],
+        { timeoutMs: 120000 },
+      );
+    } catch (error) {
+      // 팀에서 빠져 끊었다 — 코어가 낸 취소 문구 대신 그 까닭으로 끝낸다.
+      throw connecting.notice ? new HostGoneError(connecting.notice) : error;
+    } finally {
+      if (this.connectingEndpoints.get(endpointId) === connecting) {
+        this.connectingEndpoints.delete(endpointId);
+      }
+    }
+    if (connecting.notice) {
+      // 끊기보다 코어가 먼저 붙었다 — 적지 않고 끊는다(끊김을 기다리지 않는다 — 까닭은 이미 정해졌다).
+      void this.containersDisconnect(endpointId).catch(() => undefined);
+      throw new HostGoneError(connecting.notice);
+    }
     const runtime =
       response.runtime === "docker" || response.runtime === "podman"
         ? (response.runtime as HostContainerRuntime)
@@ -2132,6 +2205,7 @@ export class CoreManager {
     this.containerEndpoints.delete(endpointId);
     this.containerNamesByEndpointId.delete(endpointId);
     if (!this.process) {
+      this.closeNotices.delete(endpointId);
       return;
     }
     await this.start();
@@ -2512,6 +2586,7 @@ export class CoreManager {
     /** 원격 셸 종류. Windows 인스턴스는 "powershell" — 코어가 셸 통합 시도 여부를 여기서 정한다. */
     shellKind?: string;
   }): Promise<{ sessionId: string }> {
+    this.assertHostStillPresent(payload.hostId);
     await this.start();
     const sessionId = randomUUID();
     this.assignCurrentSessionOwner(sessionId);
@@ -2596,6 +2671,7 @@ export class CoreManager {
     /** 원격 셸 종류. Windows 인스턴스는 "powershell" — 서버의 ssh-core 가 셸 통합 판단에 쓴다. */
     shellKind?: string;
   }): Promise<{ sessionId: string }> {
+    this.assertHostStillPresent(payload.hostId);
     const sessionId = randomUUID();
     const ownerWebContentsId = this.sessionOwnerStorage.getStore();
     const startupCommand = this.normalizeStartupCommand(payload.startupCommand);
@@ -3268,6 +3344,7 @@ export class CoreManager {
       transport?: PortForwardTransport;
     },
   ): Promise<PortForwardRuntimeRecord> {
+    this.assertHostStillPresent(payload.hostId);
     await this.start();
     const baseRuntime: PortForwardRuntimeRecord = {
       ruleId: payload.ruleId,
@@ -3325,6 +3402,7 @@ export class CoreManager {
       transport?: PortForwardTransport;
     },
   ): Promise<PortForwardRuntimeRecord> {
+    this.assertHostStillPresent(payload.hostId);
     await this.start();
     const baseRuntime: PortForwardRuntimeRecord = {
       ruleId: payload.ruleId,
@@ -3427,6 +3505,16 @@ export class CoreManager {
   }
 
   async stopPortForward(ruleId: string): Promise<void> {
+    // 앱이 멈추는 까닭은 이번 멈춤에만 쓴다 — 실패해도 남기지 않는다(같은 규칙의 다음 멈춤에 묻어나지 않게).
+    const notice = this.closeNotices.get(ruleId);
+    try {
+      await this.stopPortForwardWith(ruleId, notice);
+    } finally {
+      this.closeNotices.delete(ruleId);
+    }
+  }
+
+  private async stopPortForwardWith(ruleId: string, notice: string | undefined): Promise<void> {
     if (!this.process) {
       this.portForwardDefinitions.delete(ruleId);
       this.portForwardRuntimes.delete(ruleId);
@@ -3453,7 +3541,7 @@ export class CoreManager {
         ...runtime,
         status: "stopped",
         updatedAt: new Date().toISOString(),
-        message: undefined,
+        message: notice,
       });
       this.broadcastPortForwardEvent({
         runtime: this.portForwardRuntimes.get(ruleId)!,
@@ -3468,10 +3556,13 @@ export class CoreManager {
       hostId: string;
     },
   ): Promise<SftpEndpointSummary> {
+    this.assertHostStillPresent(payload.hostId);
     this.assignCurrentSftpEndpointOwner(payload.endpointId);
     await this.start();
     const { endpointId, ...connectPayload } = payload;
     this.startSftpLifecycle(payload);
+    const connecting = { kind: "sftp" as const, hostId: payload.hostId, notice: null as string | null };
+    this.connectingEndpoints.set(endpointId, connecting);
     try {
       const requestId = randomUUID();
       const response = await this.requestResponse<{
@@ -3486,6 +3577,11 @@ export class CoreManager {
         },
         ["sftpConnected"],
       );
+      if (connecting.notice) {
+        // 붙는 사이 팀에서 빠졌다. 끊기보다 코어가 먼저 붙었다 — 적지 않고 끊는다.
+        void this.cancelConnectingEndpoint("sftp", endpointId);
+        throw new HostGoneError(connecting.notice);
+      }
 
       const summary: SftpEndpointSummary = {
         id: endpointId,
@@ -3504,8 +3600,46 @@ export class CoreManager {
       void this.cleanupSftpPartialRecordsForHost(payload.hostId, endpointId);
       return summary;
     } catch (error) {
+      if (connecting.notice) {
+        // 팀에서 빠져 앱이 끊었다 — 실패가 아니라 닫힘이고, 코어의 취소 문구 대신 그 까닭으로 끝낸다.
+        this.finalizeSftpLifecycle(endpointId, "closed", connecting.notice);
+        throw new HostGoneError(connecting.notice);
+      }
       this.finalizeSftpLifecycle(endpointId, "error", toErrorMessage(error));
       throw error;
+    } finally {
+      if (this.connectingEndpoints.get(endpointId) === connecting) {
+        this.connectingEndpoints.delete(endpointId);
+      }
+    }
+  }
+
+  /**
+   * 붙는 중인 끝점을 코어에서 끊는다 — 코어는 붙는 중 작업과 그 물음을 함께 접는다(`starting.Cancel`). 아직 적히지 않은
+   * 끝점이라 `sftpDisconnect` 를 쓰지 않는다(그것은 적힌 끝점만 끊는다).
+   */
+  private async cancelConnectingEndpoint(
+    kind: "sftp" | "containers",
+    endpointId: string,
+  ): Promise<void> {
+    if (kind === "containers") {
+      await this.containersDisconnect(endpointId).catch(() => undefined);
+      return;
+    }
+    try {
+      await this.requestResponse(
+        {
+          id: randomUUID(),
+          type: "sftpDisconnect",
+          endpointId,
+          payload: {},
+        },
+        ["sftpDisconnected"],
+      );
+    } catch {
+      // 코어가 이미 내려갔으면 붙는 요청도 함께 끝났다.
+    } finally {
+      this.closeNotices.delete(endpointId);
     }
   }
 
@@ -3525,11 +3659,13 @@ export class CoreManager {
         ["sftpDisconnected"],
       );
       this.sftpEndpoints.delete(endpointId);
-      this.finalizeSftpLifecycle(endpointId, "closed", null);
+      this.finalizeSftpLifecycle(endpointId, "closed", this.closeNotices.get(endpointId) ?? null);
       this.sftpEndpointOwnerById.delete(endpointId);
     } catch (error) {
       this.finalizeSftpLifecycle(endpointId, "error", toErrorMessage(error));
       throw error;
+    } finally {
+      this.closeNotices.delete(endpointId);
     }
   }
 
@@ -4404,6 +4540,87 @@ export class CoreManager {
     }
   }
 
+  /**
+   * 이 호스트들의 연결을 모두 닫는다 — 터미널(탭)·SFTP·컨테이너·포워딩. 팀에서 빠지면 그 팀 호스트의 것을
+   * 닫는다(팀 볼트를 지우기 전에 부른다). notice 는 화면이 그 자리에 보일 까닭이자 기록의 끊긴 까닭이다.
+   * 닫기를 건 연결 수를 돌려준다.
+   */
+  closeHostConnections(hostIds: ReadonlySet<string>, notice: string): number {
+    for (const hostId of hostIds) {
+      this.goneHostNotices.set(hostId, notice);
+    }
+    let closed = 0;
+    for (const [sessionId, tab] of Array.from(this.tabs)) {
+      if (tab.hostId && hostIds.has(tab.hostId)) {
+        this.closeNotices.set(sessionId, notice);
+        this.disconnect(sessionId);
+        closed += 1;
+      }
+    }
+    for (const [endpointId, endpoint] of Array.from(this.sftpEndpoints)) {
+      if (hostIds.has(endpoint.hostId)) {
+        this.closeNotices.set(endpointId, notice);
+        void this.sftpDisconnect(endpointId).catch(() => undefined);
+        closed += 1;
+      }
+    }
+    for (const [endpointId, endpoint] of Array.from(this.containerEndpoints)) {
+      if (hostIds.has(endpoint.hostId)) {
+        this.closeNotices.set(endpointId, notice);
+        void this.containersDisconnect(endpointId).catch(() => undefined);
+        closed += 1;
+      }
+    }
+    // 붙는 중인 SFTP·컨테이너 — 위의 표에는 '붙었다' 뒤에야 오른다. 그대로 두면 호스트 키 물음에 답하거나 느린 서버가 답한
+    // 뒤 빠진 팀 호스트에 붙는다. 코어에 끊기를 보내면 붙는 중 작업과 물음까지 접힌다.
+    for (const [endpointId, connecting] of Array.from(this.connectingEndpoints)) {
+      if (hostIds.has(connecting.hostId) && !connecting.notice) {
+        connecting.notice = notice;
+        this.closeNotices.set(endpointId, notice);
+        void this.cancelConnectingEndpoint(connecting.kind, endpointId);
+        closed += 1;
+      }
+    }
+    for (const runtime of this.listPortForwardRuntimes()) {
+      if (hostIds.has(runtime.hostId) && (runtime.status === "starting" || runtime.status === "running")) {
+        this.closeNotices.set(runtime.ruleId, notice);
+        void this.stopPortForward(runtime.ruleId).catch(() => undefined);
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
+  /** 다이얼 직전 확인에 쓸 '호스트가 볼트에 있는가'를 단다(메인이 볼트 목록으로). */
+  setHostPresence(isPresent: (hostId: string) => boolean): void {
+    this.hostPresent = isPresent;
+  }
+
+  /**
+   * 다이얼 직전 — 그 호스트가 볼트에서 사라졌으면 붙지 않는다. 팀에서 빠져 닫은 호스트면 그 까닭으로, 아니면(지움)
+   * IPC 와 같은 'Host not found' 로 멈춘다. 호스트가 없는 연결(로컬 셸·시리얼)은 보지 않는다.
+   */
+  private assertHostStillPresent(hostId: string | null | undefined): void {
+    if (!hostId || !this.hostPresent || this.hostPresent(hostId)) {
+      return;
+    }
+    throw new HostGoneError(this.goneHostNotices.get(hostId) ?? "Host not found");
+  }
+
+  /**
+   * 앱이 닫는 연결의 닫힘 이벤트에 그 까닭을 싣는다. 까닭이 없으면 그대로다. 붙는 중에 끊은 끝점은 끊김과 붙는 요청의 오류가
+   * 순서 없이 오므로, 그 요청이 끝날 때까지 끝점에 남긴 까닭도 본다.
+   */
+  private withCloseNotice(
+    event: CoreEvent<Record<string, unknown>>,
+    id: string | undefined,
+  ): CoreEvent<Record<string, unknown>> {
+    const notice = id
+      ? (this.closeNotices.get(id) ?? this.connectingEndpoints.get(id)?.notice ?? undefined)
+      : undefined;
+    return notice ? { ...event, payload: { ...event.payload, message: notice, closedNotice: notice } } : event;
+  }
+
   /** 임시 컨테이너 터널의 주인을 기록한다. 시작한 IPC 가 부른다. */
   registerContainerTunnelOwner(
     ruleId: string,
@@ -4562,12 +4779,14 @@ export class CoreManager {
       this.sessionTransportById.delete(sessionId);
       this.tmuxControlSessionIds.delete(sessionId);
       this.tabs.delete(sessionId);
+      // 앱이 닫는 것이면(팀에서 빠짐 등) 그 까닭을 싣는다. 코어가 뒤에 보내는 닫힘에도 실어야 하므로 아직 지우지 않는다.
+      const notice = this.closeNotices.get(sessionId);
       this.broadcastTerminalEvent({
         type: "closed",
         sessionId,
-        payload: {
-          message: "client requested disconnect",
-        },
+        payload: notice
+          ? { message: notice, closedNotice: notice }
+          : { message: "client requested disconnect" },
       });
       this.sessionOwnerById.delete(sessionId);
       // **로컬 정리만 하면 붙는 중인 연결이 그대로 살아남는다.**
@@ -4953,7 +5172,9 @@ export class CoreManager {
           : event.type === "portForwardStopped"
             ? "stopped"
             : "error";
-      const runtime = this.buildForwardRuntime(ruleId, event.payload, status);
+      const built = this.buildForwardRuntime(ruleId, event.payload, status);
+      const notice = status === "stopped" ? this.closeNotices.get(ruleId) : undefined;
+      const runtime = notice ? { ...built, message: notice } : built;
       if (status === "stopped") {
         this.portForwardDefinitions.delete(ruleId);
       }
@@ -4990,8 +5211,12 @@ export class CoreManager {
           this.containerEndpoints.delete(event.endpointId);
           this.containerNamesByEndpointId.delete(event.endpointId);
           const lifecycleId = this.getContainerLifecycleId(event.endpointId);
+          // 붙는 중에 팀에서 빠져 끊은 것 — 붙는 요청의 오류도 실패가 아니라 그 까닭의 닫힘이다.
+          const abortNotice = this.connectingEndpoints.get(event.endpointId)?.notice ?? null;
           if (lifecycleId) {
-            if (event.type === "containersError") {
+            if (event.type === "containersError" && abortNotice) {
+              this.finalizeContainerLifecycleForScope(event.endpointId, lifecycleId, abortNotice);
+            } else if (event.type === "containersError") {
               this.failContainerLifecycleForScope(
                 event.endpointId,
                 String(
@@ -4999,17 +5224,21 @@ export class CoreManager {
                 ),
               );
             } else {
+              const notice = this.closeNotices.get(event.endpointId);
               this.finalizeContainerLifecycleForScope(
                 event.endpointId,
                 lifecycleId,
-                typeof event.payload.message === "string"
-                  ? event.payload.message
-                  : null,
+                notice ?? (typeof event.payload.message === "string" ? event.payload.message : null),
               );
             }
           }
         }
-        this.broadcastTerminalEvent(event);
+        this.broadcastTerminalEvent(
+          event.type === "containersConnected" ? event : this.withCloseNotice(event, event.endpointId),
+        );
+        if (event.type !== "containersConnected") {
+          this.closeNotices.delete(event.endpointId);
+        }
         return;
       }
       if (
@@ -5019,12 +5248,23 @@ export class CoreManager {
       ) {
         return;
       }
-      this.broadcastTerminalEvent(event);
+      this.broadcastTerminalEvent(
+        event.type === "sftpDisconnected" || event.type === "sftpError"
+          ? this.withCloseNotice(event, event.endpointId)
+          : event,
+      );
       return;
     }
 
     if (event.sessionId) {
       const existing = this.tabs.get(event.sessionId);
+      // 앱이 까닭과 함께 이미 닫은 붙는 중 세션이다(팀에서 빠짐 — `disconnect` 가 그 까닭으로 '닫힘'을 먼저 보냈다). 코어는 붙는 중
+      // 연결을 접으며 취소 오류를 뒤늦게 보내고 '닫힘'은 보내지 않는다 — 그 오류를 넘기면 화면의 까닭이 '연결을 그만뒀습니다'로
+      // 덮인다. 넘기지 않고, 남겨 둔 까닭도 여기서 지운다.
+      if (!existing && event.type === "error" && this.closeNotices.has(event.sessionId)) {
+        this.closeNotices.delete(event.sessionId);
+        return;
+      }
       const transport = this.sessionTransportById.get(event.sessionId) ?? "ssh";
       const isAwsSession =
         transport === "aws-ssm" || transport === "aws-ssm-server-proxy";
@@ -5042,6 +5282,8 @@ export class CoreManager {
       }
       if (existing) {
         if (event.type === "closed") {
+          const closing = this.withCloseNotice(event, event.sessionId);
+          this.closeNotices.delete(event.sessionId);
           this.clearPendingStartupCommand(event.sessionId);
           this.sessionTransportById.delete(event.sessionId);
           this.tmuxControlSessionIds.delete(event.sessionId);
@@ -5061,20 +5303,20 @@ export class CoreManager {
                     : t("core.sshSessionClosed"),
               metadata: {
                 sessionId: event.sessionId,
-                message: event.payload.message ?? null,
+                message: closing.payload.message ?? null,
               },
             });
           } else if (!sessionLifecycle.disconnectedAt) {
             this.finalizeSessionLifecycle(
               event.sessionId,
               "closed",
-              typeof event.payload.message === "string"
-                ? event.payload.message
+              typeof closing.payload.message === "string"
+                ? closing.payload.message
                 : null,
             );
           }
           this.sessionLifecycleById.delete(event.sessionId);
-          this.broadcastTerminalEvent(event);
+          this.broadcastTerminalEvent(closing);
           this.forgetSessionOwner(event.sessionId);
           return;
         }
@@ -5187,9 +5429,12 @@ export class CoreManager {
           }
         }
       }
-      this.broadcastTerminalEvent(event);
       if (event.type === "closed") {
+        this.broadcastTerminalEvent(this.withCloseNotice(event, event.sessionId));
+        this.closeNotices.delete(event.sessionId);
         this.forgetSessionOwner(event.sessionId);
+      } else {
+        this.broadcastTerminalEvent(event);
       }
       return;
     }
@@ -5650,7 +5895,10 @@ export class CoreManager {
       clearTimeout(pending.timeout);
       this.pendingResponses.delete(event.requestId);
       pending.reject(
-        new Error(String(event.payload.message ?? "SSH core error")),
+        withJumpDepth(
+          new Error(String(event.payload.message ?? "SSH core error")),
+          event.payload.jumpDepth,
+        ),
       );
       return;
     }

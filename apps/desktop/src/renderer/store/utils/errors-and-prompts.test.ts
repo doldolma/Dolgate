@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { t } from "../../i18n";
 import {
   connectFailureCopy,
   normalizeRemoteInvokeErrorMessage,
@@ -250,6 +251,27 @@ describe("resolveConnectionFailurePresentation", () => {
     ).toBe("Account Required");
   });
 
+  // RDP 로그온에서 다시 넣어도 풀리지 않는 것 — 서버가 실은 NTSTATUS 를 rdp-core 가 코드로 올린다(services/rdp-core/src/failure.rs).
+  // 원문은 영어 상태 이름뿐이라 그대로 두면 사용자는 무엇을 해야 할지 모른다.
+  it("presents RDP account problems from the cause code", () => {
+    const raw = "finalize connection: [CredSSP] CredSSP: InvalidToken: CredSSP server returned an error status";
+    const cases: Array<[string, string, string]> = [
+      ["account-locked", "Account Locked", "connectFailure.accountLocked"],
+      ["account-disabled", "Account Disabled", "connectFailure.accountDisabled"],
+      ["password-expired", "Password Expired", "connectFailure.passwordExpired"],
+      ["logon-denied", "Sign-in Not Allowed", "connectFailure.logonDenied"],
+    ];
+    for (const [failure, title, key] of cases) {
+      const presented = resolveConnectionFailurePresentation(raw, { failure });
+      expect(presented.title).toBe(title);
+      expect(presented.message).toBe(t(key));
+    }
+    // 요청 창을 취소하면 실패 카드가 남는다 — 비밀번호가 틀렸다는 코드는 VNC 와 같은 문구다.
+    expect(resolveConnectionFailurePresentation(raw, { failure: "auth-rejected" }).message).toBe(
+      "계정 또는 비밀번호를 확인하세요.",
+    );
+  });
+
   it("presents timeout errors without raw Go wording", () => {
     expect(
       resolveConnectionFailurePresentation(
@@ -338,6 +360,17 @@ describe("resolveConnectionFailurePresentation", () => {
       // 판단이 두 곳에 생긴다. 이 계층 표시로 실패가 그 단계에 붙는다.
       layer: "hostKey",
     });
+  });
+
+  // 팀 키 거절 문구는 AWS 원문 문장을 싣지 않는다 — 실으면 위 규칙이 'AWS 인증 만료(다시 로그인)'로 바꾼다. 키를 다시
+  // 넣는 것이 할 일이라 우리 문구 그대로 남아야 한다.
+  it("keeps the team AWS key rejection wording as it is", () => {
+    for (const message of [
+      '팀 프로필 "acme-static" 에 넣은 이 기기의 AWS 키를 AWS 가 받지 않았습니다(InvalidClientTokenId).',
+      'AWS rejected this device\'s key for the team profile "acme-static" (SignatureDoesNotMatch).',
+    ]) {
+      expect(resolveConnectionFailurePresentation(message).message).toBe(message);
+    }
   });
 
   it("presents AWS CLI SSO token failures as authentication guidance", () => {

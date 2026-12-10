@@ -150,9 +150,13 @@ import {
   getPane,
   updatePaneState,
   toTrustInput,
+  findMixedVaultMessageKey,
+  PERSONAL_VAULT_ID,
+  vaultIdOfHost,
+  vaultIdOfWorkspace,
+  vncFailureAsksAccount,
 } from "../utils";
 import { createBootstrapSyncServices } from "../services/bootstrap-sync";
-import { updateStoredSshUsername } from "../services/credential-retry";
 import {
   cancelReconnect,
   isReconnecting,
@@ -294,6 +298,7 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
     pendingCredentialRetry: null,
     activeCredentialRetryAttempt: null,
     pendingMissingUsernamePrompt: null,
+    awsMissingKeyByProfileId: {},
     pendingStartupCommandPrompt: null,
     pendingInteractiveAuths: [],
     pendingConnectionAttempts: [],
@@ -734,13 +739,13 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         tmux ? tmuxVersion : undefined,
       );
     },
-    retryRdpConnection: async (sessionId) => {
-      await retryRdpConnection(set, get, sessionId);
+    retryRdpConnection: async (sessionId, attempt) => {
+      await retryRdpConnection(set, get, sessionId, attempt);
     },
-    retryVncConnection: async (sessionId) => {
-      await retryVncConnection(set, get, sessionId);
+    retryVncConnection: async (sessionId, attempt) => {
+      await retryVncConnection(set, get, sessionId, attempt);
     },
-    retrySessionConnection: async (sessionId, secrets) => {
+    retrySessionConnection: async (sessionId, secrets, jumpSecrets) => {
       const currentTab = get().tabs.find((tab) => tab.sessionId === sessionId);
       if (!currentTab) {
         return;
@@ -1016,6 +1021,13 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         latestRows,
         secrets,
         pendingSessionId,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        jumpSecrets,
       );
     },
     startSessionShare: async (input) => {
@@ -1436,6 +1448,21 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
       if (!root || countSavedWorkspacePanes(root) < 2) {
         throw new Error(t("savedWorkspace.unsupported"));
       }
+      // 워크스페이스는 창의 호스트가 든 볼트에 생긴다. 볼트가 섞였으면 저장을 누른 순간 알린다(메인도 거절한다) —
+      // 저장 단추를 미리 잠그지 않는다.
+      const index = state.vaultIndex;
+      const hasTeams = Boolean(index?.teams.length);
+      if (index && hasTeams) {
+        const mixed = findMixedVaultMessageKey(
+          root,
+          new Set(state.hosts.map((host) => host.id)),
+          (hostId) => vaultIdOfHost(index, hostId),
+          PERSONAL_VAULT_ID,
+        );
+        if (mixed) {
+          throw new Error(t(mixed));
+        }
+      }
       const record = await api.savedWorkspaces.create({ name, root });
       set((current) => ({
         savedWorkspaces: sortSavedWorkspaces([
@@ -1443,6 +1470,10 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
           record,
         ]),
       }));
+      // 팀 워크스페이스는 볼트 표를 다시 읽어야 트리의 그 팀 아래에 보인다.
+      if (hasTeams) {
+        await get().refreshVaultIndex();
+      }
       return record;
     },
     renameSavedWorkspace: async (savedWorkspaceId, name) => {
@@ -1463,7 +1494,7 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
       if (!current) {
         throw new Error(t("savedWorkspace.notFound"));
       }
-      const record = await api.savedWorkspaces.create({
+      const draft = {
         name: t("savedWorkspace.copyName", { name: current.name }),
         root: current.root,
         favorite: false,
@@ -1471,7 +1502,14 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         // 그룹 안을 보고 있던 사용자에게는 복제가 조용히 실패한 것처럼 보인다(호스트 복제는
         // groupName 을 유지한다).
         groupName: current.groupName,
-      });
+      };
+      // 복제본도 원본 볼트에 둔다(그룹 경로는 볼트 안에서만 뜻이 있다). 팀이 없으면 지금과 같은 호출이다.
+      const index = get().vaultIndex;
+      const hasTeams = Boolean(index?.teams.length);
+      const record =
+        index && hasTeams
+          ? await api.savedWorkspaces.create(draft, vaultIdOfWorkspace(index, savedWorkspaceId))
+          : await api.savedWorkspaces.create(draft);
       set((state) => ({
         // create 와 같은 upsert 다. await 사이에 동기화 새로고침이 들어와 이미 이 레코드를
         // 담고 있으면, 그대로 붙이면 같은 id 가 두 번 들어가 카드가 두 장 그려진다(React key
@@ -1481,6 +1519,9 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
           record,
         ]),
       }));
+      if (hasTeams) {
+        await get().refreshVaultIndex();
+      }
       return record;
     },
     setSavedWorkspaceFavorite: async (savedWorkspaceId, favorite) => {
@@ -2239,7 +2280,7 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         };
       });
     },
-    applyTmuxGroupReconnectGaveUp: (groupId, message) => {
+    applyTmuxGroupReconnectGaveUp: (groupId, message, retryable = true) => {
       set((state) => {
         const group = state.tmuxGroups.find((g) => g.id === groupId);
         if (!group) {
@@ -2247,7 +2288,7 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         }
         const controlSessionId = group.controlSessionId;
         const progress = createConnectionProgress("reconnecting", message, {
-          retryable: true,
+          retryable,
         });
         return {
           tmuxGroups: state.tmuxGroups.map((g) =>
@@ -2458,7 +2499,7 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
     dismissPendingCredentialRetry: () => {
       const pending = get().pendingCredentialRetry;
       if (pending?.sessionId) {
-        const host = get().hosts.find((item) => item.id === pending.hostId);
+        const host = get().hosts.find((item) => item.id === (pending.promptHostId ?? pending.hostId));
         const message = t("sessionStore.authInputCancelled", {
           label: host?.label ?? t("runtime.session"),
         });
@@ -2466,6 +2507,20 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
           progress: resolveErrorProgress(message),
         });
         set({ pendingCredentialRetry: null });
+        return;
+      }
+      if (pending?.source === "containers") {
+        // 컨테이너 탭은 기다리는 모양(빈 목록)으로 두었다 — 왜 비었는지 말한다. 다시 시도는 탭의 Retry 다.
+        const host = get().hosts.find((item) => item.id === (pending.promptHostId ?? pending.hostId));
+        const message = t("sessionStore.authInputCancelled", {
+          label: host?.label ?? t("runtime.session"),
+        });
+        set((state) => ({
+          pendingCredentialRetry: null,
+          containerTabs: state.containerTabs.map((tab) =>
+            tab.hostId === pending.hostId ? { ...tab, isLoading: false, connectionProgress: null, errorMessage: message } : tab,
+          ),
+        }));
         return;
       }
       set({ pendingCredentialRetry: null });
@@ -2476,8 +2531,56 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         return;
       }
 
+      // VNC 호스트 자신의 값 — 요청 창을 먼저 닫고(붙는 도중 터널 호스트의 키를 물을 수 있다) 같은 탭을 넣은 값으로 다시
+      // 붙인다. 계정은 그 창이 계정을 물었을 때만 싣는다 — 실으면 빈 값이라도 그것을 쓴다(계정을 비워 VNC 암호로 붙기).
+      if (pending.vncFailure) {
+        if (!input.password) {
+          throw new Error(t("credentialRetry.passwordRequired"));
+        }
+        if (!pending.sessionId) {
+          return;
+        }
+        set({ pendingCredentialRetry: null });
+        await get().retryVncConnection(pending.sessionId, {
+          ...pending.carried,
+          vncSecrets: {
+            ...(vncFailureAsksAccount(pending.vncFailure) ? { username: input.username.trim() } : {}),
+            password: input.password,
+          },
+        });
+        return;
+      }
+
+      // RDP 호스트 자신의 값 — 요청 창을 먼저 닫고 같은 탭을 넣은 값으로 다시 붙인다. Windows 계정은 계정·비밀번호·도메인이
+      // 한 묶음이라 셋을 함께 보낸다(도메인은 비울 수 있다).
+      if (pending.rdpFailure) {
+        const username = input.username.trim();
+        if (!username) {
+          throw new Error(t("credentialRetry.usernameRequired"));
+        }
+        if (!input.password) {
+          throw new Error(t("credentialRetry.passwordRequired"));
+        }
+        if (!pending.sessionId) {
+          return;
+        }
+        set({ pendingCredentialRetry: null });
+        await get().retryRdpConnection(pending.sessionId, {
+          rdpSecrets: { username, password: input.password, domain: input.domain?.trim() ?? "" },
+        });
+        return;
+      }
+
       const host = get().hosts.find((item) => item.id === pending.hostId);
       if (!host || !isSshHostRecord(host)) {
+        return;
+      }
+      // 창이 묻는 호스트 — 대상이거나, 그 점프 호스트.
+      const isHopPrompt = Boolean(pending.promptHostId) && pending.promptHostId !== pending.hostId;
+      const promptHost = isHopPrompt
+        ? get().hosts.find((item) => item.id === pending.promptHostId)
+        : host;
+      if (!promptHost || !isSshHostRecord(promptHost)) {
         return;
       }
 
@@ -2486,7 +2589,11 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         throw new Error(t("sessionStore.usernameRequired"));
       }
 
-      const secrets = {
+      // 바꾼 사용자 이름은 호스트 레코드에 쓰지 않고 이번 시도의 값으로 넘긴다. 붙으면 메인이 제자리에
+      // 저장한다(개인 호스트는 레코드, 팀 호스트는 내 자격 증명) — 팀 레코드에 쓰면 팀 모두의 이름이 바뀐다.
+      const usernameChanged = username !== promptHost.username.trim();
+      const entered = {
+        username: usernameChanged ? username : undefined,
         password:
           input.password !== undefined && input.password.length > 0
             ? input.password
@@ -2505,17 +2612,32 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
             ? input.certificateText
             : undefined,
       };
+      // 넣은 값은 묻는 호스트 자리로 — 점프 호스트면 그 홉 값으로, 아니면 대상 값으로. 이번 시도에서 앞서
+      // 넣은 값(아직 붙지 않아 저장 전)은 그대로 함께 보낸다.
+      const carried = pending.carried ?? {};
+      const secrets = isHopPrompt ? carried.secrets : entered;
+      const jumpSecrets = isHopPrompt
+        ? { ...carried.jumpSecrets, [promptHost.id]: entered }
+        : carried.jumpSecrets;
 
-      const usernameChanged = username !== host.username.trim();
-      if (usernameChanged) {
-        const nextHost = await updateStoredSshUsername(
-          { api, get, set },
-          host.id,
-          username,
-        );
-        if (!nextHost || !isSshHostRecord(nextHost)) {
-          throw new Error(t("sessionStore.usernameUpdateFailed"));
+      // 포트 포워딩·컨테이너·VNC 터널 — 요청 창을 먼저 닫고 그 일을 넣은 값으로 다시 한다. 이 길들은 붙는 도중에
+      // 호스트 키를 묻는데(처음 쓰는 호스트), 창이 열려 있으면 그 물음을 가려 누를 수 없다. 다음 홉을 물으면 그 길이
+      // 새 요청 창을 띄우고, 실패는 그 길의 자리(규칙 줄·탭)에 보인다. 사용자 이름 되돌리기(activeCredentialRetryAttempt)는
+      // SSH·SFTP 의 것이다.
+      if (pending.source !== "ssh" && pending.source !== "sftp") {
+        set({ pendingCredentialRetry: null });
+        // 앞서 넣은 다른 자리의 값(VNC 자신의 것)도 잃지 않게 함께 보낸다.
+        const attempt = { ...carried, secrets, jumpSecrets };
+        if (pending.source === "portForward" && pending.ruleId) {
+          await get().startPortForward(pending.ruleId, attempt);
+        } else if (pending.source === "containers") {
+          await get().refreshHostContainers(pending.hostId, attempt);
+        } else if (pending.source === "containerShell" && pending.sessionId && pending.containerId) {
+          await get().retryHostContainerShell(pending.sessionId, pending.hostId, pending.containerId, attempt);
+        } else if (pending.source === "vnc" && pending.sessionId) {
+          await get().retryVncConnection(pending.sessionId, attempt);
         }
+        return;
       }
 
       set({
@@ -2525,18 +2647,21 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
           sessionId: pending.sessionId ?? null,
           paneId: pending.paneId,
           originalUsername: host.username,
-          attemptedUsername: username,
+          attemptedUsername: isHopPrompt ? (carried.secrets?.username ?? host.username) : username,
         },
       });
 
       try {
         if (pending.source === "ssh") {
           if (pending.sessionId) {
-            await get().retrySessionConnection(pending.sessionId, secrets);
+            await get().retrySessionConnection(pending.sessionId, secrets, jumpSecrets);
           } else {
             await get().connectHost(pending.hostId, 120, 32, secrets);
           }
-          set({ pendingCredentialRetry: null });
+          // 다시 시도가 다음 홉을 묻는 새 요청 창을 띄웠으면(점프 다음 대상 등) 그것은 남긴다.
+          if (get().pendingCredentialRetry?.requestId === pending.requestId) {
+            set({ pendingCredentialRetry: null });
+          }
           return;
         }
 
@@ -2544,6 +2669,9 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
           return;
         }
 
+        // 요청 창을 먼저 닫는다 — SFTP 는 붙는 도중에 호스트 키를 묻는데(처음 쓰는 호스트), 창이 열려 있으면 그 물음을
+        // 가려 누를 수 없다. 다음 홉을 물으면 새 요청 창이 뜨고, 실패는 그 칸에 보인다.
+        set({ pendingCredentialRetry: null });
         const endpointId = globalThis.crypto.randomUUID();
 
         const trusted = await ensureTrustedHost(set, {
@@ -2565,36 +2693,28 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
           hostId: pending.hostId,
           endpointId,
           secrets,
+          jumpSecrets,
         });
         if (!connected) {
-          if (usernameChanged) {
-            await updateStoredSshUsername(
-              { api, get, set },
-              host.id,
-              host.username,
-            );
-          }
           set({ activeCredentialRetryAttempt: null });
           return;
         }
-        set({
-          pendingCredentialRetry: null,
-          activeCredentialRetryAttempt: null,
-        });
+        set({ activeCredentialRetryAttempt: null });
       } catch (error) {
-        if (usernameChanged) {
-          await updateStoredSshUsername(
-            { api, get, set },
-            host.id,
-            host.username,
-          ).catch(() => undefined);
-        }
         set({ activeCredentialRetryAttempt: null });
         throw error;
       }
     },
     dismissPendingMissingUsernamePrompt: () =>
       set({ pendingMissingUsernamePrompt: null }),
+    clearAwsMissingKey: (profileId) => {
+      const current = get().awsMissingKeyByProfileId;
+      if (!current[profileId]) {
+        return;
+      }
+      const { [profileId]: _cleared, ...rest } = current;
+      set({ awsMissingKeyByProfileId: rest });
+    },
     submitMissingUsernamePrompt: async ({ username }) => {
       const pending = get().pendingMissingUsernamePrompt;
       if (!pending) {
@@ -2614,16 +2734,16 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         return;
       }
 
-      const currentDraft = toHostDraft(currentHost, currentHost.label);
-      if (!isSshHostDraft(currentDraft)) {
+      // 메인이 제자리에 둔다 — 개인 호스트는 레코드, 팀 호스트는 내 자격 증명(팀 레코드에 쓰면 팀 모두의 이름이
+      // 바뀐다). 돌아오는 호스트에는 그 이름이 얹혀 있다.
+      const nextHost = await api.hosts.setLoginUsername(
+        currentHost.id,
+        trimmedUsername,
+      );
+      if (!nextHost) {
         set({ pendingMissingUsernamePrompt: null });
         return;
       }
-
-      const nextHost = await api.hosts.update(currentHost.id, {
-        ...currentDraft,
-        username: trimmedUsername,
-      });
 
       set((state) => ({
         pendingMissingUsernamePrompt: null,

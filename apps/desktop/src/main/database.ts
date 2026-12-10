@@ -112,13 +112,17 @@ import type {
 import { normalizeAppLanguage } from '../common/i18n/locale';
 import type { ActivityLogMessage } from './activity-log-message';
 import { DesktopConfigService } from './app-config';
+import { resolveDeveloperMode } from './developer-mode';
 import {
   getDesktopStateStorage,
+  type DesktopStateFile,
   type StoredEncryptedValue,
   type SyncDeletionRecord,
 } from './state-storage';
 import type { LocalHistoryOwner } from './local-history-scope';
+import { PERSONAL_VAULT_ROOT, type VaultRoot } from './vault-root';
 import { decodeSecretFromStorage, encodeSecretForStorage } from './secret-store';
+import { takeRemovedVaultWriteTime, vaultRecordWriteTime, writeTimeAfter } from './vault-write-times';
 import { getServerUrlValidationMessage } from '../common/shared-messages';
 
 function nowIso(): string {
@@ -1011,20 +1015,24 @@ const stateStorage = {
   getState: () => getDesktopStateStorage().getState(),
   updateState: (updater: Parameters<ReturnType<typeof getDesktopStateStorage>["updateState"]>[0]) =>
     getDesktopStateStorage().updateState(updater),
-  readManagedAwsProfileValue: (profileId: string) =>
-    getDesktopStateStorage().readManagedAwsProfileValue(profileId),
+  readManagedAwsProfileValue: (profileId: string, teamId: string | null) =>
+    getDesktopStateStorage().readManagedAwsProfileValue(profileId, teamId),
   writeManagedAwsProfileValue: (
     profileId: string,
-    record: Parameters<ReturnType<typeof getDesktopStateStorage>["writeManagedAwsProfileValue"]>[1]
-  ) => getDesktopStateStorage().writeManagedAwsProfileValue(profileId, record),
-  deleteManagedAwsProfileValue: (profileId: string) =>
-    getDesktopStateStorage().deleteManagedAwsProfileValue(profileId),
+    record: Parameters<ReturnType<typeof getDesktopStateStorage>["writeManagedAwsProfileValue"]>[1],
+    teamId: string | null
+  ) => getDesktopStateStorage().writeManagedAwsProfileValue(profileId, record, teamId),
+  deleteManagedAwsProfileValue: (profileId: string, teamId: string | null) =>
+    getDesktopStateStorage().deleteManagedAwsProfileValue(profileId, teamId),
   appendActivityLog: (
     record: Parameters<ReturnType<typeof getDesktopStateStorage>["appendActivityLog"]>[0]
   ) => getDesktopStateStorage().appendActivityLog(record),
   upsertActivityLog: (
     record: Parameters<ReturnType<typeof getDesktopStateStorage>["upsertActivityLog"]>[0]
   ) => getDesktopStateStorage().upsertActivityLog(record),
+  upsertActivityLogs: (
+    records: Parameters<ReturnType<typeof getDesktopStateStorage>["upsertActivityLogs"]>[0]
+  ) => getDesktopStateStorage().upsertActivityLogs(records),
   listActivityLogs: () => getDesktopStateStorage().listActivityLogs(),
   clearActivityLogs: () => getDesktopStateStorage().clearActivityLogs(),
   reconcileReplayFlags: (existingRecordingIds: ReadonlySet<string>) =>
@@ -1040,19 +1048,21 @@ function clampNumber(value: number, min: number, max: number): number {
 }
 
 export class HostRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): HostRecord[] {
-    return stateStorage.getState().data.hosts.sort(compareHosts);
+    return this.root.data(stateStorage.getState()).hosts.sort(compareHosts);
   }
 
   getById(id: string): HostRecord | null {
-    return stateStorage.getState().data.hosts.find((record) => record.id === id) ?? null;
+    return this.root.data(stateStorage.getState()).hosts.find((record) => record.id === id) ?? null;
   }
 
   create(id: string, draft: HostDraft, secretRef?: string | null): HostRecord {
     const timestamp = nowIso();
     const record = toHostRecord(id, draft, secretRef ?? null, timestamp);
     stateStorage.updateState((state) => {
-      state.data.hosts.push(record);
+      this.root.edit(state).hosts.push(record);
     });
     return record;
   }
@@ -1065,7 +1075,7 @@ export class HostRepository {
 
     const record = toHostRecord(id, draft, secretRef ?? null, nowIso(), current);
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => (entry.id === id ? record : entry));
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => (entry.id === id ? record : entry));
     });
     return record;
   }
@@ -1079,7 +1089,7 @@ export class HostRepository {
   setDetectedOs(id: string, detectedOs: HostDetectedOs | null): HostRecord | null {
     let nextRecord: HostRecord | null = null;
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (entry.id !== id) {
           return entry;
         }
@@ -1097,7 +1107,7 @@ export class HostRepository {
   setTerminalTheme(id: string, terminalThemeId: TerminalThemeId | null): HostRecord | null {
     let nextRecord: HostRecord | null = null;
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (entry.id !== id) {
           return entry;
         }
@@ -1108,10 +1118,31 @@ export class HostRepository {
     return nextRecord;
   }
 
+  /**
+   * SSH 호스트에 붙을 사용자 이름만 바꾼다(요청 창·이름 묻는 창). 같으면 쓰지 않는다 — 쓰면 동기화가 깨어난다.
+   */
+  setSshUsername(id: string, username: string): HostRecord | null {
+    const current = this.getById(id);
+    if (!current || current.kind !== 'ssh' || current.username === username) {
+      return current;
+    }
+    let nextRecord: HostRecord | null = null;
+    stateStorage.updateState((state) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
+        if (entry.id !== id || entry.kind !== 'ssh') {
+          return entry;
+        }
+        nextRecord = { ...entry, username, updatedAt: nowIso() };
+        return nextRecord;
+      });
+    });
+    return nextRecord;
+  }
+
   setFavorite(id: string, favorite: boolean): HostRecord | null {
     let nextRecord: HostRecord | null = null;
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (entry.id !== id) {
           return entry;
         }
@@ -1131,7 +1162,7 @@ export class HostRepository {
   updateRdpCertificateFingerprint(id: string, fingerprint: string | null): HostRecord | null {
     let nextRecord: HostRecord | null = null;
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (entry.id !== id || entry.kind !== 'rdp') {
           return entry;
         }
@@ -1156,7 +1187,7 @@ export class HostRepository {
   fillRdpAwsSsmProfileId(id: string, profileId: string): HostRecord | null {
     let nextRecord: HostRecord | null = null;
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (entry.id !== id || entry.kind !== 'rdp' || !entry.awsSsm) {
           return entry;
         }
@@ -1176,20 +1207,29 @@ export class HostRepository {
   updateSecretRef(id: string, secretRef: string | null): HostRecord | null {
     let nextRecord: HostRecord | null = null;
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
-        if (entry.id !== id || !isSshHostRecord(entry)) {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
+        if (entry.id !== id) {
           return entry;
         }
-        nextRecord = {
-          ...entry,
-          secretRef,
-          privateKeyPath: null,
-          certificatePath: null,
-          tags: normalizeTags(entry.tags),
-          terminalThemeId: normalizeTerminalThemeId(entry.terminalThemeId),
-          updatedAt: nowIso()
-        };
-        return nextRecord;
+        if (isSshHostRecord(entry)) {
+          nextRecord = {
+            ...entry,
+            secretRef,
+            privateKeyPath: null,
+            certificatePath: null,
+            tags: normalizeTags(entry.tags),
+            terminalThemeId: normalizeTerminalThemeId(entry.terminalThemeId),
+            updatedAt: nowIso()
+          };
+          return nextRecord;
+        }
+        // RDP·VNC 도 같은 자격증명 저장소를 같은 이름의 자리로 가리킨다 — 요청 창에서 넣은 값을 붙인다. 빠지면 새 비밀값이
+        // 어디에도 붙지 않아 다음에 또 묻는다. 키 파일 같은 SSH 칸은 없다.
+        if (isRdpHostRecord(entry) || isVncHostRecord(entry)) {
+          nextRecord = { ...entry, secretRef, updatedAt: nowIso() };
+          return nextRecord;
+        }
+        return entry;
       });
     });
     return nextRecord;
@@ -1202,7 +1242,7 @@ export class HostRepository {
   ): HostRecord | null {
     let nextRecord: HostRecord | null = null;
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (entry.id !== id || !isSshHostRecord(entry)) {
           return entry;
         }
@@ -1223,10 +1263,16 @@ export class HostRepository {
   }
 
   clearSecretRef(secretRef: string): void {
+    this.clearSecretRefs([secretRef]);
+  }
+
+  /** 여러 개를 한 번에 푼다. 상태 파일은 한 번만 쓴다. */
+  clearSecretRefs(secretRefs: readonly string[]): void {
+    const cleared = new Set(secretRefs);
     const timestamp = nowIso();
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
-        if (!isSshHostRecord(entry) || entry.secretRef !== secretRef) {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
+        if (!isSshHostRecord(entry) || !entry.secretRef || !cleared.has(entry.secretRef)) {
           return entry;
         }
         return {
@@ -1244,7 +1290,7 @@ export class HostRepository {
     const updated: HostRecord[] = [];
     const timestamp = nowIso();
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (
           (entry.kind !== 'ssh' && entry.kind !== 'aws-ec2' && entry.kind !== 'warpgate-ssh') ||
           entry.startupCommand?.type !== 'snippet' ||
@@ -1261,9 +1307,15 @@ export class HostRepository {
   }
 
   remove(id: string): void {
+    this.removeMany([id]);
+  }
+
+  /** 여러 개를 한 번에 지운다. 상태 파일은 한 번만 쓴다. */
+  removeMany(ids: readonly string[]): void {
+    const removed = new Set(ids);
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts
-        .filter((entry) => entry.id !== id)
+      this.root.edit(state).hosts = this.root.edit(state).hosts
+        .filter((entry) => !removed.has(entry.id))
         // Drop dangling jump-host references so a removed bastion doesn't leave
         // other hosts pointing at a host that no longer exists.
         .map((entry) => {
@@ -1271,10 +1323,10 @@ export class HostRepository {
             return entry;
           }
           const currentChain = normalizeJumpHostIds(entry.jumpHostIds, entry.jumpHostId);
-          if (!currentChain.includes(id)) {
+          if (!currentChain.some((jumpId) => removed.has(jumpId))) {
             return entry;
           }
-          const nextChain = currentChain.filter((jumpId) => jumpId !== id);
+          const nextChain = currentChain.filter((jumpId) => !removed.has(jumpId));
           return {
             ...entry,
             jumpHostId: nextChain[0] ?? null,
@@ -1283,14 +1335,16 @@ export class HostRepository {
         });
       // 이 호스트에 대해 기기 로컬로 골라 둔 모니터도 같이 버린다. 남겨 두면 없는 호스트의
       // 설정이 계속 쌓이고, 같은 id 가 재사용되면(가져오기 등) 엉뚱한 배치가 되살아난다.
-      delete state.settings.rdpMonitorsByHostId[id];
-      delete state.settings.rdpDrivesByHostId[id];
+      for (const id of removed) {
+        delete state.settings.rdpMonitorsByHostId[id];
+        delete state.settings.rdpDrivesByHostId[id];
+      }
     });
   }
 
   replaceAll(records: HostRecord[]): void {
     stateStorage.updateState((state) => {
-      state.data.hosts = records.map(normalizeIncomingHostRecord);
+      this.root.edit(state).hosts = records.map(normalizeIncomingHostRecord);
     });
   }
 
@@ -1298,7 +1352,7 @@ export class HostRepository {
     const updatedHosts: HostRecord[] = [];
     const timestamp = nowIso();
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (
           (entry.kind !== 'aws-ec2' && entry.kind !== 'aws-ecs') ||
           entry.awsProfileId !== profileId ||
@@ -1326,7 +1380,7 @@ export class HostRepository {
     const timestamp = nowIso();
 
     stateStorage.updateState((state) => {
-      state.data.hosts = state.data.hosts.map((entry) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
         if (entry.kind !== 'aws-ec2' && entry.kind !== 'aws-ecs') {
           return entry;
         }
@@ -1378,18 +1432,20 @@ function hasSavedWorkspaceWithinGroup(
 }
 
 export class GroupRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): GroupRecord[] {
-    return stateStorage
-      .getState()
-      .data.groups.sort((left, right) => left.path.localeCompare(right.path));
+    return this.root
+      .data(stateStorage.getState())
+      .groups.sort((left, right) => left.path.localeCompare(right.path));
   }
 
   getByPath(targetPath: string): GroupRecord | null {
-    return stateStorage.getState().data.groups.find((record) => record.path === targetPath) ?? null;
+    return this.root.data(stateStorage.getState()).groups.find((record) => record.path === targetPath) ?? null;
   }
 
   create(id: string, name: string, parentPath?: string | null): GroupRecord {
-    const { created } = createGroupIn(stateStorage.getState().data.groups, {
+    const { created } = createGroupIn(this.root.data(stateStorage.getState()).groups, {
       id,
       name,
       parentPath,
@@ -1397,18 +1453,18 @@ export class GroupRepository {
     });
 
     stateStorage.updateState((state) => {
-      state.data.groups.push(created);
+      this.root.edit(state).groups.push(created);
     });
     return created;
   }
 
-  move(targetPath: string, targetParentPath: string | null): GroupPathMutationResult {
+  move(targetPath: string, targetParentPath: string | null): GroupPathMutationResult & { removedGroupIds: string[] } {
     return this.applyPathMutation(targetPath, (groups, hosts, options) =>
       moveGroupIn(groups, hosts, targetPath, targetParentPath, options)
     );
   }
 
-  rename(targetPath: string, name: string): GroupPathMutationResult {
+  rename(targetPath: string, name: string): GroupPathMutationResult & { removedGroupIds: string[] } {
     return this.applyPathMutation(targetPath, (groups, hosts, options) =>
       renameGroupIn(groups, hosts, targetPath, name, options)
     );
@@ -1430,23 +1486,24 @@ export class GroupRepository {
         normalizeHost: (host: HostRecord) => HostRecord;
         pathAlsoOccupied: boolean;
       }
-    ) => { groups: GroupRecord[]; hosts: HostRecord[]; nextPath: string }
-  ): GroupPathMutationResult {
+    ) => { groups: GroupRecord[]; hosts: HostRecord[]; nextPath: string; removedGroupIds: string[] }
+  ): GroupPathMutationResult & { removedGroupIds: string[] } {
     let nextPath = '';
+    let removedGroupIds: string[] = [];
     const timestamp = nowIso();
     const nextState = stateStorage.updateState((state) => {
-      const result = mutate(state.data.groups, state.data.hosts, {
+      const result = mutate(this.root.edit(state).groups, this.root.edit(state).hosts, {
         timestamp,
         normalizeHost: normalizeIncomingHostRecord,
         // 이름 변경·이동도 Workspace 만 남은 경로에서 거부됐다(삭제와 같은 원인).
         pathAlsoOccupied: hasSavedWorkspaceWithinGroup(
-          state.data.savedWorkspaces,
+          this.root.edit(state).savedWorkspaces,
           normalizeGroupPath(targetPath)
         )
       });
-      state.data.groups = result.groups;
-      state.data.hosts = result.hosts;
-      state.data.savedWorkspaces = state.data.savedWorkspaces.map((workspace) => {
+      this.root.edit(state).groups = result.groups;
+      this.root.edit(state).hosts = result.hosts;
+      this.root.edit(state).savedWorkspaces = this.root.edit(state).savedWorkspaces.map((workspace) => {
         const groupName = rebaseGroupPath(
           normalizeGroupPath(workspace.groupName),
           targetPath,
@@ -1457,13 +1514,15 @@ export class GroupRepository {
           : { ...workspace, groupName, updatedAt: timestamp };
       });
       nextPath = result.nextPath;
+      removedGroupIds = result.removedGroupIds;
     });
 
     return {
-      groups: nextState.data.groups.sort((left, right) => left.path.localeCompare(right.path)),
-      hosts: nextState.data.hosts.sort(compareHosts),
-      savedWorkspaces: nextState.data.savedWorkspaces.slice().sort(compareSavedWorkspaces),
-      nextPath
+      groups: this.root.data(nextState).groups.sort((left, right) => left.path.localeCompare(right.path)),
+      hosts: this.root.data(nextState).hosts.sort(compareHosts),
+      savedWorkspaces: this.root.data(nextState).savedWorkspaces.slice().sort(compareSavedWorkspaces),
+      nextPath,
+      removedGroupIds
     };
   }
 
@@ -1481,19 +1540,19 @@ export class GroupRepository {
     const normalizedTargetPath = normalizeGroupPath(targetPath);
     const timestamp = nowIso();
     const nextState = stateStorage.updateState((state) => {
-      const result = removeGroupFrom(state.data.groups, state.data.hosts, targetPath, mode, {
+      const result = removeGroupFrom(this.root.edit(state).groups, this.root.edit(state).hosts, targetPath, mode, {
         timestamp,
         normalizeHost: normalizeIncomingHostRecord,
         // 저장된 Workspace 만 남은 경로도 점유된 것으로 알려 준다(pathAlsoOccupied 주석 참고).
         pathAlsoOccupied: hasSavedWorkspaceWithinGroup(
-          state.data.savedWorkspaces,
+          this.root.edit(state).savedWorkspaces,
           normalizedTargetPath
         )
       });
-      state.data.groups = result.groups;
-      state.data.hosts = result.hosts;
+      this.root.edit(state).groups = result.groups;
+      this.root.edit(state).hosts = result.hosts;
       if (normalizedTargetPath && mode === 'delete-subtree') {
-        const removed = state.data.savedWorkspaces.filter((workspace) =>
+        const removed = this.root.edit(state).savedWorkspaces.filter((workspace) =>
           isGroupWithinPath(
             normalizeGroupPath(workspace.groupName),
             normalizedTargetPath,
@@ -1501,11 +1560,11 @@ export class GroupRepository {
         );
         removedWorkspaceIds = removed.map((workspace) => workspace.id);
         const removedWorkspaceIdSet = new Set(removedWorkspaceIds);
-        state.data.savedWorkspaces = state.data.savedWorkspaces.filter(
+        this.root.edit(state).savedWorkspaces = this.root.edit(state).savedWorkspaces.filter(
           (workspace) => !removedWorkspaceIdSet.has(workspace.id),
         );
       } else if (normalizedTargetPath) {
-        state.data.savedWorkspaces = state.data.savedWorkspaces.map((workspace) => {
+        this.root.edit(state).savedWorkspaces = this.root.edit(state).savedWorkspaces.map((workspace) => {
           const currentGroupName = normalizeGroupPath(workspace.groupName);
           const groupName = stripRemovedGroupSegment(
             currentGroupName,
@@ -1521,9 +1580,9 @@ export class GroupRepository {
     });
 
     return {
-      groups: nextState.data.groups.sort((left, right) => left.path.localeCompare(right.path)),
-      hosts: nextState.data.hosts.sort(compareHosts),
-      savedWorkspaces: nextState.data.savedWorkspaces.slice().sort(compareSavedWorkspaces),
+      groups: this.root.data(nextState).groups.sort((left, right) => left.path.localeCompare(right.path)),
+      hosts: this.root.data(nextState).hosts.sort(compareHosts),
+      savedWorkspaces: this.root.data(nextState).savedWorkspaces.slice().sort(compareSavedWorkspaces),
       removedGroupIds,
       removedHostIds,
       removedWorkspaceIds
@@ -1538,12 +1597,12 @@ export class GroupRepository {
    */
   setSortRanks(assignments: Array<{ id: string; sortRank: number }>): GroupRecord[] {
     if (assignments.length === 0) {
-      return stateStorage.getState().data.groups;
+      return this.root.data(stateStorage.getState()).groups;
     }
     const rankById = new Map(assignments.map((entry) => [entry.id, entry.sortRank]));
     const timestamp = nowIso();
     const nextState = stateStorage.updateState((state) => {
-      state.data.groups = state.data.groups.map((record) => {
+      this.root.edit(state).groups = this.root.edit(state).groups.map((record) => {
         const nextRank = rankById.get(record.id);
         if (nextRank === undefined || record.sortRank === nextRank) {
           return record;
@@ -1551,12 +1610,12 @@ export class GroupRepository {
         return { ...record, sortRank: nextRank, updatedAt: timestamp };
       });
     });
-    return nextState.data.groups;
+    return this.root.data(nextState).groups;
   }
 
   replaceAll(records: GroupRecord[]): void {
     stateStorage.updateState((state) => {
-      state.data.groups = records.map((record) => ({
+      this.root.edit(state).groups = records.map((record) => ({
         ...record,
         parentPath: normalizeGroupPath(record.parentPath)
       }));
@@ -1570,8 +1629,10 @@ export class GroupRepository {
  * 따라가지 않는다.
  */
 export class TailnetRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): TailnetRecord[] {
-    return stateStorage.getState().data.tailnets;
+    return this.root.data(stateStorage.getState()).tailnets;
   }
 
   /** 설정을 저장한다. authKey 가 undefined 면 기존 키를 그대로 둔다(빈 문자열은 삭제). */
@@ -1580,15 +1641,15 @@ export class TailnetRepository {
     stateStorage.updateState((state) => {
       if (authKey !== undefined) {
         if (authKey.length > 0) {
-          state.secure.tailnetAuthKeysById[record.id] =
+          this.root.secure(state).tailnetAuthKeysById[record.id] =
             encodeSecretForStorage(authKey);
         } else {
-          delete state.secure.tailnetAuthKeysById[record.id];
+          delete this.root.secure(state).tailnetAuthKeysById[record.id];
         }
       }
 
-      const hasAuthKey = Boolean(state.secure.tailnetAuthKeysById[record.id]);
-      const existing = state.data.tailnets.find((item) => item.id === record.id);
+      const hasAuthKey = Boolean(this.root.secure(state).tailnetAuthKeysById[record.id]);
+      const existing = this.root.edit(state).tailnets.find((item) => item.id === record.id);
       const next: TailnetRecord = {
         ...record,
         hasAuthKey,
@@ -1606,27 +1667,41 @@ export class TailnetRepository {
         updatedAt: now,
       };
 
-      state.data.tailnets = existing
-        ? state.data.tailnets.map((item) => (item.id === record.id ? next : item))
-        : [...state.data.tailnets, next];
+      this.root.edit(state).tailnets = existing
+        ? this.root.edit(state).tailnets.map((item) => (item.id === record.id ? next : item))
+        : [...this.root.edit(state).tailnets, next];
     });
 
     return this.list().find((item) => item.id === record.id) ?? record;
   }
 
+  /**
+   * 이 기기의 auth key 만 바꾼다(빈 값이면 지운다) — 레코드는 그대로다. 키는 동기화하지 않는 이 기기의 것이라, 팀
+   * 레코드를 못 쓰는 읽기 전용 멤버도 자기 키를 넣는다. 레코드에 hasAuthKey 를 적는 개인 볼트는 save 를 쓴다.
+   */
+  setAuthKey(id: string, authKey: string): void {
+    stateStorage.updateState((state) => {
+      if (authKey.length > 0) {
+        this.root.secure(state).tailnetAuthKeysById[id] = encodeSecretForStorage(authKey);
+      } else {
+        delete this.root.secure(state).tailnetAuthKeysById[id];
+      }
+    });
+  }
+
   remove(id: string): void {
     const timestamp = nowIso();
     stateStorage.updateState((state) => {
-      state.data.tailnets = state.data.tailnets.filter((item) => item.id !== id);
-      delete state.secure.tailnetAuthKeysById[id];
+      this.root.edit(state).tailnets = this.root.edit(state).tailnets.filter((item) => item.id !== id);
+      delete this.root.secure(state).tailnetAuthKeysById[id];
       // Tailnet 설정과 호스트의 경유 설정은 하나의 관계다. 설정만 지우면 호스트가 존재하지
       // 않는 id 를 계속 가리켜 연결할 수 없으므로, 같은 저장 트랜잭션에서 일반 네트워크로
       // 되돌린다. updatedAt 도 움직여야 이 변경이 다른 기기로 동기화된다.
-      state.data.hosts = state.data.hosts.map((host) => {
-        // SSH 와 RDP 가 같은 필드를 쓴다. 한쪽만 정리하면 그 종류만 없는 tailnet 을 가리킨 채
-        // 남아 연결할 수 없다.
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((host) => {
+        // SSH·RDP·VNC 가 같은 필드를 쓴다. 하나라도 빠뜨리면 그 종류만 없는 tailnet 을 가리킨 채
+        // 남아 연결할 수 없다 — VNC 가 실제로 그렇게 빠져 있었다.
         if (
-          (!isSshHostRecord(host) && !isRdpHostRecord(host)) ||
+          (!isSshHostRecord(host) && !isRdpHostRecord(host) && !isVncHostRecord(host)) ||
           host.tailnetId?.trim() !== id
         ) {
           return host;
@@ -1662,7 +1737,7 @@ export class TailnetRepository {
   replaceAll(payloads: TailnetPayload[]): void {
     stateStorage.updateState((state) => {
       const keys: Record<string, StoredEncryptedValue> = {};
-      state.data.tailnets = payloads.map((payload) => {
+      this.root.edit(state).tailnets = payloads.map((payload) => {
         const record = normalizeTailnetPayloadForStorage(payload);
         const { authKey } = payload;
         if (authKey) {
@@ -1670,13 +1745,13 @@ export class TailnetRepository {
         }
         return record;
       });
-      state.secure.tailnetAuthKeysById = keys;
+      this.root.secure(state).tailnetAuthKeysById = keys;
     });
   }
 
   /** 연결할 때만 읽는다. 렌더러로는 절대 내보내지 않는다. */
   readAuthKey(id: string): string | null {
-    const record = stateStorage.getState().secure.tailnetAuthKeysById[id];
+    const record = this.root.secure(stateStorage.getState()).tailnetAuthKeysById[id];
     if (!record) {
       return null;
     }
@@ -1755,6 +1830,7 @@ export class SettingsRepository {
       // get() 은 필드를 하나하나 나열하는 화이트리스트다.
       rdpMonitorsByHostId: state.settings.rdpMonitorsByHostId ?? {},
       rdpDrivesByHostId: state.settings.rdpDrivesByHostId ?? {},
+      developerMode: resolveDeveloperMode(state.settings.developerMode),
       dismissedUpdateVersion: state.updater.dismissedVersion,
       updatedAt: [
         state.settings.updatedAt,
@@ -1961,7 +2037,8 @@ export class SettingsRepository {
 
       if (input.globalTerminalThemeId) {
         state.terminal.globalThemeId = input.globalTerminalThemeId;
-        state.terminal.globalThemeUpdatedAt = nowIso();
+        // 동기화하는 설정이다 — 다른 기기 시계가 빨라도 지지 않게 있던 시각보다 뒤로(vault-write-times.ts).
+        state.terminal.globalThemeUpdatedAt = writeTimeAfter(nowIso(), state.terminal.globalThemeUpdatedAt);
       }
 
       // **`null` 과 생략을 가른다.** null 은 "전역을 따른다"(로컬 전용 팔레트 해제)이고
@@ -2070,6 +2147,12 @@ export class SettingsRepository {
         state.settings.updatedAt = nowIso();
       }
 
+      // 개발자 모드 — 기기 로컬 전용. 고르면 그 값을 적어 두고, 그 뒤로는 빌드 기본값을 따르지 않는다.
+      if (typeof input.developerMode === 'boolean') {
+        state.settings.developerMode = input.developerMode;
+        state.settings.updatedAt = nowIso();
+      }
+
       if (Object.prototype.hasOwnProperty.call(input, 'dismissedUpdateVersion')) {
         state.updater.dismissedVersion = input.dismissedUpdateVersion ?? null;
         state.updater.updatedAt = nowIso();
@@ -2125,10 +2208,12 @@ export class SettingsRepository {
 }
 
 export class PortForwardRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): PortForwardRuleRecord[] {
-    return stateStorage
-      .getState()
-      .data.portForwards.sort((left, right) => {
+    return this.root
+      .data(stateStorage.getState())
+      .portForwards.sort((left, right) => {
         const updatedCompare = right.updatedAt.localeCompare(left.updatedAt);
         if (updatedCompare !== 0) {
           return updatedCompare;
@@ -2138,14 +2223,14 @@ export class PortForwardRepository {
   }
 
   getById(id: string): PortForwardRuleRecord | null {
-    return stateStorage.getState().data.portForwards.find((record) => record.id === id) ?? null;
+    return this.root.data(stateStorage.getState()).portForwards.find((record) => record.id === id) ?? null;
   }
 
   create(draft: PortForwardDraft): PortForwardRuleRecord {
     const timestamp = nowIso();
     const record = this.toRecord(randomUUID(), draft, timestamp, timestamp);
     stateStorage.updateState((state) => {
-      state.data.portForwards.push(record);
+      this.root.edit(state).portForwards.push(record);
     });
     return record;
   }
@@ -2159,20 +2244,20 @@ export class PortForwardRepository {
     const record = this.toRecord(id, draft, current.createdAt, nowIso());
 
     stateStorage.updateState((state) => {
-      state.data.portForwards = state.data.portForwards.map((entry) => (entry.id === id ? record : entry));
+      this.root.edit(state).portForwards = this.root.edit(state).portForwards.map((entry) => (entry.id === id ? record : entry));
     });
     return record;
   }
 
   remove(id: string): void {
     stateStorage.updateState((state) => {
-      state.data.portForwards = state.data.portForwards.filter((entry) => entry.id !== id);
+      this.root.edit(state).portForwards = this.root.edit(state).portForwards.filter((entry) => entry.id !== id);
     });
   }
 
   replaceAll(records: PortForwardRuleRecord[]): void {
     stateStorage.updateState((state) => {
-      state.data.portForwards = records.map((record) => ({ ...record }));
+      this.root.edit(state).portForwards = records.map((record) => ({ ...record }));
     });
   }
 
@@ -2243,19 +2328,21 @@ export class PortForwardRepository {
 }
 
 export class DnsOverrideRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): DnsOverrideRecord[] {
-    return stateStorage.getState().data.dnsOverrides.sort(compareDnsOverrides);
+    return this.root.data(stateStorage.getState()).dnsOverrides.sort(compareDnsOverrides);
   }
 
   getById(id: string): DnsOverrideRecord | null {
-    return stateStorage.getState().data.dnsOverrides.find((record) => record.id === id) ?? null;
+    return this.root.data(stateStorage.getState()).dnsOverrides.find((record) => record.id === id) ?? null;
   }
 
   create(draft: DnsOverrideDraft, portForwards: PortForwardRepository): DnsOverrideRecord {
     const timestamp = nowIso();
     const record = this.toRecord(randomUUID(), draft, timestamp, timestamp, portForwards);
     stateStorage.updateState((state) => {
-      state.data.dnsOverrides.push(record);
+      this.root.edit(state).dnsOverrides.push(record);
     });
     return record;
   }
@@ -2268,20 +2355,20 @@ export class DnsOverrideRepository {
 
     const record = this.toRecord(id, draft, current.createdAt, nowIso(), portForwards);
     stateStorage.updateState((state) => {
-      state.data.dnsOverrides = state.data.dnsOverrides.map((entry) => (entry.id === id ? record : entry));
+      this.root.edit(state).dnsOverrides = this.root.edit(state).dnsOverrides.map((entry) => (entry.id === id ? record : entry));
     });
     return record;
   }
 
   remove(id: string): void {
     stateStorage.updateState((state) => {
-      state.data.dnsOverrides = state.data.dnsOverrides.filter((entry) => entry.id !== id);
+      this.root.edit(state).dnsOverrides = this.root.edit(state).dnsOverrides.filter((entry) => entry.id !== id);
     });
   }
 
   replaceAll(records: DnsOverrideRecord[]): void {
     stateStorage.updateState((state) => {
-      state.data.dnsOverrides = records
+      this.root.edit(state).dnsOverrides = records
         .map(normalizeIncomingDnsOverrideRecord)
         .filter((record): record is DnsOverrideRecord => record !== null)
         .sort(compareDnsOverrides);
@@ -2300,9 +2387,9 @@ export class DnsOverrideRepository {
       throw new Error('DNS override hostname is invalid');
     }
 
-    const duplicate = stateStorage
-      .getState()
-      .data.dnsOverrides.find((record) => record.hostname === hostname && record.id !== id);
+    const duplicate = this.root
+      .data(stateStorage.getState())
+      .dnsOverrides.find((record) => record.hostname === hostname && record.id !== id);
     if (duplicate) {
       throw new Error('DNS override hostname already exists');
     }
@@ -2381,19 +2468,21 @@ function compareSnippets(left: SnippetRecord, right: SnippetRecord): number {
 }
 
 export class SnippetRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): SnippetRecord[] {
-    return stateStorage.getState().data.snippets.slice().sort(compareSnippets);
+    return this.root.data(stateStorage.getState()).snippets.slice().sort(compareSnippets);
   }
 
   getById(id: string): SnippetRecord | null {
-    return stateStorage.getState().data.snippets.find((record) => record.id === id) ?? null;
+    return this.root.data(stateStorage.getState()).snippets.find((record) => record.id === id) ?? null;
   }
 
   create(draft: SnippetDraft): SnippetRecord {
     const timestamp = nowIso();
     const record = toSnippetRecord(randomUUID(), draft, timestamp, timestamp);
     stateStorage.updateState((state) => {
-      state.data.snippets.push(record);
+      this.root.edit(state).snippets.push(record);
     });
     return record;
   }
@@ -2405,20 +2494,20 @@ export class SnippetRepository {
     }
     const record = toSnippetRecord(id, draft, current.createdAt, nowIso());
     stateStorage.updateState((state) => {
-      state.data.snippets = state.data.snippets.map((entry) => (entry.id === id ? record : entry));
+      this.root.edit(state).snippets = this.root.edit(state).snippets.map((entry) => (entry.id === id ? record : entry));
     });
     return record;
   }
 
   remove(id: string): void {
     stateStorage.updateState((state) => {
-      state.data.snippets = state.data.snippets.filter((entry) => entry.id !== id);
+      this.root.edit(state).snippets = this.root.edit(state).snippets.filter((entry) => entry.id !== id);
     });
   }
 
   replaceAll(records: SnippetRecord[]): void {
     stateStorage.updateState((state) => {
-      state.data.snippets = records.map(normalizeIncomingSnippetRecord).sort(compareSnippets);
+      this.root.edit(state).snippets = records.map(normalizeIncomingSnippetRecord).sort(compareSnippets);
     });
   }
 }
@@ -2435,12 +2524,14 @@ function compareSavedWorkspaces(
 }
 
 export class SavedWorkspaceRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): SavedWorkspaceRecord[] {
-    return stateStorage.getState().data.savedWorkspaces.slice().sort(compareSavedWorkspaces);
+    return this.root.data(stateStorage.getState()).savedWorkspaces.slice().sort(compareSavedWorkspaces);
   }
 
   getById(id: string): SavedWorkspaceRecord | null {
-    return stateStorage.getState().data.savedWorkspaces.find((record) => record.id === id) ?? null;
+    return this.root.data(stateStorage.getState()).savedWorkspaces.find((record) => record.id === id) ?? null;
   }
 
   create(draft: SavedWorkspaceDraft): SavedWorkspaceRecord {
@@ -2460,7 +2551,7 @@ export class SavedWorkspaceRepository {
       throw new Error('Invalid saved workspace');
     }
     stateStorage.updateState((state) => {
-      state.data.savedWorkspaces.push(record);
+      this.root.edit(state).savedWorkspaces.push(record);
     });
     return record;
   }
@@ -2480,7 +2571,7 @@ export class SavedWorkspaceRepository {
       updatedAt: nowIso(),
     };
     stateStorage.updateState((state) => {
-      state.data.savedWorkspaces = state.data.savedWorkspaces.map((entry) =>
+      this.root.edit(state).savedWorkspaces = this.root.edit(state).savedWorkspaces.map((entry) =>
         entry.id === id ? record : entry,
       );
     });
@@ -2498,7 +2589,7 @@ export class SavedWorkspaceRepository {
       updatedAt: nowIso(),
     };
     stateStorage.updateState((state) => {
-      state.data.savedWorkspaces = state.data.savedWorkspaces.map((entry) =>
+      this.root.edit(state).savedWorkspaces = this.root.edit(state).savedWorkspaces.map((entry) =>
         entry.id === id ? record : entry,
       );
     });
@@ -2516,7 +2607,7 @@ export class SavedWorkspaceRepository {
       updatedAt: nowIso(),
     };
     stateStorage.updateState((state) => {
-      state.data.savedWorkspaces = state.data.savedWorkspaces.map((entry) =>
+      this.root.edit(state).savedWorkspaces = this.root.edit(state).savedWorkspaces.map((entry) =>
         entry.id === id ? record : entry,
       );
     });
@@ -2535,7 +2626,7 @@ export class SavedWorkspaceRepository {
       // 기기별 사용 기록은 Workspace 내용의 LWW 수정 시각을 올리지 않는다.
     };
     stateStorage.updateState((state) => {
-      state.data.savedWorkspaces = state.data.savedWorkspaces.map((entry) =>
+      this.root.edit(state).savedWorkspaces = this.root.edit(state).savedWorkspaces.map((entry) =>
         entry.id === id ? record : entry,
       );
     });
@@ -2544,13 +2635,13 @@ export class SavedWorkspaceRepository {
 
   remove(id: string): void {
     stateStorage.updateState((state) => {
-      state.data.savedWorkspaces = state.data.savedWorkspaces.filter((entry) => entry.id !== id);
+      this.root.edit(state).savedWorkspaces = this.root.edit(state).savedWorkspaces.filter((entry) => entry.id !== id);
     });
   }
 
   replaceAll(records: SavedWorkspaceRecord[]): void {
     stateStorage.updateState((state) => {
-      state.data.savedWorkspaces = records
+      this.root.edit(state).savedWorkspaces = records
         .map(normalizeSavedWorkspaceRecord)
         .filter((entry): entry is SavedWorkspaceRecord => entry !== null)
         .sort(compareSavedWorkspaces);
@@ -2564,15 +2655,17 @@ export class SavedWorkspaceRepository {
  * 이 비교가 곧 보안 경계다. 느슨하게 맞추면 tailnet 안에서 신뢰한 키가 일반 네트워크의
  * 같은 이름 호스트에도 적용되고, 그 반대도 된다.
  */
-function normalizeTailnetScope(tailnetId?: string | null): string {
+export function normalizeTailnetScope(tailnetId?: string | null): string {
   return (tailnetId ?? '').trim();
 }
 
 export class KnownHostRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): KnownHostRecord[] {
-    return stateStorage
-      .getState()
-      .data.knownHosts.sort((left, right) => {
+    return this.root
+      .data(stateStorage.getState())
+      .knownHosts.sort((left, right) => {
         const hostCompare = left.host.localeCompare(right.host);
         if (hostCompare !== 0) {
           return hostCompare;
@@ -2586,7 +2679,7 @@ export class KnownHostRepository {
   }
 
   getByHostPort(host: string, port: number): KnownHostRecord | null {
-    return stateStorage.getState().data.knownHosts.find((record) => record.host === host && record.port === port) ?? null;
+    return this.root.data(stateStorage.getState()).knownHosts.find((record) => record.host === host && record.port === port) ?? null;
   }
 
   getByHostPortAlgorithm(
@@ -2597,9 +2690,9 @@ export class KnownHostRepository {
   ): KnownHostRecord | null {
     const scope = normalizeTailnetScope(tailnetId);
     return (
-      stateStorage
-        .getState()
-        .data.knownHosts.find(
+      this.root
+        .data(stateStorage.getState())
+        .knownHosts.find(
           (record) =>
             normalizeTailnetScope(record.tailnetId) === scope &&
             record.host === host &&
@@ -2611,9 +2704,9 @@ export class KnownHostRepository {
 
   listByHostPort(host: string, port: number, tailnetId?: string): KnownHostRecord[] {
     const scope = normalizeTailnetScope(tailnetId);
-    return stateStorage
-      .getState()
-      .data.knownHosts.filter(
+    return this.root
+      .data(stateStorage.getState())
+      .knownHosts.filter(
         (record) =>
           normalizeTailnetScope(record.tailnetId) === scope &&
           record.host === host &&
@@ -2646,10 +2739,10 @@ export class KnownHostRepository {
 
     stateStorage.updateState((state) => {
       if (current) {
-        state.data.knownHosts = state.data.knownHosts.map((entry) => (entry.id === current.id ? record : entry));
+        this.root.edit(state).knownHosts = this.root.edit(state).knownHosts.map((entry) => (entry.id === current.id ? record : entry));
         return;
       }
-      state.data.knownHosts.push(record);
+      this.root.edit(state).knownHosts.push(record);
     });
     return record;
   }
@@ -2658,7 +2751,7 @@ export class KnownHostRepository {
     const timestamp = nowIso();
     const scope = normalizeTailnetScope(tailnetId);
     stateStorage.updateState((state) => {
-      state.data.knownHosts = state.data.knownHosts.map((entry) => {
+      this.root.edit(state).knownHosts = this.root.edit(state).knownHosts.map((entry) => {
         if (
           normalizeTailnetScope(entry.tailnetId) !== scope ||
           entry.host !== host ||
@@ -2678,18 +2771,34 @@ export class KnownHostRepository {
 
   remove(id: string): void {
     stateStorage.updateState((state) => {
-      state.data.knownHosts = state.data.knownHosts.filter((entry) => entry.id !== id);
+      this.root.edit(state).knownHosts = this.root.edit(state).knownHosts.filter((entry) => entry.id !== id);
     });
   }
 
   replaceAll(records: KnownHostRecord[]): void {
     stateStorage.updateState((state) => {
-      state.data.knownHosts = records.map((record) => ({ ...record }));
+      this.root.edit(state).knownHosts = records.map((record) => ({ ...record }));
     });
   }
 }
 
 export class ActivityLogRepository {
+  private observer: ((record: ActivityLogRecord) => void) | null = null;
+
+  /** 쓴 기록마다 불린다(팀 기록이 팀 볼트의 활동을 함께 올린다). 기록 쓰기는 이것의 실패와 상관없이 끝난다. */
+  setObserver(observer: ((record: ActivityLogRecord) => void) | null): void {
+    this.observer = observer;
+  }
+
+  private notifyObserver(record: ActivityLogRecord): ActivityLogRecord {
+    try {
+      this.observer?.(record);
+    } catch (error) {
+      console.warn('[activity-log] observer failed', error);
+    }
+    return record;
+  }
+
   activate(owner: LocalHistoryOwner): void {
     getDesktopStateStorage().activateActivityLogScope(owner);
   }
@@ -2728,11 +2837,16 @@ export class ActivityLogRepository {
       createdAt: timestamp,
       updatedAt: timestamp
     };
-    return stateStorage.appendActivityLog(record);
+    return this.notifyObserver(stateStorage.appendActivityLog(record));
   }
 
   upsert(record: ActivityLogRecord): ActivityLogRecord {
-    return stateStorage.upsertActivityLog(record);
+    return this.notifyObserver(stateStorage.upsertActivityLog(record));
+  }
+
+  /** 여러 줄을 한 번에 고쳐 쓴다(기록 파일은 한 번만 쓴다). */
+  upsertMany(records: readonly ActivityLogRecord[]): ActivityLogRecord[] {
+    return stateStorage.upsertActivityLogs(records).map((record) => this.notifyObserver(record));
   }
 
   clear(): void {
@@ -2745,6 +2859,8 @@ export class ActivityLogRepository {
 }
 
 export class SecretMetadataRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   upsert(input: {
     secretRef: string;
     label: string;
@@ -2787,33 +2903,39 @@ export class SecretMetadataRepository {
         updatedAt: timestamp
       };
 
-      const currentIndex = state.data.secretMetadata.findIndex((record) => record.secretRef === input.secretRef);
+      const currentIndex = this.root.edit(state).secretMetadata.findIndex((record) => record.secretRef === input.secretRef);
       if (currentIndex >= 0) {
-        state.data.secretMetadata[currentIndex] = {
-          ...state.data.secretMetadata[currentIndex],
+        this.root.edit(state).secretMetadata[currentIndex] = {
+          ...this.root.edit(state).secretMetadata[currentIndex],
           ...nextRecord
         };
         return;
       }
-      state.data.secretMetadata.push(nextRecord);
+      this.root.edit(state).secretMetadata.push(nextRecord);
     });
   }
 
   remove(secretRef: string): void {
+    this.removeMany([secretRef]);
+  }
+
+  /** 여러 개를 한 번에 지운다. 상태 파일은 한 번만 쓴다. */
+  removeMany(secretRefs: readonly string[]): void {
+    const removed = new Set(secretRefs);
     stateStorage.updateState((state) => {
-      state.data.secretMetadata = state.data.secretMetadata.filter((record) => record.secretRef !== secretRef);
+      this.root.edit(state).secretMetadata = this.root.edit(state).secretMetadata.filter((record) => !removed.has(record.secretRef));
     });
   }
 
   getBySecretRef(secretRef: string): SecretMetadataRecord | null {
     const state = stateStorage.getState();
-    const record = state.data.secretMetadata.find((entry) => entry.secretRef === secretRef);
-    return record ? withLinkedHostCount(record, state.data.hosts) : null;
+    const record = this.root.data(state).secretMetadata.find((entry) => entry.secretRef === secretRef);
+    return record ? withLinkedHostCount(record, this.root.data(state).hosts) : null;
   }
 
   list(): SecretMetadataRecord[] {
     const state = stateStorage.getState();
-    return state.data.secretMetadata.map((record) => withLinkedHostCount(record, state.data.hosts)).sort(compareLabels);
+    return this.root.data(state).secretMetadata.map((record) => withLinkedHostCount(record, this.root.data(state).hosts)).sort(compareLabels);
   }
 
   replaceAll(records: SecretMetadataRecord[]): void {
@@ -2822,14 +2944,16 @@ export class SecretMetadataRepository {
         ...record,
         linkedHostCount: 0
       }));
-      state.data.secretMetadata = nextRecords;
+      this.root.edit(state).secretMetadata = nextRecords;
     });
   }
 }
 
 export class AwsProfileRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   listMetadata(): AwsProfileMetadataRecord[] {
-    return stateStorage.getState().data.awsProfiles.sort(compareAwsProfileMetadata);
+    return this.root.data(stateStorage.getState()).awsProfiles.sort(compareAwsProfileMetadata);
   }
 
   listPayloads(): ManagedAwsProfilePayload[] {
@@ -2840,11 +2964,11 @@ export class AwsProfileRepository {
   }
 
   getMetadataById(id: string): AwsProfileMetadataRecord | null {
-    return stateStorage.getState().data.awsProfiles.find((record) => record.id === id) ?? null;
+    return this.root.data(stateStorage.getState()).awsProfiles.find((record) => record.id === id) ?? null;
   }
 
   getMetadataByName(name: string): AwsProfileMetadataRecord | null {
-    return stateStorage.getState().data.awsProfiles.find((record) => record.name === name) ?? null;
+    return this.root.data(stateStorage.getState()).awsProfiles.find((record) => record.name === name) ?? null;
   }
 
   getPayloadById(id: string): ManagedAwsProfilePayload | null {
@@ -2852,7 +2976,7 @@ export class AwsProfileRepository {
     if (!metadata) {
       return null;
     }
-    const record = stateStorage.readManagedAwsProfileValue(id);
+    const record = stateStorage.readManagedAwsProfileValue(id, this.root.teamId);
     if (!record) {
       return null;
     }
@@ -2883,33 +3007,38 @@ export class AwsProfileRepository {
   }
 
   upsert(payload: ManagedAwsProfilePayload): ManagedAwsProfilePayload {
+    const updatedAt = payload.updatedAt || nowIso();
+    // 시각을 있던 것보다 뒤로 — 올리는 시각은 잠근 값 안의 것이라 레코드 쪽 맞추기가 닿지 않는다(vault-write-times.ts).
+    // 시각을 그대로 둔 저장은 그대로다.
+    const previous = this.getMetadataById(payload.id)?.updatedAt;
     const nextPayload: ManagedAwsProfilePayload = {
       ...payload,
       name: payload.name.trim(),
-      updatedAt: payload.updatedAt || nowIso(),
+      updatedAt: previous !== undefined && updatedAt !== previous ? writeTimeAfter(updatedAt, previous) : updatedAt,
     };
     const nextMetadata = this.toMetadata(nextPayload);
 
     stateStorage.updateState((state) => {
-      const currentIndex = state.data.awsProfiles.findIndex((record) => record.id === nextMetadata.id);
+      const currentIndex = this.root.edit(state).awsProfiles.findIndex((record) => record.id === nextMetadata.id);
       if (currentIndex >= 0) {
-        state.data.awsProfiles[currentIndex] = nextMetadata;
+        this.root.edit(state).awsProfiles[currentIndex] = nextMetadata;
       } else {
-        state.data.awsProfiles.push(nextMetadata);
+        this.root.edit(state).awsProfiles.push(nextMetadata);
       }
     });
     stateStorage.writeManagedAwsProfileValue(
       nextPayload.id,
-      encodeSecretForStorage(JSON.stringify(nextPayload))
+      encodeSecretForStorage(JSON.stringify(nextPayload)),
+      this.root.teamId
     );
     return nextPayload;
   }
 
   remove(id: string): void {
     stateStorage.updateState((state) => {
-      state.data.awsProfiles = state.data.awsProfiles.filter((record) => record.id !== id);
+      this.root.edit(state).awsProfiles = this.root.edit(state).awsProfiles.filter((record) => record.id !== id);
     });
-    stateStorage.deleteManagedAwsProfileValue(id);
+    stateStorage.deleteManagedAwsProfileValue(id, this.root.teamId);
   }
 
   replaceAll(payloads: ManagedAwsProfilePayload[]): void {
@@ -2921,14 +3050,14 @@ export class AwsProfileRepository {
     const nextIds = new Set(nextMetadata.map((record) => record.id));
 
     stateStorage.updateState((state) => {
-      state.data.awsProfiles = nextMetadata;
-      for (const profileId of Object.keys(state.secure.managedAwsProfilesById)) {
+      this.root.edit(state).awsProfiles = nextMetadata;
+      for (const profileId of Object.keys(this.root.secure(state).managedAwsProfilesById)) {
         if (!nextIds.has(profileId)) {
-          delete state.secure.managedAwsProfilesById[profileId];
+          delete this.root.secure(state).managedAwsProfilesById[profileId];
         }
       }
       for (const payload of nextPayloads) {
-        state.secure.managedAwsProfilesById[payload.id] = encodeSecretForStorage(JSON.stringify(payload));
+        this.root.secure(state).managedAwsProfilesById[payload.id] = encodeSecretForStorage(JSON.stringify(payload));
       }
     });
   }
@@ -2945,30 +3074,79 @@ export class AwsProfileRepository {
 
 export { SyncDeletionRecord };
 
+/** 둘 가운데 늦은 시각. other 가 없거나 읽을 수 없으면 time. */
+function laterTime(time: string, other: string | null): string {
+  return other && Date.parse(other) > Date.parse(time) ? other : time;
+}
+
+/** 잠근 비밀값 안의 시각. 못 풀거나 시각이 없으면 null. */
+function readSecretUpdatedAt(stored: StoredEncryptedValue): string | null {
+  try {
+    const raw = decodeSecretFromStorage(stored);
+    const updatedAt = raw ? (JSON.parse(raw) as { updatedAt?: unknown } | null)?.updatedAt : null;
+    return typeof updatedAt === 'string' ? updatedAt : null;
+  } catch {
+    return null;
+  }
+}
+
 export class SyncOutboxRepository {
+  constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
+
   list(): SyncDeletionRecord[] {
-    return stateStorage.getState().data.syncOutbox.sort(compareDeletedAtDesc);
+    return this.root.data(stateStorage.getState()).syncOutbox.sort(compareDeletedAtDesc);
   }
 
   upsertDeletion(kind: SyncKind, recordId: string, deletedAt: string = nowIso()): void {
+    this.upsertDeletions(kind, [recordId], deletedAt);
+  }
+
+  /** 여러 개를 한 번에 올린다. 상태 파일은 한 번만 쓴다. */
+  upsertDeletions(kind: SyncKind, recordIds: readonly string[], deletedAt: string = nowIso()): void {
+    // id 가 문자열이 아닌 지움 기록은 쓰지 않는다 — 서버는 그런 기록 하나로 push 전체를 거절한다(옛 빌드가 배열을
+    // 넣어 동기화가 통째로 멈췄다). 하나라도 어긋나면 아무것도 쓰지 않고 던진다.
+    if (recordIds.some((recordId) => typeof recordId !== 'string' || recordId.length === 0)) {
+      throw new TypeError(`sync deletion needs string ids (${kind})`);
+    }
     stateStorage.updateState((state) => {
-      const currentIndex = state.data.syncOutbox.findIndex((entry) => entry.kind === kind && entry.recordId === recordId);
-      const nextRecord: SyncDeletionRecord = {
-        kind,
-        recordId,
-        deletedAt
-      };
-      if (currentIndex >= 0) {
-        state.data.syncOutbox[currentIndex] = nextRecord;
-        return;
+      const outbox = this.root.data(state).syncOutbox;
+      for (const recordId of recordIds) {
+        const currentIndex = outbox.findIndex((entry) => entry.kind === kind && entry.recordId === recordId);
+        const nextRecord: SyncDeletionRecord = {
+          kind,
+          recordId,
+          // 지움은 그 레코드의 마지막 시각보다 뒤여야 서버가 받는다(vault-write-times.ts). 같은 지움을 다시 남겨도
+          // 앞당기지 않는다.
+          deletedAt: laterTime(
+            writeTimeAfter(deletedAt, this.lastWriteTime(state, kind, recordId)),
+            currentIndex >= 0 ? outbox[currentIndex]!.deletedAt : null
+          )
+        };
+        if (currentIndex >= 0) {
+          outbox[currentIndex] = nextRecord;
+        } else {
+          outbox.push(nextRecord);
+        }
       }
-      state.data.syncOutbox.push(nextRecord);
     });
+  }
+
+  /**
+   * 볼트에서 지울 그 레코드의 마지막 시각 — 아직 있으면 그 레코드의 것(비밀값은 잠근 값 안의 것), 먼저 지웠으면 지울 때
+   * 기억해 둔 것.
+   */
+  private lastWriteTime(state: DesktopStateFile, kind: SyncKind, recordId: string): string | null {
+    const removed = takeRemovedVaultWriteTime(this.root.vaultId, kind, recordId);
+    if (kind === 'secrets') {
+      const stored = this.root.secure(state).managedSecretsByRef[recordId];
+      return (stored ? readSecretUpdatedAt(stored) : null) ?? removed;
+    }
+    return vaultRecordWriteTime(this.root.data(state), kind, recordId) ?? removed;
   }
 
   clear(kind: SyncKind, recordId: string): void {
     stateStorage.updateState((state) => {
-      state.data.syncOutbox = state.data.syncOutbox.filter((entry) => !(entry.kind === kind && entry.recordId === recordId));
+      this.root.data(state).syncOutbox = this.root.data(state).syncOutbox.filter((entry) => !(entry.kind === kind && entry.recordId === recordId));
     });
   }
 
@@ -2984,7 +3162,7 @@ export class SyncOutboxRepository {
         .map((record) => `${record.kind}:${record.recordId}`)
     );
     stateStorage.updateState((state) => {
-      state.data.syncOutbox = state.data.syncOutbox.filter((entry) => {
+      this.root.data(state).syncOutbox = this.root.data(state).syncOutbox.filter((entry) => {
         if (exactKeys.has(`${entry.kind}:${entry.recordId}:${entry.deletedAt}`)) {
           return false;
         }
@@ -2998,7 +3176,7 @@ export class SyncOutboxRepository {
 
   clearAll(): void {
     stateStorage.updateState((state) => {
-      state.data.syncOutbox = [];
+      this.root.data(state).syncOutbox = [];
     });
   }
 }

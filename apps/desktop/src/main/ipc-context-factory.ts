@@ -4,6 +4,7 @@ import type { AwsService } from "./aws-service";
 import type { CoreManager } from "./core-manager";
 import type {
   ActivityLogRepository,
+  AwsProfileRepository,
   DnsOverrideRepository,
   GroupRepository,
   HostRepository,
@@ -24,8 +25,15 @@ import type { SecretStore } from "./secret-store";
 import type { SessionReplayService } from "./session-replay-service";
 import type { SessionShareService } from "./session-share-service";
 import type { SyncService } from "./sync-service";
+import type { TeamService } from "./team-service";
+import type { TeamSyncService } from "./team-sync-service";
 import type { TermiusImportService } from "./termius-import-service";
 import type { UpdateService } from "./update-service";
+import {
+  createVaultCatalog,
+  pickVaultRepositories,
+  type TeamVaultSource,
+} from "./vault-catalog";
 import type { WarpgateService } from "./warpgate-service";
 import type { XshellImportService } from "./xshell-import-service";
 import type { AwsConnectionProgressEmitter, MainIpcContext } from "./ipc/context";
@@ -54,6 +62,11 @@ export interface RegisterIpcDependencies {
   activityLogs: ActivityLogRepository;
   secretMetadata: SecretMetadataRepository;
   syncOutbox: SyncOutboxRepository;
+  awsProfiles: AwsProfileRepository;
+  /** 이 기기의 팀 볼트들. 없으면 개인 볼트만 본다(시험). */
+  teamVaults?: TeamVaultSource;
+  teamSync: TeamSyncService;
+  teams: TeamService;
   secretStore: SecretStore;
   awsService: AwsService;
   awsSsmTunnelService: AwsSsmTunnelService;
@@ -77,8 +90,6 @@ export function createMainIpcContext(
     hosts,
     groups,
     settings,
-    tailnets,
-    portForwards,
     dnsOverrides,
     snippets,
     savedWorkspaces,
@@ -86,6 +97,8 @@ export function createMainIpcContext(
     activityLogs,
     secretMetadata,
     syncOutbox,
+    teamVaults,
+    teamSync,
     secretStore,
     awsService,
     awsSsmTunnelService,
@@ -102,6 +115,10 @@ export function createMainIpcContext(
     sessionReplayService,
   } = deps;
 
+  const vaults = createVaultCatalog(
+    pickVaultRepositories(deps, secretStore),
+    teamVaults,
+  );
   const localFiles = new LocalFileService();
   const aiService = new AiService(
     settings,
@@ -110,17 +127,21 @@ export function createMainIpcContext(
   );
   const queueSync = () => {
     void syncService.pushDirty().catch(() => undefined);
+    // 팀 볼트에 쓴 것(팀 호스트 편집·팀 호스트의 내 즐겨찾기 등)은 그 팀으로 올린다.
+    void teamSync.pushDirty();
   };
   const portForwardLifecycleLogger = new PortForwardLifecycleLogger(
     activityLogs,
-    portForwards,
-    hosts,
+    // 팀 규칙의 이름도 기록에 남게 모든 볼트에서 찾는다.
+    { getById: (id) => vaults.getPortForward(id) },
+    vaults,
   );
 
   const secretCoordinator = createSecretCoordinator({
     secretStore,
     secretMetadata,
     hosts,
+    vaults,
     activityLogs,
     queueSync,
     inspectCertificate: (certificateText) =>
@@ -128,8 +149,7 @@ export function createMainIpcContext(
   });
   const tunnelRegistry = createTunnelRegistry({ awsSsmTunnelService });
   const dnsPortForwardCoordinator = createDnsPortForwardCoordinator({
-    dnsOverrides,
-    portForwards,
+    vaults,
     coreManager,
     hostsOverrideManager,
   });
@@ -137,6 +157,7 @@ export function createMainIpcContext(
   let emitSftpConnectionProgress: AwsConnectionProgressEmitter = () => undefined;
   const awsSftpCoordinator = createAwsSftpCoordinator({
     hosts,
+    vaults,
     awsService,
     queueSync,
     emitSftpConnectionProgress: (event) => emitSftpConnectionProgress(event),
@@ -155,21 +176,18 @@ export function createMainIpcContext(
   emitSftpConnectionProgress = coreEventBridge.emitSftpConnectionProgress;
 
   const hostCoordinator = createHostCoordinator({
-    hosts,
-    knownHosts,
+    vaults,
     coreManager,
     awsService,
     authService,
     awsSsmTunnelService,
     awsSftpCoordinator,
-    tailnets,
-    resolveRuntimeSshSecrets: secretCoordinator.resolveRuntimeSshSecrets,
+    resolveSshAuth: secretCoordinator.resolveSshAuth,
     ensureCertificateAuthReady: secretCoordinator.ensureCertificateAuthReady,
   });
 
   const containerRuntimeCoordinator = createContainerRuntimeCoordinator({
     coreManager,
-    knownHosts,
     awsService,
     authService,
     awsSsmTunnelService,
@@ -177,12 +195,13 @@ export function createMainIpcContext(
     tunnelRegistry,
     secretCoordinator,
     hostCoordinator,
+    vaults,
     resolveJumpHostTarget: hostCoordinator.resolveJumpHostTarget,
     emitContainersConnectionProgress:
       coreEventBridge.emitContainersConnectionProgress,
   });
   const snapshotCoordinator = createSnapshotCoordinator({
-    hosts,
+    vaults,
     groups,
     settings,
     knownHosts,
@@ -194,11 +213,12 @@ export function createMainIpcContext(
   });
   const sshKeyCoordinator = createSshKeyCoordinator({
     hosts,
+    vaults,
     persistSecret: secretCoordinator.persistSecret,
     loadSecrets: secretCoordinator.loadSecrets,
     resolveTrustedHostKeys: hostCoordinator.resolveTrustedHostKeys,
     resolveTailnetRoute: hostCoordinator.resolveTailnetRoute,
-    requireConfiguredSshUsername: hostCoordinator.requireConfiguredSshUsername,
+    resolveSshAuth: secretCoordinator.resolveSshAuth,
     resolveJumpHostTarget: hostCoordinator.resolveJumpHostTarget,
     ensureCertificateAuthReady: secretCoordinator.ensureCertificateAuthReady,
     generatePrivateKey: (payload) => coreManager.generatePrivateKey(payload),
@@ -213,6 +233,7 @@ export function createMainIpcContext(
 
   return {
     ...deps,
+    vaults,
     resolveJumpHostTarget: hostCoordinator.resolveJumpHostTarget,
     localFiles,
     aiService,
@@ -261,9 +282,10 @@ export function createMainIpcContext(
     persistSecret: secretCoordinator.persistSecret,
     persistImportedSecret: secretCoordinator.persistImportedSecret,
     loadSecrets: secretCoordinator.loadSecrets,
+    loadHostSecrets: secretCoordinator.loadHostSecrets,
     hasSecretValue: secretCoordinator.hasSecretValue,
     mergeSecrets: secretCoordinator.mergeSecrets,
-    resolveRuntimeSshSecrets: secretCoordinator.resolveRuntimeSshSecrets,
+    resolveSshAuth: secretCoordinator.resolveSshAuth,
     resolveManagedPrivateKeyPem: secretCoordinator.resolveManagedPrivateKeyPem,
     resolveManagedCertificateText:
       secretCoordinator.resolveManagedCertificateText,
@@ -277,7 +299,6 @@ export function createMainIpcContext(
     requireTrustedHostKeys: hostCoordinator.requireTrustedHostKeys,
     resolveTrustedHostKeys: hostCoordinator.resolveTrustedHostKeys,
     resolveTailnetRoute: hostCoordinator.resolveTailnetRoute,
-    requireConfiguredSshUsername: hostCoordinator.requireConfiguredSshUsername,
     buildKnownSshDuplicateKeys: hostCoordinator.buildKnownSshDuplicateKeys,
     assertSshHost: hostCoordinator.assertSshHost,
     assertSftpCompatibleHost: hostCoordinator.assertSftpCompatibleHost,

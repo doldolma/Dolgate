@@ -60,11 +60,11 @@ export function filterTermiusImportHosts(hosts: TermiusImportHostPreview[], quer
   );
 }
 
-export function countEffectiveSelectedTermiusHosts(
+function collectEffectiveSelectedTermiusHosts(
   hosts: TermiusImportHostPreview[],
   selectedGroupPaths: string[],
   selectedHostKeys: string[]
-): number {
+): TermiusImportHostPreview[] {
   const selectedGroups = new Set(selectedGroupPaths.map((value) => value.trim()).filter(Boolean));
   const selectedHosts = new Set(selectedHostKeys);
 
@@ -74,7 +74,15 @@ export function countEffectiveSelectedTermiusHosts(
     }
     const groupPath = host.groupPath ?? null;
     return [...selectedGroups].some((candidatePath) => isGroupWithinPath(groupPath, candidatePath));
-  }).length;
+  });
+}
+
+export function countEffectiveSelectedTermiusHosts(
+  hosts: TermiusImportHostPreview[],
+  selectedGroupPaths: string[],
+  selectedHostKeys: string[]
+): number {
+  return collectEffectiveSelectedTermiusHosts(hosts, selectedGroupPaths, selectedHostKeys).length;
 }
 
 function renderWarningList(warnings: TermiusImportWarning[]) {
@@ -96,7 +104,11 @@ function renderWarningList(warnings: TermiusImportWarning[]) {
   );
 }
 
-export function TermiusImportDialog({ open, onClose, onImported }: TermiusImportDialogProps) {
+export function TermiusImportDialog({
+  open,
+  onClose,
+  onImported
+}: TermiusImportDialogProps) {
   const { t: translate } = useTranslation();
   const { discardTermiusSnapshot, importTermiusSelection, probeTermiusLocal } =
     useTermiusImportController();
@@ -191,6 +203,7 @@ export function TermiusImportDialog({ open, onClose, onImported }: TermiusImport
               {error}
             </NoticeCard>
           ) : null}
+
 
           {probe?.meta ? (
             <div className="text-[0.9rem] leading-[1.6] text-[var(--text-soft)]">

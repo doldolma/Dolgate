@@ -30,6 +30,7 @@
       "failed": "Could not delete the account.",
       "confirmTitle": "Delete account",
       "confirmBody": "All data stored on the server (synced hosts, secrets, account info) is permanently deleted right away. It cannot be recovered, and other signed-in devices are signed out shortly.",
+      "teamsLeave": "You'll also leave your teams ({{names}}).",
       "continue": "Continue",
       "finalTitle": "Really delete the account?",
       "finalBody": "Local data on this device (hosts, credentials) is deleted too. This cannot be undone.",
@@ -123,6 +124,10 @@
     "terminalAutocomplete": {
       "title": "Terminal autocomplete",
       "description": "Suggests command history, executables, and remote paths. Off leaves the shell untouched."
+    },
+    "developerMode": {
+      "title": "Developer mode",
+      "description": "Experimental team features are visible. Turn off to hide them again."
     }
   },
   "common": {
@@ -162,7 +167,11 @@
     "accountAuthRejected": "Account-based authentication uses this computer's login password. To connect with the separately configured VNC password instead, leave the account empty in the credentials.",
     "passwordRequired": "This server requires a password. Add one to the credentials.",
     "accountRequired": "This server requires an account name. Add one to the credentials.",
-    "passwordTruncated": "The password was rejected. VNC only uses the first 8 characters, so try one that is 8 characters or shorter."
+    "passwordTruncated": "The password was rejected. VNC only uses the first 8 characters, so try one that is 8 characters or shorter.",
+    "accountLocked": "The account is locked. Try again after it unlocks, or contact your administrator.",
+    "accountDisabled": "The account is disabled or has expired. Contact your administrator.",
+    "passwordExpired": "The password has expired or must be changed. Change it (or ask your administrator to), then try again.",
+    "logonDenied": "This account isn't allowed to sign in to this computer remotely. Ask your administrator to check its Remote Desktop permission and sign-in restrictions."
   },
   "store": {
     "serverSlow": "The server is slow to respond. Try again.",
@@ -183,6 +192,7 @@
     "restoredOffline": "Restored the stored session without a network.",
     "networkUnavailable": "Cannot reach the network.",
     "sessionRestoreFailed": "Could not restore the sign-in session.",
+    "serverWaitOfflineExpired": "Please sign in again.",
     "vaultSetupRequired": "Set a sync passphrase before syncing continues.",
     "vaultUnlockRequired": "The sync vault must be unlocked.",
     "vaultResetElsewhere": "The sync passphrase was reset. Unlock with the new passphrase.",
@@ -227,6 +237,8 @@
     "syncDecryptFailed": "The sync data could not be decrypted. It may be corrupted.",
     "syncPayloadUnreadable": "Could not read the sync data. Please update the app to the latest version.",
     "usingCache": "Using cached data without a network.",
+    "syncRecordTooLarge": "\"{{name}}\" is too large to sync ({{size}}). Make it smaller or delete it to resume syncing.",
+    "syncRecordsTooLarge": "\"{{name}}\" ({{size}}) and {{count}} more are too large to sync. Make them smaller or delete them to resume syncing.",
     "onlineOnly": "Available only while signed in online.",
     "vaultCancelledAccountChanged": "The sync vault operation was cancelled because the account or server changed.",
     "sessionExpiredRetry": "Your session has expired. Sign in again and retry.",
@@ -291,6 +303,9 @@
     "resetFailed": "Resetting the vault failed.",
     "resetTitle": "Reset the sync data",
     "resetBody": "Without the sync passphrase, data stored on the server cannot be recovered. Resetting deletes all hosts and credentials on the server and starts over.",
+    "resetTeamsLeave": "You'll also leave your teams ({{names}}). Team data on this phone is removed, and you'll need a new invite link on the desktop to rejoin.",
+    "resetTeamsSoleDeleted": "Teams where you're the only member are deleted from the server too: {{names}}.",
+    "resetTeamsSoleMaybe": "Teams where you're the only member are deleted from the server too.",
     "continue": "Continue",
     "resetFinalTitle": "Really reset?",
     "resetFinalBody": "This cannot be undone.",
@@ -527,6 +542,20 @@
     "groupHostCount": "{{count}} hosts",
     "groupHostCountOne": "{{count}} host",
     "groupMeta": "Groups {{meta}}",
+    "personalVault": "Personal",
+    "openVault": "Open the {{name}} vault",
+    "vaultCount": "{{count}} vaults",
+    "vaultCountOne": "{{count}} vault",
+    "teamState": {
+      "needsRejoin": "Rejoin needed",
+      "outdated": "Update required"
+    },
+    "teamBlocked": {
+      "needsRejoinTitle": "This team's key is missing.",
+      "needsRejoinBody": "Join again with an invite link on the desktop, and this phone receives the team again.",
+      "outdatedTitle": "This team needs a newer app.",
+      "outdatedBody": "It has items added in a newer version. Update the app to catch up."
+    },
     "connectHost": "Connect to {{name}}",
     "action": {
       "quickConnect": "Connect to {{target}}",
@@ -609,7 +638,10 @@
     "roleSourceNotFound": "The AWS role source profile was not found.",
     "roleCredentialFailed": "Could not obtain the AWS role credential.",
     "ssoRoleCredentialFailed": "Could not obtain the AWS SSO role credential.",
-    "credentialVerifyFailed": "Could not verify the AWS credentials."
+    "credentialVerifyFailed": "Could not verify the AWS credentials.",
+    "teamKeyMissing": "This device has no AWS key for the team profile \"{{profile}}\". Keys aren't synced, so add one on each device.",
+    "teamKeyRejected": "AWS rejected this device's key for the team profile \"{{profile}}\" ({{code}}).",
+    "personalKeyRejected": "AWS rejected the key of the profile \"{{profile}}\" ({{code}}). Change this profile's key in the desktop app."
   },
   "credentialPrompt": {
     "fileReadFailed": "Could not read the file.",
@@ -641,6 +673,7 @@
     "hoursAgo": "{{hours}}h ago",
     "daysAgo": "{{days}}d ago",
     "sessionStoreFailed": "Could not save the auth session to secure storage.",
+    "sessionServerMismatch": "This session belongs to a different server. Please sign in again.",
     "vaultKeyStoreFailed": "Could not save the sync key to secure storage.",
     "requestTimeout": "The request timed out.",
     "requestFailed": "The request failed. ({{status}})"
@@ -821,5 +854,18 @@
     "closeAria": "Close group menu",
     "failedTitle": "Could not change the group",
     "failed": "Please try again in a moment."
+  },
+  "awsKey": {
+    "add": "Add key",
+    "addAria": "Add an AWS key for {{title}}",
+    "dialogTitle": "{{profile}} · Key",
+    "save": "Save and connect",
+    "saveFailed": "Couldn't save the key."
+  },
+  "teamHistory": {
+    "sessionLog": "{{kind}} session",
+    "sftpSession": "SFTP session",
+    "interruptedByAppExit": "Cut off because the app stopped unexpectedly.",
+    "connectionsClosed": "Closed because you are no longer in the team."
   }
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent, KeyboardEvent } from 'react';
 import {
   isAwsEc2HostRecord,
+  isAwsEcsHostRecord,
   isSshHostRecord,
   isWarpgateSshHostRecord,
 } from '@shared';
@@ -11,7 +12,8 @@ import {
   resolveTailnetTargetAddress,
 } from '../../lib/host-tailnet';
 import { useAppStore } from '../../store/appStore';
-import { cancelTailnet, listTailnets } from '../../services/desktop/tailnet';
+import { withMyUsername } from '../host-browser/hostDisplay';
+import { cancelTailnet, listTailnets, listTeamTailnets } from '../../services/desktop/tailnet';
 import { acquireTailnetWatch } from '../../services/desktop/tailnet-watch';
 import {
   extractDroppedAbsolutePaths,
@@ -36,9 +38,11 @@ import { TerminalPaneHeader } from './TerminalPaneHeader';
 import { SerialSessionActions } from './SerialSessionActions';
 import { TerminalSearchOverlay } from './TerminalSearchOverlay';
 import { TerminalSharePopover } from './TerminalSharePopover';
+import { AwsKeyDialog } from '../teams/AwsKeyDialog';
 import type { TerminalSessionPaneProps } from './types';
 import { Button, NoticeCard } from '../../ui';
 import { findHostKeyPromptForSession, resolveConnectionFailurePresentation } from '../../store/utils';
+import { useSessionSnippets } from './useSessionSnippets';
 import {
   describeAwsTransport,
   canReadHostMetrics,
@@ -82,7 +86,10 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
     tab,
   } = props;
 
-  const snippets = useAppStore((state) => state.snippets);
+  // 자동완성 후보 — 이 세션 호스트의 볼트 것을 먼저(같은 키워드면 그것이 이긴다). 팀이 없으면 그대로다.
+  const snippets = useSessionSnippets(tab?.hostId);
+  // 팀 호스트에 둔 내 사용자 이름 — 머리의 대상 표기는 실제로 붙은 이름이어야 한다.
+  const myUsernameByHostId = useAppStore((state) => state.vaultIndex?.myUsernameByHostId);
   const openExternalUrl = useAppStore((state) => state.openExternalUrl);
 
   // tailnet 복구 동작은 이 화면에 없다.
@@ -345,6 +352,10 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
    */
   const [tailnetUsesAuthKey, setTailnetUsesAuthKey] = useState<boolean | null>(null);
   const [tailnetLabel, setTailnetLabel] = useState('');
+  // 팀 호스트의 tailnet 은 그 팀 볼트에 있다(공유하면 복사본이 그 볼트로 간다).
+  const hostTeamId = useAppStore((state) =>
+    props.host ? (state.vaultIndex?.teamIdByHostId?.[props.host.id] ?? null) : null,
+  );
   useEffect(() => {
     if (!tailnetSessionPending || !tailnetIdOfHost) {
       setTailnetUsesAuthKey(null);
@@ -352,7 +363,7 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
     }
     let cancelled = false;
     void Promise.resolve()
-      .then(listTailnets)
+      .then(() => (hostTeamId ? listTeamTailnets(hostTeamId) : listTailnets()))
       .then((records) => {
         if (!cancelled) {
           const record = records.find((entry) => entry.id === tailnetIdOfHost);
@@ -366,7 +377,7 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
     return () => {
       cancelled = true;
     };
-  }, [tailnetIdOfHost, tailnetSessionPending]);
+  }, [hostTeamId, tailnetIdOfHost, tailnetSessionPending]);
 
   // 만료만 그 자리에서 다시 로그인해서 풀린다. 인증이 진행 중인 경우는 새 로그인을 걸면 진행
   // 중인 것을 버리게 되므로 브라우저로 보낸다.
@@ -445,6 +456,21 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
    * 하나에서 온다. 세션별로 따로 들고 있으면 다른 화면이 시작한 인증을 이 화면이 모른다.
    */
   const tailnetAuthUrl = tailnetAuthInFlight ? tailnetStatus?.authUrl : undefined;
+
+  /**
+   * 내 키가 없는 팀 정적 AWS 프로필로 붙으려다 막혔으면 넣을 곳(연결 흐름이 남긴다). 실패 화면이 "내 키 넣기"를 내고,
+   * 넣으면 그 자리에서 다시 붙는다 — 설정으로 보내지 않는다.
+   */
+  const awsProfileIdOfHost =
+    props.host && (isAwsEc2HostRecord(props.host) || isAwsEcsHostRecord(props.host))
+      ? (props.host.awsProfileId ?? null)
+      : null;
+  const awsMissingKey = useAppStore((state) =>
+    awsProfileIdOfHost ? state.awsMissingKeyByProfileId[awsProfileIdOfHost] : undefined,
+  );
+  const clearAwsMissingKey = useAppStore((state) => state.clearAwsMissingKey);
+  const [myAwsKeyOpen, setAwsKeyOpen] = useState(false);
+  const offerAwsKey = tab?.status === 'error' && Boolean(awsMissingKey);
 
   const tailnetFailureMessage =
     tab?.status === 'error'
@@ -677,7 +703,11 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
           kind={props.host?.kind}
           // 대상 표기는 앱의 다른 목록과 같은 헬퍼를 쓴다 — pane 헤더만 따로 만들면 같은
           // 호스트가 화면마다 다르게 적힌다(AWS·Warpgate·시리얼은 형식이 제각각이다).
-          subtitle={props.host ? getHostSubtitle(props.host, hostSubtitleLabels()) : undefined}
+          subtitle={
+            props.host
+              ? getHostSubtitle(withMyUsername(props.host, myUsernameByHostId), hostSubtitleLabels())
+              : undefined
+          }
           // 지연은 하단바가 없는 분할에서 헤더가 든다. 이력은 재연결을 건너 이어져야 하므로
           // stableId 를 키로 쓴다(sessionId 는 재연결마다 새로 난다).
           rttMs={tab?.lastRttMs ?? null}
@@ -922,13 +952,31 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
                 secondaryActionLabel={
                   // 링크가 있으면 할 일은 브라우저로 돌아가는 것뿐이다. 복구 동작을 내밀지
                   // 않는다 — 그 판단은 코어가 한다.
-                  tailnetAuthUrl ? translate('misc.reopenBrowser') : undefined
+                  tailnetAuthUrl
+                    ? translate('misc.reopenBrowser')
+                    : offerAwsKey
+                      ? translate('teams.awsKey.add')
+                      : undefined
                 }
                 onSecondaryAction={
                   tailnetAuthUrl
                     ? () => void openExternalUrl(tailnetAuthUrl)
-                    : undefined
+                    : offerAwsKey
+                      ? () => setAwsKeyOpen(true)
+                      : undefined
                 }
+              />
+            ) : null}
+            {myAwsKeyOpen && awsMissingKey && awsProfileIdOfHost ? (
+              <AwsKeyDialog
+                missing={awsMissingKey}
+                onClose={() => setAwsKeyOpen(false)}
+                onSaved={() => {
+                  // 넣었으면 알아서 다시 붙는다(M3).
+                  setAwsKeyOpen(false);
+                  clearAwsMissingKey(awsProfileIdOfHost);
+                  void onRetry?.();
+                }}
               />
             ) : null}
             <TerminalAutocompleteOverlay

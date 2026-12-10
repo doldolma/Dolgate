@@ -10,8 +10,7 @@ import {
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { isStaticDnsOverrideRecord } from '@shared';
-import type { DesktopWindowLaunchIntent, DesktopWindowState } from '@shared';
+import type { DesktopWindowLaunchIntent } from '@shared';
 import {
   ActivityLogRepository,
   AwsProfileRepository,
@@ -38,18 +37,34 @@ import { AuthService } from './auth-service';
 import { AwsService } from './aws-service';
 import { AwsSsmTunnelService } from './aws-ssm-tunnel-service';
 import { ipcChannels } from '../common/ipc-channels';
+import { wireWindowStateEvents } from './window-state';
 import { APP_LOCALE_QUERY_PARAM } from '../common/i18n/locale';
 import { CoreManager } from './core-manager';
 import { getMainLocale, initMainI18n, onMainLocaleChanged, t } from './i18n';
 import { registerIpcHandlers } from './ipc';
 import { RdpManager } from './rdp-manager';
 import { VncManager } from './vnc-manager';
-import { collectActiveDnsOverrideEntries, HostsOverrideManager } from './hosts-override-manager';
+import {
+  collectActiveDnsOverrideEntriesAcrossVaults,
+  HostsOverrideManager,
+  listStaticDnsOverrideIds,
+} from './hosts-override-manager';
 import { OpenSshImportService } from './openssh-import-service';
 import { isSecureStorageUsable, SecretStore } from './secret-store';
 import { SessionShareService } from './session-share-service';
 import { SessionReplayService } from './session-replay-service';
 import { SyncService } from './sync-service';
+import { createDesktopServerInfoReader } from './server-info';
+import { TeamSyncService } from './team-sync-service';
+import { TeamApi } from './team-api';
+import { TeamHistoryService } from './team-history-service';
+import { TeamReplayUploads } from './team-replay-uploads';
+import { TeamReplayCache } from './team-replay-cache';
+import { TeamReplayViewer } from './team-replay-viewer';
+import { createWorkerScanHost, resolveReplayScanWorkerPath } from './replay-scan-host';
+import { getTeamInviteInbox } from './team-invite-inbox';
+import { classifyProtocolUrl, findProtocolUrl } from './protocol-links';
+import { listStoredTeamAwsProfiles, listStoredTeamDnsOverrideVaults } from './team-vault-scope';
 import { matchCloseActiveTab, matchTabCommand } from './tab-shortcuts';
 import {
   forgetRdpKeyboardCapture,
@@ -62,7 +77,11 @@ import { registerNotificationsIpcHandlers } from './ipc/notifications';
 import { WarpgateService } from './warpgate-service';
 import { XshellImportService } from './xshell-import-service';
 import { shouldRequestSingleInstanceLock } from './app-runtime-policy';
-import type { ActivityLogMessage } from './activity-log-message';
+import { installRendererRecovery } from './renderer-recovery';
+import { logMessage, type ActivityLogMessage } from './activity-log-message';
+import { createActivityLogObserver, createActivityLogsChangedNotifier } from './activity-log-observer';
+import { closeTeamConnections } from './team-connections';
+import { closeInterruptedSessions } from './interrupted-sessions';
 
 // electron-builder.config.cjs 의 appId 와 반드시 같아야 한다 —
 // main.app-user-model-id.test.ts 가 두 값을 비교해 고정한다.
@@ -292,6 +311,8 @@ if (termiusHelperArgIndex >= 0) {
   const syncOutboxRepository = new SyncOutboxRepository();
   const secretStore = new SecretStore();
   const awsService = new AwsService(awsProfileRepository);
+  // 팀 볼트의 AWS 프로필도 관리 설정 파일에 펼치고, 팀 호스트는 그것으로 접속한다.
+  awsService.setTeamProfileSource(listStoredTeamAwsProfiles);
   const awsSsmTunnelService = new AwsSsmTunnelService();
   const warpgateService = new WarpgateService(secretStore);
   const termiusImportService = new TermiusImportService();
@@ -324,6 +345,9 @@ if (termiusHelperArgIndex >= 0) {
     }
   };
   const authService = new AuthService(secretStore, desktopConfigService, settingsRepository, appendActivityLog);
+  // 서버 정보(/api/info)는 앱에서 한 곳이 읽는다 — 로그인과 동기화를 시작할 때 새로 읽고, 팀 동기화·팀 기록이 그 값을 함께 쓴다.
+  const serverInfo = createDesktopServerInfoReader();
+  authService.setServerInfoReader(serverInfo);
   const coreManager = new CoreManager(
     (entry) => {
       appendActivityLog(entry);
@@ -342,6 +366,29 @@ if (termiusHelperArgIndex >= 0) {
     getWindows: () => BrowserWindow.getAllWindows(),
     // RDP·SSH 와 같은 로그 저장소를 쓴다 — VNC 연결도 로그 화면과 **최근 접속 시각**에 함께 보인다.
     upsertLogRecord: upsertActivityLog,
+  });
+
+  // 화면 프로세스가 죽은 창은 그 자리에서 다시 불러온다 — 까만 창에 갇히지 않게(renderer-recovery.ts). 재생·공유 채팅·
+  // 모니터 창도 같다. 새 화면이 되찾지 못하는 것(RDP·VNC 세션, SFTP, 컨테이너)은 먼저 놓는다. 터미널 세션은 남겨 둔다 —
+  // 새 화면이 탭으로 되찾는다.
+  app.on('browser-window-created', (_event, window) => {
+    installRendererRecovery(window, {
+      release: (webContentsId) => {
+        rdpManager.forgetWatcher(webContentsId);
+        rdpManager.disconnectSessionsOwnedBy(webContentsId);
+        vncManager.forgetWatcher(webContentsId);
+        vncManager.disconnectSessionsOwnedBy(webContentsId);
+        coreManager.releaseRendererResources(webContentsId);
+      },
+      onGone: ({ reason, exitCode }, outcome) => {
+        appendActivityLog({
+          level: outcome === 'reloaded' ? 'warn' : 'error',
+          category: 'audit',
+          ...logMessage(outcome === 'reloaded' ? 'mainApp.rendererReloaded' : 'mainApp.rendererGaveUp'),
+          metadata: { reason, exitCode },
+        });
+      },
+    });
   });
 
   awsSsmTunnelService.setInProcessBackend({
@@ -377,6 +424,7 @@ if (termiusHelperArgIndex >= 0) {
     tailnetRepository,
     savedWorkspaceRepository
   );
+  syncService.setServerInfoReader(serverInfo);
   const sessionShareService = new SessionShareService(authService, coreManager);
   const sessionReplayService = new SessionReplayService(settingsRepository, coreManager);
   // 녹화가 보존 한도로 prune되거나(또는 로그인 시 재조정) 하면, 더 이상 파일이 없는 세션 로그의
@@ -410,15 +458,127 @@ if (termiusHelperArgIndex >= 0) {
     }
   };
 
+  // 팀 기록 — 기록 저장소에 붙어 팀 볼트의 활동을 팀 서버에도 남긴다. 팀 키는 팀 동기화가 연 팀의 것을 빌린다.
+  const teamApi = new TeamApi(authService);
+  const teamHistoryService = new TeamHistoryService({
+    api: teamApi,
+    serverInfo,
+    openTeamAccess: (teamId) => teamSyncService.openTeamAccess(teamId),
+  });
+  // 쓴 기록마다 — 화면에 알리고(잇따라 쓰면 모아 한 번), 팀 볼트 것이면 팀 기록에 올린다.
+  const activityLogsChanged = createActivityLogsChangedNotifier(() => {
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed()) {
+        window.webContents.send(ipcChannels.logs.changed);
+      }
+    }
+  });
+  activityLogRepository.setObserver(
+    createActivityLogObserver({
+      notifyChanged: () => activityLogsChanged.notify(),
+      mirror: (record) => teamHistoryService.mirror(record),
+    }),
+  );
+  // 팀 녹화 — 팀 호스트 세션의 녹화를 세션 동안 구간마다 팀에 보낸다. 명령 목록·스냅샷 훑기는 작업 스레드에서 돈다.
+  const teamReplayUploads = new TeamReplayUploads({
+    api: teamApi,
+    getHistoryLimits: (access) => teamHistoryService.getHistoryLimits(access.lease),
+    openTeamAccess: (teamId) => teamSyncService.openTeamAccess(teamId),
+    scanHost: createWorkerScanHost(resolveReplayScanWorkerPath(__dirname)),
+    isRecordingActive: (recordingId) => sessionReplayService.isRecordingActive(recordingId),
+    onTruncated: ({ recordingId, startMeta }) => {
+      activityLogRepository.append(
+        'warn',
+        'session',
+        logMessage('teamReplay.truncated', { host: startMeta.hostLabel }),
+        { hostId: startMeta.hostId, sessionId: startMeta.sessionId, recordingId },
+      );
+    },
+  });
+  sessionReplayService.attachTeamUploads(teamReplayUploads);
+  // 팀 녹화 보기 — 보는 만큼만 받고, 받은 것은 잠긴 채 캐시에 둔다.
+  const teamReplayViewer = new TeamReplayViewer({
+    api: teamApi,
+    openTeamAccess: (teamId) => teamSyncService.openTeamAccess(teamId),
+    cache: new TeamReplayCache(),
+  });
+  sessionReplayService.attachTeamViewer(teamReplayViewer);
+
+  // 팀 볼트 동기화. 팀 목록이 바뀌거나 팀 데이터를 받으면 화면을 다시 읽히고 코어에 tailnet 설정을
+  // 다시 알린다(개인 pull 을 적용했을 때와 같다).
+  const teamSyncService = new TeamSyncService({
+    auth: authService,
+    secretStore,
+    serverInfo,
+    onTeamForgotten: (teamId, hostIds) => {
+      // 팀 볼트를 지우기 직전이다 — 그 팀 호스트의 열린 연결을 닫는다(빠진 사람의 접근을 바로 끊는다). 로그아웃이면 이미
+      // 다 닫혀 닫을 것이 없다.
+      closeTeamConnections(
+        teamId,
+        hostIds,
+        [
+          { close: (hostIds, notice) => coreManager.closeHostConnections(hostIds, notice) },
+          { close: (hostIds, notice) => rdpManager.closeHostSessions(hostIds, notice) },
+          { close: (hostIds, notice) => vncManager.closeHostSessions(hostIds, notice) },
+        ],
+        (message, metadata) => activityLogRepository.append('warn', 'audit', message, metadata),
+      );
+      teamHistoryService.forgetTeam(teamId);
+      teamReplayUploads.forgetTeam(teamId);
+      teamReplayViewer.forgetTeam(teamId);
+    },
+    onChanged: () => {
+      // 팀이 열렸을 수 있다 — 기다리던 팀 기록·녹화를 보내 본다.
+      teamHistoryService.kick();
+      teamReplayUploads.kick();
+      coreManager.pushTailnetConfigs();
+      // 팀 AWS 프로필·DNS 덮어쓰기가 바뀌었을 수 있다 — 펼친 설정 파일과 hosts 를 다시 맞춘다.
+      void awsService.materializeManagedProfiles().catch(() => undefined);
+      void rewriteDnsOverridesForCurrentState().catch(() => undefined);
+      broadcastWorkspaceChanged();
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) {
+          window.webContents.send(ipcChannels.teams.changed);
+        }
+      }
+    },
+  });
+
+  // 동기화 루프 하나가 개인과 팀 볼트를 함께 맞춘다(개인 동기화가 루프를 맡고, 팀 볼트는 팀 동기화가 넘긴다).
+  syncService.setTeams(teamSyncService);
+  teamSyncService.setLoop(syncService);
+
+  // 브라우저의 링크 페이지가 넘긴 초대 링크 — 작업 창 하나에 알리고 앞으로 가져온다. 그 창이 가져가 참여 카드를
+  // 띄운다. 여럿에 알리면 뒤에 있는 창이 먼저 가져가 카드가 안 보이는 곳에 뜰 수 있고, 재생·채팅 창은 카드를
+  // 띄우지 않는다. 작업 창이 없으면 다음에 열리는 작업 창이 켤 때 가져간다.
+  getTeamInviteInbox().setNotifier(() => {
+    const focused = BrowserWindow.getFocusedWindow();
+    const target =
+      focused && !focused.isDestroyed() && workspaceWindowIds.has(focused.id)
+        ? focused
+        : BrowserWindow.getAllWindows().find(
+            (window) => !window.isDestroyed() && workspaceWindowIds.has(window.id),
+          );
+    if (!target) {
+      return;
+    }
+    target.webContents.send(ipcChannels.teams.inviteLink);
+    if (target.isMinimized()) {
+      target.restore();
+    }
+    target.focus();
+  });
+
   const rewriteDnsOverridesForCurrentState = async () => {
-    const overrides = dnsOverrideRepository.list();
-    hostsOverrideManager.pruneStaticOverrideStates(
-      overrides.filter(isStaticDnsOverrideRecord).map((record) => record.id),
-    );
+    // 팀 볼트의 덮어쓰기도 함께 적용한다(같은 이름이면 개인 것). 켜 둔 팀 정적 덮어쓰기를 지우지 않는다.
+    const dnsVaults = [
+      { overrides: dnsOverrideRepository.list(), rules: portForwardRepository.list() },
+      ...listStoredTeamDnsOverrideVaults(),
+    ];
+    hostsOverrideManager.pruneStaticOverrideStates(listStaticDnsOverrideIds(dnsVaults));
     await hostsOverrideManager.rewrite(
-      collectActiveDnsOverrideEntries(
-        overrides,
-        portForwardRepository.list(),
+      collectActiveDnsOverrideEntriesAcrossVaults(
+        dnsVaults,
         coreManager.listPortForwardRuntimes(),
         hostsOverrideManager.getActiveStaticOverrideIds(),
       )
@@ -458,6 +618,10 @@ if (termiusHelperArgIndex >= 0) {
     coreManager.pushTailnetConfigs();
     broadcastWorkspaceChanged();
   });
+  // 로그인 상태로 들어올 때(오프라인·서버 기다리기에서 돌아올 때 포함) 동기화 루프를 다시 띄운다 — 끊긴 동안 멈춰 있었다.
+  authService.setOnAuthenticated(() => {
+    void syncService.bootstrap().catch(() => undefined);
+  });
   syncService.setOnPurgedSyncedCache(() =>
     awsService.purgeManagedProfileArtifacts()
   );
@@ -475,6 +639,34 @@ if (termiusHelperArgIndex >= 0) {
     }
     activityLogRepository.activate(owner);
     sessionReplayService.activate(owner);
+    // 팀은 계정으로만 쓴다 — 계정 없이 쓰는 자리에는 팀 기록이 없다.
+    if (owner.kind !== 'local-only') {
+      teamHistoryService.activate(resolveLocalHistoryScope(owner).directoryPath);
+      const historyDirectory = teamHistoryService.stateDirectoryPath;
+      if (historyDirectory) {
+        teamReplayUploads.activate(historyDirectory);
+        teamReplayViewer.activate(historyDirectory);
+      }
+    } else {
+      teamHistoryService.deactivate();
+      teamReplayUploads.deactivate();
+      teamReplayViewer.deactivate();
+    }
+    // 앱이 꺼져 끝나지 못한 줄을 닫는다. 팀 기록을 연 뒤라 팀 호스트의 줄이면 팀 기록에도 끝이 가고, 팀 녹화 올리기를
+    // 연 뒤라 다 보내지 않은 녹화를 보존 정리가 지우지 않는다.
+    try {
+      const { recoveredRecordings } = closeInterruptedSessions({
+        logs: activityLogRepository,
+        recordings: sessionReplayService,
+        startedBeforeMs: Date.now() - process.uptime() * 1000,
+      });
+      if (recoveredRecordings > 0) {
+        // 메타를 채운 녹화도 이제 보존 한도 안에서 센다.
+        sessionReplayService.prune();
+      }
+    } catch (error) {
+      console.warn('[activity-log] could not close interrupted sessions', error);
+    }
   });
 
   type PatchedWriteStream = NodeJS.WriteStream & {
@@ -525,61 +717,12 @@ if (termiusHelperArgIndex >= 0) {
     }
   }
 
-  function findProtocolUrl(argv: string[]): string | null {
-    return argv.find((value) => value.startsWith('dolgate://')) ?? null;
-  }
-
   async function handleAuthCallbackUrl(rawUrl: string): Promise<void> {
     try {
       await authService.handleCallbackUrl(rawUrl);
     } catch (error) {
       await authService.forceUnauthenticated(error instanceof Error ? error.message : t('auth.browserExchangeFailed'));
     }
-  }
-
-  function buildWindowState(window: BrowserWindow): DesktopWindowState {
-    return {
-      isMaximized: window.isMaximized(),
-      isFullScreen: window.isFullScreen()
-    };
-  }
-
-  function wireWindowStateEvents(window: BrowserWindow): void {
-    // 마지막으로 보낸 상태. resize 는 드래그 한 번에 수십 번 오므로, 값이 실제로 바뀔 때만 보낸다.
-    let last: DesktopWindowState | null = null;
-    const emitState = () => {
-      if (window.isDestroyed()) {
-        return;
-      }
-      const state = buildWindowState(window);
-      if (
-        last &&
-        last.isMaximized === state.isMaximized &&
-        last.isFullScreen === state.isFullScreen
-      ) {
-        return;
-      }
-      last = state;
-      window.webContents.send(ipcChannels.window.stateChanged, state);
-    };
-
-    // 어느 이벤트 하나에 기대지 않는다.
-    //
-    // 렌더러가 들고 있는 창 상태는 거울일 뿐이라, 전이 이벤트를 한 번 놓치면 그 뒤로 계속 어긋난
-    // 채 남는다 — 전체화면인데 탭이 보이고, 창으로 돌아오면 탭이 사라지는 뒤집힘이 그것이다.
-    // Windows 의 frame:false 창에서는 전체화면 전이가 enter/leave 없이 크기 변화로만 오는 경우가
-    // 있어서(실측) 그 상황이 실제로 일어난다.
-    //
-    // 그래서 창의 기하·표시가 바뀔 수 있는 이벤트를 모두 듣는다. 위의 중복 제거가 있어 값이 실제로
-    // 바뀔 때만 한 번 나가므로, resize 처럼 자주 오는 것을 넣어도 비용이 없다.
-    window.on('maximize', emitState);
-    window.on('unmaximize', emitState);
-    window.on('enter-full-screen', emitState);
-    window.on('leave-full-screen', emitState);
-    window.on('resize', emitState);
-    window.on('restore', emitState);
-    window.on('show', emitState);
-    window.on('focus', emitState);
   }
 
   async function createWindow(
@@ -744,6 +887,17 @@ if (termiusHelperArgIndex >= 0) {
 
     const protocolUrl = findProtocolUrl(argv);
     if (protocolUrl) {
+      const link = classifyProtocolUrl(protocolUrl);
+      if (link.kind !== 'auth-callback') {
+        // 팀 초대는 화면이 가져갈 때까지 둔다 — 받으면 알림이 작업 창을 앞으로 가져온다(여기서 또 앞으로 가져오면
+        // 그 사이 앞에 있던 재생 창이 다시 올라올 수 있다). 모르는 주소는 받지 않는다.
+        if (link.kind === 'team-invite') {
+          getTeamInviteInbox().receive(link.link);
+        } else {
+          focusExistingWindow();
+        }
+        return;
+      }
       // OS 가 dolgate:// 인증 콜백을 전달하려고 앱을 다시 띄운 경우다. 새 창을 열지
       // 않고 콜백만 처리한 뒤 기존 창을 앞으로 가져온다.
       pendingAuthCallbackUrl = protocolUrl;
@@ -767,6 +921,14 @@ if (termiusHelperArgIndex >= 0) {
 
   app.on('open-url', (event, url) => {
     event.preventDefault();
+    const link = classifyProtocolUrl(url);
+    if (link.kind === 'team-invite') {
+      getTeamInviteInbox().receive(link.link);
+      return;
+    }
+    if (link.kind === 'ignored') {
+      return;
+    }
     pendingAuthCallbackUrl = url;
     if (app.isReady()) {
       void handleAuthCallbackUrl(url);
@@ -777,6 +939,7 @@ if (termiusHelperArgIndex >= 0) {
     // 인증 세션이 사라지면 SSH/SFTP/포워딩 런타임도 함께 정리해서 로그인 게이트 뒤에 연결이 남지 않게 한다.
     await sessionReplayService.shutdown();
     rdpManager.shutdown();
+    vncManager.shutdown();
     await sessionShareService.shutdown();
     await awsSsmTunnelService.shutdown();
     await coreManager.shutdown({ finalizePortForwardsAsStopped: true });
@@ -788,16 +951,26 @@ if (termiusHelperArgIndex >= 0) {
       // 아래 purgeSyncedCache 가 지운다.
       await sessionReplayService.purgeAllRecordings();
       activityLogRepository.clear();
+      // 팀 기록 대기열·녹화 올리기 상태·팀 녹화 캐시(팀 기록 폴더)도 지운다.
+      teamReplayUploads.deactivate();
+      teamReplayViewer.deactivate();
+      teamHistoryService.purgeLocalData();
       for (const account of AI_STORED_KEY_SECRET_ACCOUNTS) {
         await secretStore.remove(account).catch(() => undefined);
       }
     }
     sessionReplayService.deactivate();
     activityLogRepository.deactivate();
+    teamHistoryService.deactivate();
+    teamReplayUploads.deactivate();
+    teamReplayViewer.deactivate();
     if (context.purgeSyncedCache) {
+      // 개인 캐시와 함께 모든 팀의 로컬 데이터도 지운다. 원본은 서버에 있다.
+      await teamSyncService.purgeAll();
       await syncService.purgeSyncedCache();
       return;
     }
+    teamSyncService.stop();
     syncService.pause(null);
   });
 
@@ -862,6 +1035,8 @@ if (termiusHelperArgIndex >= 0) {
       tailnetRepository,
       rdpManager,
       vncManager,
+      awsProfileRepository,
+      teamSyncService,
       {
         openWindow: async (intent) => {
           await createWindow(intent);
@@ -872,6 +1047,7 @@ if (termiusHelperArgIndex >= 0) {
           return intent;
         },
       },
+      teamHistoryService,
     );
     registerNotificationsIpcHandlers(notificationService);
     await awsService.initializeManagedProfiles();
@@ -908,6 +1084,12 @@ if (termiusHelperArgIndex >= 0) {
       );
     }
     await createWindow();
+    // 윈도·리눅스는 앱이 꺼져 있을 때 누른 초대 링크를 처음 실행 인자로 준다(macOS 는 open-url 로 온다).
+    const startupUrl = findProtocolUrl(process.argv);
+    const startupLink = startupUrl ? classifyProtocolUrl(startupUrl) : null;
+    if (startupLink?.kind === 'team-invite') {
+      getTeamInviteInbox().receive(startupLink.link);
+    }
     void restoreDnsOverridesForStartup()
       .then(() => rewriteDnsOverridesForCurrentState())
       .catch(() => undefined);
@@ -952,9 +1134,15 @@ if (termiusHelperArgIndex >= 0) {
     event.preventDefault();
     isQuitting = true;
     // 녹화를 끝낸다. 압축된 녹화 파일이 다 쓰일 때까지 아래 체인이 기다린다(안 그러면 끝부분을 잃는다).
-    const recordingsClosed = sessionReplayService.shutdown();
+    // 팀 기록도 남은 것을 보내 본다(못 보낸 것은 다음 실행 때 간다).
+    // 팀 녹화는 녹화 파일이 다 쓰인 뒤(마지막 구간이 색인에 오른 뒤) 남은 구간과 끝을 보낸다.
+    const recordingsClosed = Promise.all([
+      sessionReplayService.shutdown().then(() => teamReplayUploads.flushBeforeQuit(3000)),
+      teamHistoryService.flushBeforeQuit(3000),
+    ]);
     // 사이드카는 동기 종료라 비동기 정리 체인에 끼울 필요가 없다.
     rdpManager.shutdown();
+    vncManager.shutdown();
     void Promise.all([recordingsClosed, sessionShareService.shutdown()]).finally(() => {
       void awsSsmTunnelService.shutdown().finally(() => {
         void coreManager
