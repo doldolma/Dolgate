@@ -250,6 +250,25 @@ describe('폰 동기화 루프', () => {
 
   // 안드로이드 기본 HTTP 캐시(OkHttp)가 옛 서버(v1.9.4 전)에서 저장한 응답에 제 ETag 를 붙여 304 를 받고, 그 옛 본문을
   // 200 인 척 넘기지 못하게 한다 — 받기·감시 같은 GET 은 모두 캐시를 건너뛴다.
+  it('개발자 모드가 꺼진 폰은 팀을 묻지 않고 감시도 개인 것만 기다리며, 켜면 바로 묻기 시작한다', async () => {
+    // 실제 서버처럼 바뀐 것이 없으면 감시를 오래 붙든다 — 켤 때 루프를 깨우지 않으면 그동안 팀을 묻지 않는다.
+    fake = installFakeSync({ routes, serverOptions: { holdMs: 10_000 } });
+    fake.server.users.get('user-1')!.epoch = EPOCH;
+    bootApp({ ...freshState(), settings: { ...createDefaultMobileSettings(), developerMode: false } });
+
+    await sync();
+    await waitUntil('the watch starts', () => fake.requests.some(request => request.path === '/sync/watch'));
+    expect(fake.requests.filter(request => request.path === '/teams' || request.path.startsWith('/teams/'))).toEqual([]);
+    expect(
+      fake.requests.filter(request => request.path === '/sync/watch' && request.search.includes('teams=')),
+    ).toEqual([]);
+
+    await act(async () => {
+      await useMobileAppStore.getState().updateSettings({ developerMode: true });
+    });
+    await waitUntil('teams are asked for', () => fake.requests.some(request => request.path === '/teams'), 2_000);
+  });
+
   it('받기 요청은 플랫폼 HTTP 캐시를 건너뛴다', async () => {
     const gets: Array<Record<string, string>> = [];
     fake.routes = (url, init) => {

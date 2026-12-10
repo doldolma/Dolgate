@@ -25,6 +25,7 @@ import {
   type TeamRole,
   type TeamVaultResetItem,
 } from "@shared";
+import { isDeveloperModeOn } from "./developer-mode";
 import { t } from "./i18n";
 import { getDesktopStateStorage } from "./state-storage";
 import { isTeamApiError, TeamApi, type TeamRequestLease } from "./team-api";
@@ -54,12 +55,20 @@ export interface TeamServiceOptions {
   auth: TeamSyncAuth;
   teamSync: Pick<
     TeamSyncService,
-    "refreshTeams" | "joinWithLink" | "listStatuses" | "notifyChanged" | "forgetTeamLocally" | "getAvailability"
+    | "refreshTeams"
+    | "joinWithLink"
+    | "listStatuses"
+    | "notifyChanged"
+    | "forgetTeamLocally"
+    | "getAvailability"
+    | "applyDeveloperMode"
   >;
   api?: TeamApi;
   storage?: DesktopStateStorage;
   /** 로그인한 동기화 서버. 볼트가 잠겨 있어도 읽힌다 — 초기화 확인 창이 서버의 팀 목록을 묻는 데 쓴다. */
   serverUrl?: () => string;
+  /** 이 기기에서 팀을 쓰는가(개발자 모드). 없으면 상태의 설정을 읽는다. */
+  teamsEnabled?: () => boolean;
 }
 
 /** 초기화 확인 창이 서버의 팀 목록을 기다리는 시간. 넘으면 이 기기 목록으로 알린다. */
@@ -71,6 +80,7 @@ export class TeamService {
   private readonly api: TeamApi;
   private readonly storage: DesktopStateStorage;
   private readonly serverUrl: (() => string) | null;
+  private readonly teamsEnabled: () => boolean;
 
   constructor(options: TeamServiceOptions) {
     this.auth = options.auth;
@@ -78,6 +88,12 @@ export class TeamService {
     this.api = options.api ?? new TeamApi(options.auth);
     this.storage = options.storage ?? getDesktopStateStorage();
     this.serverUrl = options.serverUrl ?? null;
+    this.teamsEnabled = options.teamsEnabled ?? isDeveloperModeOn;
+  }
+
+  /** 개발자 모드를 바꿨다 — 팀 동기화가 팀을 열거나 닫고 화면·코어 설정을 다시 맞춘다. */
+  applyDeveloperMode(on: boolean): void {
+    this.teamSync.applyDeveloperMode(on);
   }
 
   /**
@@ -106,7 +122,11 @@ export class TeamService {
     return this.list().map((team) => ({ name: team.name, soleMember: null }));
   }
 
+  /** 이 기기의 팀 목록. 개발자 모드가 꺼져 있으면 비어 있다 — 팀 데이터는 그대로 두고 화면에 보이지 않게만 한다. */
   list(): TeamListItem[] {
+    if (!this.teamsEnabled()) {
+      return [];
+    }
     const statuses = this.teamSync.listStatuses();
     return this.storage
       .listTeamIds()

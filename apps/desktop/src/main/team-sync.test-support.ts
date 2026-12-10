@@ -894,12 +894,15 @@ export function attachTeamSyncLoop(
   auth: LoopAuth,
   serverUrl: string,
   timing: Partial<typeof TEST_LOOP_TIMING> = TEST_LOOP_TIMING,
+  /** 이 기기에서 팀을 쓰는가 — 앱의 SyncService 처럼 개발자 모드 설정을 넘긴다. 없으면 쓴다. */
+  teamsEnabled?: () => boolean,
 ) {
   let personalCursor: SyncCursor | null = null;
   let loopContext = auth.captureSyncContext();
   const loop = createSyncLoop({
     serverKey: serverUrl,
     timing,
+    teamsEnabled,
     send: async (request) => {
       const response = await fetch(new URL(request.path, serverUrl), {
         method: request.method,
@@ -1012,6 +1015,7 @@ export async function createTeamHarness(dataDir: string, teamSyncOptions: Partia
   const { TeamSyncService, pendingTeamJoinAccount } = await import("./team-sync-service");
   const { TeamService } = await import("./team-service");
   const { SecretStore } = await import("./secret-store");
+  const { isDeveloperModeOn } = await import("./developer-mode");
 
   const server = new FakeTeamServer();
   vi.stubGlobal(
@@ -1056,7 +1060,8 @@ export async function createTeamHarness(dataDir: string, teamSyncOptions: Partia
     },
     ...teamSyncOptions,
   });
-  const { loop, settle, tickLoops, activeLoops } = attachTeamSyncLoop(service, auth, SERVER);
+  // 앱의 SyncService 처럼 루프에 개발자 모드를 넘긴다(시험의 Electron 흉내는 개발 빌드라 기본은 켜짐).
+  const { loop, settle, tickLoops, activeLoops } = attachTeamSyncLoop(service, auth, SERVER, TEST_LOOP_TIMING, isDeveloperModeOn);
   const teams = new TeamService({ auth, teamSync: service });
   /** main 이 만드는 것과 같은 카탈로그 — 개인 저장소들과 상태 파일의 팀들. */
   const catalog = () =>

@@ -52,6 +52,9 @@ function createContext() {
       get: vi.fn(),
       update: vi.fn(),
     },
+    teams: {
+      applyDeveloperMode: vi.fn(),
+    },
     authService: {
       resetServerVaultSupport: vi.fn(),
       resetServerWebauthnSupport: vi.fn(),
@@ -169,6 +172,23 @@ describe("registerWindowUpdaterSettingsFilesIpcHandlers", () => {
     await handler({}, { theme: "dark" });
 
     expect(ctx.authService.resetServerVaultSupport).not.toHaveBeenCalled();
+  });
+
+  it("tells teams when developer mode changes — and only then — so team sync and the screen follow without a restart", async () => {
+    const ctx = createContext();
+    ctx.settings.get.mockReturnValue({ serverUrl: "https://sync.example.com", developerMode: false });
+    ctx.settings.update.mockReturnValue({ serverUrl: "https://sync.example.com", developerMode: true });
+
+    registerWindowUpdaterSettingsFilesIpcHandlers(ctx);
+    const handler = getRegisteredHandler(ipcChannels.settings.update);
+
+    await handler({}, { developerMode: true });
+    expect(ctx.teams.applyDeveloperMode).toHaveBeenCalledExactlyOnceWith(true);
+
+    ctx.teams.applyDeveloperMode.mockClear();
+    ctx.settings.get.mockReturnValue({ serverUrl: "https://sync.example.com", developerMode: true });
+    await handler({}, { theme: "dark" });
+    expect(ctx.teams.applyDeveloperMode).not.toHaveBeenCalled();
   });
 
   it("opens a validated host in a new window and consumes its launch intent once", async () => {

@@ -919,7 +919,11 @@
       "selectSession": "{{title}} 세션으로 이동"
     },
     "newTab": "새 탭",
-    "newTabSearch": "Workspace와 호스트 검색"
+    "newTabSearch": "Workspace와 호스트 검색",
+    "developerMode": {
+      "on": "개발자 모드가 켜져 있습니다. 실험 중인 팀 기능이 보입니다.",
+      "turnOff": "끄기"
+    }
   },
   "aws": {
     "ssm": {
@@ -3139,7 +3143,9 @@
       "serverUnsupportedTitle": "이 서버는 팀을 지원하지 않습니다",
       "serverUnsupportedBody": "동기화 서버를 최신 버전으로 올리면 쓸 수 있습니다.",
       "history": "이 팀 호스트의 접속 기록은 멤버 모두가, 터미널 녹화는 관리자와 녹화한 사람이 봅니다.",
-      "viewer": "Viewer 로 들어갑니다 — 보고 접속만 할 수 있습니다."
+      "viewer": "Viewer 로 들어갑니다 — 보고 접속만 할 수 있습니다.",
+      "developerModeOffTitle": "팀 기능을 쓸 수 없습니다",
+      "developerModeOffBody": "이 버전에서는 아직 팀 기능을 쓸 수 없습니다."
     },
     "actionFailed": "팀 작업을 마치지 못했습니다.",
     "intro": "팀원과 호스트·비밀번호를 함께 씁니다. 서버는 내용을 볼 수 없습니다.",

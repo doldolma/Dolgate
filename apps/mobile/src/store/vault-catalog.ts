@@ -29,6 +29,7 @@ import {
   type TeamHostCredentials,
   type TeamHostPrefsRecord,
 } from '@dolssh/shared-core';
+import { isMobileDeveloperModeOn } from '../lib/developer-mode';
 import type {
   MobileTeamSecrets,
   MobileTeamVault,
@@ -46,15 +47,30 @@ export interface VaultCatalogSource extends TeamSyncSlice {
   snippets: SnippetRecord[];
 }
 
+/** 개발자 모드를 가리는 설정 — 스토어 상태를 통째로 넘기면 들어 있다. 없으면 빌드 기본값이다. */
+type DeveloperModeSource = { settings?: { developerMode?: boolean } };
+
+const NO_TEAM_VAULTS: MobileTeamVault[] = [];
+
+/**
+ * 화면·접속이 보는 팀 볼트. 개발자 모드가 꺼진 폰이면 없다 — 받아 둔 팀 데이터(`teamVaults`)는 그대로 두고 여기서만
+ * 가린다. 켜고 끌 때 배열이 바뀌므로 아래 고르기의 기억(memo)도 따라 바뀐다.
+ */
+export function visibleTeamVaults(
+  source: Pick<VaultCatalogSource, 'teamVaults'> & DeveloperModeSource,
+): MobileTeamVault[] {
+  return isMobileDeveloperModeOn(source.settings) ? source.teamVaults : NO_TEAM_VAULTS;
+}
+
 /** 그 호스트가 있는 팀 볼트. 개인 호스트거나 모르는 호스트면 없다(개인으로 본다). */
 function teamOfHost(
-  source: Pick<VaultCatalogSource, 'hosts' | 'teamVaults'>,
+  source: Pick<VaultCatalogSource, 'hosts' | 'teamVaults'> & DeveloperModeSource,
   hostId: string,
 ): MobileTeamVault | undefined {
   if (source.hosts.some(host => host.id === hostId)) {
     return undefined;
   }
-  return source.teamVaults.find(vault =>
+  return visibleTeamVaults(source).find(vault =>
     vault.hosts.some(host => host.id === hostId),
   );
 }
@@ -131,23 +147,24 @@ let listHostsMemo: {
  * 다음에 팀 것. 팀이 없으면 개인 목록 그대로다.
  */
 export function listHosts(
-  source: Pick<VaultCatalogSource, 'hosts' | 'teamVaults' | 'teamSecrets'>,
+  source: Pick<VaultCatalogSource, 'hosts' | 'teamVaults' | 'teamSecrets'> & DeveloperModeSource,
 ): HostRecord[] {
-  if (source.teamVaults.length === 0) {
+  const teamVaults = visibleTeamVaults(source);
+  if (teamVaults.length === 0) {
     return source.hosts;
   }
   if (
     listHostsMemo?.hosts !== source.hosts ||
-    listHostsMemo.teamVaults !== source.teamVaults ||
+    listHostsMemo.teamVaults !== teamVaults ||
     listHostsMemo.teamSecrets !== source.teamSecrets
   ) {
     listHostsMemo = {
       hosts: source.hosts,
-      teamVaults: source.teamVaults,
+      teamVaults,
       teamSecrets: source.teamSecrets,
       result: [
         ...source.hosts,
-        ...source.teamVaults.flatMap(vault =>
+        ...teamVaults.flatMap(vault =>
           teamHostView(vault, source.teamSecrets[vault.id]),
         ),
       ],
@@ -184,18 +201,20 @@ export function listVaults(
   source: Pick<
     VaultCatalogSource,
     'hosts' | 'groups' | 'teamVaults' | 'teamSecrets'
-  >,
+  > &
+    DeveloperModeSource,
 ): VaultView[] {
+  const teamVaults = visibleTeamVaults(source);
   if (
     listVaultsMemo?.hosts !== source.hosts ||
     listVaultsMemo.groups !== source.groups ||
-    listVaultsMemo.teamVaults !== source.teamVaults ||
+    listVaultsMemo.teamVaults !== teamVaults ||
     listVaultsMemo.teamSecrets !== source.teamSecrets
   ) {
     listVaultsMemo = {
       hosts: source.hosts,
       groups: source.groups,
-      teamVaults: source.teamVaults,
+      teamVaults,
       teamSecrets: source.teamSecrets,
       result: [
         {
@@ -205,7 +224,7 @@ export function listVaults(
           groups: source.groups,
           hosts: source.hosts,
         },
-        ...source.teamVaults.map(vault => ({
+        ...teamVaults.map(vault => ({
           id: vault.id,
           name: vault.name,
           blocked:
@@ -229,15 +248,16 @@ let teamNamesMemo: {
 
 /** 팀 호스트 id → 그 팀 이름. 섞인 목록이 팀 호스트에 어느 팀인지 단다(개인 호스트는 없다). */
 export function teamNamesByHostId(
-  source: Pick<VaultCatalogSource, 'hosts' | 'teamVaults'>,
+  source: Pick<VaultCatalogSource, 'hosts' | 'teamVaults'> & DeveloperModeSource,
 ): ReadonlyMap<string, string> {
+  const teamVaults = visibleTeamVaults(source);
   if (
     teamNamesMemo?.hosts !== source.hosts ||
-    teamNamesMemo.teamVaults !== source.teamVaults
+    teamNamesMemo.teamVaults !== teamVaults
   ) {
     const personal = new Set(source.hosts.map(host => host.id));
     const names = new Map<string, string>();
-    for (const vault of source.teamVaults) {
+    for (const vault of teamVaults) {
       for (const host of vault.hosts) {
         if (!personal.has(host.id)) {
           names.set(host.id, vault.name);
@@ -246,7 +266,7 @@ export function teamNamesByHostId(
     }
     teamNamesMemo = {
       hosts: source.hosts,
-      teamVaults: source.teamVaults,
+      teamVaults,
       result: names,
     };
   }
@@ -586,25 +606,26 @@ let sessionSnippetsMemo: {
  * useSessionSnippets(orderByVault)와 같은 순서다. 팀이 없으면 개인 목록 그대로다.
  */
 export function snippetsForSession(
-  source: Pick<VaultCatalogSource, 'hosts' | 'teamVaults' | 'snippets'>,
+  source: Pick<VaultCatalogSource, 'hosts' | 'teamVaults' | 'snippets'> & DeveloperModeSource,
   hostId: string | null,
 ): SnippetRecord[] {
-  if (source.teamVaults.length === 0) {
+  const teamVaults = visibleTeamVaults(source);
+  if (teamVaults.length === 0) {
     return source.snippets;
   }
   if (
     sessionSnippetsMemo?.hosts !== source.hosts ||
-    sessionSnippetsMemo.teamVaults !== source.teamVaults ||
+    sessionSnippetsMemo.teamVaults !== teamVaults ||
     sessionSnippetsMemo.snippets !== source.snippets ||
     sessionSnippetsMemo.hostId !== hostId
   ) {
     const team = hostId ? teamOfHost(source, hostId) : undefined;
-    const others = source.teamVaults
+    const others = teamVaults
       .filter(vault => vault !== team)
       .flatMap(vault => vault.snippets);
     sessionSnippetsMemo = {
       hosts: source.hosts,
-      teamVaults: source.teamVaults,
+      teamVaults,
       snippets: source.snippets,
       hostId,
       result: team

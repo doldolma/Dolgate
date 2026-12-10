@@ -56,6 +56,11 @@ export interface MobileAuthRedirectPayload {
 export interface MobileSettings {
   serverUrl: string;
   theme: AppTheme;
+  /**
+   * 개발자 모드. 켜진 기기에서만 아직 실험 중인 팀 기능이 보인다. 이 기기에만 둔다. 생략/undefined 는 고른 적
+   * 없음 — 빌드를 따른다(개발 빌드 켬, 배포판 꺼짐: apps/mobile/src/lib/developer-mode.ts).
+   */
+  developerMode?: boolean;
   /** UI 언어. 생략/undefined 는 'system'(기기 언어 따르기). */
   language?: AppLanguage;
   /**

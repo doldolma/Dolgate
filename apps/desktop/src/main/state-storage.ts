@@ -247,6 +247,8 @@ export interface DesktopStateFile {
      */
     rdpMonitorsByHostId: Record<string, RdpMonitorSelection[]>;
     rdpDrivesByHostId: Record<string, RdpDriveShare[]>;
+    /** 개발자 모드(기기 로컬). null 은 고른 적 없음 — 빌드에 따른 기본값을 쓴다(developer-mode.ts). */
+    developerMode: boolean | null;
     updatedAt: string;
   };
   terminal: {
@@ -760,6 +762,7 @@ function createDefaultStateFile(): DesktopStateFile {
       tailnetHostname: null,
       rdpMonitorsByHostId: {},
       rdpDrivesByHostId: {},
+      developerMode: null,
       updatedAt: timestamp
     },
     terminal: {
@@ -1594,6 +1597,7 @@ function normalizeStateFile(value: unknown): DesktopStateFile {
           : null,
       rdpMonitorsByHostId: normalizeStoredRdpMonitorsByHost(settings.rdpMonitorsByHostId),
       rdpDrivesByHostId: normalizeStoredRdpDrivesByHost(settings.rdpDrivesByHostId),
+      developerMode: typeof settings.developerMode === 'boolean' ? settings.developerMode : null,
       updatedAt: typeof settings.updatedAt === 'string' ? settings.updatedAt : fallback.settings.updatedAt
     },
     terminal: {

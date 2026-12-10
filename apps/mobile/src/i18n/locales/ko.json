@@ -124,6 +124,10 @@
     "terminalAutocomplete": {
       "title": "터미널 자동완성",
       "description": "명령 기록·실행 파일·원격 경로를 제안합니다. 끄면 셸에 아무것도 넣지 않습니다."
+    },
+    "developerMode": {
+      "title": "개발자 모드",
+      "description": "실험 중인 팀 기능이 보입니다. 끄면 다시 숨깁니다."
     }
   },
   "common": {

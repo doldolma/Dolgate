@@ -167,6 +167,8 @@ describe('JoinTeamDialogHost', () => {
   it.each([
     ['unsupported-vault', '새 동기화 볼트가 필요합니다'],
     ['server-unsupported', '이 서버는 팀을 지원하지 않습니다'],
+    // 개발자 모드가 꺼진 기기 — 팀은 아직 실험 중이라 숨긴 길을 말하지 않고 '쓸 수 없다'고만 한다.
+    ['developer-mode-off', '팀 기능을 쓸 수 없습니다'],
   ] as const)('says why teams cannot be used (%s)', async (reason, title) => {
     vi.mocked(desktopApi.teams.getAvailability).mockResolvedValue({ available: false, reason });
     renderHost();

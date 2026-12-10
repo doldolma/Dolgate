@@ -49,6 +49,8 @@ export class FakeSyncDevice {
   readonly errors: unknown[] = [];
   teamList: TeamSummary[] = [];
   offline = false;
+  /** 이 기기에서 팀을 쓰는가(개발자 모드). 바꾼 뒤 loop.wake 로 깨운다. */
+  teamsOn = true;
   clockSkewMs = 0;
   onIdle: () => void = () => undefined;
   epoch: number;
@@ -65,6 +67,7 @@ export class FakeSyncDevice {
     this.loop = createSyncLoop({
       serverKey: `fake-${userId}`,
       timing,
+      teamsEnabled: () => this.teamsOn,
       send: async (request) => {
         if (this.offline) {
           throw new TypeError("fetch failed");

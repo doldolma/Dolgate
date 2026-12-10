@@ -227,6 +227,38 @@ describe('vault-catalog', () => {
     expect(snippetsForHost(source, 'host-web')).toBe(source.snippets);
   });
 
+  it('개발자 모드가 꺼진 폰은 팀을 어디에도 보이지 않는다 — 받아 둔 팀 칸은 그대로고, 켜면 바로 돌아온다', () => {
+    const off = { ...vaults(), settings: { developerMode: false } };
+
+    expect(listHosts(off)).toBe(off.hosts);
+    expect(listVaults(off).map(vault => vault.id)).toEqual([null]);
+    expect(findHost(off, 'team-app')).toBeUndefined();
+    expect(teamIdOfHost(off, 'team-app')).toBeUndefined();
+    expect(teamNamesByHostId(off).size).toBe(0);
+    expect(snippetsForSession(off, null)).toBe(off.snippets);
+    // 받아 둔 팀 데이터는 지우지 않는다.
+    expect(off.teamVaults).toHaveLength(1);
+
+    const on = { ...off, settings: { developerMode: true } };
+    expect(findHost(on, 'team-app')).toMatchObject({ id: 'team-app' });
+    expect(listVaults(on).map(vault => vault.id)).toEqual([null, 'team-1']);
+    expect(listHosts(on).map(host => host.id)).toContain('team-app');
+    expect(teamNamesByHostId(on).get('team-app')).toBe('Acme Infra');
+
+    // 켜져 있다가 끄면 나머지가 같아도 바로 사라진다 — 기억해 둔 목록을 그대로 돌려주지 않는다.
+    const offAgain = { ...on, settings: { developerMode: false } };
+    expect(listVaults(offAgain).map(vault => vault.id)).toEqual([null]);
+    expect(listHosts(offAgain)).toBe(offAgain.hosts);
+    expect(teamNamesByHostId(offAgain).size).toBe(0);
+    expect(snippetsForSession(offAgain, null)).toBe(offAgain.snippets);
+  });
+
+  it('개발자 모드를 고른 적이 없으면 빌드를 따른다 — 개발 빌드(시험)에서는 팀이 보인다', () => {
+    const source = { ...vaults(), settings: {} };
+
+    expect(findHost(source, 'team-app')).toMatchObject({ id: 'team-app' });
+  });
+
   it('개인 호스트와 비밀값을 id 로 찾는다', () => {
     const source = vaults();
 

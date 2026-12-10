@@ -60,6 +60,8 @@ export interface FakeServerRequestLog {
   /** 받기 답이면 통째였는지와 레코드 수. */
   full?: boolean;
   records?: number;
+  /** 감시(GET /sync/watch)면 팀까지 기다려 달라고 했는지(?teams=). */
+  watchTeams?: boolean;
 }
 
 function json(status: number, body: unknown, etag: string | null = null): SyncHttpResponse {
@@ -264,6 +266,7 @@ export class FakeSyncServer {
       method: request.method,
       path: url.pathname,
       status: response.status,
+      ...(url.pathname === "/sync/watch" ? { watchTeams: url.searchParams.has("teams") } : {}),
       ...(pulled
         ? {
             full: typeof body?.full === "boolean" ? body.full : true,

@@ -306,6 +306,43 @@ describe("SettingsScreen server save navigation", () => {
     });
   });
 
+  // 개발자 모드 — 켜진 폰에서만 실험 중인 팀 기능이 보인다. 켜는 길은 버전을 잇달아 7번 누르는 것뿐이다.
+  it("turns developer mode on with seven quick taps on the version, shows it, and turns it off from its row", async () => {
+    useMobileAppStore.setState({
+      auth: createAuthenticatedState(),
+      settings: { ...createDefaultMobileSettings(), developerMode: false },
+    });
+
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SettingsScreen />);
+    });
+    expect(collectText(tree!.root)).not.toContain("개발자 모드");
+
+    const version = findPressableByText(tree!.root, APP_VERSION);
+    for (let index = 0; index < 6; index += 1) {
+      await act(async () => {
+        version.props.onPress();
+      });
+    }
+    expect(useMobileAppStore.getState().settings.developerMode).toBe(false);
+    await act(async () => {
+      version.props.onPress();
+    });
+    expect(useMobileAppStore.getState().settings.developerMode).toBe(true);
+    expect(collectText(tree!.root)).toContain("개발자 모드");
+
+    await act(async () => {
+      findPressableByText(tree!.root, "개발자 모드").props.onPress();
+    });
+    expect(useMobileAppStore.getState().settings.developerMode).toBe(false);
+    expect(collectText(tree!.root)).not.toContain("개발자 모드");
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
   // 심사 가이드라인 5.1.1(i) 은 스토어 메타데이터 URL 과 별개로 "앱 안에서 쉽게 접근"을
   // 요구한다. 로그인해야 쓰는 앱이라 로그인 전 화면(서버 설정)에서도 닿아야 한다.
   it("changes the theme from the settings picker", async () => {

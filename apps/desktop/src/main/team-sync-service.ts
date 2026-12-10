@@ -40,6 +40,7 @@ import {
 } from "@shared";
 import type { AuthSyncContext } from "./auth-service";
 import { normalizeTailnetPayloadForStorage } from "./database";
+import { isDeveloperModeOn } from "./developer-mode";
 import { t } from "./i18n";
 import { decodeSecretFromStorage, encodeSecretForStorage } from "./secret-store";
 import { createDesktopServerInfoReader } from "./server-info";
@@ -164,6 +165,8 @@ export interface TeamSyncServiceOptions {
   /** 서버 정보(/api/info) 읽기 — 앱에서는 개인 동기화·팀 기록·로그인과 하나를 함께 쓴다. 없으면 제 것을 둔다. */
   serverInfo?: ServerInfoReader;
   storage?: DesktopStateStorage;
+  /** 이 기기에서 팀을 쓰는가(개발자 모드). 없으면 상태의 설정을 읽는다. */
+  teamsEnabled?: () => boolean;
 }
 
 interface OpenTeam {
@@ -241,6 +244,7 @@ export class TeamSyncService implements TeamVaultSyncPorts {
   private readonly onChanged: () => void;
   private readonly onTeamForgotten: (teamId: string, hostIds: ReadonlySet<string>) => void;
   private readonly serverInfo: ServerInfoReader;
+  private readonly teamsEnabled: () => boolean;
   private readonly open = new Map<string, OpenTeam>();
   private readonly statuses = new Map<string, TeamSyncStatus>();
   // 링크로 들어가 서버 목록에 아직 안 보인 팀 — 그 사이 읽은 목록이 이 팀을 '빠진 팀'으로 지우지 않게 한다.
@@ -260,6 +264,19 @@ export class TeamSyncService implements TeamVaultSyncPorts {
     this.storage = options.storage ?? getDesktopStateStorage();
     this.onChanged = options.onChanged ?? (() => undefined);
     this.onTeamForgotten = options.onTeamForgotten ?? (() => undefined);
+    this.teamsEnabled = options.teamsEnabled ?? isDeveloperModeOn;
+  }
+
+  /**
+   * 개발자 모드를 바꿨다. 끄면 연 팀의 키와 상태를 버린다 — 로컬 팀 데이터는 그대로 두고 보이지 않게만 한다(팀 볼트
+   * 출처가 빈 목록을 준다). 켜든 끄든 화면·코어 설정을 다시 맞추고, 루프를 깨워 팀 목록을 새로 따르게 한다.
+   */
+  applyDeveloperMode(on: boolean): void {
+    if (!on) {
+      this.noteLoopStopped();
+    }
+    this.onChanged();
+    void this.refreshTeams().catch(() => undefined);
   }
 
   /** 루프를 부르는 쪽을 붙인다(main). */
@@ -274,6 +291,9 @@ export class TeamSyncService implements TeamVaultSyncPorts {
 
   /** 이 계정으로 팀을 쓸 수 있는지. 화면이 팀 메뉴를 그릴지 정한다. */
   async getAvailability(): Promise<TeamAvailability> {
+    if (!this.teamsEnabled()) {
+      return { available: false, reason: "developer-mode-off" };
+    }
     if (this.auth.getState().status !== "authenticated") {
       return { available: false, reason: "signed-out" };
     }

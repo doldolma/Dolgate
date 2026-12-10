@@ -157,6 +157,11 @@ export interface SyncLoopOptions extends SyncLoopPorts {
   /** 줄인 올리기 묶음 크기를 기억할 열쇠 — 서버 주소. */
   serverKey: string;
   timing?: Partial<SyncLoopTiming>;
+  /**
+   * 이 기기에서 팀을 쓰는가(개발자 모드). 거짓이면 팀을 모르는 옛 서버를 대하듯 한다 — 팀 목록을 읽지 않고, 감시는 개인 것만
+   * 기다리며, 로컬 팀 데이터는 지우지 않고 맞추지도 않는다. 판마다 다시 보므로 바뀐 뒤 깨우면(wake) 바로 따른다. 없으면 쓴다.
+   */
+  teamsEnabled?: () => boolean;
 }
 
 export type SyncWakeReason = "localEdit" | "reconnect" | "foreground";
@@ -221,6 +226,7 @@ function isChangesAnswer(body: unknown): body is { revision: number; full: boole
 
 export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
   const timing: SyncLoopTiming = { ...SYNC_LOOP_TIMING, ...options.timing };
+  const teamsEnabled = options.teamsEnabled ?? (() => true);
   let running = false;
   let generation = 0;
   let runAbort: AbortController | null = null;
@@ -323,6 +329,12 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
 
   /** 팀 목록을 읽어 연다. coversAll 이면 이번 판이 모든 볼트를 돌므로 새로 연 팀을 따로 적지 않는다(같은 판에서 두 번 묻지 않게). */
   async function refreshTeams(alive: () => boolean, coversAll: boolean): Promise<void> {
+    if (!teamsEnabled()) {
+      // 이 기기는 팀을 끄고 있다(개발자 모드 꺼짐) — 팀을 모르는 옛 서버와 같게, 묻지 않는다.
+      openTeams = new Map();
+      teamsRevision = null;
+      return;
+    }
     const response = await send({ method: "GET", path: "/teams" });
     if (response.status === 404) {
       // 팀을 모르는 옛 서버. 로컬 팀 데이터는 그대로 두고 맞추지 않는다.
@@ -620,7 +632,8 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
     try {
       response = await options.send({
         method: "GET",
-        path: `/sync/watch?teams=${encodeURIComponent(teamsState)}`,
+        // teams 칸을 주지 않으면 서버는 개인 것만 기다리고 팀 쪽은 답에 싣지 않는다(팀을 끈 기기).
+        path: teamsEnabled() ? `/sync/watch?teams=${encodeURIComponent(teamsState)}` : "/sync/watch",
         headers,
         signal: controller.signal,
       });

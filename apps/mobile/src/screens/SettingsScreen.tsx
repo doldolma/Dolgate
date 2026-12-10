@@ -17,6 +17,11 @@ import {
   View,
 } from "react-native";
 import { APP_VERSION } from "../lib/app-metadata";
+import {
+  DEVELOPER_MODE_TAP_GAP_MS,
+  DEVELOPER_MODE_TAPS,
+  isMobileDeveloperModeOn,
+} from "../lib/developer-mode";
 import { IosEdgeSwipeBack } from "../components/IosEdgeSwipeBack";
 import { SettingsGroup, SettingsRow } from "../components/SettingsList";
 import { openInAppBrowser } from "../lib/in-app-browser";
@@ -94,6 +99,21 @@ function SettingsContent({
     (state) => state.changeVaultPassphrase,
   );
   const updateSettings = useMobileAppStore((state) => state.updateSettings);
+  // 개발자 모드 — 버전을 잇달아 7번 누르면 켜고 끈다(알리지 않는 길). 켜진 폰에서만 실험 중인 팀 기능이 보인다.
+  const developerMode = isMobileDeveloperModeOn(settings);
+  const versionTaps = useRef({ count: 0, at: 0 });
+  const onVersionTap = useCallback(() => {
+    const now = Date.now();
+    const count =
+      now - versionTaps.current.at <= DEVELOPER_MODE_TAP_GAP_MS
+        ? versionTaps.current.count + 1
+        : 1;
+    versionTaps.current = { count, at: now };
+    if (count >= DEVELOPER_MODE_TAPS) {
+      versionTaps.current = { count: 0, at: 0 };
+      void updateSettings({ developerMode: !developerMode });
+    }
+  }, [developerMode, updateSettings]);
   // 생략된 설정은 켜짐이다(shared-core 의 MobileSettings 주석 참고).
   const keepScreenAwake = settings.keepScreenAwake ?? true;
   const terminalAutocompleteEnabled =
@@ -677,7 +697,23 @@ function SettingsContent({
           icon="information-circle-outline"
           label={translate("settings.version")}
           value={APP_VERSION}
+          onPress={onVersionTap}
         />
+        {developerMode ? (
+          <SettingsRow
+            icon="construct-outline"
+            label={translate("settings.developerMode.title")}
+            subtitle={translate("settings.developerMode.description")}
+            toggle={{
+              value: true,
+              onValueChange: (next) => {
+                if (!next) {
+                  void updateSettings({ developerMode: false });
+                }
+              },
+            }}
+          />
+        ) : null}
         {/* 이 그룹은 로그인 전(서버 설정) 화면에도 그려지므로, 로그인하지 않은 사용자도
             처리방침에 닿는다 — 5.1.1(i) 이 요구하는 "앱 안에서 쉽게 접근". */}
         <SettingsRow

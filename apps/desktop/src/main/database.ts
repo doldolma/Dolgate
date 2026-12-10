@@ -112,6 +112,7 @@ import type {
 import { normalizeAppLanguage } from '../common/i18n/locale';
 import type { ActivityLogMessage } from './activity-log-message';
 import { DesktopConfigService } from './app-config';
+import { resolveDeveloperMode } from './developer-mode';
 import {
   getDesktopStateStorage,
   type DesktopStateFile,
@@ -1829,6 +1830,7 @@ export class SettingsRepository {
       // get() 은 필드를 하나하나 나열하는 화이트리스트다.
       rdpMonitorsByHostId: state.settings.rdpMonitorsByHostId ?? {},
       rdpDrivesByHostId: state.settings.rdpDrivesByHostId ?? {},
+      developerMode: resolveDeveloperMode(state.settings.developerMode),
       dismissedUpdateVersion: state.updater.dismissedVersion,
       updatedAt: [
         state.settings.updatedAt,
@@ -2142,6 +2144,12 @@ export class SettingsRepository {
           }
         }
         state.settings.rdpDrivesByHostId = next;
+        state.settings.updatedAt = nowIso();
+      }
+
+      // 개발자 모드 — 기기 로컬 전용. 고르면 그 값을 적어 두고, 그 뒤로는 빌드 기본값을 따르지 않는다.
+      if (typeof input.developerMode === 'boolean') {
+        state.settings.developerMode = input.developerMode;
         state.settings.updatedAt = nowIso();
       }
 

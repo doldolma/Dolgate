@@ -46,6 +46,7 @@ import {
 } from "../lib/ip-prefix";
 import { cn } from "../lib/cn";
 import { CHROME_TOGGLE_CLASS, CHROME_TOGGLE_ON_CLASS } from "./chrome-toggle";
+import { DeveloperModeLine, DeveloperModeVersionBadge } from "./DeveloperModeControl";
 import { rttColor } from "../lib/rtt";
 import { activePortForwardsForHost } from "../lib/port-forward-status";
 import { RdpMonitorPicker } from "./rdp/RdpMonitorPicker";
@@ -58,7 +59,6 @@ import {
 import { getVncCapabilities } from "../lib/vnc-capability-registry";
 import { listWorkspaceSessionIds } from "./terminal-workspace/terminalWorkspaceLayout";
 import {
-  Badge,
   Button,
   IconButton,
   Input,
@@ -2814,8 +2814,10 @@ export function AppTitleBar({
                     ) : null}
                   </div>
                 </div>
-                <Badge>{updateState.currentVersion}</Badge>
+                <DeveloperModeVersionBadge version={updateState.currentVersion} />
               </div>
+
+              <DeveloperModeLine />
 
               <div className="space-y-3 pb-4 text-[0.9rem] leading-[1.55] text-[var(--text-soft)]">
                 {!updateState.enabled ? (

@@ -645,6 +645,42 @@ describe("동기화 루프 — 팀", () => {
     await waitUntil(() => server.personal("A", "hosts", "personal") !== undefined, "personal sync goes on");
   });
 
+  it("팀을 끈 기기(개발자 모드 꺼짐)는 팀을 묻지 않고 감시도 개인 것만 기다리며, 받아 둔 팀 데이터는 그대로 두었다가 다시 켜면 따라잡는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("A");
+    server.addUser("B");
+    const a = device(server, "A");
+    const b = device(server, "B");
+    await startAll(a, b);
+    const teamId = await teamOf(server, a, b);
+    a.edit(team(teamId), "hosts", "shared", "S");
+    await waitUntil(() => b.value(team(teamId), "hosts", "shared") === "S", "B has the team host");
+
+    b.teamsOn = false;
+    b.loop.wake("reconnect");
+    await sleep(100);
+    await b.loop.settled();
+    const mark = server.log.length;
+    a.edit(team(teamId), "hosts", "later", "L");
+    await waitUntil(() => server.teamRecord(teamId, "hosts", "later") !== undefined, "A's edit reaches the server");
+    b.edit(P, "hosts", "personal", "p");
+    await waitUntil(() => server.personal("B", "hosts", "personal") !== undefined, "B's personal sync goes on");
+    await sleep(300);
+
+    const bLog = server.log.slice(mark).filter((entry) => entry.user === "B");
+    expect(bLog.filter((entry) => entry.path === "/teams" || entry.path.startsWith("/teams/"))).toEqual([]);
+    expect(bLog.filter((entry) => entry.path === "/sync/watch").every((entry) => entry.watchTeams === false)).toBe(true);
+    expect(bLog.some((entry) => entry.path === "/sync/watch")).toBe(true);
+    // 끈 동안에도 이 기기의 팀 데이터는 지우지 않는다(팀 목록도 빈 것으로 적용하지 않는다).
+    expect(b.value(team(teamId), "hosts", "shared")).toBe("S");
+    expect(b.value(team(teamId), "hosts", "later")).toBeUndefined();
+    expect(b.teamList.map((item) => item.id)).toEqual([teamId]);
+
+    b.teamsOn = true;
+    b.loop.wake("reconnect");
+    await waitUntil(() => b.value(team(teamId), "hosts", "later") === "L", "B catches up once teams are back on");
+  });
+
   it("놓친 팀 목록 신호도 다시 이어질 때 팀 목록을 새로 읽어 따라잡는다", async () => {
     const server = new FakeSyncServer();
     server.addUser("A");

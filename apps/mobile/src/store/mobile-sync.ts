@@ -71,6 +71,8 @@ export interface MobileSyncDeps {
   onChanged(vault: SyncVault): void;
   onError(error: unknown, vault: SyncVault | null): void;
   onStopped(stop: SyncStop): void;
+  /** 이 폰에서 팀을 쓰는가(개발자 모드). 거짓이면 팀을 묻지 않는다 — 판마다 다시 본다. 없으면 쓴다. */
+  teamsEnabled?(): boolean;
   /** 시험용. */
   timing?: Partial<SyncLoopTiming>;
 }
@@ -179,6 +181,7 @@ export function createMobileSync(deps: MobileSyncDeps): MobileSync {
     return createSyncLoop({
       serverKey: normalizeServerUrl(access.serverUrl),
       timing: deps.timing,
+      teamsEnabled: deps.teamsEnabled ? () => deps.teamsEnabled!() : undefined,
       send: request => send(access.serverUrl, request),
       personalEpoch: () => access.vaultEpoch,
       cursor: async vault => (isTeamVault(vault) ? teams.cursor(vault) : personal.cursor()),

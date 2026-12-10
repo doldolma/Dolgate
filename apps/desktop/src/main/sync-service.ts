@@ -71,6 +71,7 @@ import { encodeSecretForStorage, SecretStore } from './secret-store';
 import { AuthService, type AuthSyncContext } from './auth-service';
 import { getDesktopStateStorage } from './state-storage';
 import { createDesktopServerInfoReader } from './server-info';
+import { isDeveloperModeOn } from './developer-mode';
 import {
   extractApiErrorMessage,
   normalizeAuthInvalidErrorMessage,
@@ -738,6 +739,8 @@ export class SyncService {
     const teamVault = (vault: SyncVault): TeamSyncVault | null => (vault.kind === 'personal' ? null : vault);
     return createSyncLoop({
       serverKey: context.serverUrl,
+      // 개발자 모드가 꺼진 기기는 팀을 묻지 않는다(팀을 모르는 옛 서버와 같다). 판마다 다시 읽는다.
+      teamsEnabled: isDeveloperModeOn,
       send: (request) => this.send(context, request),
       personalEpoch: () => context.vaultEpoch,
       cursor: async (vault) => {

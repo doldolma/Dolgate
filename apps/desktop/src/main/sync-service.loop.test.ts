@@ -187,6 +187,26 @@ describe("데스크톱 개인 볼트 동기화", () => {
     expect(h.localHost()?.label).toBe("box");
   });
 
+  it("개발자 모드가 꺼진 기기는 개인 볼트만 맞추고 팀 목록을 묻지 않으며, 켜면 묻는다", async () => {
+    const h = await createHarness();
+    h.storage.updateState((state) => {
+      state.settings.developerMode = false;
+    });
+
+    await h.service.bootstrap();
+    h.service.pause();
+    expect(h.requests.filter((entry) => entry.includes("/teams"))).toEqual([]);
+    expect(h.requests).toContain("GET /sync");
+
+    h.storage.updateState((state) => {
+      state.settings.developerMode = true;
+    });
+    h.requests.length = 0;
+    await h.service.bootstrap();
+    h.service.pause();
+    expect(h.requests).toContain("GET /teams");
+  });
+
   it("올린 것은 '서버에 있는 시각' 표에 적혀 다음 판에 다시 올리지 않는다", async () => {
     const h = await createHarness();
     h.storage.updateState((state) => {

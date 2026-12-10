@@ -60,6 +60,7 @@ import { enqueueManySyncOutbox, type SyncOutboxEntry } from '../lib/sync-outbox'
 import { readServerInfo, serverInfoReader } from '../lib/server-info';
 import { createMobileSync, type MobileSync } from './mobile-sync';
 import { APP_VERSION } from '../lib/app-metadata';
+import { isMobileDeveloperModeOn } from '../lib/developer-mode';
 import { personalSyncRecordLabel, type StoredSyncPosition } from './personal-vault-sync';
 import { deletionTimesAfter, settleStampedRecords } from '../lib/write-times';
 import {
@@ -3140,6 +3141,9 @@ export const useMobileAppStore = create<MobileAppState>()(
         setState: patch => set(patch),
         teams: teamSync,
         appVersion: APP_VERSION,
+        // 개발자 모드가 꺼진 폰은 팀을 묻지 않는다(팀을 모르는 옛 서버와 같다). 받아 둔 팀 데이터는 그대로 두고, 화면은
+        // 볼트 목록(vault-catalog)에서 가린다.
+        teamsEnabled: () => isMobileDeveloperModeOn(get().settings),
         access: () => {
           const state = get();
           const session = state.auth.status === 'authenticated' ? state.auth.session : null;
@@ -9174,8 +9178,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           await startSyncForSession();
         },
         updateSettings: async (input: Partial<MobileSettings>) => {
+          const previousSettings = get().settings;
           const nextSettings: MobileSettings = {
-            ...get().settings,
+            ...previousSettings,
             ...input,
           };
 
@@ -9263,6 +9268,10 @@ export const useMobileAppStore = create<MobileAppState>()(
           set({
             settings: nextSettings,
           });
+          // 개발자 모드를 바꾸면 팀을 묻기 시작하거나 그만 묻게 루프를 깨운다. 화면은 볼트 목록(vault-catalog)이 바로 따른다.
+          if (isMobileDeveloperModeOn(nextSettings) !== isMobileDeveloperModeOn(previousSettings)) {
+            mobileSync?.wake('reconnect');
+          }
         },
         // 호스트 생성·수정 — push-first: 서버 반영에 성공한 다음에만 로컬 상태를 바꾼다.
         // (sync pull 이 로컬 hosts 를 통째로 교체하므로 로컬 선반영은 다음 pull 에서

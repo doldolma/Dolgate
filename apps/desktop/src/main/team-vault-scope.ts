@@ -24,6 +24,7 @@ import {
   normalizeTailnetScope,
 } from "./database";
 import type { TeamManagedAwsProfiles } from "./aws-service";
+import { isDeveloperModeOn } from "./developer-mode";
 import type { DnsOverrideVault } from "./hosts-override-manager";
 import { decodeSecretFromStorage, encodeSecretForStorage } from "./secret-store";
 import {
@@ -338,10 +339,18 @@ export function createTeamVaultScope(teamId: string): Omit<TeamVaultScope, "id">
   };
 }
 
+/**
+ * 이 기기에서 보이는 팀 볼트들의 id. 개발자 모드가 꺼져 있으면 빈 목록이다 — 팀 데이터는 그대로 두고 화면·접속·AWS·DNS·
+ * 포워딩 어디에도 쓰지 않는다. 팀을 지우고 맞추는 일(동기화·로그아웃)은 상태 파일의 목록을 그대로 쓴다.
+ */
+export function listVisibleTeamIds(): string[] {
+  return isDeveloperModeOn() ? getDesktopStateStorage().listTeamIds() : [];
+}
+
 /** 상태 파일(state.teams)에 있는 팀 볼트들. 부를 때마다 읽으므로 팀이 생기고 빠지는 것을 따라간다. */
 export function createStoredTeamVaults(): TeamVaultSource {
   return {
-    listTeamIds: () => getDesktopStateStorage().listTeamIds(),
+    listTeamIds: listVisibleTeamIds,
     createScope: createTeamVaultScope,
     canEdit: canEditStoredTeam,
   };
@@ -352,17 +361,13 @@ export function createStoredTeamVaults(): TeamVaultSource {
  * 이 기기에 넣어 둔 것이다(팀에는 올라가지 않는다) — 없으면 비어 있고, AWS 서비스가 키를 넣으라고 알린다.
  */
 export function listStoredTeamAwsProfiles(): TeamManagedAwsProfiles[] {
-  return getDesktopStateStorage()
-    .listTeamIds()
-    .map((teamId) => ({ teamId, payloads: createTeamVaultScope(teamId).awsProfiles.listPayloads() }));
+  return listVisibleTeamIds().map((teamId) => ({ teamId, payloads: createTeamVaultScope(teamId).awsProfiles.listPayloads() }));
 }
 
 /** 상태 파일에 있는 팀들의 DNS 덮어쓰기와 포트 포워딩 규칙. 적용할 때 개인 것 뒤에 둔다. */
 export function listStoredTeamDnsOverrideVaults(): DnsOverrideVault[] {
-  return getDesktopStateStorage()
-    .listTeamIds()
-    .map((teamId) => {
-      const scope = createTeamVaultScope(teamId);
-      return { overrides: scope.dnsOverrides.list(), rules: scope.portForwards.list() };
-    });
+  return listVisibleTeamIds().map((teamId) => {
+    const scope = createTeamVaultScope(teamId);
+    return { overrides: scope.dnsOverrides.list(), rules: scope.portForwards.list() };
+  });
 }

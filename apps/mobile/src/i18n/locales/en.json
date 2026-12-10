@@ -124,6 +124,10 @@
     "terminalAutocomplete": {
       "title": "Terminal autocomplete",
       "description": "Suggests command history, executables, and remote paths. Off leaves the shell untouched."
+    },
+    "developerMode": {
+      "title": "Developer mode",
+      "description": "Experimental team features are visible. Turn off to hide them again."
     }
   },
   "common": {

@@ -1603,6 +1603,13 @@ export interface AppSettings extends TerminalAppearanceSettings {
    * 여러 군데 지나는데, 선택으로 두면 한 곳만 빠뜨려도 컴파일러가 못 잡고 조용히 사라진다.
    */
   rdpDrivesByHostId: Record<string, RdpDriveShare[]>;
+  /**
+   * 개발자 모드. 켜진 기기에서만 아직 실험 중인 팀 기능이 보인다. **기기 로컬 전용이다 — 동기화하지 않는다.**
+   *
+   * 읽을 때는 늘 정해진 값이다 — 사용자가 고른 적이 없으면 빌드에 따른 기본값(개발 빌드 켬, 배포판 꺼짐)을 준다.
+   * `tailnetHostname` 과 같은 이유로 선택 필드가 아니다.
+   */
+  developerMode: boolean;
   dismissedUpdateVersion?: string | null;
   updatedAt: string;
 }

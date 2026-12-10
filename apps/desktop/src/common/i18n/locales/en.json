@@ -919,7 +919,11 @@
       "selectSession": "Go to the {{title}} session"
     },
     "newTab": "New tab",
-    "newTabSearch": "Search Workspaces and hosts"
+    "newTabSearch": "Search Workspaces and hosts",
+    "developerMode": {
+      "on": "Developer mode is on. Experimental team features are visible.",
+      "turnOff": "Turn off"
+    }
   },
   "aws": {
     "ssm": {
@@ -3139,7 +3143,9 @@
       "serverUnsupportedTitle": "This server doesn't support teams",
       "serverUnsupportedBody": "Update the sync server to use teams.",
       "history": "Every member sees the activity of this team's hosts; terminal recordings are visible to admins and to whoever recorded them.",
-      "viewer": "You join as a Viewer — you can view and connect only."
+      "viewer": "You join as a Viewer — you can view and connect only.",
+      "developerModeOffTitle": "Teams aren't available",
+      "developerModeOffBody": "Teams aren't available in this version yet."
     },
     "actionFailed": "Couldn't finish the team action.",
     "intro": "Share hosts and passwords with your team. The server can't read them.",

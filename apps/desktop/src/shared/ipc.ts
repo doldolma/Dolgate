@@ -1662,10 +1662,14 @@ export interface VaultCopyResult {
  * - vault-locked: 볼트가 잠겨 있다
  * - unsupported-vault: 팀 키를 감쌀 E2EE 볼트가 아니다(옛 볼트)
  * - server-unsupported: 서버가 팀을 모른다(옛 자체 호스팅)
+ * - developer-mode-off: 이 기기에서 개발자 모드가 꺼져 있다(팀은 아직 실험 중인 기능이다)
  */
 export type TeamAvailability =
   | { available: true }
-  | { available: false; reason: "signed-out" | "vault-locked" | "unsupported-vault" | "server-unsupported" };
+  | {
+      available: false;
+      reason: "signed-out" | "vault-locked" | "unsupported-vault" | "server-unsupported" | "developer-mode-off";
+    };
 
 /** 이 기기에 있는 팀 볼트 하나와 그 그룹. 그룹 경로는 볼트 안에서만 유일해서 볼트마다 따로 준다. */
 export interface TeamVaultEntry extends TeamListItem {

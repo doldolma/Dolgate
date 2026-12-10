@@ -195,7 +195,9 @@ export function JoinTeamDialogHost({ onRequestLogin }: JoinTeamDialogHostProps) 
         ? ['teamsPanel.joinCard.unsupportedVaultTitle', 'teamsPanel.joinCard.unsupportedVaultBody']
         : view.reason === 'server-unsupported'
           ? ['teamsPanel.joinCard.serverUnsupportedTitle', 'teamsPanel.joinCard.serverUnsupportedBody']
-          : ['teamsPanel.joinCard.failedTitle', 'teams.needsUnlockedVault'];
+          : view.reason === 'developer-mode-off'
+            ? ['teamsPanel.joinCard.developerModeOffTitle', 'teamsPanel.joinCard.developerModeOffBody']
+            : ['teamsPanel.joinCard.failedTitle', 'teams.needsUnlockedVault'];
     return (
       <JoinCard mark={warningMark} title={translate(titleKey)} onClose={close} footer={closeButton('primary')}>
         <SoftLine>{translate(bodyKey)}</SoftLine>
