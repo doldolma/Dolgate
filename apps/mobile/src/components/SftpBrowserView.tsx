@@ -5,6 +5,7 @@ import {
   FlatList,
   Modal,
   Pressable,
+  RefreshControl,
   StyleSheet,
   Text,
   TextInput,
@@ -113,6 +114,17 @@ export function SftpBrowserView({
       );
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const refreshing = useRef(false);
+  const refresh = async () => {
+    if (busyAction !== null || refreshing.current) return;
+    refreshing.current = true;
+    try {
+      await runAction('refresh', onRefresh);
+    } finally {
+      refreshing.current = false;
     }
   };
 
@@ -267,7 +279,7 @@ export function SftpBrowserView({
               icon="refresh"
               label={translate("sftp.refresh")}
               disabled={busyAction !== null}
-              onPress={() => runAction('refresh', onRefresh)}
+              onPress={refresh}
             />
             <IconButton
               palette={palette}
@@ -375,6 +387,16 @@ export function SftpBrowserView({
       ) : (
         <FlatList
           data={entries}
+          alwaysBounceVertical
+          refreshControl={
+            <RefreshControl
+              refreshing={busyAction === 'refresh'}
+              onRefresh={refresh}
+              enabled={busyAction === null || busyAction === 'refresh'}
+              tintColor={palette.accent}
+              colors={[palette.accent]}
+            />
+          }
           keyExtractor={entry => entry.path}
           contentContainerStyle={
             entries.length === 0 ? styles.emptyList : undefined

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS } from "@shared";
 import type {
@@ -393,6 +393,147 @@ function queryColumnWidths(
     container.querySelectorAll(`col[data-column-key="${columnKey}"]`),
   ).map((element) => (element as HTMLTableColElement).style.width);
 }
+
+describe("SFTP pull to refresh", () => {
+  it("retracts a short pull and keeps a fast refresh visible through completion", async () => {
+    vi.useFakeTimers();
+    try {
+      renderWorkspace();
+      const pane = screen.getByLabelText("SFTP browser left");
+      const state = () => pane.querySelector("[data-refresh-state]")?.getAttribute("data-refresh-state");
+      fireEvent.wheel(pane, { deltaY: -90 });
+      expect(state()).toBe("pull");
+      act(() => { vi.advanceTimersByTime(250); });
+      expect(state()).toBe("idle");
+      fireEvent.wheel(pane, { deltaY: -120 });
+      fireEvent.wheel(pane, { deltaY: -120 });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(state()).toBe("spin");
+      act(() => { vi.advanceTimersByTime(350); });
+      expect(state()).toBe("done");
+      act(() => { vi.advanceTimersByTime(700); });
+      expect(state()).toBe("idle");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not show a check when listing the folder fails", async () => {
+    vi.useFakeTimers();
+    try {
+      const sftp = createSftpState();
+      sftp.leftPane.errorMessage = "Permission denied";
+      renderWorkspace({ sftp });
+      const pane = screen.getByLabelText("SFTP browser left");
+      fireEvent.wheel(pane, { deltaY: -100 });
+      fireEvent.wheel(pane, { deltaY: -100 });
+      expect(pane.querySelector('[data-refresh-state="spin"]')).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(pane.querySelector('[data-refresh-state="idle"]')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes only the pulled pane once per wheel gesture", async () => {
+    const onRefreshPane = vi.fn().mockResolvedValue(undefined);
+    renderWorkspace({ onRefreshPane });
+    const pane = screen.getByLabelText("SFTP browser right");
+    fireEvent.wheel(pane, { deltaY: -100 });
+    expect(onRefreshPane).not.toHaveBeenCalled();
+    fireEvent.wheel(pane, { deltaY: -100 });
+    await Promise.resolve();
+    fireEvent.wheel(pane, { deltaY: -120 });
+    fireEvent.wheel(pane, { deltaY: -120 });
+    expect(onRefreshPane).toHaveBeenCalledExactlyOnceWith("right");
+  });
+
+  it("ignores momentum but accepts another pull while the check is visible", async () => {
+    vi.useFakeTimers();
+    try {
+      const onRefreshPane = vi.fn().mockResolvedValue(undefined);
+      renderWorkspace({ onRefreshPane });
+      const pane = screen.getByLabelText("SFTP browser right");
+      const burst = () => {
+        for (let i = 0; i < 2; i++) {
+          const event = new WheelEvent("wheel", { deltaY: -110, bubbles: true });
+          Object.defineProperty(event, "timeStamp", { value: performance.now() });
+          fireEvent(pane, event);
+        }
+      };
+      burst();
+      for (const gap of [270, 110, 100, 90]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(gap); });
+        burst();
+      }
+      expect(onRefreshPane).toHaveBeenCalledExactlyOnceWith("right");
+      await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+      expect(pane.querySelector('[data-refresh-state="done"]')).toBeTruthy();
+      fireEvent.wheel(pane, { deltaY: 0, deltaX: 1 });
+      burst();
+      expect(onRefreshPane).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      burst();
+      expect(onRefreshPane).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("accepts a second pull after a fading tail without waiting for complete silence", async () => {
+    vi.useFakeTimers();
+    try {
+      const onRefreshPane = vi.fn().mockResolvedValue(undefined);
+      renderWorkspace({ onRefreshPane });
+      const pane = screen.getByLabelText("SFTP browser left");
+      const scroll = (deltas: number[]) => {
+        for (const delta of deltas) fireEvent.wheel(pane, { deltaY: -delta });
+      };
+      scroll([1, 7, 24, 60, 85, 66]);
+      for (const delta of [60, 45, 35, 20, 10, 6, 1]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+        scroll([delta]);
+      }
+      expect(onRefreshPane).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(130); });
+      scroll([10, 60, 80, 60, 30, 20, 10, 5, 1]);
+      expect(onRefreshPane).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1200); });
+      scroll([330]);
+      expect(onRefreshPane).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores momentum reaching the top and horizontal scrolling", () => {
+    const onRefreshPane = vi.fn();
+    renderWorkspace({ onRefreshPane });
+    const pane = screen.getByLabelText("SFTP browser left");
+    pane.scrollTop = 30;
+    fireEvent.wheel(pane, { deltaY: -120 });
+    pane.scrollTop = 0;
+    for (let i = 0; i < 3; i++) {
+      fireEvent.wheel(pane, { deltaY: -120 });
+      fireEvent.wheel(screen.getByLabelText("SFTP browser right"), { deltaY: -100, deltaX: 150 });
+    }
+    expect(onRefreshPane).not.toHaveBeenCalled();
+  });
+
+  it("refreshes an empty folder on touch release and ignores pulls while loading", () => {
+    const sftp = createSftpState();
+    sftp.leftPane.entries = [];
+    sftp.rightPane.isLoading = true;
+    const onRefreshPane = vi.fn().mockResolvedValue(undefined);
+    renderWorkspace({ sftp, onRefreshPane });
+    for (const side of ["left", "right"]) {
+      const pane = screen.getByLabelText(`SFTP browser ${side}`);
+      fireEvent.touchStart(pane, { touches: [{ clientX: 10, clientY: 10 }] });
+      fireEvent.touchEnd(pane, { changedTouches: [{ clientX: 10, clientY: 110 }] });
+    }
+    expect(onRefreshPane).toHaveBeenCalledExactlyOnceWith("left");
+  });
+});
 
 describe("SftpWorkspace column resizing", () => {
   it("applies the default shared column widths to both panes", () => {

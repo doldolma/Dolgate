@@ -11,7 +11,9 @@ import type {
   CSSProperties,
   DragEvent,
   MouseEvent as ReactMouseEvent,
+  WheelEvent as ReactWheelEvent,
 } from "react";
+import { Check, RefreshCw } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -1148,6 +1150,102 @@ function PaneBrowser({
   const [localRootsErrorMessage, setLocalRootsErrorMessage] = useState<string | null>(
     null,
   );
+  const wheelPull = useRef({ distance: 0, blocked: false, lastDelta: 0 });
+  const wheelEndTimer = useRef<number | undefined>(undefined);
+  const touchStart = useRef<{ x: number; y: number } | null>(null);
+  const refreshing = useRef(false);
+  const [feedback, setFeedback] = useState<"idle" | "pull" | "spin" | "done">("idle");
+  const [progress, setProgress] = useState(0);
+  const feedbackTimer = useRef<number | undefined>(undefined);
+  const request = useRef(0);
+  useEffect(() => {
+    setFeedback("idle");
+    wheelPull.current = { distance: 0, blocked: false, lastDelta: 0 };
+    touchStart.current = null;
+    return () => {
+      window.clearTimeout(wheelEndTimer.current);
+      request.current++;
+      refreshing.current = false;
+      window.clearTimeout(feedbackTimer.current);
+    };
+  }, [pane.currentPath, pane.endpoint?.id, pane.sourceKind]);
+
+  const showPull = (fraction: number) => {
+    window.clearTimeout(feedbackTimer.current);
+    setProgress(Math.min(1, fraction));
+    setFeedback("pull");
+  };
+
+  const refresh = async () => {
+    if (pane.isLoading || refreshing.current) return;
+    const id = ++request.current;
+    const started = performance.now();
+    refreshing.current = true;
+    window.clearTimeout(feedbackTimer.current);
+    setFeedback("spin");
+    try {
+      await onRefresh();
+      if (request.current !== id) return;
+      // 캐시나 로컬 폴더도 회전이 보이도록 표시 시간만 늘린다.
+      feedbackTimer.current = window.setTimeout(() => {
+        setFeedback("done");
+        feedbackTimer.current = window.setTimeout(() => setFeedback("idle"), 650);
+      }, Math.max(0, 420 - (performance.now() - started)));
+    } catch (error) {
+      if (request.current === id) setFeedback("idle");
+      throw error;
+    } finally {
+      if (request.current === id) refreshing.current = false;
+    }
+  };
+  // 목록 조회 실패는 스토어에서 오류 메시지로 전달한다.
+  const indicator = feedback === "done" && (pane.errorMessage || pane.isLoading) ? "idle" : feedback;
+  const canPull = (wheel = false) =>
+    (wheel || feedback !== "spin") &&
+    !pane.isLoading && !refreshing.current && !activeInternalDrag &&
+    dropTargetPath === null && !resizingColumnKey && !contextMenu;
+
+  // 목록 중간에서 시작한 스크롤과 새로고침 뒤 남은 관성은 같은 동작이 끝날 때까지 무시한다.
+  const handleWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    const pull = wheelPull.current;
+    // 수직 입력이 끊기면 제스처를 끝낸다. 완료 표시와 미세한 가로 흔들림은 다음 당기기를 막지 않는다.
+    if (event.deltaY === 0) return;
+    window.clearTimeout(wheelEndTimer.current);
+    wheelEndTimer.current = window.setTimeout(() => {
+      pull.distance = 0;
+      pull.lastDelta = 0;
+      pull.blocked = false;
+      setFeedback(current => current === "pull" ? "idle" : current);
+    }, 200);
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? event.currentTarget.clientHeight : 1;
+    const delta = -event.deltaY * unit;
+    const previous = pull.lastDelta;
+    pull.lastDelta = Math.max(0, delta);
+    if (event.currentTarget.scrollTop > 0 || (feedback === "spin" && !pull.blocked && pull.distance === 0)) {
+      pull.blocked = true;
+      return;
+    }
+    if (!canPull(true)) return;
+    if (event.ctrlKey || event.shiftKey || delta <= 0 || Math.abs(event.deltaX) >= -event.deltaY) {
+      pull.distance = 0;
+      if (feedback === "pull") setFeedback("idle");
+      return;
+    }
+    if (pull.blocked) {
+      // 관성 꼬리가 끝나기 전에 다시 당겨도 약해진 입력이 뚜렷하게 커지면 새 동작이다.
+      if (previous === 0 || previous > 12 || delta < Math.max(8, previous * 2)) return;
+      pull.blocked = false;
+      pull.distance = 0;
+    }
+    pull.distance += delta;
+    if (pull.distance >= 180) {
+      pull.blocked = true;
+      void refresh();
+    } else {
+      showPull(pull.distance / 180);
+    }
+  };
+
   const localBreadcrumbRef = useRef<HTMLDivElement | null>(null);
   const tableStyle = useMemo<CSSProperties>(
     () => ({
@@ -1389,7 +1487,7 @@ function PaneBrowser({
             variant="secondary"
             size="sm"
             className="flex-none rounded-[10px]"
-            onClick={() => void onRefresh()}
+            onClick={() => void refresh()}
             disabled={pane.isLoading}
           >
             {translate(pane.isLoading ? "sftp.toolbar.refreshing" : "sftp.toolbar.refresh")}
@@ -1554,6 +1652,36 @@ function PaneBrowser({
         )}
         data-pane-id={pane.id}
         aria-label={`SFTP browser ${pane.id}`}
+        onWheel={handleWheel}
+        onTouchStart={(event) => {
+          const touch = event.touches[0];
+          touchStart.current = event.touches.length === 1 && event.currentTarget.scrollTop <= 0 && canPull()
+            ? { x: touch.clientX, y: touch.clientY } : null;
+        }}
+        onTouchMove={(event) => {
+          const start = touchStart.current;
+          if (!start) return;
+          const touch = event.touches[0];
+          const distance = touch.clientY - start.y;
+          if (!canPull() || distance <= Math.abs(touch.clientX - start.x)) {
+            if (feedback === "pull") setFeedback("idle");
+            return;
+          }
+          showPull(distance / 80);
+        }}
+        onTouchCancel={() => {
+          touchStart.current = null;
+          if (feedback === "pull") setFeedback("idle");
+        }}
+        onTouchEnd={(event) => {
+          const start = touchStart.current;
+          touchStart.current = null;
+          if (feedback === "pull") setFeedback("idle");
+          if (!start || !canPull() || event.currentTarget.scrollTop > 0) return;
+          const touch = event.changedTouches[0];
+          const distance = touch.clientY - start.y;
+          if (distance >= 80 && distance > Math.abs(touch.clientX - start.x)) void refresh();
+        }}
         onClick={(event) => {
           if (event.target === event.currentTarget) {
             onSelectEntry({ entryPath: null });
@@ -1607,6 +1735,29 @@ function PaneBrowser({
           }
         }}
       >
+        <div aria-hidden="true" className="pointer-events-none sticky left-0 top-0 z-[3] flex h-0 justify-center">
+          <div
+            data-refresh-state={indicator}
+            className={cn(
+              "flex size-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-strong)] shadow-md transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none",
+              indicator === "done" ? "text-[var(--success-text)]" : "text-[var(--accent-strong)]",
+            )}
+            style={{
+              opacity: indicator === "idle" ? 0 : indicator === "pull" ? 0.4 + progress * 0.6 : 1,
+              transform: `translateY(${indicator === "idle" ? -40 : indicator === "pull" ? progress * 44 - 32 : 12}px)`,
+            }}
+          >
+            {indicator === "done" ? (
+              <Check size={19} strokeWidth={2.5} />
+            ) : (
+              <RefreshCw
+                size={17}
+                className={indicator === "spin" ? "motion-safe:animate-spin" : "transition-transform duration-100"}
+                style={{ transform: indicator === "pull" ? `rotate(${progress * 270}deg)` : undefined }}
+              />
+            )}
+          </div>
+        </div>
         <table className="w-full table-fixed border-collapse" style={tableStyle}>
           <colgroup>
             {SFTP_BROWSER_COLUMNS.map((column) => (

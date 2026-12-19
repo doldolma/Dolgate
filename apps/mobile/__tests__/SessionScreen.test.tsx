@@ -1,7 +1,7 @@
 import React from 'react';
 import { Buffer } from 'buffer';
 import renderer, { act } from 'react-test-renderer';
-import { Keyboard, Platform, StyleSheet, Text } from 'react-native';
+import { Keyboard, Platform, RefreshControl, StyleSheet, Text } from 'react-native';
 import type {
   AwsEc2HostRecord,
   AuthState,
@@ -2035,6 +2035,15 @@ describe('SessionScreen', () => {
     expect(text).toContain('/home/doyoung');
     expect(text).toContain('logs');
     expect(text).toContain('notes.txt');
+    const control = tree!.root.findByType(RefreshControl);
+    await act(async () => {
+      await Promise.all([control.props.onRefresh(), control.props.onRefresh()]);
+    });
+    const list = useMobileAppStore.getState().listSftpDirectory;
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledWith('sftp-1');
+    expect(control.props.refreshing).toBe(false);
+
     expect(
       tree!.root.findByProps({ testID: 'session-terminal-card' }),
     ).toBeDefined();
