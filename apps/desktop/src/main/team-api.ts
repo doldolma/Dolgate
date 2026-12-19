@@ -3,6 +3,7 @@ import {
   isVaultEpochRejectionCode,
   normalizeTeamInviteRole,
   normalizeTeamRole,
+  PERSONAL_HISTORY_OWNER,
   toTeamSummary,
   VAULT_EPOCH_HEADER,
   parseTeamList,
@@ -32,6 +33,9 @@ import {
  * 토큰이 만료돼 거절되면 한 번 갱신해 다시 보내고, 볼트 세대 거절(409)은 개인 동기화와 같은 오류로
  * 올린다 — 규칙은 개인 동기화(sync-service.ts)의 것을 그대로 쓴다. 다른 실패는 서버가 준 code 를
  * 담아 TeamApiError 로 던진다. 팀 동기화는 그 code 로 "팀에서 빠짐"(team_not_found) 같은 것을 가른다.
+ *
+ * 기록·녹화 메서드는 팀 ID 자리에 PERSONAL_HISTORY_OWNER 를 받으면 개인 기록(/me/history)을 부른다 — 서버의 경로·본문·
+ * 오류 코드가 팀 것과 같다. 개인 것은 개인 볼트 DEK 로 잠그므로 쓰기에 볼트 세대 헤더를 싣는다.
  */
 
 /** 팀 요청 하나가 쓰는 계정·서버·키 세대. 개인 동기화의 lease 와 같은 뜻이다. */
@@ -271,6 +275,7 @@ export class TeamApi {
   ): Promise<number> {
     const body = await this.json<{ accepted?: number }>(lease, "POST", `${teamPath(teamId)}/events`, {
       body: { events },
+      vaultEpoch: isPersonal(teamId),
       fallback: t("sync.uploadFailed"),
     });
     return typeof body.accepted === "number" ? body.accepted : 0;
@@ -300,6 +305,7 @@ export class TeamApi {
   ): Promise<RawTeamReplay> {
     return this.json<RawTeamReplay>(lease, "POST", `${teamPath(teamId)}/replays`, {
       body: { recordingId, startMeta },
+      vaultEpoch: isPersonal(teamId),
       fallback: t("sync.uploadFailed"),
     });
   }
@@ -316,6 +322,7 @@ export class TeamApi {
     await this.send(lease, "PUT", `${replayPath(teamId, recordingId)}/segments/${index}`, {
       bytes: data,
       headers: { "X-Dolgate-Segment-Info": info },
+      vaultEpoch: isPersonal(teamId),
       fallback: t("sync.uploadFailed"),
     });
   }
@@ -331,6 +338,7 @@ export class TeamApi {
   ): Promise<void> {
     await this.send(lease, "PUT", `${replayPath(teamId, recordingId)}/extras/${kind}/${index}`, {
       bytes: data,
+      vaultEpoch: isPersonal(teamId),
       fallback: t("sync.uploadFailed"),
     });
   }
@@ -344,6 +352,7 @@ export class TeamApi {
   ): Promise<void> {
     await this.send(lease, "POST", `${replayPath(teamId, recordingId)}/complete`, {
       body: input,
+      vaultEpoch: isPersonal(teamId),
       fallback: t("sync.uploadFailed"),
     });
   }
@@ -541,8 +550,13 @@ function toInviteSummary(raw: RawInviteSummary): TeamInviteSummary {
   };
 }
 
+/** 개인 기록·녹화인가(팀 ID 자리에 PERSONAL_HISTORY_OWNER). */
+function isPersonal(teamId: string): boolean {
+  return teamId === PERSONAL_HISTORY_OWNER;
+}
+
 function teamPath(teamId: string): string {
-  return `/teams/${encodeURIComponent(teamId)}`;
+  return isPersonal(teamId) ? "/me/history" : `/teams/${encodeURIComponent(teamId)}`;
 }
 
 function replayPath(teamId: string, recordingId: string): string {

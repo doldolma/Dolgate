@@ -241,6 +241,11 @@ export function createSettingsSlice(deps: SliceDeps): SettingsSlice {
     codexLogout: () => api.ai.codexLogout(),
     getCodexUsage: () => api.ai.codexUsage(),
     listCodexModels: () => api.ai.codexModels(),
+    listAnthropicModels: () => api.ai.anthropicModels(),
+    getPersonalHistoryState: () => api.personalHistory.getState(),
+    setPersonalHistoryEnabled: (enabled) => api.personalHistory.setEnabled(enabled),
+    setPersonalHistoryDeviceExcluded: (deviceId, excluded) => api.personalHistory.setDeviceExcluded(deviceId, excluded),
+    subscribePersonalHistoryChanged: (listener) => api.personalHistory.onChanged(listener),
     openExternalUrl: (url) => api.shell.openExternal(url)
   };
 

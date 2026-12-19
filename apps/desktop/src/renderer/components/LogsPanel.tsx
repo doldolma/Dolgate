@@ -247,6 +247,15 @@ type ReplayAction =
   | { kind: 'open'; recordingId: string; teamId: string | null }
   | { kind: 'unavailable'; reason: string };
 
+/** 다른 기기의 개인 기록 줄에 실린 녹화 출처(개인 기록 동기화) — 재생 창에 팀 ID 자리로 넘긴다(PERSONAL_HISTORY_OWNER). */
+const PERSONAL_REPLAY_SOURCE = 'personal';
+
+/** 접속 줄의 호스트 이름. 로컬 터미널은 어느 컴퓨터의 것인지 호스트명을 붙인다("Local Terminal (호스트명)"). */
+export function sessionHostLabel(metadata: { hostId: string; hostLabel: string; localHostname?: string | null }): string {
+  const localHostname = metadata.hostId === 'local-terminal' ? metadata.localHostname?.trim() : '';
+  return localHostname ? `${metadata.hostLabel} (${localHostname})` : metadata.hostLabel;
+}
+
 /** 팀 기록 접속 줄의 Replay — 서버에 그 녹화의 구간이 있으면 연다. 진행 중인 접속도 연다. */
 function teamReplayAction(
   metadata: SessionLifecycleLogMetadata,
@@ -1243,6 +1252,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                 : null;
             // 이 기기의 녹화: 진행 중(connected) 세션은 녹화가 아직 finalize되지 않아 재생 불가 →
             // 종료된 세션(closed/error)만 Replay 버튼을 노출한다. 팀 녹화는 서버에 구간이 있으면 진행 중에도 연다.
+            // 다른 기기의 개인 기록 줄(개인 기록 동기화)은 서버에 올라온 녹화를 연다 — 구간이 있으면 진행 중에도.
             const replayAction: ReplayAction | null = !sessionLifecycleMetadata
               ? null
               : teamId
@@ -1253,12 +1263,17 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                     teamActivity.checkedRecordingIds,
                     translate,
                   )
-                : (sessionLifecycleMetadata.status === 'closed' ||
-                      sessionLifecycleMetadata.status === 'error') &&
-                    sessionLifecycleMetadata.hasReplay === true &&
+                : sessionLifecycleMetadata.replaySource === PERSONAL_REPLAY_SOURCE
+                  ? sessionLifecycleMetadata.hasReplay === true &&
                     typeof sessionLifecycleMetadata.recordingId === 'string'
-                  ? { kind: 'open', recordingId: sessionLifecycleMetadata.recordingId, teamId: null }
-                  : null;
+                    ? { kind: 'open', recordingId: sessionLifecycleMetadata.recordingId, teamId: PERSONAL_REPLAY_SOURCE }
+                    : null
+                  : (sessionLifecycleMetadata.status === 'closed' ||
+                        sessionLifecycleMetadata.status === 'error') &&
+                      sessionLifecycleMetadata.hasReplay === true &&
+                      typeof sessionLifecycleMetadata.recordingId === 'string'
+                    ? { kind: 'open', recordingId: sessionLifecycleMetadata.recordingId, teamId: null }
+                    : null;
             const author = authorById.get(log.id) ?? null;
             const mobile = mobileIds.has(log.id);
 
@@ -1374,7 +1389,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                 <CardMain>
                   <div className="flex flex-wrap items-center gap-[0.7rem]">
                     <div>
-                      <strong>{sessionLifecycleMetadata.hostLabel}</strong>
+                      <strong>{sessionHostLabel(sessionLifecycleMetadata)}</strong>
                       {teamNameOfHost(sessionLifecycleMetadata.hostId) ? (
                         <TeamNameTag
                           name={teamNameOfHost(sessionLifecycleMetadata.hostId)!}

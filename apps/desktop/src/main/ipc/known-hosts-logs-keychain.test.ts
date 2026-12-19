@@ -87,6 +87,32 @@ describe('registerKnownHostsLogsKeychainIpcHandlers', () => {
     electronMocks.clipboardWriteText.mockReset();
   });
 
+  it('merges other devices\' personal history into the log list and clears it with the logs', async () => {
+    const ctx = createContext();
+    const local = [{ id: 'local-1' }];
+    ctx.activityLogs.list.mockReturnValue(local);
+    registerKnownHostsLogsKeychainIpcHandlers(ctx);
+    const list = ipcHandlers.get(ipcChannels.logs.list)!;
+    const clear = ipcHandlers.get(ipcChannels.logs.clear)!;
+
+    // 개인 기록 동기화가 없으면(시험·옛 배선) 로컬 기록 그대로다.
+    await expect(list({})).resolves.toBe(local);
+
+    ctx.personalHistory = {
+      noteListed: vi.fn(),
+      mergeForDisplay: vi.fn((records: unknown[]) => [...records, { id: 'remote-1' }]),
+      clearRemote: vi.fn(),
+    };
+    await expect(list({})).resolves.toEqual([{ id: 'local-1' }, { id: 'remote-1' }]);
+    expect(ctx.personalHistory.mergeForDisplay).toHaveBeenCalledWith(local);
+    // 목록을 읽을 때 다른 기기의 새 줄을 받아 본다(받으면 logs.changed 로 다시 읽힌다).
+    expect(ctx.personalHistory.noteListed).toHaveBeenCalledTimes(1);
+
+    await clear({});
+    expect(ctx.activityLogs.clear).toHaveBeenCalledTimes(1);
+    expect(ctx.personalHistory.clearRemote).toHaveBeenCalledTimes(1);
+  });
+
   it('reads known hosts and saved credentials from the vault the settings screen picks', async () => {
     const teamKnownHosts = [{ id: 'kh-team' }];
     const teamSecrets = [{ secretRef: 'secret:team' }];

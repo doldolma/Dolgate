@@ -48,8 +48,8 @@ function tempDir(prefix: string): string {
   return directory;
 }
 
-function openServerReplay(replay: FakeReplay, recordingId: string) {
-  const key = deriveTeamReplayKey(teamDek, TEAM, recordingId);
+function openServerReplay(replay: FakeReplay, recordingId: string, owner: string = TEAM) {
+  const key = deriveTeamReplayKey(teamDek, owner, recordingId);
   const indexes = [...replay.segments.keys()].sort((left, right) => left - right);
   return {
     start: openTeamReplayJson<TeamReplayStartMeta>(key, recordingId, "start", replay.startMeta),
@@ -394,4 +394,168 @@ describe("TeamReplayUploads", () => {
     expect(truncated).not.toHaveBeenCalled();
     expect(waiting()).toEqual([]);
   });
+
+  describe("끝난 녹화 올리기(개인 기록의 예전 녹화)", () => {
+    const LONG: Array<[number, string]> = Array.from({ length: 12 }, (_value, index) => [
+      index * 100,
+      `line ${index} ${"y".repeat(110)}\r\n`,
+    ]);
+
+    it("로컬 메타의 끝으로 끝내고(끊김 아님), 실시간 녹화를 앞세워 한 번에 조금씩 보낸다", async () => {
+      const server = createServer();
+      const oldDir = tempDir("team-replay-local-");
+      const liveDir = tempDir("team-replay-local-");
+      const finished = vi.fn();
+      let liveActive = true;
+      const { uploads, settle } = createUploads({
+        server,
+        stateDir: tempDir("team-replay-state-"),
+        active: (recordingId) => recordingId === "rec-live" && liveActive,
+        onFinished: finished,
+      });
+      const old = await recordTeamSession(oldDir, "rec-old", LONG);
+      expect(old.segments.length).toBeGreaterThan(8);
+      // 실시간 녹화는 넘겨받은 구간만 있다(녹화 파일은 다른 곳에 만들어 구간만 꺼낸다).
+      const live = await recordTeamSession(tempDir("team-replay-staging-"), "rec-live", SESSION);
+      expect(live.handed.length).toBeGreaterThan(1);
+
+      // 보낸 차례를 적고, 예전 녹화의 두 번째 구간을 보낼 때 실시간 녹화의 새 구간이 생긴다.
+      const order: string[] = [];
+      const original = server.api.putTeamReplaySegment;
+      server.api.putTeamReplaySegment = vi.fn(async (...args: Parameters<typeof original>) => {
+        const [, , recordingId, index] = args;
+        order.push(`${recordingId}:${index}`);
+        await original(...args);
+        if (recordingId === "rec-old" && index === 1) {
+          const next = live.handed[1]!;
+          uploads.onSegment("rec-live", next.index, next.record, next.data);
+        }
+      }) as typeof original;
+
+      expect(
+        uploads.enqueueFinished({
+          recordingId: "rec-old",
+          teamId: "personal",
+          replayDirectoryPath: oldDir,
+          startMeta: START,
+          end: { disconnectedAt: "2026-12-01T10:00:00.000Z", durationMs: 1234 },
+          backfill: true,
+        }),
+      ).toBe(true);
+      uploads.onRecordingStarted({ recordingId: "rec-live", teamId: TEAM, replayDirectoryPath: liveDir, startMeta: START });
+      uploads.onSegment("rec-live", live.handed[0]!.index, live.handed[0]!.record, live.handed[0]!.data);
+      await settle();
+
+      // 실시간 녹화가 먼저, 예전 녹화는 네 구간씩 — 그사이 생긴 실시간 구간이 예전 녹화의 다섯 번째보다 먼저 갔다.
+      expect(order[0]).toBe("rec-live:0");
+      expect(order.indexOf("rec-live:1")).toBeLessThan(order.indexOf("rec-old:4"));
+      expect(order.indexOf("rec-live:1")).toBeGreaterThan(order.indexOf("rec-old:3"));
+
+      const replay = server.replays.get("rec-old")!;
+      const opened = openServerReplay(replay, "rec-old", "personal");
+      expect(opened.bytes.equals(readFileSync(path.join(oldDir, "rec-old.events.jsonl.gz")))).toBe(true);
+      expect(opened.end).toMatchObject({
+        cut: false,
+        disconnectedAt: "2026-12-01T10:00:00.000Z",
+        lastSegment: old.segments.length - 1,
+      });
+      expect(replay.state).toBe("ended");
+      expect(finished).toHaveBeenCalledWith({ recordingId: "rec-old", teamId: "personal", backfill: true });
+      expect(uploads.hasPendingBackfill("personal")).toBe(false);
+      expect(uploads.isPending("rec-live")).toBe(true);
+      liveActive = false;
+    });
+
+    it("한도는 그 녹화의 주인으로 묻는다 — 개인 기록을 모르는 서버면 쌓아 두지 않는다", async () => {
+      const server = createServer();
+      const replayDir = tempDir("team-replay-local-");
+      await recordTeamSession(replayDir, "rec-p", SESSION);
+      const asked: string[] = [];
+      const { uploads, settle } = createUploads({
+        server,
+        stateDir: tempDir("team-replay-state-"),
+        getHistoryLimits: async (teamId) => {
+          asked.push(teamId);
+          return teamId === "personal" ? null : { replayMaxCount: 10, replayMaxBytes: 1 << 30, replayMaxBytesPerRecording: 1 << 28, segmentMaxBytes: 1 << 20 };
+        },
+      });
+      uploads.enqueueFinished({
+        recordingId: "rec-p",
+        teamId: "personal",
+        replayDirectoryPath: replayDir,
+        startMeta: START,
+        end: { disconnectedAt: "2026-12-01T10:00:00.000Z", durationMs: 10 },
+        backfill: false,
+      });
+      await settle();
+
+      expect(asked).toEqual(["personal"]);
+      expect(server.replays.has("rec-p")).toBe(false);
+      expect(uploads.isPending("rec-p")).toBe(false);
+    });
+
+    it("보내던 녹화가 서버에서 사라지면(동기화 암호 재설정) 처음부터 다시 보낸다", async () => {
+      const server = createServer();
+      const replayDir = tempDir("team-replay-local-");
+      const recorded = await recordTeamSession(replayDir, "rec-r", LONG);
+      const { uploads, settle } = createUploads({ server, stateDir: tempDir("team-replay-state-") });
+      // 세 번째 구간에서 끊겼다.
+      server.setReject((call) => (call === "segment:2" ? new TypeError("fetch failed") : null));
+      uploads.enqueueFinished({
+        recordingId: "rec-r",
+        teamId: "personal",
+        replayDirectoryPath: replayDir,
+        startMeta: START,
+        end: { disconnectedAt: "2026-12-01T10:00:00.000Z", durationMs: 10 },
+        backfill: false,
+      });
+      await settle();
+      expect(server.replays.get("rec-r")?.segments.size).toBe(2);
+
+      // 서버가 이 녹화를 지웠다(재설정). 다시 이어지면 404 를 받고 처음부터 보낸다.
+      server.replays.delete("rec-r");
+      server.setReject(null);
+      uploads.kick();
+      await settle();
+
+      const replay = server.replays.get("rec-r")!;
+      expect(replay.segments.size).toBe(recorded.segments.length);
+      expect(openServerReplay(replay, "rec-r", "personal").bytes.equals(readFileSync(path.join(replayDir, "rec-r.events.jsonl.gz")))).toBe(true);
+      expect(replay.state).toBe("ended");
+      expect(server.api.startTeamReplay).toHaveBeenCalledTimes(2);
+    });
+
+    it("시작에서 지워진 녹화라고 답하면(한도로 정리됨) 손을 뗀다", async () => {
+      const server = createServer();
+      const replayDir = tempDir("team-replay-local-");
+      await recordTeamSession(replayDir, "rec-d", SESSION);
+      server.api.startTeamReplay.mockImplementationOnce(async (_lease, _teamId, recordingId) => ({
+        recordingId,
+        authorUserId: "u1",
+        authorEmail: "",
+        state: "deleted" as const,
+        segmentCount: 0,
+        lastSegment: -1,
+        totalBytes: 0,
+        createdAt: "",
+        lastActivityAt: "",
+      }));
+      const finished = vi.fn();
+      const { uploads, settle } = createUploads({ server, stateDir: tempDir("team-replay-state-"), onFinished: finished });
+      uploads.enqueueFinished({
+        recordingId: "rec-d",
+        teamId: "personal",
+        replayDirectoryPath: replayDir,
+        startMeta: START,
+        end: { disconnectedAt: "2026-12-01T10:00:00.000Z", durationMs: 10 },
+        backfill: true,
+      });
+      await settle();
+
+      expect(server.api.putTeamReplaySegment).not.toHaveBeenCalled();
+      expect(uploads.isPending("rec-d")).toBe(false);
+      expect(finished).toHaveBeenCalledWith({ recordingId: "rec-d", teamId: "personal", backfill: true });
+    });
+  });
 });
+

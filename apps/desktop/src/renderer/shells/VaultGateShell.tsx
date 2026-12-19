@@ -4,7 +4,7 @@ import { DesktopWindowControls } from "../components/DesktopWindowControls";
 import { VaultResetTeamsNote } from "../components/VaultResetTeamsNote";
 import {
   migrateVault,
-  resetVault,
+  resetVaultWithPassphrase,
   setupVault,
   unlockVault,
 } from "../services/desktop/auth-window-updater";
@@ -46,11 +46,17 @@ export function VaultGateShell({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
+  // 초기화에서 쓸 새 동기화 암호 — 지우기와 새 암호 설정을 한 번에 해서, 다른 기기가 "암호 없음" 사이를 보지 않게 한다.
+  const [resetPassphrase, setResetPassphrase] = useState("");
+  const [resetConfirmPassphrase, setResetConfirmPassphrase] = useState("");
 
   const isMigrate = mode === "migrate";
   const isError = mode === "error";
   // migrate 도 새 암호를 만드는 플로우라 setup 과 같은 입력(확인 포함)을 쓴다.
   const isSetup = mode === "setup-required" || isMigrate;
+  // 초기화를 펼치면 위의 잠금 해제 칸·버튼은 숨긴다 — 새 암호 두 칸과 함께 암호 칸이 셋이 되지 않게. 잠금 화면에서만
+  // 펼칠 수 있으니, 그 사이 상태가 바뀌어(설정·오류) 초기화가 사라지면 그 화면의 입력은 다시 보인다.
+  const showResetConfirm = isResetConfirmOpen && !isSetup && !isError;
   const setupValidationMessage = (() => {
     if (!isSetup || !passphrase) {
       return null;
@@ -64,6 +70,23 @@ export function VaultGateShell({
     }
     return null;
   })();
+  const resetValidationMessage = (() => {
+    if (!resetPassphrase) {
+      return null;
+    }
+    const passphraseMessage = getNewVaultPassphraseMessage(resetPassphrase);
+    if (passphraseMessage) {
+      return passphraseMessage;
+    }
+    if (resetConfirmPassphrase && resetPassphrase !== resetConfirmPassphrase) {
+      return translate("vaultGate.mismatch");
+    }
+    return null;
+  })();
+  const canReset =
+    !isSubmitting &&
+    getNewVaultPassphraseMessage(resetPassphrase) === null &&
+    resetPassphrase === resetConfirmPassphrase;
   const canSubmit =
     !isSubmitting &&
     !isError &&
@@ -100,12 +123,22 @@ export function VaultGateShell({
     }
   }
 
+  function closeResetConfirm(): void {
+    setIsResetConfirmOpen(false);
+    setResetPassphrase("");
+    setResetConfirmPassphrase("");
+  }
+
   async function handleReset(): Promise<void> {
+    if (!canReset) {
+      return;
+    }
     setIsSubmitting(true);
     setErrorMessage(null);
     try {
-      await resetVault();
-      setIsResetConfirmOpen(false);
+      // 성공하면 새 볼트가 열려(unlocked) App 이 게이트를 걷어낸다.
+      await resetVaultWithPassphrase(resetPassphrase);
+      closeResetConfirm();
       setPassphrase("");
       setConfirmPassphrase("");
     } catch (error) {
@@ -163,7 +196,7 @@ export function VaultGateShell({
               {authState.vault?.errorMessage ??
                 translate("vaultGate.restoreFailed")}
             </div>
-          ) : (
+          ) : showResetConfirm ? null : (
             <div className="grid gap-3">
               <Input
                 type="password"
@@ -230,24 +263,56 @@ export function VaultGateShell({
           )}
 
           {!isSetup && !isError ? (
-            <div className="mt-5 border-t border-[var(--border)] pt-4">
-              {isResetConfirmOpen ? (
+            <div
+              className={
+                showResetConfirm
+                  ? undefined
+                  : "mt-5 border-t border-[var(--border)] pt-4"
+              }
+            >
+              {showResetConfirm ? (
                 <div className="grid gap-3">
                   <p className="m-0 text-[0.85rem] leading-[1.6] text-[var(--danger-text)]">
                     {translate("vaultGate.reset.warning")}
                   </p>
                   <VaultResetTeamsNote className="m-0 text-[0.85rem] leading-[1.6] text-[var(--danger-text)]" />
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    value={resetPassphrase}
+                    placeholder={translate("vaultGate.reset.newPassphrase")}
+                    aria-label={translate("vaultGate.reset.newPassphrase")}
+                    onChange={(event) => setResetPassphrase(event.target.value)}
+                  />
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    value={resetConfirmPassphrase}
+                    placeholder={translate("vaultGate.reset.confirmPassphrase")}
+                    aria-label={translate("vaultGate.reset.confirmPassphrase")}
+                    onChange={(event) =>
+                      setResetConfirmPassphrase(event.target.value)
+                    }
+                  />
+                  {resetValidationMessage ? (
+                    <div className="text-[0.82rem] text-[var(--warning-text,var(--text-soft))]">
+                      {resetValidationMessage}
+                    </div>
+                  ) : null}
+                  <p className="m-0 text-[0.8rem] leading-[1.55] text-[var(--text-soft)]">
+                    {translate("vaultGate.warning")}
+                  </p>
                   <div className="flex gap-2">
                     <Button
                       variant="secondary"
                       disabled={isSubmitting}
-                      onClick={async () => setIsResetConfirmOpen(false)}
+                      onClick={async () => closeResetConfirm()}
                     >
                       {translate("common.cancel")}
                     </Button>
                     <Button
                       variant="danger"
-                      disabled={isSubmitting}
+                      disabled={!canReset}
                       onClick={async () => handleReset()}
                     >
                       {translate("vaultGate.reset.confirm")}

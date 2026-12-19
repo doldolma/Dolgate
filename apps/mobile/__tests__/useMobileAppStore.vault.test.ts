@@ -742,6 +742,85 @@ describe('useMobileAppStore vault flows', () => {
     );
   });
 
+  // 잠긴 채로 있는 동안 다른 기기가 동기화 암호를 바꿨다(같은 DEK 를 새 암호로 다시 감쌈). 이 폰은 로그인 때 받은 옛 감싼 키를
+  // 들고 있어 새 암호로는 못 푼다 — 세션을 한 번 다시 받아 바뀐 감싼 키로 다시 풀어 본다(앱을 다시 켜지 않아도 되게).
+  function rewrappedElsewhere() {
+    const kdf = createVaultKdfDescriptor();
+    const newKdf = createVaultKdfDescriptor();
+    const dek = randomBytes(32);
+    const verifier = computeVaultDekVerifier(dek);
+    const oldWrapped = wrapVaultDek(dek, deriveFakeKekForPassphrase('old pass', kdf.saltBase64));
+    const newWrapped = wrapVaultDek(dek, deriveFakeKekForPassphrase('new pass', newKdf.saltBase64));
+    return {
+      dek,
+      kdf,
+      verifier,
+      oldWrapped,
+      loginSession: createV2AuthSession(oldWrapped, kdf, { epoch: 2, wrapRevision: 1, dekVerifierBase64: verifier }),
+      rewrappedSession: createV2AuthSession(newWrapped, newKdf, { epoch: 2, wrapRevision: 2, dekVerifierBase64: verifier }),
+    };
+  }
+
+  async function lockWith(vault: ReturnType<typeof rewrappedElsewhere>, serverSession: AuthSession) {
+    const refreshes: string[] = [];
+    fetchMock.mockImplementation(async input => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/auth/refresh') {
+        refreshes.push(path);
+        return createJsonResponse(serverSession);
+      }
+      if (path === '/api/info') {
+        return serverInfoResponse();
+      }
+      if (path === '/sync') {
+        return createJsonResponse(buildEmptySyncPayload());
+      }
+      throw new Error(`unexpected fetch path: ${path}`);
+    });
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(vault.loginSession),
+        vault: {
+          status: 'locked',
+          wrappedDekBase64: vault.oldWrapped,
+          kdf: vault.kdf,
+          epoch: 2,
+          wrapRevision: 1,
+          dekVerifierBase64: vault.verifier,
+        },
+      });
+    });
+    return refreshes;
+  }
+
+  it('unlocks with a passphrase another device changed while this phone was locked', async () => {
+    const vault = rewrappedElsewhere();
+    const refreshes = await lockWith(vault, vault.rewrappedSession);
+
+    await act(async () => {
+      await useMobileAppStore.getState().unlockVault('new pass');
+    });
+
+    const state = useMobileAppStore.getState();
+    expect(state.vault.status).toBe('unlocked');
+    if (state.vault.status === 'unlocked') {
+      expect(state.vault.dekBase64).toBe(fromByteArray(vault.dek));
+      expect(state.vault.wrapRevision).toBe(2);
+    }
+    expect(refreshes).toHaveLength(1);
+  });
+
+  it('still rejects a wrong passphrase after re-reading the vault only once', async () => {
+    const vault = rewrappedElsewhere();
+    const refreshes = await lockWith(vault, vault.loginSession);
+
+    await expect(
+      useMobileAppStore.getState().unlockVault('wrong pass'),
+    ).rejects.toThrow('동기화 암호가 올바르지 않습니다.');
+    expect(useMobileAppStore.getState().vault.status).toBe('locked');
+    expect(refreshes).toHaveLength(1);
+  });
+
   it('rejects a successfully unwrapped DEK when its verifier does not match', async () => {
     const passphrase = 'correct-passphrase';
     const kdf = createVaultKdfDescriptor();
@@ -1498,6 +1577,144 @@ describe('useMobileAppStore vault flows', () => {
     expect(state.hosts).toHaveLength(1);
   });
 
+  // 새 동기화 암호로 초기화 — 지우기와 새 암호 설정을 한 번에 한다. 다른 기기가 "암호 없음" 사이를 보고 새 암호를
+  // 만들라는 화면을 띄우지 않게, 그리고 이 폰도 "설정" 화면을 거치지 않게.
+  async function lockedWithForgottenPassphrase() {
+    const kdf = createVaultKdfDescriptor();
+    const wrappedDekBase64 = wrapVaultDek(
+      randomBytes(32),
+      deriveFakeKekForPassphrase('forgotten', kdf.saltBase64),
+    );
+    const session = createV2AuthSession(wrappedDekBase64, kdf, { epoch: 1 });
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(session),
+        vault: {
+          status: 'locked',
+          wrappedDekBase64,
+          kdf,
+          epoch: 1,
+          wrapRevision: 0,
+        },
+      });
+      useMobileAppStore.setState({ hosts: [createHostRecord()] });
+    });
+  }
+
+  interface CapturedVaultKeyBody {
+    expectedEpoch?: number;
+    wrappedDekBase64?: string;
+    dekVerifierBase64?: string;
+    kdf?: ReturnType<typeof createVaultKdfDescriptor>;
+  }
+
+  it('resets with a new passphrase in one request and opens the new vault right away', async () => {
+    const resetBodies: CapturedVaultKeyBody[] = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/auth/vault/reset' && init?.method === 'POST') {
+        resetBodies.push(JSON.parse(String(init.body)) as CapturedVaultKeyBody);
+        return createJsonResponse({ epoch: 3, wrapRevision: 1 });
+      }
+      if (path === '/auth/refresh') {
+        const body = resetBodies[0];
+        return createJsonResponse(
+          createV2AuthSession(String(body?.wrappedDekBase64), body?.kdf ?? createVaultKdfDescriptor(), {
+            epoch: 3,
+            wrapRevision: 1,
+            dekVerifierBase64: body?.dekVerifierBase64,
+          }),
+        );
+      }
+      if (path === '/api/info') {
+        return serverInfoResponse();
+      }
+      if (path === '/sync') {
+        return createJsonResponse(buildEmptySyncPayload());
+      }
+      throw new Error(`unexpected fetch path: ${init?.method ?? 'GET'} ${path}`);
+    });
+    await lockedWithForgottenPassphrase();
+    const statuses: string[] = [];
+    const unsubscribe = useMobileAppStore.subscribe(state => {
+      statuses.push(state.vault.status);
+    });
+
+    await act(async () => {
+      await useMobileAppStore.getState().resetVaultWithPassphrase('new sync passphrase');
+    });
+    unsubscribe();
+
+    const state = useMobileAppStore.getState();
+    expect(state.vault.status).toBe('unlocked');
+    expect(statuses).not.toContain('setup-required');
+    expect(resetBodies).toHaveLength(1);
+    expect(resetBodies[0]?.expectedEpoch).toBe(1);
+    expect(resetBodies[0]?.wrappedDekBase64).toBeTruthy();
+    expect(resetBodies[0]?.dekVerifierBase64).toBeTruthy();
+    expect(resetBodies[0]?.kdf?.algorithm).toBe('argon2id');
+    const posts = fetchMock.mock.calls
+      .filter(([, init]) => init?.method === 'POST')
+      .map(([input]) => new URL(String(input)).pathname);
+    expect(posts).not.toContain('/auth/vault');
+    // 이 폰의 로컬 데이터는 남아 새 키로 다시 올라간다.
+    expect(state.hosts).toHaveLength(1);
+    expect(state.auth.session?.vaultBootstrap).toMatchObject({ version: 2, epoch: 3 });
+  });
+
+  it('finishes with a separate setup when an old server only resets', async () => {
+    const resetBodies: CapturedVaultKeyBody[] = [];
+    const setupBodies: CapturedVaultKeyBody[] = [];
+    fetchMock.mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/auth/vault/reset' && init?.method === 'POST') {
+        resetBodies.push(JSON.parse(String(init.body)) as CapturedVaultKeyBody);
+        return createJsonResponse({ epoch: 2 });
+      }
+      if (path === '/auth/vault' && init?.method === 'POST') {
+        setupBodies.push(JSON.parse(String(init.body)) as CapturedVaultKeyBody);
+        return createJsonResponse({ epoch: 3, wrapRevision: 1 });
+      }
+      if (path === '/auth/refresh') {
+        const body = setupBodies[0];
+        return createJsonResponse(
+          createV2AuthSession(String(body?.wrappedDekBase64), body?.kdf ?? createVaultKdfDescriptor(), {
+            epoch: 3,
+            wrapRevision: 1,
+            dekVerifierBase64: body?.dekVerifierBase64,
+          }),
+        );
+      }
+      if (path === '/api/info') {
+        return serverInfoResponse();
+      }
+      if (path === '/sync') {
+        return createJsonResponse(buildEmptySyncPayload());
+      }
+      throw new Error(`unexpected fetch path: ${init?.method ?? 'GET'} ${path}`);
+    });
+    await lockedWithForgottenPassphrase();
+
+    await act(async () => {
+      await useMobileAppStore.getState().resetVaultWithPassphrase('new sync passphrase');
+    });
+
+    expect(useMobileAppStore.getState().vault.status).toBe('unlocked');
+    expect(setupBodies).toHaveLength(1);
+    expect(setupBodies[0]?.expectedEpoch).toBe(2);
+    // 새 키는 한 번만 만든다 — 지우기에 실은 키를 그대로 설정에 쓴다.
+    expect(setupBodies[0]?.wrappedDekBase64).toBe(resetBodies[0]?.wrappedDekBase64);
+  });
+
+  it('rejects a too-short new passphrase before asking the server to reset', async () => {
+    await lockedWithForgottenPassphrase();
+    await expect(
+      useMobileAppStore.getState().resetVaultWithPassphrase('abc'),
+    ).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(useMobileAppStore.getState().vault.status).toBe('locked');
+  });
+
   it('rejects a cached DEK owned by another account before comparing epochs', async () => {
     const kdf = createVaultKdfDescriptor();
     const cachedDek = randomBytes(32);
@@ -1784,6 +2001,75 @@ describe('useMobileAppStore vault flows', () => {
     });
     expect(state.hosts).toHaveLength(1);
     expect(state.syncStatus.pendingPush).toBe(true);
+  });
+
+  // 다른 기기가 예전 방식(지우기 → 나중에 새 암호)으로 초기화한 사이에 걸려 "설정" 화면에 섰다. 그 기기가 새 암호를 정하면
+  // 앱을 다시 켜지 않아도 곧(첫 재확인 2초) 잠금 해제 화면으로 간다.
+  it('moves from the setup screen to unlock soon after another device sets the new passphrase', async () => {
+    const kdf = createVaultKdfDescriptor();
+    const dek = randomBytes(32);
+    const wrappedDekBase64 = wrapVaultDek(dek, deriveFakeKekForPassphrase('pass', kdf.saltBase64));
+    const session = createV2AuthSession(wrappedDekBase64, kdf, {
+      epoch: 1,
+      dekVerifierBase64: computeVaultDekVerifier(dek),
+    });
+    let serverSession: AuthSession = { ...session, vaultBootstrap: { version: 0, epoch: 2 } };
+    const refreshes: number[] = [];
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/api/info') {
+        return serverInfoResponse();
+      }
+      if (path === '/auth/refresh') {
+        refreshes.push(Date.now());
+        return createJsonResponse(serverSession);
+      }
+      if (path === '/sync' && init?.method === 'POST') {
+        return createJsonResponse({ error: '동기화 볼트가 없습니다.', code: 'vault_reset' }, 409);
+      }
+      if (path === '/sync') {
+        return createJsonResponse(buildEmptySyncPayload(), 200, '"2"');
+      }
+      throw new Error(`unexpected fetch path: ${path}`);
+    });
+
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(session),
+        vault: {
+          status: 'unlocked',
+          dekBase64: fromByteArray(dek),
+          wrappedDekBase64,
+          kdf,
+          epoch: 1,
+          wrapRevision: 0,
+        },
+      });
+      useMobileAppStore.setState({ hosts: [createHostRecord()] });
+    });
+    await act(async () => {
+      await useMobileAppStore.getState().syncNow();
+    });
+    expect(useMobileAppStore.getState().vault.status).toBe('setup-required');
+
+    // 그 기기가 새 암호를 정했다.
+    const newDek = randomBytes(32);
+    serverSession = createV2AuthSession(
+      wrapVaultDek(newDek, deriveFakeKekForPassphrase('new pass', kdf.saltBase64)),
+      kdf,
+      { epoch: 3, dekVerifierBase64: computeVaultDekVerifier(newDek) },
+    );
+    const refreshesBefore = refreshes.length;
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 2_600));
+    });
+
+    const state = useMobileAppStore.getState();
+    expect(state.vault.status).toBe('locked');
+    expect(refreshes.length).toBeGreaterThan(refreshesBefore);
+    // 이 폰의 로컬 데이터는 그대로다(새 암호로 열면 다시 올라간다).
+    expect(state.hosts).toHaveLength(1);
   });
 
   it('aborts setup recovery when the re-upload push fails (no wipe-by-pull)', async () => {

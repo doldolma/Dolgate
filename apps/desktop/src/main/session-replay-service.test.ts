@@ -1495,6 +1495,106 @@ describe("SessionReplayService", () => {
     expect(existsSync(path.join(replayDirectoryPath, `${first}.meta.json`))).toBe(true);
     expect(existsSync(path.join(replayDirectoryPath, `${first}.events.jsonl.gz`))).toBe(true);
   });
+
+  // 개인 기록 동기화 — 켜져 있으면 개인 호스트와 로컬 터미널 녹화도 같은 올리기로 개인 기록에 간다. 로컬 녹화의 구간 크기는
+  // 그대로다(팀 녹화만 짧게 끊는다).
+  it("hands personal and local terminal recordings to the personal history when it uploads, keeping local segment sizes", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    vi.setSystemTime(new Date("2026-03-29T00:00:00.000Z"));
+    const lifecycleStates = new Map<string, ReturnType<typeof createLifecycleState>>([
+      ["session-1", createLifecycleState({ hostId: "host-1" })],
+      ["session-2", createLifecycleState({ hostId: "local-terminal", hostLabel: "Local Terminal" })],
+      ["session-3", createLifecycleState({ hostId: "team-host" })],
+    ]);
+    const coreManager = {
+      getSessionLifecycleState: vi.fn((sessionId: string) => lifecycleStates.get(sessionId) ?? null),
+      attachSessionRecording: vi.fn(),
+    };
+    const uploads = {
+      onRecordingStarted: vi.fn(),
+      onSegment: vi.fn(),
+      onRecordingEnded: vi.fn(),
+      enqueueFinished: vi.fn(),
+      isPending: vi.fn(() => false),
+    };
+    const service = activateService(
+      new SessionReplayService({ get: () => ({ sessionReplayRetentionCount: 100 }) } as never, coreManager as never),
+    );
+    service.attachTeamUploads(uploads as never);
+    service.setTeamOfHost((hostId) => (hostId === "team-host" ? "team-1" : null));
+    service.setPersonalUploads(() => true);
+
+    for (const sessionId of ["session-1", "session-2", "session-3"]) {
+      service.handleTerminalEvent({ type: "connected", sessionId, payload: { status: "connected" } } as never);
+    }
+    const [personal, local, team] = coreManager.attachSessionRecording.mock.calls.map((call) => call[1] as string);
+    expect(uploads.onRecordingStarted.mock.calls.map((call) => [call[0].recordingId, call[0].teamId])).toEqual([
+      [personal, "personal"],
+      [local, "personal"],
+      [team, "team-1"],
+    ]);
+
+    service.handleTerminalStream("session-1", new Uint8Array(Buffer.from("personal output\n")));
+    // 5초가 지나도 개인 녹화의 구간은 끊지 않는다 — 팀 녹화만 짧게 끊는다.
+    vi.setSystemTime(new Date("2026-03-29T00:00:06.000Z"));
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    expect(uploads.onSegment.mock.calls.filter((call) => call[0] === personal)).toEqual([]);
+
+    service.handleTerminalEvent({ type: "closed", sessionId: "session-1", payload: { message: "closed" } } as never);
+    await vi.waitFor(
+      () => expect(uploads.onRecordingEnded).toHaveBeenCalledWith(personal, expect.objectContaining({ lastSegment: 0 })),
+      { timeout: 3000, interval: 20 },
+    );
+    expect(uploads.onSegment.mock.calls.filter((call) => call[0] === personal).map((call) => call[1])).toEqual([0]);
+    expect(uploads.enqueueFinished).not.toHaveBeenCalled();
+  });
+
+  it("hands a recording to the personal history when it ends if uploading was turned on during the session", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    vi.setSystemTime(new Date("2026-03-29T00:00:00.000Z"));
+    const coreManager = {
+      getSessionLifecycleState: vi.fn(() => createLifecycleState({ hostId: "host-1" })),
+      attachSessionRecording: vi.fn(),
+    };
+    const uploads = {
+      onRecordingStarted: vi.fn(),
+      onSegment: vi.fn(),
+      onRecordingEnded: vi.fn(),
+      enqueueFinished: vi.fn(),
+      isPending: vi.fn(() => false),
+    };
+    const service = activateService(
+      new SessionReplayService({ get: () => ({ sessionReplayRetentionCount: 100 }) } as never, coreManager as never),
+    );
+    service.attachTeamUploads(uploads as never);
+    let personalOn = false;
+    service.setPersonalUploads(() => personalOn);
+
+    service.handleTerminalEvent({ type: "connected", sessionId: "session-1", payload: { status: "connected" } } as never);
+    const recordingId = coreManager.attachSessionRecording.mock.calls[0]![1] as string;
+    service.handleTerminalStream("session-1", new Uint8Array(Buffer.from("hello\n")));
+    expect(uploads.onRecordingStarted).not.toHaveBeenCalled();
+
+    personalOn = true;
+    vi.setSystemTime(new Date("2026-03-29T00:00:04.000Z"));
+    service.handleTerminalEvent({ type: "closed", sessionId: "session-1", payload: { message: "closed" } } as never);
+
+    await vi.waitFor(() => expect(uploads.enqueueFinished).toHaveBeenCalledTimes(1), { timeout: 3000, interval: 20 });
+    expect(uploads.enqueueFinished).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recordingId,
+        teamId: "personal",
+        backfill: false,
+        end: { disconnectedAt: "2026-03-29T00:00:04.000Z", durationMs: 4000 },
+      }),
+    );
+    // 이제 끝난 녹화로 고를 수 있다(예전 녹화 올리기의 후보).
+    expect(service.listFinishedRecordings().map((candidate) => [candidate.recordingId, candidate.teamId])).toEqual([
+      [recordingId, null],
+    ]);
+    expect(service.listFinishedRecordings()[0]!.sizeBytes).toBeGreaterThan(0);
+  });
 });
 
 /** 이 형식 전의 녹화(.events.jsonl, 압축·색인 없음)를 만든다. */

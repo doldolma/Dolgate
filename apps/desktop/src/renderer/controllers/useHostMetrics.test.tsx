@@ -89,6 +89,23 @@ describe('useHostMetrics 폴링 간격', () => {
     });
   });
 
+  it('평소에는 5초마다 묻는다', async () => {
+    const view = renderHook(() =>
+      useHostMetrics({ sessionId: SESSION, enabled: true, visible: true }),
+    );
+    // 첫 폴링은 즉시, 두 번째는 2초 뒤(차분할 짝을 빨리 만들려고), 그 뒤로는 5초마다.
+    await advance(0);
+    await advance(2_000);
+    expect(queryTerminalCompletion).toHaveBeenCalledTimes(2);
+    await advance(4_900);
+    expect(queryTerminalCompletion).toHaveBeenCalledTimes(2);
+    await advance(100);
+    expect(queryTerminalCompletion).toHaveBeenCalledTimes(3);
+    await advance(5_000);
+    expect(queryTerminalCompletion).toHaveBeenCalledTimes(4);
+    view.unmount();
+  });
+
   it('주기가 바뀌었을 뿐이면 즉시 다시 찍지 않는다 — 남은 시간만큼 기다린다', async () => {
     const view = renderHook(() =>
       useHostMetrics({ sessionId: SESSION, enabled: true, visible: true }),
@@ -99,7 +116,7 @@ describe('useHostMetrics 폴링 간격', () => {
     await advance(2_000);
     expect(queryTerminalCompletion).toHaveBeenCalledTimes(2);
 
-    // 방금 찍은 지 0.5초 만에 패널을 연다 → 주기가 10초에서 3초로 좁아지며 effect 가 다시 돈다.
+    // 방금 찍은 지 0.5초 만에 패널을 연다 → 주기가 5초에서 3초로 좁아지며 effect 가 다시 돈다.
     await advance(500);
     let release = () => undefined as void;
     await act(async () => {
@@ -129,8 +146,8 @@ describe('useHostMetrics 폴링 간격', () => {
     await advance(2_000);
     expect(queryTerminalCompletion).toHaveBeenCalledTimes(2);
 
-    // 상시 주기(10초)로 한 바퀴를 거의 다 돈 시점에 패널을 연다.
-    await advance(9_000);
+    // 상시 주기(5초)로 한 바퀴를 거의 다 돈 시점에 패널을 연다.
+    await advance(4_500);
     const calls = queryTerminalCompletion.mock.calls.length;
     let release = () => undefined as void;
     await act(async () => {
@@ -143,6 +160,55 @@ describe('useHostMetrics 폴링 간격', () => {
     act(() => {
       release();
     });
+    view.unmount();
+  });
+});
+
+/**
+ * 가려진 탭은 폴링하지 않는다. 돌아왔을 때 직전 샘플을 차분 기준으로 계속 쓸지는 20초로 가른다 —
+ * 이력이 처음부터 다시 그리는 문턱(HOST_METRICS_HISTORY_GAP_RESET_MS)과 같은 값이라야 차트에 구멍이
+ * 남지 않는다. 상시 주기를 줄여도 이 문턱은 그대로다(잠깐 다른 탭을 봤다고 10분치를 버리지 않게).
+ */
+describe('useHostMetrics 가렸다 돌아올 때', () => {
+  function renderShown() {
+    return renderHook(
+      ({ visible }: { visible: boolean }) =>
+        useHostMetrics({ sessionId: SESSION, enabled: true, visible }),
+      { initialProps: { visible: true } },
+    );
+  }
+
+  it('20초 안에 돌아오면 직전 샘플로 이어 간다', async () => {
+    const view = renderShown();
+    await advance(0);
+    await advance(2_000);
+    expect(view.result.current.status).toBe('ready');
+
+    view.rerender({ visible: false });
+    await advance(15_000);
+    view.rerender({ visible: true });
+    // 기준을 지켰으니 다시 읽는 동안에도 값이 있는 상태다.
+    expect(view.result.current.status).toBe('ready');
+    // 돌아오자마자 한 번 묻고, 직전 샘플과 차분해 곧바로 CPU 를 낸다.
+    await advance(0);
+    expect(view.result.current.metrics?.cpuPercent ?? null).not.toBeNull();
+    view.unmount();
+  });
+
+  it('20초를 넘겨 돌아오면 처음부터 다시 잰다', async () => {
+    const view = renderShown();
+    await advance(0);
+    await advance(2_000);
+    expect(view.result.current.status).toBe('ready');
+
+    view.rerender({ visible: false });
+    await advance(25_000);
+    view.rerender({ visible: true });
+    // 직전 샘플을 버렸으니 첫 값을 기다리는 상태로 돌아간다.
+    expect(view.result.current.status).toBe('loading');
+    // 첫 샘플만으로는 차분할 짝이 없어 CPU 가 비어 있다(2초 뒤 두 번째 샘플이 채운다).
+    await advance(0);
+    expect(view.result.current.metrics?.cpuPercent ?? null).toBeNull();
     view.unmount();
   });
 });

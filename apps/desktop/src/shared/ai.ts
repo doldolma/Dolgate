@@ -109,6 +109,12 @@ export interface CodexModel {
   isDefault: boolean;
 }
 
+// Claude(Anthropic) Models API 항목 요약 — 설정의 모델 select 용(서버 순서 = 최신 순).
+export interface AiModelInfo {
+  id: string;
+  displayName: string;
+}
+
 export interface AiTerminalSnapshotRef {
   snapshotId: string;
   recentOutputLines: number;

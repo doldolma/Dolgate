@@ -1,3 +1,4 @@
+import os from "node:os";
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -530,6 +531,8 @@ describe("CoreManager local shell sessions", () => {
         disconnectReason: "client requested disconnect",
         recordingId: "recording-local-1",
         hasReplay: true,
+        // 로컬 터미널은 어느 기기에서나 같은 호스트라, 개인 기록 동기화로 합쳐지면 이 컴퓨터의 이름으로 가른다.
+        localHostname: os.hostname().replace(/\.local$/i, ""),
       },
     });
     expect(

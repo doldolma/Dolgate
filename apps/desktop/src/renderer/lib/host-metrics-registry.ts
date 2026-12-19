@@ -6,7 +6,7 @@
 //
 // 반대 방향도 있다 — 패널은 상태바보다 자주, 그리고 프로세스 목록까지 필요하다. 그것을
 // "관찰 요청" 으로 남기면 발행자가 주기와 명령을 그에 맞춰 바꾼다. 요청이 없으면 예전과 똑같이
-// 10초마다 /proc 몇 줄만 읽는다.
+// 5초마다 /proc 몇 줄만 읽는다.
 //
 // 스토어에 두지 않는 이유는 terminal-command-blocks 와 같다 — 폴링마다 전역 리렌더를 만들 이유가
 // 없고, 보는 쪽은 구독으로 충분하다.
@@ -17,7 +17,7 @@ import {
   recordHostMetricsSample,
 } from './host-metrics-history';
 
-/** 패널이 보고 있을 때의 폴링 주기. 상태바용 10초로는 프로세스 목록이 굼떠 보인다. */
+/** 패널이 보고 있을 때의 폴링 주기. 상태바용 5초로는 프로세스 목록이 굼떠 보인다. */
 export const HOST_METRICS_BOOST_INTERVAL_MS = 3_000;
 /** 한 번에 가져올 프로세스 수. 출력이 커지므로 상위 N개만. */
 export const HOST_PROCESS_LIMIT = 40;

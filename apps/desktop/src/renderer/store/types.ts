@@ -80,6 +80,7 @@ import type {
   AiTerminalSnapshotRef,
   AiTestConnectionInput,
   AiTestResult,
+  AiModelInfo,
   CodexAuthStatus,
   CodexLoginStart,
   CodexModel,
@@ -97,6 +98,7 @@ import type {
   TransferStartInput,
   TailnetStatus,
   RdpMonitorSelection,
+  PersonalHistoryState,
 } from "@shared";
 
 export type SessionWorkspaceTabId = `session:${string}`;
@@ -1374,6 +1376,14 @@ interface AppStateParts {
   codexLogout: () => Promise<void>;
   getCodexUsage: () => Promise<CodexUsage>;
   listCodexModels: () => Promise<CodexModel[]>;
+  /** Claude 모델 목록(Models API). 저장된 Claude 키가 없으면 null — 설정은 직접 입력으로 둔다. */
+  listAnthropicModels: () => Promise<AiModelInfo[] | null>;
+  /** 개인 기록·리플레이 동기화 상태(계정 단위로 켜고, 기기마다 끈다). */
+  getPersonalHistoryState: () => Promise<PersonalHistoryState>;
+  setPersonalHistoryEnabled: (enabled: boolean) => Promise<PersonalHistoryState>;
+  setPersonalHistoryDeviceExcluded: (deviceId: string, excluded: boolean) => Promise<PersonalHistoryState>;
+  /** 개인 기록 동기화 상태가 바뀌었을 때(다른 기기에서 켜고 끔, 새 기기의 줄) 부른다. 해지 함수를 돌려준다. */
+  subscribePersonalHistoryChanged: (listener: () => void) => () => void;
   openExternalUrl: (url: string) => Promise<void>;
   /**
    * 신뢰 물음에 답한다. sessionId 를 주면 그 탭의 물음을, 없으면 지금 보여 주는 것을 대상으로 한다.
@@ -1845,6 +1855,11 @@ export type SettingsSlice = Pick<
   | "codexLogout"
   | "getCodexUsage"
   | "listCodexModels"
+  | "listAnthropicModels"
+  | "getPersonalHistoryState"
+  | "setPersonalHistoryEnabled"
+  | "setPersonalHistoryDeviceExcluded"
+  | "subscribePersonalHistoryChanged"
   | "openExternalUrl"
 >;
 

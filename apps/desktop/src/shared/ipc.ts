@@ -132,6 +132,7 @@ import type {
   AiTerminalOutputResponse,
   AiTestConnectionInput,
   AiTestResult,
+  AiModelInfo,
   CodexAuthStatus,
   CodexLoginStart,
   CodexModel,
@@ -1414,8 +1415,34 @@ export interface TeamReplayStatus {
   viewable: boolean;
 }
 
-/** 팀 볼트 레코드의 종류 — 팀 동기화의 종류와 같다(앱 설정은 팀에 없다). */
-export type TeamRecordKind = Exclude<SyncKind, "preferences">;
+/** 개인 기록·리플레이 동기화의 기기 하나(설정 화면의 기기 목록). */
+export interface PersonalHistoryDeviceView {
+  id: string;
+  /** 기기의 호스트명. 줄을 하나도 받지 못한 기기(제외 목록에만 있음)는 null. */
+  name: string | null;
+  platform: string | null;
+  /** 그 기기가 남긴 가장 나중 줄의 시각. 이 기기는 null. */
+  lastSeenAt: string | null;
+  /** 이 기기인가. */
+  current: boolean;
+  /** 올리기를 끈 기기인가. */
+  excluded: boolean;
+}
+
+/** 개인 기록·리플레이 동기화 상태(설정 화면). */
+export interface PersonalHistoryState {
+  /** 로그인한 서버가 개인 기록 동기화를 아는가. 모르면(옛 자체 호스팅 서버, 로그아웃) 설정 항목을 숨긴다. */
+  available: boolean;
+  /** 계정에서 켜져 있는가. */
+  enabled: boolean;
+  /** 이 기기가 올리는가(켜짐이고 이 기기가 빠지지 않음). */
+  uploading: boolean;
+  currentDeviceId: string;
+  devices: PersonalHistoryDeviceView[];
+}
+
+/** 팀 볼트 레코드의 종류 — 팀 동기화의 종류와 같다(앱 설정·개인 기록 설정은 팀에 없다). */
+export type TeamRecordKind = Exclude<SyncKind, "preferences" | "historySettings">;
 
 /** 바뀐 것 묶음의 항목 하나 — 그 올리기가 고치거나 지운 레코드. */
 export interface TeamChangeItem {
@@ -1720,6 +1747,8 @@ export interface DesktopApi {
     setupVault: (passphrase: string) => Promise<void>;
     unlockVault: (passphrase: string) => Promise<void>;
     resetVault: () => Promise<void>;
+    // 새 동기화 암호로 초기화 — 지우기와 새 암호 설정을 한 번에 한다(다른 기기가 "암호 없음" 사이를 보지 않게).
+    resetVaultWithPassphrase: (passphrase: string) => Promise<void>;
     changeVaultPassphrase: (
       currentPassphrase: string,
       nextPassphrase: string,
@@ -2264,6 +2293,8 @@ export interface DesktopApi {
     codexLogout: () => Promise<void>;
     codexUsage: () => Promise<CodexUsage>;
     codexModels: () => Promise<CodexModel[]>;
+    // Claude 모델 목록(Models API) — 키체인에 Claude 키가 없으면 null.
+    anthropicModels: () => Promise<AiModelInfo[] | null>;
   };
   portForwards: {
     list: () => Promise<PortForwardListSnapshot>;
@@ -2434,6 +2465,13 @@ export interface DesktopApi {
     clear: () => Promise<void>;
     /** 화면이 만든 CSV 를 저장 창으로 저장한다. 취소하면 아무것도 쓰지 않는다. */
     exportCsv: (input: LogsCsvExportInput) => Promise<LogsCsvExportResult>;
+    onChanged: (listener: () => void) => () => void;
+  };
+  /** 개인 기록·리플레이 동기화(계정 단위, 기기마다 끄기). 켜져 있으면 logs.list 에 다른 기기의 개인 기록이 합쳐진다. */
+  personalHistory: {
+    getState: () => Promise<PersonalHistoryState>;
+    setEnabled: (enabled: boolean) => Promise<PersonalHistoryState>;
+    setDeviceExcluded: (deviceId: string, excluded: boolean) => Promise<PersonalHistoryState>;
     onChanged: (listener: () => void) => () => void;
   };
   sessionReplays: {

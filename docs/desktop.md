@@ -23,7 +23,7 @@ Its central role today is handling terminal and remote screen sessions in one UI
 - Jump host (bastion) connections (ProxyJump / `ssh -J`)
 - Tailscale / Headscale built in (the app joins as a tailnet node — no OS client, no VPN permissions)
 - Local / Remote / Dynamic port forwarding
-- Session recording and replay (stored locally, never synced to the server)
+- Session recording and replay (stored locally; optional end-to-end encrypted history sync across your desktops)
 - Session Share with a browser viewer and live chat
 - AWS EC2 import, EC2 SSH-over-SSM, Windows RDP over SSM, SSM shell fallback, AWS SFTP, SSM port forwarding, ECS Exec shell, ECS tunneling
 - Docker / Podman container monitoring, logs, metrics, shells, tunneling
@@ -282,11 +282,22 @@ Two paths for moving files **directly in the terminal**, without opening the SFT
 
 When a terminal session ends, its I/O and screen size changes are kept as local replay data for later viewing. The replay window offers play/pause, scrubbing, speed control, and zoom.
 
-- **Storage**: session replays live only in the desktop's local storage and are never synced to sync-api.
+- **Storage**: session replays live in the desktop's local storage. They are uploaded to sync-api only when **History sync** is on (Settings > Account, off by default) — see [history sync](#history-sync).
 - **Retention**: adjust how many finished session replays are kept locally under Settings > General, **Session Replay Retention**.
 - **Command list**: if the recording had shell integration, a list of executed commands appears on the right. Clicking an entry jumps to the moment that command ran. A handle between the terminal and the list collapses it for a wider view.
 - **Timeline ticks**: command positions are marked on the scrubber, with failed commands distinguished by color and length — you can see roughly where things happened before scrubbing. Hovering a tick shows the command at that point.
 - **Use cases**: incident investigation, reviewing your own work, and checking the screen flow before handing it to someone else. For live sharing, use Session Share.
+
+## History sync
+
+Off by default. Turn it on under Settings > Account, **History sync**. The switch belongs to the account — turning it on or off on one desktop applies to all of them — and the device list below it lets you stop any one device from uploading.
+
+- **What goes up**: this device's personal activity log (connections, SFTP, port forwarding, local terminals and other personal actions) and the replays of personal host and local terminal sessions. Team host activity only goes to the team vault.
+- **Encryption**: lines and replay pieces are sealed on the device with a key derived from your vault key, so the server only sees sizes and timestamps.
+- **Turning it on**: each desktop also uploads the history it already has — its log (up to 10,000 lines) and, newest first, as many replays as fit the server limit (10 GB per account by default). Sending the same line twice never duplicates it.
+- **Viewing**: other desktops' lines appear in the logs next to this device's, and a local terminal shows its computer's name, such as `Local Terminal (work-mac)`. Another desktop's replay is downloaded when you open it.
+- **Turning one device off**: it stops uploading but still shows the others' history, and what it already uploaded stays. Turning it back on uploads what it missed.
+- **Removal**: resetting your sync passphrase or deleting your account deletes the synced history from the server. Clearing the logs on a device also hides the other devices' earlier lines there.
 
 ## Session Share
 

@@ -174,8 +174,9 @@ function getLogHostId(log: ActivityLogRecord): string | null {
   return metadata?.hostId ?? null;
 }
 
-// 세션 lifecycle 로그에 리플레이 녹화가 있으면 recordingId를 돌려준다(없으면 null).
-function getReplayRecordingId(log: ActivityLogRecord): string | null {
+// 세션 lifecycle 로그에 리플레이 녹화가 있으면 그 녹화를 돌려준다(없으면 null). 다른 기기의 개인 기록 줄(개인 기록
+// 동기화가 합친 것)은 서버에 올라온 녹화라 teamId 자리에 그 출처('personal')를 싣는다.
+function getLocalReplay(log: ActivityLogRecord): { recordingId: string; teamId: string | null } | null {
   if (log.kind !== 'session-lifecycle') {
     return null;
   }
@@ -183,12 +184,19 @@ function getReplayRecordingId(log: ActivityLogRecord): string | null {
     hasReplay?: boolean;
     recordingId?: string;
     status?: string;
+    replaySource?: unknown;
   } | null;
+  if (metadata?.replaySource === 'personal') {
+    // 서버에 구간이 있으면 진행 중인 접속도 연다(팀 녹화와 같다).
+    return metadata.hasReplay === true && typeof metadata.recordingId === 'string'
+      ? { recordingId: metadata.recordingId, teamId: 'personal' }
+      : null;
+  }
   // 진행 중(connected) 세션은 녹화가 아직 finalize되지 않아(메타 파일 없음) 재생할 수 없다.
   // 종료된 세션(closed/error)만 Replay 버튼을 노출한다.
   const finished = metadata?.status === 'closed' || metadata?.status === 'error';
   return finished && metadata?.hasReplay === true && typeof metadata.recordingId === 'string'
-    ? metadata.recordingId
+    ? { recordingId: metadata.recordingId, teamId: null }
     : null;
 }
 
@@ -245,17 +253,14 @@ export function buildActivityEntries(input: {
     return hostId !== null && input.includeHost(hostId);
   };
   const local = input.localLogs.filter(includes);
-  const entries: HostActivityEntry[] = local.slice(0, 40).map((log) => {
-    const recordingId = getReplayRecordingId(log);
-    return {
-      key: log.id,
-      log,
-      author: null,
-      mobile: false,
-      replay: recordingId ? { recordingId, teamId: null } : null,
-      replayForbidden: false,
-    };
-  });
+  const entries: HostActivityEntry[] = local.slice(0, 40).map((log) => ({
+    key: log.id,
+    log,
+    author: null,
+    mobile: false,
+    replay: getLocalReplay(log),
+    replayForbidden: false,
+  }));
   if (input.teams.length === 0) {
     return entries;
   }

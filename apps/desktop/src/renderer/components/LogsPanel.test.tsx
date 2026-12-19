@@ -278,6 +278,56 @@ describe('LogsPanel', () => {
     expect(onOpenReplay).toHaveBeenCalledWith('local-recording-1', null);
   });
 
+  // 개인 기록 동기화 — 로컬 터미널은 어느 기기에서나 같은 호스트라 그 컴퓨터의 호스트명으로 가른다. 다른 기기의 줄은
+  // 서버에 올라온 녹화를 연다(진행 중이어도 구간이 있으면).
+  it('names a local terminal row by its computer and opens another device\'s replay from the server', () => {
+    const onOpenReplay = vi.fn().mockResolvedValue(undefined);
+    render(
+      <LogsPanel
+        logs={[
+          createLifecycleLog({
+            sessionId: 'local-session-a',
+            hostId: 'local-terminal',
+            hostLabel: 'Local Terminal',
+            title: 'Terminal',
+            connectionKind: 'local',
+            connectedAt: '2026-03-29T00:00:00.000Z',
+            status: 'connected',
+            localHostname: 'home-pc',
+            recordingId: 'remote-recording-1',
+            hasReplay: true,
+            replaySource: 'personal',
+          }),
+          createLifecycleLog({
+            sessionId: 'local-session-b',
+            hostId: 'local-terminal',
+            hostLabel: 'Local Terminal',
+            title: 'Terminal',
+            connectionKind: 'local',
+            connectedAt: '2026-03-28T00:00:00.000Z',
+            disconnectedAt: '2026-03-28T00:01:00.000Z',
+            durationMs: 60000,
+            status: 'closed',
+            localHostname: 'work-mac',
+            recordingId: 'not-uploaded',
+            hasReplay: false,
+            replaySource: 'personal',
+          }),
+        ]}
+        onClear={vi.fn().mockResolvedValue(undefined)}
+        onOpenReplay={onOpenReplay}
+      />
+    );
+
+    expect(screen.getByText('Local Terminal (home-pc)')).toBeInTheDocument();
+    expect(screen.getByText('Local Terminal (work-mac)')).toBeInTheDocument();
+    // 서버에 녹화가 없는 줄에는 Replay 가 없다.
+    const replays = screen.getAllByRole('button', { name: 'Replay' });
+    expect(replays).toHaveLength(1);
+    fireEvent.click(replays[0]!);
+    expect(onOpenReplay).toHaveBeenCalledWith('remote-recording-1', 'personal');
+  });
+
   it('renders ECS Exec lifecycle metadata with the AWS ECS Exec badge', () => {
     render(
       <LogsPanel

@@ -75,6 +75,13 @@ type userRow struct {
 	// 받아 max 로만 갱신한다(단조). 내려가지 않는다: 그 종류를 다 지웠는지 서버가 확인할 방법이
 	// 없고, 잘못 내리면 옛 클라이언트가 다시 데이터를 망칠 수 있다.
 	SyncDataFloor int `gorm:"column:sync_data_floor;not null;default:0"`
+	// history_* 는 개인 기록·녹화의 계정 칸이다(personal_history_store.go) — 팀 행의 event_seq·replay_count·
+	// replay_bytes 와 같은 역할이다. history_event_seq 는 개인 기록의 마지막 순번이고 볼트 초기화에도 내려가지
+	// 않는다(앱이 쥔 이어 받기 기준 after 가 새 기록에도 맞게). history_replay_count·history_replay_bytes 는 지금
+	// 남아 있는 녹화(지워진 것은 빼고 진행 중인 것은 넣고)의 합계다. 기록·녹화 쓰기가 사용자 행을 잠그고 고친다.
+	HistoryEventSeq    int64 `gorm:"column:history_event_seq;not null;default:0"`
+	HistoryReplayCount int64 `gorm:"column:history_replay_count;not null;default:0"`
+	HistoryReplayBytes int64 `gorm:"column:history_replay_bytes;not null;default:0"`
 	// 계정이 만들어진 시각과 이 행이 마지막으로 바뀐 시각. GORM 이 이름으로 알아보고 채운다.
 	//
 	// **nullable 이다.** 이 컬럼이 생기기 전에 만들어진 계정은 진짜 생성 시각을 알 수 없다.
@@ -235,6 +242,8 @@ type GormStore struct {
 	teamHistoryRetention time.Duration
 	// teamHistoryLimits 는 팀 기록·녹화 한도다(0 인 값은 기본값). sweepMu 로 보호한다.
 	teamHistoryLimits TeamHistoryLimits
+	// personalHistoryLimits 는 계정마다의 개인 기록·녹화 한도다(0 인 값은 기본값). sweepMu 로 보호한다.
+	personalHistoryLimits PersonalHistoryLimits
 }
 
 // 만료 행 청소 간격.
@@ -399,6 +408,10 @@ func (s *GormStore) migrate() error {
 		&teamReplayRow{},
 		&teamReplaySegmentRow{},
 		&teamReplayExtraRow{},
+		&userEventRow{},
+		&userReplayRow{},
+		&userReplaySegmentRow{},
+		&userReplayExtraRow{},
 	); err != nil {
 		return err
 	}
@@ -1035,21 +1048,7 @@ func (s *GormStore) CreateUserVaultV2(ctx context.Context, vault UserVaultKey, p
 			}
 		}
 
-		row := userVaultKeyRow{
-			UserID:  vault.UserID,
-			Version: 2,
-			// 클라이언트가 DEK 에서 유도해 제출한 검증자. 서버는 DEK 를 모르므로 저장만 한다.
-			DekVerifier: vault.DekVerifier,
-			// v1 → v2 마이그레이션 지점: 서버가 보관하던 DEK 원문을 여기서 지운다.
-			KeyBase64:        "",
-			WrappedDekBase64: vault.WrappedDekBase64,
-			KdfAlgorithm:     vault.KdfAlgorithm,
-			KdfSaltBase64:    vault.KdfSaltBase64,
-			KdfMemoryKiB:     vault.KdfMemoryKiB,
-			KdfTimeCost:      vault.KdfTimeCost,
-			KdfParallelism:   vault.KdfParallelism,
-			WrapRevision:     1,
-		}
+		row := newVaultKeyRowV2(vault)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 두 기기가 동시에 설정하는 레이스: PK 충돌을 에러로 받으면 Postgres 는
 			// 트랜잭션이 aborted 상태가 되어 이후 재확인 쿼리도 실패한다(25P02).
@@ -1094,6 +1093,25 @@ func (s *GormStore) CreateUserVaultV2(ctx context.Context, vault UserVaultKey, p
 		return UserVaultKey{}, err
 	}
 	return created, nil
+}
+
+// newVaultKeyRowV2 는 새 E2EE 볼트 행이다(설정·v1 전환·초기화와 함께 설정이 같이 쓴다).
+func newVaultKeyRowV2(vault UserVaultKey) userVaultKeyRow {
+	return userVaultKeyRow{
+		UserID:  vault.UserID,
+		Version: 2,
+		// 클라이언트가 DEK 에서 유도해 제출한 검증자. 서버는 DEK 를 모르므로 저장만 한다.
+		DekVerifier: vault.DekVerifier,
+		// v1 → v2 마이그레이션 지점: 서버가 보관하던 DEK 원문을 여기서 지운다.
+		KeyBase64:        "",
+		WrappedDekBase64: vault.WrappedDekBase64,
+		KdfAlgorithm:     vault.KdfAlgorithm,
+		KdfSaltBase64:    vault.KdfSaltBase64,
+		KdfMemoryKiB:     vault.KdfMemoryKiB,
+		KdfTimeCost:      vault.KdfTimeCost,
+		KdfParallelism:   vault.KdfParallelism,
+		WrapRevision:     1,
+	}
 }
 
 // finalizeVaultCreateTx 는 볼트 설정/재설정의 마무리를 같은 트랜잭션에서 처리한다:
@@ -1236,47 +1254,88 @@ func (s *GormStore) ResetUserVault(ctx context.Context, userID string, expectedE
 	}
 	var epoch int64
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := s.lockUserRowTx(tx, userID); err != nil {
-			return err
-		}
-		meta, err := getVaultMetaTx(tx, userID)
-		if err != nil {
-			return err
-		}
-		if meta.Epoch != expectedEpoch {
-			return ErrVaultEpochMismatch
-		}
-		// 개인 DEK 가 바뀌면 팀 키 사본도 개인 칸도 열 수 없다 — 모든 팀에서 뺀다(다시 들어오려면
-		// 다른 멤버의 링크로). 사용자 행을 잡은 뒤라 잠금 순서(users → teams)를 지킨다.
-		if err := s.leaveAllTeamsTx(tx, userID, teamEventReasonVaultReset); err != nil {
-			return err
-		}
-		if err := tx.Where("user_id = ?", userID).Delete(&syncRecordRow{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("user_id = ?", userID).Delete(&userVaultKeyRow{}).Error; err != nil {
-			return err
-		}
-		// 데이터가 지워졌으니 revision 을 올려 다른 기기의 폴링이 변경을 감지하게 하고,
-		// epoch 을 올려 옛 DEK 세대의 push 가 재설정 전의 창에서도 fence 에 걸리게 한다.
-		if err := tx.Model(&userRow{}).
-			Where("id = ?", userID).
-			Updates(map[string]any{
-				"sync_revision":       gorm.Expr("sync_revision + 1"),
-				"vault_epoch":         gorm.Expr("vault_epoch + 1"),
-				"vault_version_floor": 2,
-			}).Error; err != nil {
-			return err
-		}
-		// 레코드가 지운 표시 없이 사라졌다. 바뀐 것만 받기의 기준은 그대로 두어 어긋나게 한다 — 다음 올리기가 새
-		// 출발점을 잡을 때까지 통째로 준다(볼트 만들기도 같다).
-		epoch, err = getVaultEpochTx(tx, userID)
+		var err error
+		epoch, err = s.resetUserVaultTx(tx, userID, expectedEpoch)
 		return err
 	})
 	if err != nil {
 		return 0, err
 	}
+	// 방금 "지워짐"으로 돌린 녹화의 구간을 다음 녹화 쓰기가 간격을 기다리지 않고 지우기 시작하게 한다.
+	s.allowImmediateSweep(personalReplaySweepKey)
 	return epoch, nil
+}
+
+// ResetUserVaultWithKey 는 초기화와 새 볼트 설정을 한 트랜잭션에서 한다(인터페이스 주석 참고). 초기화가 볼트 행을
+// 지운 뒤라 새 행은 그냥 넣으면 되고, users 행을 잡고 있어 그 사이에 다른 기기의 설정이 끼어들 수 없다.
+func (s *GormStore) ResetUserVaultWithKey(ctx context.Context, vault UserVaultKey, expectedEpoch int64) (UserVaultKey, error) {
+	if vault.UserID == "" {
+		return UserVaultKey{}, errors.New("userID is required")
+	}
+	var created UserVaultKey
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if _, err := s.resetUserVaultTx(tx, vault.UserID, expectedEpoch); err != nil {
+			return err
+		}
+		row := newVaultKeyRowV2(vault)
+		if err := tx.Create(&row).Error; err != nil {
+			return err
+		}
+		return finalizeVaultCreateTx(tx, vault.UserID, row, &created)
+	})
+	if err != nil {
+		return UserVaultKey{}, err
+	}
+	s.allowImmediateSweep(personalReplaySweepKey)
+	return created, nil
+}
+
+// resetUserVaultTx 는 초기화 본체다 — 세대 확인, 모든 팀에서 빠지기, 동기화 레코드·볼트 행·개인 기록 지우기,
+// revision·epoch 올리기. 올린 뒤의 epoch 을 돌려준다.
+func (s *GormStore) resetUserVaultTx(tx *gorm.DB, userID string, expectedEpoch int64) (int64, error) {
+	if err := s.lockUserRowTx(tx, userID); err != nil {
+		return 0, err
+	}
+	meta, err := getVaultMetaTx(tx, userID)
+	if err != nil {
+		return 0, err
+	}
+	if meta.Epoch != expectedEpoch {
+		return 0, ErrVaultEpochMismatch
+	}
+	// 개인 DEK 가 바뀌면 팀 키 사본도 개인 칸도 열 수 없다 — 모든 팀에서 뺀다(다시 들어오려면
+	// 다른 멤버의 링크로). 사용자 행을 잡은 뒤라 잠금 순서(users → teams)를 지킨다.
+	if err := s.leaveAllTeamsTx(tx, userID, teamEventReasonVaultReset); err != nil {
+		return 0, err
+	}
+	if err := tx.Where("user_id = ?", userID).Delete(&syncRecordRow{}).Error; err != nil {
+		return 0, err
+	}
+	if err := tx.Where("user_id = ?", userID).Delete(&userVaultKeyRow{}).Error; err != nil {
+		return 0, err
+	}
+	// 개인 기록·녹화도 옛 DEK 로 잠근 것이라 새 세대에서는 열 수 없다 — 기록은 지우고 녹화는 "지워짐"으로만
+	// 돌린다(큰 구간 행은 정리 작업이 나눠 지운다). 녹화 합계는 아래에서 0 으로 돌리고, 기록 순번
+	// (history_event_seq)은 그대로 둔다 — 앱이 쥔 이어 받기 기준(after)이 새 기록에도 맞게.
+	if err := clearPersonalHistoryTx(tx, userID); err != nil {
+		return 0, err
+	}
+	// 데이터가 지워졌으니 revision 을 올려 다른 기기의 폴링이 변경을 감지하게 하고,
+	// epoch 을 올려 옛 DEK 세대의 push 가 재설정 전의 창에서도 fence 에 걸리게 한다.
+	if err := tx.Model(&userRow{}).
+		Where("id = ?", userID).
+		Updates(map[string]any{
+			"sync_revision":        gorm.Expr("sync_revision + 1"),
+			"vault_epoch":          gorm.Expr("vault_epoch + 1"),
+			"vault_version_floor":  2,
+			"history_replay_count": 0,
+			"history_replay_bytes": 0,
+		}).Error; err != nil {
+		return 0, err
+	}
+	// 레코드가 지운 표시 없이 사라졌다. 바뀐 것만 받기의 기준은 그대로 두어 어긋나게 한다 — 다음 올리기가 새
+	// 출발점을 잡을 때까지 통째로 준다(볼트 만들기도 같다).
+	return getVaultEpochTx(tx, userID)
 }
 
 func (s *GormStore) UpsertUserClientObservation(ctx context.Context, observation UserClientObservation) error {
@@ -1889,11 +1948,13 @@ func (s *GormStore) GetSyncWatchValues(ctx context.Context, userIDs []string) (m
 
 // DeleteUserData 는 회원 탈퇴용으로 사용자의 모든 행을 단일 트랜잭션으로 hard delete 한다.
 // sync_records 는 soft-delete 표시(deleted_at)와 무관하게 행 자체를 지운다("흔적 없이").
+// 개인 녹화만 예외다 — 구간 행이 계정마다 기본 10GB 까지라 이 트랜잭션에서는 "지워짐"으로만 돌리고(메타는 비운다),
+// 구간과 녹화 행은 정리 작업(sweepPersonalReplays)이 나눠 지운다.
 func (s *GormStore) DeleteUserData(ctx context.Context, userID string) error {
 	if userID == "" {
 		return errors.New("userID is required")
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// push/reset/setup 과 같은 users 선잠금 순서를 지켜 반대 순서의 교착을 막는다.
 		if err := s.lockUserRowTx(tx, userID); err != nil {
 			return err
@@ -1901,6 +1962,10 @@ func (s *GormStore) DeleteUserData(ctx context.Context, userID string) error {
 		// 탈퇴도 모든 팀에서 빠진다 — 소유자였으면 가장 먼저 들어온 멤버가 잇고, 마지막 한 명이었으면
 		// 팀째 지운다. 빼먹으면 소유자 없는 팀과 주인 없는 사본이 남는다.
 		if err := s.leaveAllTeamsTx(tx, userID, teamEventReasonAccountDeleted); err != nil {
+			return err
+		}
+		// 개인 기록은 지우고 녹화는 "지워짐"으로 돌린다. 사용자 행이 사라지면 정리 작업이 구간을 다 지운 녹화 행까지 지운다.
+		if err := clearPersonalHistoryTx(tx, userID); err != nil {
 			return err
 		}
 		targets := []struct {
@@ -1924,4 +1989,10 @@ func (s *GormStore) DeleteUserData(ctx context.Context, userID string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	// 다음 녹화 쓰기가 간격을 기다리지 않고 그 계정의 녹화를 지우기 시작하게 한다.
+	s.allowImmediateSweep(personalReplaySweepKey)
+	return nil
 }

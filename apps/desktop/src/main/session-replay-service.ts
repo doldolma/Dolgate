@@ -24,7 +24,9 @@ import {
   DEFAULT_SESSION_REPLAY_RETENTION_COUNT,
   MAX_SESSION_REPLAY_RETENTION_COUNT,
   MIN_SESSION_REPLAY_RETENTION_COUNT,
+  PERSONAL_HISTORY_OWNER,
 } from "@shared";
+import type { PersonalReplayCandidate } from "./personal-history-service";
 import type { SessionReplayView } from "../shared/ipc";
 import type { ReplaySnapshot } from "../common/replay/replay-command-scan";
 import type { SettingsRepository } from "./database";
@@ -107,6 +109,11 @@ interface ActiveRecording {
   events: ReplayEventsWriter | null;
   /** 팀 호스트 세션이면 그 팀. 녹화를 세션 동안 팀에 보낸다(team-replay-uploads). */
   teamId: string | null;
+  /**
+   * 녹화를 세션 동안 올리는 곳 — 팀(teamId), 개인 기록(PERSONAL_HISTORY_OWNER, 켜져 있고 이 기기가 빠지지 않았을 때), 또는
+   * null. 개인 기록은 로컬 녹화의 구간 크기를 바꾸지 않는다(구간이 끝나는 대로 보낸다).
+   */
+  uploadOwner: string | null;
   /** 녹화 쓰기. events 는 실패하면 null 이 되지만 이것은 남아, 끝날 때 색인에 오른 구간 수를 본다. */
   writer: ReplayEventsWriter | null;
   /** 마지막 항목의 시각. 시스템 시계가 뒤로 가도 항목 시각이 줄지 않게 한다 — 재생은 시각 순서를 믿는다. */
@@ -172,6 +179,8 @@ export class SessionReplayService {
   private readonly finishingRecordings = new Set<string>();
   private teamViewer: TeamReplayViewer | null = null;
   private teamOfHost: (hostId: string) => string | null = () => null;
+  /** 개인 기록 동기화가 이 기기의 녹화를 올리는가(켜짐이고 이 기기가 빠지지 않음). */
+  private personalUploads: () => boolean = () => false;
 
   constructor(
     private readonly settingsRepository: SettingsRepository,
@@ -191,6 +200,74 @@ export class SessionReplayService {
   /** 호스트의 팀(개인 호스트면 null). 볼트 카탈로그를 만드는 IPC 쪽이 넣는다. */
   setTeamOfHost(resolver: (hostId: string) => string | null): void {
     this.teamOfHost = resolver;
+  }
+
+  /** 개인 호스트·로컬 터미널 녹화를 개인 기록으로도 올리는가(personal-history-service). */
+  setPersonalUploads(accepts: () => boolean): void {
+    this.personalUploads = accepts;
+  }
+
+  /** 녹화를 올릴 곳 — 팀 호스트면 그 팀, 아니면 개인 기록이 켜져 있을 때 개인 기록. */
+  private uploadOwnerOf(hostId: string | null | undefined): string | null {
+    if (!this.teamUploads) {
+      return null;
+    }
+    const teamId = hostId ? this.teamOfHost(hostId) : null;
+    if (teamId) {
+      return teamId;
+    }
+    return this.personalUploads() ? PERSONAL_HISTORY_OWNER : null;
+  }
+
+  /**
+   * 이 기기의 끝난 녹화(팀 녹화는 teamId 를 단다), 최신부터 — 개인 기록의 예전 녹화 올리기가 고른다. 녹화 중이거나 재생 창이
+   * 연 것도 든다(올리기는 파일을 읽기만 한다).
+   */
+  listFinishedRecordings(): PersonalReplayCandidate[] {
+    const scope = this.activeScope;
+    if (!scope || !existsSync(scope.replayDirectoryPath)) {
+      return [];
+    }
+    const directory = scope.replayDirectoryPath;
+    const candidates: PersonalReplayCandidate[] = [];
+    for (const meta of this.listRecordingMeta(directory) as LocalRecordingMeta[]) {
+      if (this.isRecordingActive(meta.recordingId)) {
+        continue;
+      }
+      let sizeBytes = 0;
+      for (const filePath of [this.getEventsGzipPath(meta.recordingId, directory), this.getEventsPath(meta.recordingId, directory)]) {
+        try {
+          sizeBytes += statSync(filePath).size;
+        } catch {
+          // 없는 형식이다.
+        }
+      }
+      if (sizeBytes === 0) {
+        continue;
+      }
+      candidates.push({
+        recordingId: meta.recordingId,
+        hostId: meta.hostId ?? null,
+        teamId: meta.teamId ?? null,
+        replayDirectoryPath: directory,
+        sizeBytes,
+        startMeta: {
+          sessionId: meta.sessionId,
+          hostId: meta.hostId,
+          hostLabel: meta.hostLabel,
+          title: meta.title,
+          connectionDetails: meta.connectionDetails ?? null,
+          connectionKind: meta.connectionKind,
+          connectedAt: meta.connectedAt,
+          initialCols: meta.initialCols,
+          initialRows: meta.initialRows,
+        },
+        end: { disconnectedAt: meta.disconnectedAt, durationMs: meta.durationMs },
+      });
+    }
+    return candidates.sort((left, right) =>
+      (right.end.disconnectedAt || right.startMeta.connectedAt).localeCompare(left.end.disconnectedAt || left.startMeta.connectedAt),
+    );
   }
 
   /** 그 녹화가 지금 녹화 중인가(팀 녹화 올리기가 앱이 죽었던 녹화를 가른다). 끝나는 중이면 아직 녹화 중이다. */
@@ -700,18 +777,20 @@ export class SessionReplayService {
       replayDirectoryPath: scope.replayDirectoryPath,
       events: null,
       teamId: this.teamUploads && lifecycle.hostId ? this.teamOfHost(lifecycle.hostId) : null,
+      uploadOwner: null,
       writer: null,
       lastAtMs: 0,
     };
+    active.uploadOwner = active.teamId ?? this.uploadOwnerOf(lifecycle.hostId);
     active.events = this.openEventsStream(active);
     active.writer = active.events;
 
     this.activeRecordings.set(sessionId, active);
     this.coreManager.attachSessionRecording(sessionId, recordingId);
-    if (active.teamId && this.teamUploads) {
+    if (active.uploadOwner && this.teamUploads) {
       this.teamUploads.onRecordingStarted({
         recordingId,
-        teamId: active.teamId,
+        teamId: active.uploadOwner,
         replayDirectoryPath: active.replayDirectoryPath,
         startMeta: {
           sessionId,
@@ -733,17 +812,23 @@ export class SessionReplayService {
   }
 
   private openEventsStream(active: ActiveRecording): ReplayEventsWriter {
-    const uploads = active.teamId ? this.teamUploads : null;
+    const uploads = active.uploadOwner ? this.teamUploads : null;
     const events = new ReplayEventsWriter(
       this.getEventsGzipPath(active.recordingId, active.replayDirectoryPath),
       this.getIndexPath(active.recordingId, active.replayDirectoryPath),
       {
-        // 팀 호스트 세션은 구간을 짧게 끊어 끝나는 대로 팀에 보낸다(녹화 형식은 같다).
-        ...(uploads
+        // 팀 호스트 세션은 구간을 짧게 끊어 끝나는 대로 팀에 보낸다(녹화 형식은 같다). 개인 기록은 구간 크기를 그대로 두고
+        // 구간이 끝나는 대로 보낸다.
+        ...(uploads && active.teamId
           ? {
               segmentBytes: TEAM_REPLAY_SEGMENT_BYTES,
               segmentMaxAgeMs: TEAM_REPLAY_SEGMENT_MAX_AGE_MS,
-              onSegment: (record, index, data) => uploads.onSegment(active.recordingId, index, record, data),
+            }
+          : {}),
+        ...(uploads
+          ? {
+              onSegment: (record: ReplaySegmentRecord, index: number, data: Buffer) =>
+                uploads.onSegment(active.recordingId, index, record, data),
             }
           : {}),
         onError: (error) => {
@@ -813,8 +898,38 @@ export class SessionReplayService {
       JSON.stringify(meta, null, 2),
       "utf8",
     );
-    const uploads = active.teamId ? this.teamUploads : null;
+    const uploads = active.uploadOwner ? this.teamUploads : null;
     const writer = active.writer;
+    // 세션 중에 개인 기록 올리기를 켰다 — 끝난 녹화로 넘긴다(녹화 파일이 다 쓰인 뒤). 개인 기록으로만 넘긴다: 그사이 호스트가
+    // 팀으로 옮겨졌어도 개인 호스트로 시작한 녹화를 팀에 올리지 않는다.
+    const lateOwner =
+      !uploads && !active.teamId && this.uploadOwnerOf(active.hostId) === PERSONAL_HISTORY_OWNER
+        ? PERSONAL_HISTORY_OWNER
+        : null;
+    if (lateOwner && this.teamUploads && writer) {
+      const teamUploads = this.teamUploads;
+      const handOver = () => {
+        teamUploads.enqueueFinished({
+          recordingId: active.recordingId,
+          teamId: lateOwner,
+          replayDirectoryPath: active.replayDirectoryPath,
+          startMeta: {
+            sessionId: active.sessionId,
+            hostId: active.hostId,
+            hostLabel: active.hostLabel,
+            title: active.title,
+            connectionDetails: active.connectionDetails ?? null,
+            connectionKind: active.connectionKind,
+            connectedAt: active.connectedAt,
+            initialCols: active.initialCols,
+            initialRows: active.initialRows,
+          },
+          end: { disconnectedAt, durationMs },
+          backfill: false,
+        });
+      };
+      void writer.done.then(handOver, handOver);
+    }
     if (uploads && writer) {
       // 마지막 구간은 녹화 파일이 다 쓰여야 색인에 오른다 — 그 뒤에 끝을 알린다. 그때까지는 녹화 중으로 둔다.
       this.finishingRecordings.add(active.recordingId);

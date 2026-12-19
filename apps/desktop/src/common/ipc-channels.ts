@@ -16,6 +16,7 @@ export const ipcChannels = {
     setupVault: 'auth:setup-vault',
     unlockVault: 'auth:unlock-vault',
     resetVault: 'auth:reset-vault',
+    resetVaultWithPassphrase: 'auth:reset-vault-with-passphrase',
     changeVaultPassphrase: 'auth:change-vault-passphrase',
     migrateVault: 'auth:migrate-vault',
     event: 'auth:event'
@@ -293,7 +294,9 @@ export const ipcChannels = {
     // Codex 요금제 사용량(rate limit) 조회.
     codexUsage: 'ai:codex-usage',
     // Codex 사용 가능 모델 목록(model/list) — 설정의 모델 select 용.
-    codexModels: 'ai:codex-models'
+    codexModels: 'ai:codex-models',
+    // Claude 모델 목록(Models API, 키체인의 Claude 키) — 설정의 모델 select 용. 키가 없으면 null.
+    anthropicModels: 'ai:anthropic-models'
   },
   notifications: {
     commandFinished: 'notifications:command-finished'
@@ -389,6 +392,12 @@ export const ipcChannels = {
     clear: 'logs:clear',
     exportCsv: 'logs:export-csv',
     changed: 'logs:changed'
+  },
+  personalHistory: {
+    getState: 'personal-history:get-state',
+    setEnabled: 'personal-history:set-enabled',
+    setDeviceExcluded: 'personal-history:set-device-excluded',
+    changed: 'personal-history:changed'
   },
   sessionReplays: {
     open: 'session-replays:open',

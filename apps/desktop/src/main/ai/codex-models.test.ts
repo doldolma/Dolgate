@@ -15,6 +15,8 @@ describe("codex model allowlist", () => {
 
   it("accepts the static allowlist and coerces unknown models to the default (auto)", () => {
     expect(isAllowedCodexModel("gpt-5.6-sol")).toBe(true);
+    expect(isAllowedCodexModel("gpt-6.3-astra")).toBe(true);
+    expect(isAllowedCodexModel("gpt-6.1-terra")).toBe(true);
     expect(isAllowedCodexModel("auto")).toBe(true);
     expect(isAllowedCodexModel("gpt-5.3-codex-spark")).toBe(false);
     expect(normalizeCodexModel("gpt-5.3-codex-spark")).toBe(CODEX_DEFAULT_MODEL);

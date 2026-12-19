@@ -219,15 +219,39 @@ export function VaultUnlockScreen(): React.JSX.Element {
   const { t: translate } = useTranslation();
   const palette = useMobilePalette();
   const unlockVault = useMobileAppStore(state => state.unlockVault);
-  const resetVault = useMobileAppStore(state => state.resetVault);
+  const resetVaultWithPassphrase = useMobileAppStore(
+    state => state.resetVaultWithPassphrase,
+  );
   const listTeamsLeftOnVaultReset = useMobileAppStore(
     state => state.listTeamsLeftOnVaultReset,
   );
   const [passphrase, setPassphrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // 첫 확인 뒤 새 동기화 암호를 받는 단계 — 지우기와 새 암호 설정을 한 번에 해서, 다른 기기가 "암호 없음" 사이를 보지
+  // 않게 한다(확인 창에는 입력칸을 둘 수 없어 화면에서 받는다).
+  const [resetting, setResetting] = useState(false);
+  const [resetPassphrase, setResetPassphrase] = useState('');
+  const [resetConfirmPassphrase, setResetConfirmPassphrase] = useState('');
 
   const canSubmit = !busy && passphrase.length > 0;
+  const resetValidationMessage = (() => {
+    if (!resetPassphrase) {
+      return null;
+    }
+    const passphraseMessage = getNewVaultPassphraseMessage(resetPassphrase);
+    if (passphraseMessage) {
+      return passphraseMessage;
+    }
+    if (resetConfirmPassphrase && resetPassphrase !== resetConfirmPassphrase) {
+      return translate("vaultGate.mismatch");
+    }
+    return null;
+  })();
+  const canReset =
+    !busy &&
+    getNewVaultPassphraseMessage(resetPassphrase) === null &&
+    resetPassphrase === resetConfirmPassphrase;
 
   const handleUnlock = async (): Promise<void> => {
     if (!canSubmit) {
@@ -248,12 +272,22 @@ export function VaultUnlockScreen(): React.JSX.Element {
     }
   };
 
+  const leaveReset = (): void => {
+    setResetting(false);
+    setResetPassphrase('');
+    setResetConfirmPassphrase('');
+    setErrorMessage(null);
+  };
+
   const handleReset = async (): Promise<void> => {
+    if (!canReset) {
+      return;
+    }
     setBusy(true);
     setErrorMessage(null);
     try {
-      await resetVault();
-      // 성공하면 vault 상태가 setup-required 로 바뀌며 설정 화면으로 전환된다.
+      await resetVaultWithPassphrase(resetPassphrase);
+      // 성공하면 새 볼트가 열려(unlocked) 홈으로 전환된다.
     } catch (error) {
       setErrorMessage(
         error instanceof Error && error.message.trim()
@@ -286,19 +320,105 @@ export function VaultUnlockScreen(): React.JSX.Element {
           text: translate("vaultGate.continue"),
           style: 'destructive',
           onPress: () => {
-            Alert.alert(translate("vaultGate.resetFinalTitle"), translate("vaultGate.resetFinalBody"), [
-              { text: translate("common.cancel"), style: "cancel" },
-              {
-                text: translate("vaultGate.resetConfirm"),
-                style: 'destructive',
-                onPress: () => void handleReset(),
-              },
-            ]);
+            setErrorMessage(null);
+            setResetting(true);
           },
         },
       ],
     );
   };
+
+  const confirmFinalReset = (): void => {
+    if (!canReset) {
+      return;
+    }
+    Alert.alert(translate("vaultGate.resetFinalTitle"), translate("vaultGate.resetFinalBody"), [
+      { text: translate("common.cancel"), style: "cancel" },
+      {
+        text: translate("vaultGate.resetConfirm"),
+        style: 'destructive',
+        onPress: () => void handleReset(),
+      },
+    ]);
+  };
+
+  if (resetting) {
+    const inputStyle = [
+      styles.input,
+      {
+        color: palette.text,
+        borderColor: palette.border,
+        backgroundColor: palette.input,
+      },
+    ];
+    return (
+      <VaultGateShell
+        title={translate("vaultGate.resetTitle")}
+        subtitle={translate("vaultGate.resetSubtitle")}
+        logoutDisabled={busy}
+      >
+        <TextInput
+          value={resetPassphrase}
+          onChangeText={setResetPassphrase}
+          placeholder={translate("vaultGate.newPassphrasePlaceholder")}
+          placeholderTextColor={palette.mutedText}
+          secureTextEntry
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={inputStyle}
+        />
+        <TextInput
+          value={resetConfirmPassphrase}
+          onChangeText={setResetConfirmPassphrase}
+          placeholder={translate("vaultGate.newConfirmPlaceholder")}
+          placeholderTextColor={palette.mutedText}
+          secureTextEntry
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={inputStyle}
+        />
+        {resetValidationMessage ? (
+          <Text style={[styles.errorText, { color: palette.warning }]}>
+            {resetValidationMessage}
+          </Text>
+        ) : null}
+        {errorMessage ? (
+          <Text style={[styles.errorText, { color: palette.danger }]}>
+            {errorMessage}
+          </Text>
+        ) : null}
+        <Text style={[styles.noticeText, { color: palette.mutedText }]}>
+          {translate("vaultGate.warning")}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          disabled={!canReset}
+          onPress={confirmFinalReset}
+          style={[
+            styles.primaryButton,
+            {
+              backgroundColor: palette.danger,
+              opacity: canReset ? 1 : 0.55,
+            },
+          ]}
+        >
+          <Text style={styles.primaryText}>
+            {translate(busy ? "vaultGate.resetting" : "vaultGate.resetConfirm")}
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          disabled={busy}
+          onPress={leaveReset}
+          style={styles.resetButton}
+        >
+          <Text style={[styles.resetText, { color: palette.mutedText }]}>
+            {translate("common.cancel")}
+          </Text>
+        </Pressable>
+      </VaultGateShell>
+    );
+  }
 
   return (
     <VaultGateShell

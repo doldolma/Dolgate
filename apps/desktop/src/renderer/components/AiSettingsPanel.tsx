@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AiModelInfo,
   AiProviderId,
   AiSettings,
   AiTestResult,
@@ -58,28 +59,52 @@ const CODEX_AUTO_OPTION: CodexModelOption = {
 };
 
 // model/list 조회 실패(미로그인 등) 시의 폴백 목록이자, 실시간 목록에 씌우는 번역표.
-// 설명은 codex 0.162.1 번들 카탈로그의 description 원문(sourceDescription)을 옮긴 것이다.
-// codex 는 세대가 바뀔 때 기존 모델의 설명을 고치므로(예: "Latest…" → "Older generation…"),
+// 설명은 codex 0.179.0 번들 카탈로그의 description 원문(sourceDescription)을 옮긴 것이다.
+// codex 는 세대가 바뀔 때 기존 모델의 설명을 고치므로(예: "Latest…" → "Previous generation…"),
 // 원문이 달라진 모델은 낡은 번역 대신 서버 원문을 보여준다(buildCodexModelOptions).
 const CODEX_FALLBACK_MODEL_OPTIONS: CodexModelOption[] = [
   CODEX_AUTO_OPTION,
   {
+    id: 'gpt-6.3-astra',
+    label: 'GPT-6.3 Astra',
+    descriptionKey: 'ai.model.gpt63astra',
+    sourceDescription: 'Our most capable and intuitive model.',
+  },
+  {
+    id: 'gpt-6.2-sol',
+    label: 'GPT-6.2 Sol',
+    descriptionKey: 'ai.model.gpt62sol',
+    sourceDescription: 'Fast, go-to model for coding and everyday work.',
+  },
+  {
+    id: 'gpt-6.2-astra',
+    label: 'GPT-6.2 Astra',
+    descriptionKey: 'ai.model.gpt62astra',
+    sourceDescription: 'Previous generation model for complex coding and professional work.',
+  },
+  {
+    id: 'gpt-6.1-terra',
+    label: 'GPT-6.1 Terra',
+    descriptionKey: 'ai.model.gpt61terra',
+    sourceDescription: 'Efficient model that excels at visual understanding and computer use.',
+  },
+  {
     id: 'gpt-6.1-sol',
     label: 'GPT-6.1 Sol',
     descriptionKey: 'ai.model.gpt61sol',
-    sourceDescription: 'Latest workhorse model for coding and everyday work.',
+    sourceDescription: 'Previous generation model for coding and everyday work.',
   },
   {
     id: 'gpt-6-astra',
     label: 'GPT-6 Astra',
     descriptionKey: 'ai.model.gpt6astra',
-    sourceDescription: 'Frontier intelligence for the most demanding work.',
+    sourceDescription: 'Previous generation model for complex coding and professional work.',
   },
   {
     id: 'gpt-6-sol',
     label: 'GPT-6 Sol',
     descriptionKey: 'ai.model.gpt6sol',
-    sourceDescription: 'Previous generation workhorse model.',
+    sourceDescription: 'Legacy model for coding and everyday work.',
   },
   {
     id: 'gpt-6-luna',
@@ -91,19 +116,19 @@ const CODEX_FALLBACK_MODEL_OPTIONS: CodexModelOption[] = [
     id: 'gpt-5.6-sol',
     label: 'GPT-5.6 Sol',
     descriptionKey: 'ai.model.gpt56sol',
-    sourceDescription: 'Older generation workhorse model.',
+    sourceDescription: 'Legacy model for coding and everyday work.',
   },
   {
     id: 'gpt-5.6-terra',
     label: 'GPT-5.6 Terra',
     descriptionKey: 'ai.model.gpt56terra',
-    sourceDescription: 'Older balanced model for straightforward work.',
+    sourceDescription: 'Legacy balanced model for agentic coding.',
   },
   {
     id: 'gpt-5.6-luna',
     label: 'GPT-5.6 Luna',
     descriptionKey: 'ai.model.gpt56luna',
-    sourceDescription: 'Older fast and efficient model.',
+    sourceDescription: 'Legacy fast model for simpler tasks.',
   },
   {
     id: 'gpt-5.5',
@@ -244,6 +269,7 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
   const codexLogout = useAppStore((state) => state.codexLogout);
   const getCodexUsage = useAppStore((state) => state.getCodexUsage);
   const listCodexModels = useAppStore((state) => state.listCodexModels);
+  const listAnthropicModels = useAppStore((state) => state.listAnthropicModels);
 
   // 설정은 초안(draft)으로 편집하고 "설정 저장"을 눌러야만 반영된다(자동 저장 안 함 — 저장 안 하고 나가면 폐기).
   // API 키/Tavily 키는 키체인에 개별 저장(초안과 무관).
@@ -251,6 +277,10 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
   const [saved, setSaved] = useState(false);
   const [keyInput, setKeyInput] = useState('');
   const [hasKey, setHasKey] = useState(false);
+  // 키를 다시 읽을 때마다 올린다 — 키를 다른 키로 바꿔 hasKey 가 그대로여도 Claude 모델 목록을 다시 받게.
+  const [keyVersion, setKeyVersion] = useState(0);
+  // Claude Models API 목록(저장된 Claude 키로 조회). null 이면 모델을 직접 입력한다.
+  const [anthropicModels, setAnthropicModels] = useState<AiModelInfo[] | null>(null);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<AiTestResult | null>(null);
   const [searchKeyInput, setSearchKeyInput] = useState('');
@@ -305,6 +335,7 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
       } catch {
         setHasKey(false);
       }
+      setKeyVersion((version) => version + 1);
     },
     [getAiApiKeyStatus],
   );
@@ -315,6 +346,30 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
     setKeyInput('');
     setResult(null);
   }, [providerId, refreshKeyStatus]);
+
+  // Claude 는 저장된 키로 Models API 목록을 받아 고르게 한다. 키가 없거나 목록을 못 받으면 직접 입력으로 둔다.
+  useEffect(() => {
+    if (providerId !== 'anthropic' || !hasKey) {
+      setAnthropicModels(null);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const models = await listAnthropicModels();
+        if (!cancelled) {
+          setAnthropicModels(models && models.length > 0 ? models : null);
+        }
+      } catch {
+        if (!cancelled) {
+          setAnthropicModels(null);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [providerId, hasKey, keyVersion, listAnthropicModels]);
 
   const refreshSearchKeyStatus = useCallback(async () => {
     try {
@@ -595,6 +650,27 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
                     </option>
                   ))}
                 </SelectField>
+              ) : providerId === 'anthropic' && anthropicModels ? (
+                <SelectField
+                  aria-label="AI Model"
+                  value={draft.model.trim()}
+                  onChange={(event) => setField({ model: event.target.value })}
+                >
+                  {draft.model.trim() === '' ? (
+                    <option value="" disabled>
+                      {translate('ai.model.choose')}
+                    </option>
+                  ) : anthropicModels.some((model) => model.id === draft.model.trim()) ? null : (
+                    <option value={draft.model.trim()}>
+                      {translate('ai.model.currentValue', { model: draft.model.trim() })}
+                    </option>
+                  )}
+                  {anthropicModels.map((model) => (
+                    <option key={model.id} value={model.id}>
+                      {model.displayName === model.id ? model.id : `${model.displayName} (${model.id})`}
+                    </option>
+                  ))}
+                </SelectField>
               ) : (
                 <Input
                   type="text"
@@ -617,15 +693,6 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
                 </span>
               ) : null}
             </FieldGroup>
-
-            {providerId === 'anthropic' ? (
-              <div className="rounded-[10px] border border-[color-mix(in_srgb,#f59e0b_48%,var(--border))] bg-[color-mix(in_srgb,#f59e0b_13%,var(--surface-elevated))] px-4 py-3 text-[0.86rem] leading-[1.55] text-[color-mix(in_srgb,#92400e_72%,var(--text))]">
-                <div className="mb-1 text-[0.72rem] font-semibold uppercase tracking-[0.08em] text-[color-mix(in_srgb,#b45309_78%,var(--text-soft))]">
-                  {translate('ai.anthropic.accountLoginPlanned')}
-                </div>
-                {translate('ai.anthropic.accountLoginNote')}
-              </div>
-            ) : null}
 
             {providerId === 'codex' ? (
               <FieldGroup label={translate('ai.codex.accountLabel')}>

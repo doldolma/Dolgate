@@ -45,14 +45,23 @@ import {
   HOST_METRICS_BOOST_INTERVAL_MS,
   HOST_PROCESS_LIMIT,
 } from '../lib/host-metrics-registry';
+import { HOST_METRICS_HISTORY_GAP_RESET_MS } from '../lib/host-metrics-history';
 
 /** 연결 직후 두 번째 샘플까지의 간격. CPU·네트워크는 차분이라 첫 샘플만으로는 값이 없다. */
 const PRIMING_DELAY_MS = 2_000;
 /**
  * 폴링 주기. 설정으로 열지 않는다 — 조절할 만한 값이 아니고 설정 항목만 늘어난다.
- * 보고 있는 탭 하나당 분당 6회이고, 읽는 것은 /proc 몇 줄이라 부담이 크지 않다.
+ * 보고 있는 탭 하나당 분당 12회이고, 읽는 것은 /proc 몇 줄이라 부담이 크지 않다.
  */
-const POLL_INTERVAL_MS = 10_000;
+const POLL_INTERVAL_MS = 5_000;
+/**
+ * 직전 샘플을 차분 기준으로 계속 쓰는 최대 나이. 넘으면 버리고 다시 두 번 찍는다.
+ *
+ * 이력이 처음부터 다시 그리는 문턱과 **같은 값**을 쓴다 — 다르면 차분은 끊겼는데 이력은 남아
+ * 차트에 구멍이 생기거나, 반대로 이어 낼 수 있는데 이력을 버린다. 상시 주기와 묶지 않는다:
+ * 주기를 줄였다고 잠깐 다른 탭을 본 사이에 10분치 이력이 지워지면 안 된다.
+ */
+const STALE_SAMPLE_MS = HOST_METRICS_HISTORY_GAP_RESET_MS;
 
 /** 이만큼 연속으로 실패하면 폴링을 멈춘다(부하가 걸린 서버를 계속 찌르지 않도록). */
 const MAX_CONSECUTIVE_FAILURES = 3;
@@ -101,7 +110,7 @@ export function useHostMetrics({
   const [updatedAtMs, setUpdatedAtMs] = useState<number | null>(null);
 
   // 세션 패널이 보고 있으면 주기를 좁히고 프로세스 목록까지 태운다. 요청이 없으면 예전과
-  // 똑같이 10초마다 /proc 몇 줄만 읽는다.
+  // 똑같이 5초마다 /proc 몇 줄만 읽는다.
   const watchSubscribe = useCallback(
     (onChange: () => void) => subscribeHostMetricsWatch(sessionId ?? '', onChange),
     [sessionId],
@@ -193,10 +202,10 @@ export function useHostMetrics({
     // 탭을 한참 가려 뒀다 돌아오면 직전 샘플이 너무 오래됐다. 그대로 차분을 내면 그 사이의
     // *평균*이 현재값인 척 표시된다 — 버리고 다시 두 번 찍는다.
     //
-    // 기준은 **상시 주기**의 두 배로 고정한다. 새 주기(부스트 3초)로 재면 10초 주기에 찍힌
+    // 기준은 고정 문턱(STALE_SAMPLE_MS, 20초)이다. 새 주기(부스트 3초)로 재면 상시 주기에 찍힌
     // 직전 샘플이 거의 항상 낡은 것이 되어, 패널을 열어 주기가 좁혀지는 순간 기준 샘플이
     // 버려지고 값이 `-` 로 돌아갔다(자원 섹션을 열 때마다 다시 읽기 시작하던 것).
-    if (previous && Date.now() - previous.atMs > POLL_INTERVAL_MS * 2) {
+    if (previous && Date.now() - previous.atMs > STALE_SAMPLE_MS) {
       previous = null;
       previousSampleRef.current = null;
     }

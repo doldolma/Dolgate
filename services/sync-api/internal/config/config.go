@@ -14,6 +14,19 @@ type AppConfig struct {
 	Database DatabaseConfig `json:"database"`
 	Auth     AuthConfig     `json:"auth"`
 	Teams    TeamsConfig    `json:"teams"`
+	History  HistoryConfig  `json:"history"`
+}
+
+// HistoryConfig 는 개인 기록·녹화의 한도다 — 계정마다 센다. 넘을 때의 규칙은 팀 기록·녹화(TeamsConfig)와 같다.
+type HistoryConfig struct {
+	// EventMaxCount 는 계정마다 남겨 두는 기록 줄 수다. 넘으면 오래된 것부터 지운다.
+	EventMaxCount int `json:"eventMaxCount"`
+	// ReplayMaxCount 는 계정마다 남겨 두는 녹화 수다. 넘으면 끝났거나 끊긴 녹화를 오래된 것부터 지운다.
+	ReplayMaxCount int `json:"replayMaxCount"`
+	// ReplayMaxMegabytes 는 계정의 녹화가 차지할 수 있는 용량(MB)이다. 진행 중인 녹화도 센다.
+	ReplayMaxMegabytes int `json:"replayMaxMegabytes"`
+	// ReplayMaxMegabytesPerRecording 은 녹화 하나가 차지할 수 있는 용량(MB)이다. 넘는 녹화는 앞부분까지만 남는다.
+	ReplayMaxMegabytesPerRecording int `json:"replayMaxMegabytesPerRecording"`
 }
 
 // TeamsConfig 는 팀 볼트의 보존 한도다.
@@ -133,6 +146,12 @@ func defaultConfig() AppConfig {
 			ReplayMaxMegabytesPerRecording: 200,
 			EventMaxCount:                  100000,
 		},
+		History: HistoryConfig{
+			EventMaxCount:                  100000,
+			ReplayMaxCount:                 10000,
+			ReplayMaxMegabytes:             10240,
+			ReplayMaxMegabytesPerRecording: 200,
+		},
 	}
 }
 
@@ -221,6 +240,10 @@ func applyEnvOverrides(cfg *AppConfig) {
 	cfg.Teams.ReplayMaxMegabytes = getenvInt("TEAM_REPLAY_MAX_MEGABYTES", cfg.Teams.ReplayMaxMegabytes)
 	cfg.Teams.ReplayMaxMegabytesPerRecording = getenvInt("TEAM_REPLAY_MAX_MEGABYTES_PER_RECORDING", cfg.Teams.ReplayMaxMegabytesPerRecording)
 	cfg.Teams.EventMaxCount = getenvInt("TEAM_EVENT_MAX_COUNT", cfg.Teams.EventMaxCount)
+	cfg.History.EventMaxCount = getenvInt("HISTORY_EVENT_MAX_COUNT", cfg.History.EventMaxCount)
+	cfg.History.ReplayMaxCount = getenvInt("HISTORY_REPLAY_MAX_COUNT", cfg.History.ReplayMaxCount)
+	cfg.History.ReplayMaxMegabytes = getenvInt("HISTORY_REPLAY_MAX_MEGABYTES", cfg.History.ReplayMaxMegabytes)
+	cfg.History.ReplayMaxMegabytesPerRecording = getenvInt("HISTORY_REPLAY_MAX_MEGABYTES_PER_RECORDING", cfg.History.ReplayMaxMegabytesPerRecording)
 }
 
 func validateConfig(cfg AppConfig) error {
@@ -251,6 +274,22 @@ func validateConfig(cfg AppConfig) error {
 	}
 	if cfg.Teams.EventMaxCount < 1 {
 		return errors.New("teams.eventMaxCount must be at least 1")
+	}
+	if cfg.History.EventMaxCount < 1 {
+		return errors.New("history.eventMaxCount must be at least 1")
+	}
+	if cfg.History.ReplayMaxCount < 1 {
+		return errors.New("history.replayMaxCount must be at least 1")
+	}
+	if cfg.History.ReplayMaxMegabytes < 1 {
+		return errors.New("history.replayMaxMegabytes must be at least 1")
+	}
+	if cfg.History.ReplayMaxMegabytesPerRecording < 1 {
+		return errors.New("history.replayMaxMegabytesPerRecording must be at least 1")
+	}
+	// 팀과 같은 까닭이다 — 한 개 최대가 계정 전체보다 크면 그런 녹화는 다른 녹화를 다 지워도 들어갈 자리가 없다.
+	if cfg.History.ReplayMaxMegabytesPerRecording > cfg.History.ReplayMaxMegabytes {
+		return errors.New("history.replayMaxMegabytesPerRecording must not exceed history.replayMaxMegabytes")
 	}
 	return nil
 }

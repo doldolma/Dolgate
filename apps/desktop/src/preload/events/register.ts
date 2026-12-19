@@ -26,6 +26,7 @@ import {
   emitAiTerminalOutputRequest,
   emitAuthEvent,
   emitActivityLogsChanged,
+  emitPersonalHistoryChanged,
   emitContainerConnectionProgress,
   emitTailnetStatus,
   emitCoreEvent,
@@ -137,6 +138,10 @@ export function registerPreloadEventBindings(ipcRenderer: IpcRenderer): void {
 
   ipcRenderer.on(ipcChannels.logs.changed, () => {
     emitActivityLogsChanged();
+  });
+
+  ipcRenderer.on(ipcChannels.personalHistory.changed, () => {
+    emitPersonalHistoryChanged();
   });
 
   ipcRenderer.on(

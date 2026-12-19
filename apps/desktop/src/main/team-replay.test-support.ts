@@ -187,17 +187,21 @@ export function createTestUploads(options: {
   open?: () => boolean;
   active?: (recordingId: string) => boolean;
   onTruncated?: () => void;
+  onFinished?: (state: { recordingId: string; teamId: string; backfill: boolean }) => void;
+  /** 주인(팀 ID 또는 개인 기록)마다 한도를 묻는 것을 본다. */
+  getHistoryLimits?: (teamId: string) => Promise<typeof HISTORY | null>;
   /** 훑기를 갈아 끼운다(없으면 메인 스레드에서 실제로 훑는다). */
   scanHost?: ReplayScanHost;
 }) {
   const timers: FakeTimer[] = [];
   const uploads = new TeamReplayUploads({
     api: options.server.api as never,
-    getHistoryLimits: async () => HISTORY,
+    getHistoryLimits: async (_access, teamId) => (options.getHistoryLimits ? options.getHistoryLimits(teamId) : HISTORY),
     openTeamAccess: () => ((options.open ?? (() => true))() ? testTeamAccess() : null),
     scanHost: options.scanHost ?? createInProcessScanHost(),
     isRecordingActive: options.active ?? (() => false),
     onTruncated: options.onTruncated ?? (() => undefined),
+    onFinished: options.onFinished,
     setTimer: (callback, delayMs) => {
       const timer = { callback, delayMs, live: true };
       timers.push(timer);

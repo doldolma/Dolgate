@@ -827,6 +827,27 @@ export async function postVaultReset(
   );
 }
 
+// 새 동기화 암호로 초기화 — 지우기와 새 볼트 설정을 한 번에 한다(본문은 설정과 같은 모양). 다른 기기는 "볼트 없음"
+// 사이를 보지 않고 곧바로 새 암호의 잠금 해제로 간다. 이 기능을 모르는 옛 서버는 지우기만 하고 wrapRevision 없이
+// 답한다 — 부르는 쪽이 그걸 보고 설정(postVaultSetup)을 이어서 보낸다.
+export async function postVaultResetWithKey(
+  serverUrl: string,
+  accessToken: string,
+  body: VaultSetupRequestBody,
+): Promise<VaultMutationResult> {
+  return fetchVaultMutation(
+    new URL('/auth/vault/reset', normalizeServerUrl(serverUrl)).toString(),
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
 export interface StoredVaultDek {
   dekBase64: string;
   owner?: VaultCacheOwner;

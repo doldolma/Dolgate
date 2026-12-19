@@ -705,15 +705,26 @@ describe('SettingsPanel', () => {
       screen.getByRole('button', { name: '동기화 암호를 잊으셨나요? 초기화' }),
     );
     expect(onResetVault).not.toHaveBeenCalled();
-    expect(screen.getByRole('dialog', { name: '동기화 초기화' })).toBeInTheDocument();
+    const dialog = screen.getByRole('dialog', { name: '동기화 초기화' });
+    // 새 동기화 암호를 받아야 지울 수 있다(지우기와 새 암호 설정을 한 번에).
+    const submit = within(dialog).getByRole('button', { name: '서버 데이터 삭제하고 새로 시작' });
+    expect(submit).toBeDisabled();
+    fireEvent.change(within(dialog).getByLabelText('새 동기화 암호'), {
+      target: { value: 'new-sync-passphrase' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('새 동기화 암호 확인'), {
+      target: { value: 'new-sync-passphrase' },
+    });
+    expect(submit).toBeEnabled();
 
-    fireEvent.click(
-      screen.getByRole('button', { name: '서버 데이터 삭제하고 새로 시작' }),
-    );
-    await waitFor(() => expect(onResetVault).toHaveBeenCalledTimes(1));
+    fireEvent.click(submit);
+    await waitFor(() => expect(onResetVault).toHaveBeenCalledWith('new-sync-passphrase'));
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     );
+    expect(
+      screen.getByText('서버 데이터를 지우고 새 동기화 암호로 다시 시작했습니다.'),
+    ).toBeInTheDocument();
   });
 
   // 서버 목록을 못 읽었으면(오프라인) 이 기기의 팀으로 알리고, 혼자인 팀은 한 문장으로.
@@ -750,8 +761,15 @@ describe('SettingsPanel', () => {
     fireEvent.click(
       screen.getByRole('button', { name: '동기화 암호를 잊으셨나요? 초기화' }),
     );
+    const dialog = screen.getByRole('dialog', { name: '동기화 초기화' });
+    fireEvent.change(within(dialog).getByLabelText('새 동기화 암호'), {
+      target: { value: 'new-sync-passphrase' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('새 동기화 암호 확인'), {
+      target: { value: 'new-sync-passphrase' },
+    });
     fireEvent.click(
-      screen.getByRole('button', { name: '서버 데이터 삭제하고 새로 시작' }),
+      within(dialog).getByRole('button', { name: '서버 데이터 삭제하고 새로 시작' }),
     );
 
     await waitFor(() =>

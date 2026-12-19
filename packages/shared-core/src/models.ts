@@ -1851,6 +1851,31 @@ export interface TerminalPreferencesRecord {
   updatedAt: string;
 }
 
+/** 개인 기록·리플레이 동기화 설정 레코드의 id(계정마다 하나). */
+export const PERSONAL_HISTORY_SETTINGS_ID = 'personal-history';
+
+/**
+ * 개인 기록·리플레이 동기화 설정 — 계정 단위로 켜고, 기기별로 끈다. 개인 볼트로 동기화된다(종류 `historySettings`).
+ *
+ * 한 번도 고른 적이 없는 기기는 이 레코드를 올리지 않는다 — 새 기기의 기본값(꺼짐)이 더 새 시각으로 계정 설정을
+ * 덮어쓰지 않게. 기기 id 는 설치마다 정해지는 값(state.client.installationId)이다.
+ */
+export interface PersonalHistorySettingsRecord {
+  id: typeof PERSONAL_HISTORY_SETTINGS_ID;
+  enabled: boolean;
+  /** 올리기를 끈 기기의 id. 그 기기는 올리지 않고(실시간·백필), 다른 기기의 기록은 계속 받아 본다. */
+  excludedDeviceIds: string[];
+  updatedAt: string;
+}
+
+/** 개인 기록을 남긴 기기(기록 줄마다 실린다). */
+export interface PersonalHistoryDevice {
+  id: string;
+  /** 기기의 호스트명. */
+  name: string;
+  platform?: string;
+}
+
 // E2EE 볼트 게이트가 렌더러에 보여줄 최소 상태. wrapped DEK/KDF 등 민감 재료는
 // 메인 프로세스에만 두고 status 만 내보낸다.
 export type AuthVaultStatus =
@@ -3035,6 +3060,13 @@ export interface SessionLifecycleLogMetadata {
   disconnectReason?: string | null;
   recordingId?: string | null;
   hasReplay?: boolean | null;
+  /** 로컬 터미널이면 그 컴퓨터의 호스트명 — 개인 기록 동기화로 여러 기기의 줄이 합쳐질 때 어느 컴퓨터의 것인지 가른다. */
+  localHostname?: string | null;
+  /**
+   * 다른 기기의 개인 기록 줄(개인 기록 동기화가 기록 목록에 합친 것)이면 그 녹화의 출처 — 'personal'(서버의 개인 녹화).
+   * 이 기기의 줄에는 없다. 화면만 쓰는 값이라 저장하지 않는다.
+   */
+  replaySource?: string | null;
   /**
    * 이 세션에서 실행한 명령 수. **셸 통합이 붙은 세션에만 있다**(OSC 133 블록을 세므로).
    *

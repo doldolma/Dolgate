@@ -85,7 +85,8 @@ export type SyncKind =
   | 'awsProfiles'
   | 'snippets'
   | 'workspaces'
-  | 'tailnets';
+  | 'tailnets'
+  | 'historySettings';
 
 // 서버는 payload를 해석하지 않고 암호문 그대로 저장한다.
 export interface SyncRecord {
@@ -110,6 +111,12 @@ export interface SyncPayloadV2 {
   workspaces: SyncRecord[];
   /** 서버는 kind 를 열거하지 않는다 — 항목 추가는 클라이언트만 고치면 된다. */
   tailnets: SyncRecord[];
+  /**
+   * 개인 기록·리플레이 동기화 설정(계정 단위, 레코드 하나: PersonalHistorySettingsRecord). 모르는 앱(옛 데스크톱·폰)은
+   * 이 종류를 읽지도 올리지도 않는다 — `preferences` 에 함께 두면 옛 데스크톱이 그 레코드를 터미널 테마로 읽는다.
+   * 폰은 다루지 않으므로 선택 칸이다(부분 push 에서 빈 것과 같다).
+   */
+  historySettings?: SyncRecord[];
 }
 
 export interface ServerInfoResponse {
@@ -165,6 +172,18 @@ export interface ServerInfoResponse {
         replayMaxBytesPerRecording: number;
         segmentMaxBytes: number;
       };
+    };
+    /**
+     * 개인 기록·녹화 API(/me/history)와 그 한도(바이트). 없는 서버(옛 자체 호스팅)에서는 앱이 개인 기록·리플레이 동기화를
+     * 켜는 항목을 숨기고 올리지 않는다.
+     */
+    history?: {
+      enabled: boolean;
+      eventMaxCount: number;
+      replayMaxCount: number;
+      replayMaxBytes: number;
+      replayMaxBytesPerRecording: number;
+      segmentMaxBytes: number;
     };
   };
 }

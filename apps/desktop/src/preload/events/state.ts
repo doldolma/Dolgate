@@ -62,6 +62,7 @@ const containerConnectionProgressHub =
   createListenerHub<ContainerConnectionProgressEvent>();
 const tailnetStatusHub = createListenerHub<TailnetStatus>();
 const activityLogsChangedHub = createListenerHub<void>();
+const personalHistoryChangedHub = createListenerHub<void>();
 const portForwardEventHub = createListenerHub<PortForwardRuntimeEvent>();
 const updateEventHub = createListenerHub<UpdateEvent>();
 const authEventHub = createListenerHub<AuthState>();
@@ -453,6 +454,14 @@ export function emitActivityLogsChanged(): void {
 
 export function subscribeActivityLogsChanged(listener: () => void): () => void {
   return activityLogsChangedHub.subscribe(listener);
+}
+
+export function emitPersonalHistoryChanged(): void {
+  personalHistoryChangedHub.emit();
+}
+
+export function subscribePersonalHistoryChanged(listener: () => void): () => void {
+  return personalHistoryChangedHub.subscribe(listener);
 }
 
 export function emitPortForwardEvent(payload: PortForwardRuntimeEvent): void {

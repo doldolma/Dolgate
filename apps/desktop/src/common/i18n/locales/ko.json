@@ -147,6 +147,19 @@
       "lastUsedAt": "마지막 사용 {{date}}",
       "neverUsed": "아직 로그인에 쓰이지 않음"
     },
+    "personalHistory": {
+      "title": "기록·리플레이 동기화",
+      "intro": "켜면 이 계정의 다른 기기에서 남긴 개인 기록과 리플레이를 이 기기의 기록 화면에서도 봅니다. 동기화 암호로 암호화해 올리므로 서버는 내용을 볼 수 없습니다. 팀 호스트의 기록은 팀 볼트로만 갑니다.",
+      "enable": "모든 기기에서 동기화",
+      "enableDescription": "한 기기에서 켜거나 끄면 이 계정의 모든 기기가 따릅니다. 켜면 각 기기에 남아 있던 기록과 리플레이도 올라갑니다.",
+      "devices": "기기",
+      "devicesDescription": "끈 기기는 기록과 리플레이를 올리지 않고, 다른 기기의 기록은 계속 받아 봅니다. 이미 올린 것은 남습니다.",
+      "thisDevice": "이 기기",
+      "lastSeen": "마지막 기록 {{time}}",
+      "noLines": "아직 받은 기록이 없습니다",
+      "unknownDevice": "알 수 없는 기기",
+      "saveFailed": "기록 동기화 설정을 바꾸지 못했습니다."
+    },
     "accountPassword": {
       "changed": "로그인 비밀번호를 변경했습니다.",
       "set": "비밀번호 설정",
@@ -167,6 +180,7 @@
     },
     "vault": {
       "passphraseChanged": "동기화 암호를 변경했습니다.",
+      "resetDone": "서버 데이터를 지우고 새 동기화 암호로 다시 시작했습니다.",
       "passphraseChangeFailed": "동기화 암호 변경에 실패했습니다.",
       "resetFailed": "동기화 볼트 초기화에 실패했습니다.",
       "title": "동기화 암호",
@@ -184,8 +198,8 @@
       },
       "resetDialog": {
         "title": "동기화 초기화",
-        "warning": "서버의 동기화 데이터가 <strong>모두 삭제</strong>되고, 새 동기화 암호 설정 화면으로 이동합니다. 이 작업은 되돌릴 수 없습니다.",
-        "localNote": "이 기기의 로컬 데이터(호스트·시크릿·스니펫)는 유지되며, 새 암호를 설정하면 다시 암호화되어 업로드됩니다. 다른 기기는 다음 동기화 때 새 암호 입력이 필요하고, 서버에만 있던 데이터는 복구할 수 없습니다.",
+        "warning": "서버의 동기화 데이터가 <strong>모두 삭제</strong>되고, 아래에 입력한 새 동기화 암호로 다시 시작합니다. 이 작업은 되돌릴 수 없습니다.",
+        "localNote": "이 기기의 로컬 데이터(호스트·시크릿·스니펫)는 유지되며, 새 암호로 다시 암호화되어 업로드됩니다. 다른 기기는 다음 동기화 때 새 암호 입력이 필요하고, 서버에만 있던 데이터는 복구할 수 없습니다.",
         "submitting": "초기화 중...",
         "submit": "서버 데이터 삭제하고 새로 시작"
       },
@@ -531,15 +545,20 @@
       "autoLabel": "Auto (권장)",
       "autoDescription": "Codex 권장 모델을 자동 선택 · 업데이트를 자동으로 따라감",
       "autoDescriptionWithDefault": "Codex 권장 모델 자동 선택 (현재: {{model}})",
-      "gpt61sol": "코딩과 일상 작업을 위한 최신 주력 모델",
-      "gpt6astra": "가장 까다로운 작업을 위한 프론티어 모델",
-      "gpt6sol": "이전 세대 주력 모델",
+      "gpt63astra": "가장 뛰어나고 직관적인 모델",
+      "gpt62sol": "코딩과 일상 작업에 두루 쓰는 빠른 모델",
+      "gpt62astra": "복잡한 코딩과 전문 작업을 위한 이전 세대 모델",
+      "gpt61terra": "시각 이해와 컴퓨터 사용에 강한 효율적인 모델",
+      "gpt61sol": "코딩과 일상 작업을 위한 이전 세대 모델",
+      "gpt6astra": "복잡한 코딩과 전문 작업을 위한 이전 세대 모델",
+      "gpt6sol": "코딩과 일상 작업을 위한 레거시 모델",
       "gpt6luna": "가벼운 작업을 위한 빠르고 저렴한 모델",
-      "gpt56sol": "구세대 주력 모델",
-      "gpt56terra": "단순한 작업을 위한 구세대 균형형 모델",
-      "gpt56luna": "빠르고 효율적인 구세대 모델",
+      "gpt56sol": "코딩과 일상 작업을 위한 레거시 모델",
+      "gpt56terra": "에이전트 코딩을 위한 레거시 균형형 모델",
+      "gpt56luna": "간단한 작업을 위한 빠른 레거시 모델",
       "gpt55": "레거시 코딩 모델",
       "currentValue": "현재 설정값 - {{model}}",
+      "choose": "모델을 고르세요",
       "placeholderAnthropic": "claude-… (모델 id)",
       "placeholderCompat": "gpt-4o-mini · llama3.1 …",
       "listFromAccount": "내 계정에서 사용 가능한 모델 목록입니다(Codex에서 실시간 조회).",
@@ -573,10 +592,6 @@
     "baseUrl": {
       "placeholder": "서버 주소를 입력하세요 — 예: https://api.openai.com/v1 (OpenAI) · http://localhost:11434/v1 (Ollama)",
       "hint": "서버 주소 (필수). 예: https://api.openai.com/v1 (OpenAI) · http://localhost:11434/v1 (Ollama)"
-    },
-    "anthropic": {
-      "accountLoginPlanned": "Claude 계정 로그인 예정",
-      "accountLoginNote": "현재는 API 키 기반 Claude API로 연결합니다. 추후 Anthropic이 서드파티 앱용 Claude 계정 로그인을 공식 지원하면 Claude Agent SDK 기반 연결로 변경될 예정입니다."
     },
     "codex": {
       "accountLabel": "Codex 계정",
@@ -1964,7 +1979,9 @@
       "later": "나중에"
     },
     "reset": {
-      "warning": "동기화 암호 없이는 서버에 저장된 데이터를 복구할 수 없습니다. 초기화하면 서버의 동기화 데이터가 모두 삭제되고 새로 시작합니다. 이 작업은 되돌릴 수 없습니다.",
+      "warning": "동기화 암호 없이는 서버에 저장된 데이터를 복구할 수 없습니다. 초기화하면 서버의 동기화 데이터가 모두 삭제되고 아래에 입력한 새 동기화 암호로 다시 시작합니다. 이 작업은 되돌릴 수 없습니다.",
+      "newPassphrase": "새 동기화 암호",
+      "confirmPassphrase": "새 동기화 암호 확인",
       "confirm": "모두 삭제하고 새로 시작",
       "open": "동기화 암호를 잊으셨나요? 데이터 초기화",
       "teamsLeave": "팀 {{count}}개({{names}})에서도 빠집니다. 이 기기의 팀 데이터는 지워지고, 다시 들어오려면 새 초대 링크가 필요합니다.",
@@ -4427,6 +4444,9 @@
   "snippetDelete": {
     "body": "이 스니펫을 지웁니다. 되돌릴 수 없습니다.",
     "hostUsage": "호스트 {{count}}개의 시작 명령으로 쓰이고 있습니다 — 그 호스트의 시작 명령이 함께 해제됩니다."
+  },
+  "personalHistory": {
+    "replayTruncated": "{{host}} 녹화가 리플레이 한 개 최대를 넘어 앞부분만 동기화되었습니다. 나머지는 이 기기에만 있습니다."
   },
   "teamReplay": {
     "truncated": "{{host}} 녹화가 팀 녹화 한 개 최대를 넘어 앞부분만 팀에 남았습니다. 나머지는 녹화한 사람 기기에만 있습니다.",

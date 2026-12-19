@@ -42,7 +42,7 @@ import {
 } from "../components/HostTransferDialogs";
 import {
   changeVaultPassphrase,
-  resetVault,
+  resetVaultWithPassphrase,
 } from "../services/desktop/auth-window-updater";
 import { getJumpHostCandidates } from "../components/HostForm";
 import { LogsPanel } from "../components/LogsPanel";
@@ -1339,7 +1339,7 @@ export function HomeShell({
                   onDeletePasskey={loginController.deletePasskey}
                   vaultStatus={authState.vault?.status ?? null}
                   onChangeVaultPassphrase={changeVaultPassphrase}
-                  onResetVault={resetVault}
+                  onResetVault={resetVaultWithPassphrase}
                 />
               ) : null}
             </main>

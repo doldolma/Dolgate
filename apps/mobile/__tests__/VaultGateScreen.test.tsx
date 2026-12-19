@@ -127,6 +127,55 @@ describe('VaultUnlockScreen reset', () => {
     );
   });
 
+  // 첫 확인 뒤 화면에서 새 동기화 암호를 받고, 마지막 확인을 거쳐 지우기와 새 암호 설정을 한 번에 한다.
+  it('asks for the new passphrase on screen and resets with it after the final confirmation', async () => {
+    const resetVaultWithPassphrase = jest.fn(async () => undefined);
+    const originalReset = useMobileAppStore.getState().resetVaultWithPassphrase;
+    useMobileAppStore.setState({ resetVaultWithPassphrase });
+    try {
+      const alertSpy = await pressForgot(jest.fn(async () => []));
+      const tree = mounted[mounted.length - 1]!;
+      const firstButtons = alertSpy.mock.calls[0]![2] as Array<{ text: string; onPress?: () => void }>;
+      await act(async () => {
+        firstButtons.find(button => button.text === '계속')!.onPress!();
+      });
+
+      const inputs = tree.root.findAll(
+        node => typeof node.props.onChangeText === 'function' && typeof node.props.placeholder === 'string',
+      );
+      const newInput = inputs.find(node => node.props.placeholder === '새 동기화 암호');
+      const confirmInput = inputs.find(node => node.props.placeholder === '새 동기화 암호 확인');
+      expect(newInput).toBeDefined();
+      expect(confirmInput).toBeDefined();
+      const submit = () =>
+        tree.root.findAll(
+          node =>
+            typeof node.props.onPress === 'function' &&
+            node.props.accessibilityRole === 'button' &&
+            collectText(node) === '모두 삭제하고 새로 시작',
+        )[0]!;
+      expect(submit().props.disabled).toBe(true);
+
+      await act(async () => {
+        newInput!.props.onChangeText('new sync passphrase');
+        confirmInput!.props.onChangeText('new sync passphrase');
+      });
+      expect(submit().props.disabled).toBe(false);
+      await act(async () => {
+        submit().props.onPress();
+      });
+      expect(alertSpy).toHaveBeenCalledTimes(2);
+      expect(resetVaultWithPassphrase).not.toHaveBeenCalled();
+      const finalButtons = alertSpy.mock.calls[1]![2] as Array<{ text: string; onPress?: () => void }>;
+      await act(async () => {
+        finalButtons.find(button => button.text === '모두 삭제하고 새로 시작')!.onPress!();
+      });
+      expect(resetVaultWithPassphrase).toHaveBeenCalledWith('new sync passphrase');
+    } finally {
+      useMobileAppStore.setState({ resetVaultWithPassphrase: originalReset });
+    }
+  });
+
   it('keeps the plain confirmation without teams or when the list fails', async () => {
     const alertSpy = await pressForgot(jest.fn(async () => []));
     expect(alertSpy.mock.calls[0]![1]).toBe(RESET_BODY);

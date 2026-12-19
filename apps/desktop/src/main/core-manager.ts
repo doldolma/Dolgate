@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { localDeviceName } from "./local-device-name";
 import type { ActivityLogRecord, ContainerActionLogMetadata, ContainerLifecycleLogMetadata, ContainerLifecycleTransport, ContainerWorkspaceKind, ControlSignalPayload, CoreEvent, CoreEventType, CoreRequest, CoreStreamFrame, DirectoryListing, FileEntry, HostContainerAction, HostContainerDetails, HostContainerListResult, HostContainerLogSearchResult, HostContainerLogsSnapshot, HostContainerRuntime, HostContainerStatsSample, HostKeyProbeResult, HostKeyTrustRespondInput, KeyboardInteractiveRespondInput, PortForwardMode, PortForwardRuntimeEvent, PortForwardRuntimeRecord, PortForwardTransport, ResolvedAuthorizedKeyInstallPayload, ResolvedAuthorizedKeyInstallResult, ResolvedAwsConnectPayload, ResolvedCertificateInspectPayload, ResolvedContainersConnectPayload, ResolvedCoreConnectPayload, ResolvedHostKeyProbePayload, ResolvedLocalConnectPayload, ResolvedPortForwardStartPayload, ResolvedPrivateKeyGeneratePayload, ResolvedPrivateKeyGenerateResult, ResolvedPrivateKeyInspectPayload, ResolvedPrivateKeyInspectResult, ResolvedSerialConnectPayload, ResolvedSerialControlPayload, ResolvedSerialControlResult, ResolvedSerialListPortsPayload, ResolvedSftpConnectPayload, ResolvedSsmPortForwardStartPayload, SerialPortSummary, SessionConnectionKind, SessionLifecycleLogMetadata, SessionShareControlSignal, SftpChmodInput, SftpChownInput, SftpDeleteInput, SftpEndpointSummary, SftpLifecycleLogMetadata, SftpListInput, SftpListPrincipalsInput, SftpMkdirInput, SftpPrincipal, SftpReadFileInput, SftpReadFileResult, SftpRenameInput, SftpWriteFileInput, SshCertificateInfo, TailnetConfig, TailnetPeer, TailnetSnapshot, TailnetState, TailnetStatus, TerminalTab, TransferFailedItem, TransferJob, TransferJobEvent, TransferStartInput } from "@shared";
 import { MAX_HOST_STARTUP_COMMAND_LENGTH } from "@shared";
 import { ipcChannels } from "../common/ipc-channels";
@@ -1062,6 +1063,18 @@ function withJumpDepth(error: Error, jumpDepth: unknown): Error {
     Object.assign(error, { jumpDepth });
   }
   return error;
+}
+
+/**
+ * 로컬 터미널 접속 줄에는 그 컴퓨터의 호스트명을 싣는다 — 로컬 터미널은 어느 기기에서나 같은 호스트(local-terminal)라, 개인
+ * 기록 동기화로 여러 기기의 줄이 합쳐지면 이것으로 가른다("Local Terminal (호스트명)").
+ */
+function withLocalTerminalHostname(record: ActivityLogRecord): ActivityLogRecord {
+  const metadata = record.metadata as Record<string, unknown> | null;
+  if (record.kind !== "session-lifecycle" || metadata?.hostId !== "local-terminal" || metadata.localHostname) {
+    return record;
+  }
+  return { ...record, metadata: { ...metadata, localHostname: localDeviceName() } };
 }
 
 export class CoreManager {
@@ -6585,7 +6598,7 @@ export class CoreManager {
   }
 
   private upsertLog(record: ActivityLogRecord): void {
-    this.upsertLogRecord?.(record);
+    this.upsertLogRecord?.(withLocalTerminalHostname(record));
   }
 
   private getActiveContainerLifecycle(

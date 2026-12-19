@@ -34,6 +34,8 @@ export function buildAuthBridge(
     unlockVault: (passphrase) =>
       ipcRenderer.invoke(ipcChannels.auth.unlockVault, passphrase),
     resetVault: () => ipcRenderer.invoke(ipcChannels.auth.resetVault),
+    resetVaultWithPassphrase: (passphrase) =>
+      ipcRenderer.invoke(ipcChannels.auth.resetVaultWithPassphrase, passphrase),
     migrateVault: (passphrase) =>
       ipcRenderer.invoke(ipcChannels.auth.migrateVault, passphrase),
     changeVaultPassphrase: (currentPassphrase, nextPassphrase) =>

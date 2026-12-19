@@ -3,7 +3,7 @@ import { randomBytes, utf8ToBytes } from "@noble/ciphers/utils.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base64ToBytes, bytesToBase64 } from "./base64";
-import type { ActivityLogRecord } from "./models";
+import type { ActivityLogRecord, PersonalHistoryDevice } from "./models";
 import { utf8ByteLength } from "./sync-push-batches";
 import { TEAM_DEK_BYTE_LENGTH, TeamCryptoError } from "./team-crypto";
 
@@ -19,9 +19,15 @@ import { TEAM_DEK_BYTE_LENGTH, TeamCryptoError } from "./team-crypto";
 // 녹화마다 열쇠를 따로 뽑아 한 열쇠로 잠그는 횟수를 녹화 하나 안으로 묶는다(무작위 iv 의 한도). AAD 에 녹화 ID·
 // 쓰임·번호를 묶어, 서버가 순서를 바꾸거나 다른 녹화·다른 팀의 것을 섞어 내줘도 풀리지 않는다.
 // 본문 JSON 에는 형식 버전(v)을 둔다 — 모르는 버전이면 "unsupported-version" 으로 업데이트를 안내한다.
+//
+// 개인 기록·리플레이(/me/history)도 같은 형식이다. 팀 ID 자리에 PERSONAL_HISTORY_OWNER 를, 팀 DEK 자리에 개인 볼트
+// DEK 를 쓴다 — 열쇠가 계정마다 다르고 팀 ID 는 UUID 라 팀의 것과 섞이지 않는다.
 
 /** 이 빌드가 쓰고 읽는 기록·녹화 형식. */
 export const TEAM_HISTORY_FORMAT_VERSION = 1;
+
+/** 개인 기록·리플레이의 주인 — 팀 ID 자리에 쓴다(경로는 /me/history, 열쇠는 개인 볼트 DEK). */
+export const PERSONAL_HISTORY_OWNER = "personal";
 
 /** 팀 기록 한 줄의 본문(앱 활동). 팀 키로 잠가 올린다. 로컬 기록과 같은 모양이라 화면이 같은 방식으로 그린다. */
 export interface TeamActivityBody {
@@ -33,6 +39,8 @@ export interface TeamActivityBody {
    * 모르는 옛 앱은 표시만 없이 그대로 읽는다.
    */
   client?: "mobile";
+  /** 개인 기록에서 그 줄을 남긴 기기. 팀 기록에는 없다. 모르는 앱은 이 칸을 건너뛰고 그대로 읽는다. */
+  device?: PersonalHistoryDevice;
   record: ActivityLogRecord;
 }
 

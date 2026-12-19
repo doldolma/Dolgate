@@ -224,10 +224,14 @@ type Store interface {
 	// DEK 를 암호학적으로 증명한 클라이언트만 이 값을 만들 수 있다). 갱신된 볼트를 돌려준다.
 	// v2 행이 없으면 ErrVaultNotFound/ErrVaultConflict.
 	UpdateUserVaultV2(ctx context.Context, vault UserVaultKey, precondition VaultMutationPrecondition) (UserVaultKey, error)
-	// ResetUserVault 는 볼트 초기화(동기화 암호 분실 최후 수단) — 볼트 행과 모든 sync 레코드를
-	// 단일 트랜잭션으로 hard delete 하고 vault_epoch 을 +1 한다(옛 세대의 push 가 초기화
-	// 직후 창에서도 epoch fence 에 걸리게). 계정·인증은 남는다.
+	// ResetUserVault 는 볼트 초기화(동기화 암호 분실 최후 수단) — 볼트 행과 모든 sync 레코드·개인
+	// 기록을 단일 트랜잭션으로 hard delete 하고(개인 녹화는 "지워짐"으로) vault_epoch 을 +1 한다(옛
+	// 세대의 push 가 초기화 직후 창에서도 epoch fence 에 걸리게). 계정·인증은 남는다.
 	ResetUserVault(ctx context.Context, userID string, expectedEpoch int64) (int64, error)
+	// ResetUserVaultWithKey 는 초기화와 새 볼트 설정(CreateUserVaultV2 의 새 행 경로)을 한 트랜잭션에서 한다.
+	// 다른 기기가 "볼트 없음" 사이를 보지 않게 하려는 것이다 — 그 사이를 본 기기는 갓 가입한 계정처럼 새 암호를
+	// 만들라는 화면을 띄운다. epoch 은 두 번에 나눠 했을 때처럼 +2 이고, 만든 볼트(Epoch 포함)를 돌려준다.
+	ResetUserVaultWithKey(ctx context.Context, vault UserVaultKey, expectedEpoch int64) (UserVaultKey, error)
 
 	UpsertUserClientObservation(ctx context.Context, observation UserClientObservation) error
 
@@ -265,10 +269,11 @@ type Store interface {
 	// "행 없음"은 (false, nil), 드라이버 에러만 err 로 돌려준다.
 	UserExists(ctx context.Context, userID string) (bool, error)
 
-	// 회원 탈퇴 — 사용자의 모든 서버측 데이터(계정·인증·vault 키·기기 관찰·sync 레코드)를
-	// 단일 트랜잭션으로 즉시 hard delete 한다.
+	// 회원 탈퇴 — 사용자의 모든 서버측 데이터(계정·인증·vault 키·기기 관찰·sync 레코드·개인 기록)를
+	// 단일 트랜잭션으로 즉시 hard delete 한다. 개인 녹화만 "지워짐"으로 돌리고 정리 작업이 나눠 지운다.
 	DeleteUserData(ctx context.Context, userID string) error
 
 	TeamStore
 	TeamHistoryStore
+	PersonalHistoryStore
 }

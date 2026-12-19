@@ -396,4 +396,88 @@ describe("데스크톱 개인 볼트 동기화", () => {
     expect(h.position().serverAt["hosts\0h1"]).toBe(Date.parse(T2));
     expect(h.posts).toHaveLength(1);
   });
+
+  describe("개인 기록·리플레이 동기화 설정(historySettings)", () => {
+    const HISTORY_ON = {
+      id: "personal-history" as const,
+      enabled: true,
+      excludedDeviceIds: ["device-b"],
+      updatedAt: T1,
+    };
+
+    it("고른 적이 없는 기기는 설정을 올리지 않는다 — 새 기기의 꺼짐이 계정 설정을 덮어쓰지 않게", async () => {
+      const h = await createHarness();
+      h.storage.updateState((state) => {
+        state.data.hosts = [host("box", T1)];
+      });
+
+      await h.service.bootstrap();
+      h.service.pause();
+
+      expect(h.posts).toHaveLength(1);
+      expect(h.posts[0]!.historySettings ?? []).toEqual([]);
+      expect(h.server.personal(CONTEXT.userId, "historySettings", "personal-history")).toBeUndefined();
+    });
+
+    it("다른 기기가 켠 설정을 받아 적용하고 알린다 — 다시 올리지는 않는다", async () => {
+      const h = await createHarness();
+      const changed = vi.fn();
+      h.service.setHistorySettingsChangedHandler(changed);
+      h.server.writePersonal(CONTEXT.userId, "historySettings", h.record(HISTORY_ON));
+
+      await h.service.bootstrap();
+      h.service.pause();
+
+      expect(h.storage.getState().settings.personalHistory).toEqual(HISTORY_ON);
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(h.posts.flatMap((post) => post.historySettings ?? [])).toEqual([]);
+      // 터미널 테마(preferences)는 그대로다 — 옛 데스크톱이 preferences 를 테마로 읽어서 종류를 따로 뒀다.
+      expect(h.storage.getState().terminal.globalThemeId).not.toBe("personal-history");
+    });
+
+    it("이 기기에서 바꾼 설정은 올리고, 더 새 시각이면 받은 것을 덮어쓴다", async () => {
+      const h = await createHarness();
+      h.server.writePersonal(CONTEXT.userId, "historySettings", h.record(HISTORY_ON));
+      await h.service.bootstrap();
+      h.storage.updateState((state) => {
+        state.settings.personalHistory = { ...HISTORY_ON, enabled: false, excludedDeviceIds: [], updatedAt: T2 };
+      });
+
+      await h.service.bootstrap();
+      h.service.pause();
+
+      const uploaded = h.posts.flatMap((post) => post.historySettings ?? []);
+      expect(uploaded.map((entry) => entry.id)).toEqual(["personal-history"]);
+      expect(h.server.personal(CONTEXT.userId, "historySettings", "personal-history")?.updated_at).toBe(T2);
+      expect(h.storage.getState().settings.personalHistory?.enabled).toBe(false);
+    });
+
+    it("모양이 맞지 않는 설정 레코드는 고른 적 없음(꺼짐)으로 읽는다", async () => {
+      const h = await createHarness();
+      h.server.writePersonal(
+        CONTEXT.userId,
+        "historySettings",
+        h.record({ id: "personal-history", enabled: "yes", updatedAt: T1 } as unknown as typeof HISTORY_ON),
+      );
+
+      await h.service.bootstrap();
+      h.service.pause();
+
+      expect(h.storage.getState().settings.personalHistory).toBeNull();
+    });
+
+    it("로그아웃하면 지운다 — 다음에 들어온 계정에 켜짐이 그대로 올라가지 않게", async () => {
+      const h = await createHarness();
+      const changed = vi.fn();
+      h.service.setHistorySettingsChangedHandler(changed);
+      h.storage.updateState((state) => {
+        state.settings.personalHistory = { ...HISTORY_ON };
+      });
+
+      await h.service.purgeSyncedCache();
+
+      expect(h.storage.getState().settings.personalHistory).toBeNull();
+      expect(changed).toHaveBeenCalledTimes(1);
+    });
+  });
 });

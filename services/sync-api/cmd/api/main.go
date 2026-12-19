@@ -51,6 +51,12 @@ func main() {
 		ReplayMaxBytesPerRecording: int64(cfg.Teams.ReplayMaxMegabytesPerRecording) << 20,
 		EventMaxCount:              int64(cfg.Teams.EventMaxCount),
 	})
+	dbStore.SetPersonalHistoryLimits(store.PersonalHistoryLimits{
+		ReplayMaxCount:             int64(cfg.History.ReplayMaxCount),
+		ReplayMaxBytes:             int64(cfg.History.ReplayMaxMegabytes) << 20,
+		ReplayMaxBytesPerRecording: int64(cfg.History.ReplayMaxMegabytesPerRecording) << 20,
+		EventMaxCount:              int64(cfg.History.EventMaxCount),
+	})
 	defer func() {
 		if err := dbStore.Close(); err != nil {
 			log.Printf("close store: %v", err)

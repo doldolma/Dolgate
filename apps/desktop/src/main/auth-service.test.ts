@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createSign, generateKeyPairSync } from "node:crypto";
-import type { AuthSession } from "@shared";
+import type { AuthSession, AuthState } from "@shared";
 import { createDesktopServerInfoReader } from "./server-info";
 
 let tempDir = "";
@@ -1003,6 +1003,86 @@ describe("AuthService E2EE vault", () => {
     });
   });
 
+  // 잠긴 채로 있는 동안 다른 기기가 동기화 암호를 바꿨다(같은 DEK 를 새 암호로 다시 감쌈). 로그인 때 받은 옛 감싼 키로는 새 암호가
+  // 안 맞는다 — 세션을 한 번 다시 받아 바뀐 감싼 키로 다시 풀어 본다(앱을 다시 켜지 않아도 되게).
+  describe("잠긴 동안 다른 기기의 동기화 암호 변경", () => {
+    async function lockedWithRewrapElsewhere() {
+      const serverUrl = "https://ssh.doldolma.com";
+      const { service, secretStore } = await createService(serverUrl);
+      const {
+        deriveVaultKek,
+        wrapVaultDek,
+        createVaultDek,
+        computeVaultDekVerifier,
+      } = await import("@dolssh/shared-core");
+      const { desktopArgon2idDerive } = await import("./vault-crypto");
+      const dek = createVaultDek();
+      const verifier = computeVaultDekVerifier(dek);
+      const newKdf = {
+        ...VAULT_TEST_KDF,
+        saltBase64: Buffer.alloc(16, 0xc3).toString("base64"),
+      };
+      const oldWrapped = wrapVaultDek(
+        dek,
+        await deriveVaultKek(desktopArgon2idDerive, "old-pass", VAULT_TEST_KDF),
+      );
+      const newWrapped = wrapVaultDek(
+        dek,
+        await deriveVaultKek(desktopArgon2idDerive, "new-pass", newKdf),
+      );
+      const loginSession = createV2Session(serverUrl, oldWrapped, {
+        epoch: 1,
+        wrapRevision: 1,
+        dekVerifierBase64: verifier,
+      });
+      const rewrapped = createV2Session(serverUrl, newWrapped, {
+        epoch: 1,
+        wrapRevision: 2,
+        dekVerifierBase64: verifier,
+      });
+      const rewrappedSession: AuthSession = {
+        ...rewrapped,
+        vaultBootstrap: { ...rewrapped.vaultBootstrap, kdf: newKdf },
+      };
+      await secretStore.save(
+        "auth:refresh-token",
+        loginSession.tokens.refreshToken,
+      );
+      stubSessionRefresh(loginSession);
+      await service.bootstrap();
+      expect(service.getState().vault?.status).toBe("locked");
+      return {
+        service,
+        dekBase64: Buffer.from(dek).toString("base64"),
+        loginSession,
+        rewrappedSession,
+      };
+    }
+
+    it("새 암호로 잠금을 푼다 — 세션을 한 번 다시 받아 바뀐 감싼 키로", async () => {
+      const { service, dekBase64, rewrappedSession } =
+        await lockedWithRewrapElsewhere();
+      const refreshes = stubSessionRefresh(rewrappedSession);
+
+      await service.unlockVault("new-pass");
+
+      expect(service.getState().vault?.status).toBe("unlocked");
+      expect(service.getVaultKeyBase64()).toBe(dekBase64);
+      expect(refreshes).toHaveBeenCalledTimes(1);
+    });
+
+    it("정말 틀린 암호는 한 번만 다시 받아 보고 그대로 거절한다", async () => {
+      const { service, loginSession } = await lockedWithRewrapElsewhere();
+      const refreshes = stubSessionRefresh(loginSession);
+
+      await expect(service.unlockVault("wrong-pass")).rejects.toThrow(
+        "동기화 암호가 올바르지 않습니다.",
+      );
+      expect(service.getState().vault?.status).toBe("locked");
+      expect(refreshes).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("rejects an unwrapped DEK that does not match the descriptor verifier", async () => {
     const serverUrl = "https://ssh.doldolma.com";
     const { service, secretStore } = await createService(serverUrl);
@@ -1913,6 +1993,279 @@ describe("AuthService E2EE vault", () => {
       (await secretStore.load("auth:offline-session-cache")) as string,
     ) as { vaultBootstrap: AuthSession["vaultBootstrap"] };
     expect(offlineCache.vaultBootstrap).toEqual({ version: 0, epoch: 6 });
+  });
+
+  // 새 동기화 암호로 초기화 — 지우기와 새 볼트 설정을 한 번에 한다. 다른 기기가 "암호 없음" 사이를 보지 않게.
+  describe("새 동기화 암호로 초기화", () => {
+    function jsonResponse(body: unknown, status = 200): Response {
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
+    // 이 기기가 알린 동기화 암호 상태를 차례로 모은다 — 중간에 "설정" 화면이 잠깐이라도 나갔는지 보려고.
+    function recordPublishedVaultStatuses(
+      service: { getState: () => AuthState },
+    ): Array<string | undefined> {
+      const statuses: Array<string | undefined> = [];
+      const target = service as unknown as {
+        patchState: (patch: Partial<AuthState>) => void;
+      };
+      const original = target.patchState.bind(service);
+      target.patchState = (patch) => {
+        original(patch);
+        statuses.push(service.getState().vault?.status);
+      };
+      return statuses;
+    }
+
+    async function lockedServiceWithForgottenPassphrase(serverUrl: string) {
+      const created = await createService(serverUrl);
+      const forgotten = await buildWrappedDek("forgotten-passphrase");
+      const session = createV2Session(serverUrl, forgotten.wrappedDekBase64, {
+        epoch: 5,
+        dekVerifierBase64: forgotten.dekVerifierBase64,
+      });
+      await created.secretStore.save(
+        "auth:refresh-token",
+        session.tokens.refreshToken,
+      );
+      return { ...created, session };
+    }
+
+    it("새 서버에서는 요청 한 번으로 지우고 새 볼트를 바로 연다", async () => {
+      const serverUrl = "https://ssh.doldolma.com";
+      const { service, secretStore, session: initial } =
+        await lockedServiceWithForgottenPassphrase(serverUrl);
+      let session: AuthSession = initial;
+      const calls: string[] = [];
+      const resetBodies: Array<Record<string, unknown>> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const pathname = new URL(String(input)).pathname;
+          calls.push(`${init?.method ?? "GET"} ${pathname}`);
+          if (pathname === "/auth/refresh") {
+            return jsonResponse(session);
+          }
+          if (pathname === "/auth/vault/reset" && init?.method === "POST") {
+            const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+            resetBodies.push(body);
+            session = createV2Session(serverUrl, String(body.wrappedDekBase64), {
+              epoch: 7,
+              wrapRevision: 1,
+              dekVerifierBase64: String(body.dekVerifierBase64),
+            });
+            return jsonResponse({ epoch: 7, wrapRevision: 1 });
+          }
+          throw new Error(`unexpected fetch: ${init?.method ?? "GET"} ${pathname}`);
+        }),
+      );
+
+      await service.bootstrap();
+      expect(service.getState().vault?.status).toBe("locked");
+      const statuses = recordPublishedVaultStatuses(service);
+
+      await service.resetVaultWithPassphrase("new-sync-passphrase");
+
+      expect(service.getState().vault?.status).toBe("unlocked");
+      expect(service.isVaultReadyForSync()).toBe(true);
+      // 이 기기도 "설정" 화면을 거치지 않는다.
+      expect(statuses).not.toContain("setup-required");
+      expect(calls).not.toContain("POST /auth/vault");
+      expect(resetBodies).toHaveLength(1);
+      const body = resetBodies[0] as {
+        expectedEpoch: number;
+        wrappedDekBase64: string;
+        dekVerifierBase64: string;
+        kdf: typeof VAULT_TEST_KDF;
+      };
+      expect(body.expectedEpoch).toBe(5);
+      expect(body.dekVerifierBase64).toBeTruthy();
+      expect(body.kdf.algorithm).toBe("argon2id");
+      // 올린 새 키를 새 암호로 풀면 이 기기가 쓰는 키다.
+      const { deriveVaultKek, unwrapVaultDek } = await import(
+        "@dolssh/shared-core"
+      );
+      const { desktopArgon2idDerive } = await import("./vault-crypto");
+      const kek = await deriveVaultKek(
+        desktopArgon2idDerive,
+        "new-sync-passphrase",
+        body.kdf,
+      );
+      expect(
+        Buffer.from(unwrapVaultDek(body.wrappedDekBase64, kek)).toString(
+          "base64",
+        ),
+      ).toBe(service.getVaultKeyBase64());
+      expect(cachedDekOf(await secretStore.load(dekAccount()))).toBe(
+        service.getVaultKeyBase64(),
+      );
+      expect(service.getState().session?.vaultBootstrap).toMatchObject({
+        version: 2,
+        epoch: 7,
+      });
+    });
+
+    it("초기화만 하는 옛 서버에서는 같은 새 키로 설정을 이어서 보낸다", async () => {
+      const serverUrl = "https://ssh.doldolma.com";
+      const { service, session: initial } =
+        await lockedServiceWithForgottenPassphrase(serverUrl);
+      let session: AuthSession = initial;
+      const resetBodies: Array<Record<string, unknown>> = [];
+      const setupBodies: Array<Record<string, unknown>> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const pathname = new URL(String(input)).pathname;
+          if (pathname === "/auth/refresh") {
+            return jsonResponse(session);
+          }
+          if (pathname === "/auth/vault/reset" && init?.method === "POST") {
+            resetBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+            session = {
+              ...createSession(serverUrl),
+              vaultBootstrap: { version: 0, epoch: 6 },
+            };
+            return jsonResponse({ epoch: 6 });
+          }
+          if (pathname === "/auth/vault" && init?.method === "POST") {
+            const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+            setupBodies.push(body);
+            session = createV2Session(serverUrl, String(body.wrappedDekBase64), {
+              epoch: 7,
+              wrapRevision: 1,
+              dekVerifierBase64: String(body.dekVerifierBase64),
+            });
+            return jsonResponse({ epoch: 7, wrapRevision: 1 });
+          }
+          throw new Error(`unexpected fetch: ${init?.method ?? "GET"} ${pathname}`);
+        }),
+      );
+
+      await service.bootstrap();
+      await service.resetVaultWithPassphrase("new-sync-passphrase");
+
+      expect(service.getState().vault?.status).toBe("unlocked");
+      expect(setupBodies).toHaveLength(1);
+      expect(setupBodies[0]?.expectedEpoch).toBe(6);
+      // 새 키는 한 번만 만든다 — 지우기에 실은 키를 그대로 설정에 쓴다.
+      expect(setupBodies[0]?.wrappedDekBase64).toBe(
+        resetBodies[0]?.wrappedDekBase64,
+      );
+      expect(service.getState().session?.vaultBootstrap).toMatchObject({
+        version: 2,
+        epoch: 7,
+      });
+    });
+
+    it("서버가 거절하면(다른 기기가 먼저 바꿈) 볼트를 그대로 둔다", async () => {
+      const serverUrl = "https://ssh.doldolma.com";
+      const { service, session } =
+        await lockedServiceWithForgottenPassphrase(serverUrl);
+      const calls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const pathname = new URL(String(input)).pathname;
+          calls.push(`${init?.method ?? "GET"} ${pathname}`);
+          if (pathname === "/auth/refresh") {
+            return jsonResponse(session);
+          }
+          if (pathname === "/auth/vault/reset" && init?.method === "POST") {
+            return jsonResponse(
+              { error: "동기화 볼트가 변경되었습니다.", code: "vault_dek_mismatch" },
+              409,
+            );
+          }
+          throw new Error(`unexpected fetch: ${init?.method ?? "GET"} ${pathname}`);
+        }),
+      );
+
+      await service.bootstrap();
+      // 짧은 암호는 서버에 보내기 전에 막는다.
+      await expect(service.resetVaultWithPassphrase("abc")).rejects.toThrow(
+        "동기화 암호는 4자 이상이어야 합니다.",
+      );
+      expect(calls).not.toContain("POST /auth/vault/reset");
+
+      await expect(
+        service.resetVaultWithPassphrase("new-sync-passphrase"),
+      ).rejects.toThrow();
+      expect(service.getState().vault?.status).toBe("locked");
+      expect(calls).not.toContain("POST /auth/vault");
+    });
+  });
+
+  // 다른 기기가 옛 방식(지우기 → 나중에 새 암호)으로 초기화하는 사이에 걸린 기기는 "설정" 화면에 선다. 그 기기가 새
+  // 암호를 정하면 로그인 갱신(약 14분)을 기다리지 않고 곧 잠금 해제 화면으로 가야 한다.
+  describe("다른 기기의 초기화 뒤 새 볼트 알아채기", () => {
+    async function unlockedThenResetElsewhere() {
+      const serverUrl = "https://ssh.doldolma.com";
+      const { service, secretStore } = await createService(serverUrl);
+      const oldVault = await buildWrappedDek("old-pass");
+      const newVault = await buildWrappedDek("new-pass");
+      const oldSession = createV2Session(serverUrl, oldVault.wrappedDekBase64, {
+        epoch: 1,
+        dekVerifierBase64: oldVault.dekVerifierBase64,
+      });
+      await secretStore.save(
+        "auth:refresh-token",
+        oldSession.tokens.refreshToken,
+      );
+      await secretStore.save(
+        dekAccount(),
+        dekCacheRecord(serverUrl, oldVault, { epoch: 1 }),
+      );
+      stubSessionRefresh(oldSession);
+      await service.bootstrap();
+      expect(service.getState().vault?.status).toBe("unlocked");
+
+      vi.useFakeTimers();
+      // 다른 기기가 지우기만 한 순간에 알아챘다.
+      stubSessionRefresh({
+        ...createSession(serverUrl),
+        vaultBootstrap: { version: 0, epoch: 2 },
+      });
+      await service.handleVaultDekRejected();
+      expect(service.getState().vault?.status).toBe("setup-required");
+      const newSession = createV2Session(serverUrl, newVault.wrappedDekBase64, {
+        epoch: 3,
+        dekVerifierBase64: newVault.dekVerifierBase64,
+      });
+      return { service, newSession };
+    }
+
+    it("다른 기기가 새 암호를 정하면 곧 잠금 해제 화면으로 간다", async () => {
+      const { service, newSession } = await unlockedThenResetElsewhere();
+      const refreshes = stubSessionRefresh(newSession);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(service.getState().vault?.status).toBe("locked");
+
+      // 바뀐 뒤에는 더 묻지 않는다.
+      const callsWhenLocked = refreshes.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(refreshes.mock.calls.length).toBe(callsWhenLocked);
+    });
+
+    it("아무도 새 암호를 정하지 않으면 한동안 뒤에는 묻기를 멈춘다", async () => {
+      const { service } = await unlockedThenResetElsewhere();
+      const refreshes = stubSessionRefresh({
+        ...createSession("https://ssh.doldolma.com"),
+        vaultBootstrap: { version: 0, epoch: 2 },
+      });
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(service.getState().vault?.status).toBe("setup-required");
+      expect(refreshes.mock.calls.length).toBeGreaterThan(0);
+
+      // 그 뒤로는 평소 로그인 갱신(약 14분)만 남는다.
+      const callsAfterWindow = refreshes.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(refreshes.mock.calls.length - callsAfterWindow).toBeLessThanOrEqual(1);
+    });
   });
 
   // 이 두 테스트가 계정별 키의 이유다. 키가 하나였을 때는 B 로 로그인하면 A 의 DEK 가 덮여,

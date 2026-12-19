@@ -109,6 +109,10 @@ func resetTestStore(t *testing.T, store *GormStore) {
 	t.Helper()
 
 	tables := []string{
+		"user_replay_extras",
+		"user_replay_segments",
+		"user_replays",
+		"user_events",
 		"team_replay_extras",
 		"team_replay_segments",
 		"team_replays",

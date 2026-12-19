@@ -147,6 +147,19 @@
       "lastUsedAt": "Last used {{date}}",
       "neverUsed": "Not used for sign-in yet"
     },
+    "personalHistory": {
+      "title": "History sync",
+      "intro": "When on, personal activity and replays recorded on your other devices also show up in this device's logs. They're encrypted with your sync passphrase before upload, so the server can't read them. Team host activity only goes to the team vault.",
+      "enable": "Sync across all devices",
+      "enableDescription": "Turning this on or off on one device applies to every device on this account. When on, each device also uploads the history and replays it already has.",
+      "devices": "Devices",
+      "devicesDescription": "A device that's turned off stops uploading its history and replays but still sees the others'. What it already uploaded stays.",
+      "thisDevice": "This device",
+      "lastSeen": "Last activity {{time}}",
+      "noLines": "No history received yet",
+      "unknownDevice": "Unknown device",
+      "saveFailed": "Couldn't change the history sync setting."
+    },
     "accountPassword": {
       "changed": "Your sign-in password has been changed.",
       "set": "Set password",
@@ -167,6 +180,7 @@
     },
     "vault": {
       "passphraseChanged": "Your sync passphrase has been changed.",
+      "resetDone": "Server data was deleted and sync started over with the new passphrase.",
       "passphraseChangeFailed": "Could not change the sync passphrase.",
       "resetFailed": "Could not reset the sync vault.",
       "title": "Sync passphrase",
@@ -184,8 +198,8 @@
       },
       "resetDialog": {
         "title": "Reset sync",
-        "warning": "<strong>All synced data on the server will be deleted</strong> and you'll be taken to set a new sync passphrase. This cannot be undone.",
-        "localNote": "Local data on this device (hosts, secrets, snippets) is kept and will be re-encrypted and uploaded once you set a new passphrase. Other devices will need the new passphrase at their next sync, and anything that existed only on the server cannot be recovered.",
+        "warning": "<strong>All synced data on the server will be deleted</strong> and sync starts over with the new sync passphrase you enter below. This cannot be undone.",
+        "localNote": "Local data on this device (hosts, secrets, snippets) is kept and will be re-encrypted with the new passphrase and uploaded. Other devices will need the new passphrase at their next sync, and anything that existed only on the server cannot be recovered.",
         "submitting": "Resetting…",
         "submit": "Delete server data and start over"
       },
@@ -531,15 +545,20 @@
       "autoLabel": "Auto (recommended)",
       "autoDescription": "Picks the Codex-recommended model and follows updates automatically",
       "autoDescriptionWithDefault": "Picks the Codex-recommended model automatically (currently {{model}})",
-      "gpt61sol": "Latest workhorse model for coding and everyday work.",
-      "gpt6astra": "Frontier intelligence for the most demanding work.",
-      "gpt6sol": "Previous generation workhorse model.",
+      "gpt63astra": "Our most capable and intuitive model.",
+      "gpt62sol": "Fast, go-to model for coding and everyday work.",
+      "gpt62astra": "Previous generation model for complex coding and professional work.",
+      "gpt61terra": "Efficient model that excels at visual understanding and computer use.",
+      "gpt61sol": "Previous generation model for coding and everyday work.",
+      "gpt6astra": "Previous generation model for complex coding and professional work.",
+      "gpt6sol": "Legacy model for coding and everyday work.",
       "gpt6luna": "Fast and affordable model for easier tasks.",
-      "gpt56sol": "Older generation workhorse model.",
-      "gpt56terra": "Older balanced model for straightforward work.",
-      "gpt56luna": "Older fast and efficient model.",
+      "gpt56sol": "Legacy model for coding and everyday work.",
+      "gpt56terra": "Legacy balanced model for agentic coding.",
+      "gpt56luna": "Legacy fast model for simpler tasks.",
       "gpt55": "Legacy coding model.",
       "currentValue": "Current setting — {{model}}",
+      "choose": "Choose a model",
       "placeholderAnthropic": "claude-… (model id)",
       "placeholderCompat": "gpt-4o-mini · llama3.1 …",
       "listFromAccount": "Models available on your account (queried live from Codex).",
@@ -573,10 +592,6 @@
     "baseUrl": {
       "placeholder": "Enter the server URL — e.g. https://api.openai.com/v1 (OpenAI) · http://localhost:11434/v1 (Ollama)",
       "hint": "Server URL (required). e.g. https://api.openai.com/v1 (OpenAI) · http://localhost:11434/v1 (Ollama)"
-    },
-    "anthropic": {
-      "accountLoginPlanned": "Claude account sign-in planned",
-      "accountLoginNote": "For now this connects to the Claude API with an API key. Once Anthropic officially supports Claude account sign-in for third-party apps, this will move to a Claude Agent SDK connection."
     },
     "codex": {
       "accountLabel": "Codex account",
@@ -1964,7 +1979,9 @@
       "later": "Later"
     },
     "reset": {
-      "warning": "Without the sync passphrase, data stored on the server cannot be recovered. Resetting deletes all server sync data and starts over. This cannot be undone.",
+      "warning": "Without the sync passphrase, data stored on the server cannot be recovered. Resetting deletes all server sync data and starts over with the new sync passphrase you enter below. This cannot be undone.",
+      "newPassphrase": "New sync passphrase",
+      "confirmPassphrase": "Confirm new sync passphrase",
       "confirm": "Delete everything and start over",
       "open": "Forgot the sync passphrase? Reset the data",
       "teamsLeave": "You'll also leave {{count}} team ({{names}}). Team data on this device is removed, and you'll need a new invite link to rejoin.",
@@ -4427,6 +4444,9 @@
   "snippetDelete": {
     "body": "This snippet will be deleted. This cannot be undone.",
     "hostUsage": "It is the startup command for {{count}} hosts — those hosts will lose their startup command."
+  },
+  "personalHistory": {
+    "replayTruncated": "The {{host}} recording went over the per-replay limit, so only its beginning was synced. The rest is only on this device."
   },
   "teamReplay": {
     "truncated": "The {{host}} recording went over the team's per-recording limit. Only the beginning is in the team; the rest is only on the recorder's device.",

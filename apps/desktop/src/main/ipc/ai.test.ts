@@ -48,6 +48,14 @@ describe("registerAiIpcHandlers", () => {
     expect(result).toEqual({ ok: true, message: "ok" });
   });
 
+  it("delegates the Claude model list to the service", async () => {
+    const models = [{ id: "claude-opus-5-5", displayName: "Claude Opus 5.5" }];
+    const listAnthropicModels = vi.fn().mockResolvedValue(models);
+    const handlers = setup({ listAnthropicModels });
+    expect(await handlers.get(ipcChannels.ai.anthropicModels)!({})).toEqual(models);
+    expect(listAnthropicModels).toHaveBeenCalledTimes(1);
+  });
+
   it("passes providerId and key straight to setApiKey", async () => {
     const setApiKey = vi.fn().mockResolvedValue({ hasKey: true });
     const handlers = setup({ setApiKey });

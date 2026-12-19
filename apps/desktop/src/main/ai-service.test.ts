@@ -7,6 +7,7 @@ const adapterMocks = vi.hoisted(() => ({
   testConnection: vi.fn(),
   // 기본(mockReset 직후)은 undefined 반환 → runChat 이 설정값/기본값으로 폴백.
   getModelContextTokens: vi.fn(),
+  listModels: vi.fn(),
   // 어댑터 생성자에 전달된 ProviderConfig 를 기록(베이스 URL 스코핑 등 config 해석 검증용).
   openaiCtor: vi.fn(),
   anthropicCtor: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock("./ai/provider-anthropic", () => ({
     chat = adapterMocks.chat;
     testConnection = adapterMocks.testConnection;
     getModelContextTokens = adapterMocks.getModelContextTokens;
+    listModels = adapterMocks.listModels;
     constructor(config: unknown) {
       adapterMocks.anthropicCtor(config);
     }
@@ -165,6 +167,36 @@ describe("AiService key management", () => {
     await service.clearApiKey("openai-compat");
     expect(secretStore.remove).toHaveBeenCalledWith("ai:apiKey:openai-compat");
     expect(await service.apiKeyStatus("openai-compat")).toEqual({ hasKey: false });
+  });
+});
+
+describe("AiService.listAnthropicModels", () => {
+  beforeEach(() => {
+    adapterMocks.listModels.mockReset();
+    adapterMocks.anthropicCtor.mockReset();
+  });
+
+  it("returns null without a saved Claude key so the model stays a text field", async () => {
+    const service = new AiService(makeSettings(undefined) as never, makeSecretStore() as never);
+    expect(await service.listAnthropicModels()).toBeNull();
+    expect(adapterMocks.listModels).not.toHaveBeenCalled();
+  });
+
+  it("lists Claude models with the saved key on the default host", async () => {
+    const secretStore = makeSecretStore();
+    await secretStore.save("ai:apiKey:anthropic", "sk-ant");
+    adapterMocks.listModels.mockResolvedValue([{ id: "claude-opus-5-5", displayName: "Claude Opus 5.5" }]);
+    // openai-compat 시절의 Base URL 이 남아 있어도 Claude 목록은 기본 호스트로 묻는다.
+    const service = new AiService(
+      makeSettings({ enabled: true, providerId: "anthropic", baseUrl: "http://localhost:11434/v1", model: "" }) as never,
+      secretStore as never,
+    );
+
+    expect(await service.listAnthropicModels()).toEqual([{ id: "claude-opus-5-5", displayName: "Claude Opus 5.5" }]);
+    expect(adapterMocks.anthropicCtor).toHaveBeenCalledWith(
+      expect.objectContaining({ providerId: "anthropic", apiKey: "sk-ant", baseUrl: undefined }),
+    );
+    expect(adapterMocks.listModels).toHaveBeenCalledWith(expect.objectContaining({ signal: expect.any(AbortSignal) }));
   });
 });
 

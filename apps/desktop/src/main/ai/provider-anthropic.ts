@@ -8,6 +8,7 @@ import type {
   AiToolCall,
   AiToolDef,
   AiTestResult,
+  AiModelInfo,
 } from "../../shared/ai";
 import { mergeTextAttachments } from "../../shared/ai";
 import type { ProviderAdapter, ProviderChatOptions, ProviderConfig } from "./provider";
@@ -20,6 +21,10 @@ const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
 
 // Models API 조회가 채팅 시작을 붙잡지 않도록 하는 상한. 초과하면 포기하고 폴백(설정/기본값).
 const MODEL_LOOKUP_TIMEOUT_MS = 3_000;
+
+// 설정의 모델 목록 — 한 번에 받는 수와, 응답이 끝나지 않을 때를 대비한 쪽수 상한.
+const MODEL_LIST_PAGE_SIZE = 100;
+const MODEL_LIST_MAX_PAGES = 10;
 
 // 모델별 컨텍스트 창 캐시 — 어댑터 인스턴스는 채팅마다 새로 만들어지므로 모듈 레벨에 둔다.
 // 값은 모델의 고정 속성이라 프로세스 수명 동안 캐시해도 안전하다.
@@ -70,6 +75,32 @@ export class AnthropicAdapter implements ProviderAdapter {
       clearTimeout(timeoutId);
       opts.signal.removeEventListener("abort", onAbort);
     }
+  }
+
+  // 설정의 모델 선택 칸용 — Models API 목록(서버 순서 = 최신 순). 쪽을 넘겨 다 받는다.
+  // 실패는 그대로 던진다 — 화면이 직접 입력으로 돌아간다.
+  async listModels(opts: { signal: AbortSignal }): Promise<AiModelInfo[]> {
+    const models: AiModelInfo[] = [];
+    let afterId: string | undefined;
+    for (let page = 0; page < MODEL_LIST_MAX_PAGES; page += 1) {
+      const response = await this.client.models.list(
+        { limit: MODEL_LIST_PAGE_SIZE, ...(afterId ? { after_id: afterId } : {}) },
+        { signal: opts.signal },
+      );
+      const entries = Array.isArray(response?.data) ? response.data : [];
+      for (const entry of entries) {
+        if (typeof entry?.id !== "string" || !entry.id) {
+          continue;
+        }
+        const displayName = typeof entry.display_name === "string" ? entry.display_name.trim() : "";
+        models.push({ id: entry.id, displayName: displayName || entry.id });
+      }
+      if (!response?.has_more || !response.last_id) {
+        break;
+      }
+      afterId = response.last_id;
+    }
+    return models;
   }
 
   async testConnection(opts: { signal: AbortSignal }): Promise<AiTestResult> {

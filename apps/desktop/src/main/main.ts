@@ -8,9 +8,10 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import type { DesktopWindowLaunchIntent } from '@shared';
+import { PERSONAL_HISTORY_OWNER, type DesktopWindowLaunchIntent } from '@shared';
 import {
   ActivityLogRepository,
   AwsProfileRepository,
@@ -58,6 +59,8 @@ import { createDesktopServerInfoReader } from './server-info';
 import { TeamSyncService } from './team-sync-service';
 import { TeamApi } from './team-api';
 import { TeamHistoryService } from './team-history-service';
+import { describeThisDevice, PersonalHistoryService } from './personal-history-service';
+import { getDesktopStateStorage } from './state-storage';
 import { TeamReplayUploads } from './team-replay-uploads';
 import { TeamReplayCache } from './team-replay-cache';
 import { TeamReplayViewer } from './team-replay-viewer';
@@ -476,33 +479,77 @@ if (termiusHelperArgIndex >= 0) {
   activityLogRepository.setObserver(
     createActivityLogObserver({
       notifyChanged: () => activityLogsChanged.notify(),
-      mirror: (record) => teamHistoryService.mirror(record),
+      mirror: (record) => {
+        teamHistoryService.mirror(record);
+        // 팀 볼트에 걸리지 않은 줄은 (켜져 있으면) 개인 기록에도 간다.
+        personalHistoryService.mirror(record);
+      },
     }),
   );
   // 팀 녹화 — 팀 호스트 세션의 녹화를 세션 동안 구간마다 팀에 보낸다. 명령 목록·스냅샷 훑기는 작업 스레드에서 돈다.
-  const teamReplayUploads = new TeamReplayUploads({
+  // 개인 기록 녹화(PERSONAL_HISTORY_OWNER)도 같은 올리기로 간다 — 세션과 나눠 쓰는 대역폭이 요청 하나 몫인 채로.
+  const teamReplayUploads: TeamReplayUploads = new TeamReplayUploads({
     api: teamApi,
-    getHistoryLimits: (access) => teamHistoryService.getHistoryLimits(access.lease),
-    openTeamAccess: (teamId) => teamSyncService.openTeamAccess(teamId),
+    getHistoryLimits: (access, teamId) =>
+      teamId === PERSONAL_HISTORY_OWNER
+        ? personalHistoryService.getReplayLimits(access.lease)
+        : teamHistoryService.getHistoryLimits(access.lease),
+    openTeamAccess: (teamId) =>
+      teamId === PERSONAL_HISTORY_OWNER ? personalHistoryService.openUploadAccess() : teamSyncService.openTeamAccess(teamId),
     scanHost: createWorkerScanHost(resolveReplayScanWorkerPath(__dirname)),
     isRecordingActive: (recordingId) => sessionReplayService.isRecordingActive(recordingId),
-    onTruncated: ({ recordingId, startMeta }) => {
+    onTruncated: ({ recordingId, teamId, startMeta }) => {
       activityLogRepository.append(
         'warn',
         'session',
-        logMessage('teamReplay.truncated', { host: startMeta.hostLabel }),
+        logMessage(teamId === PERSONAL_HISTORY_OWNER ? 'personalHistory.replayTruncated' : 'teamReplay.truncated', {
+          host: startMeta.hostLabel,
+        }),
         { hostId: startMeta.hostId, sessionId: startMeta.sessionId, recordingId },
       );
     },
+    onFinished: (state) => personalHistoryService.onReplayFinished(state),
   });
   sessionReplayService.attachTeamUploads(teamReplayUploads);
-  // 팀 녹화 보기 — 보는 만큼만 받고, 받은 것은 잠긴 채 캐시에 둔다.
+  // 팀 녹화 보기 — 보는 만큼만 받고, 받은 것은 잠긴 채 캐시에 둔다. 다른 기기의 개인 녹화도 같은 길로 본다.
   const teamReplayViewer = new TeamReplayViewer({
     api: teamApi,
-    openTeamAccess: (teamId) => teamSyncService.openTeamAccess(teamId),
+    openTeamAccess: (teamId) =>
+      teamId === PERSONAL_HISTORY_OWNER ? personalHistoryService.openAccess() : teamSyncService.openTeamAccess(teamId),
     cache: new TeamReplayCache(),
   });
   sessionReplayService.attachTeamViewer(teamReplayViewer);
+
+  // 개인 기록·리플레이 동기화 — 켜져 있으면 개인 줄과 녹화를 /me/history 에 올리고, 다른 기기의 것을 받아 기록 목록에 합친다.
+  const personalHistoryService: PersonalHistoryService = new PersonalHistoryService({
+    api: teamApi,
+    auth: authService,
+    serverInfo,
+    getSettings: () => getDesktopStateStorage().getState().settings.personalHistory,
+    saveSettings: (next) => {
+      getDesktopStateStorage().updateState((state) => {
+        state.settings.personalHistory = next;
+      });
+      void syncService.pushDirty().catch(() => undefined);
+    },
+    device: describeThisDevice(getDesktopStateStorage().getOrCreateClientInstallationId(randomUUID)),
+    listLocalLogs: () => activityLogRepository.list(),
+    replays: {
+      listFinishedRecordings: () => sessionReplayService.listFinishedRecordings(),
+      uploads: teamReplayUploads,
+    },
+    onChanged: () => {
+      for (const window of BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) {
+          window.webContents.send(ipcChannels.logs.changed);
+          window.webContents.send(ipcChannels.personalHistory.changed);
+        }
+      }
+    },
+  });
+  sessionReplayService.setPersonalUploads(() => personalHistoryService.isUploading());
+  syncService.setHistorySettingsChangedHandler(() => personalHistoryService.onSettingsChanged());
+  syncService.setOnSyncIdle(() => personalHistoryService.kick());
 
   // 팀 볼트 동기화. 팀 목록이 바뀌거나 팀 데이터를 받으면 화면을 다시 읽히고 코어에 tailnet 설정을
   // 다시 알린다(개인 pull 을 적용했을 때와 같다).
@@ -647,7 +694,10 @@ if (termiusHelperArgIndex >= 0) {
         teamReplayUploads.activate(historyDirectory);
         teamReplayViewer.activate(historyDirectory);
       }
+      // 녹화 올리기를 연 뒤에 연다 — 켜져 있으면 바로 예전 녹화 올리기를 넣는다.
+      personalHistoryService.activate(resolveLocalHistoryScope(owner).directoryPath);
     } else {
+      personalHistoryService.deactivate();
       teamHistoryService.deactivate();
       teamReplayUploads.deactivate();
       teamReplayViewer.deactivate();
@@ -951,7 +1001,8 @@ if (termiusHelperArgIndex >= 0) {
       // 아래 purgeSyncedCache 가 지운다.
       await sessionReplayService.purgeAllRecordings();
       activityLogRepository.clear();
-      // 팀 기록 대기열·녹화 올리기 상태·팀 녹화 캐시(팀 기록 폴더)도 지운다.
+      // 팀 기록 대기열·녹화 올리기 상태·팀 녹화 캐시(팀 기록 폴더)와 개인 기록 대기열·캐시도 지운다.
+      personalHistoryService.purgeLocalData();
       teamReplayUploads.deactivate();
       teamReplayViewer.deactivate();
       teamHistoryService.purgeLocalData();
@@ -961,6 +1012,7 @@ if (termiusHelperArgIndex >= 0) {
     }
     sessionReplayService.deactivate();
     activityLogRepository.deactivate();
+    personalHistoryService.deactivate();
     teamHistoryService.deactivate();
     teamReplayUploads.deactivate();
     teamReplayViewer.deactivate();
@@ -1048,6 +1100,7 @@ if (termiusHelperArgIndex >= 0) {
         },
       },
       teamHistoryService,
+      personalHistoryService,
     );
     registerNotificationsIpcHandlers(notificationService);
     await awsService.initializeManagedProfiles();
@@ -1139,6 +1192,7 @@ if (termiusHelperArgIndex >= 0) {
     const recordingsClosed = Promise.all([
       sessionReplayService.shutdown().then(() => teamReplayUploads.flushBeforeQuit(3000)),
       teamHistoryService.flushBeforeQuit(3000),
+      personalHistoryService.flushBeforeQuit(3000),
     ]);
     // 사이드카는 동기 종료라 비동기 정리 체인에 끼울 필요가 없다.
     rdpManager.shutdown();

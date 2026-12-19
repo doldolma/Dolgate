@@ -41,6 +41,7 @@ import type {
   SnippetRecord,
   AiProviderId,
   AiSettings,
+  PersonalHistorySettingsRecord,
   TerminalFontFamilyId,
   TerminalThemeId,
   RdpAwsSsmTarget,
@@ -67,7 +68,8 @@ import {
   normalizeJumpHostIds,
   normalizeSavedWorkspaceRecord,
   normalizeSftpBrowserColumnWidths,
-  normalizeTeamRole
+  normalizeTeamRole,
+  PERSONAL_HISTORY_SETTINGS_ID
 } from '@shared';
 import type { HostDetectedOs, SyncKind, TeamHostPrefsRecord, TeamRole, TeamWorkspacePrefsRecord } from '@shared';
 import { normalizeTeamHostPrefsRecord, normalizeTeamWorkspacePrefsRecord } from '@shared';
@@ -249,6 +251,11 @@ export interface DesktopStateFile {
     rdpDrivesByHostId: Record<string, RdpDriveShare[]>;
     /** 개발자 모드(기기 로컬). null 은 고른 적 없음 — 빌드에 따른 기본값을 쓴다(developer-mode.ts). */
     developerMode: boolean | null;
+    /**
+     * 개인 기록·리플레이 동기화 설정(계정 단위, 개인 볼트로 동기화 — 종류 historySettings). null 은 이 기기가 고른 적도
+     * 받은 적도 없음 — 꺼짐으로 보고, 올리지 않는다(새 기기의 기본값이 계정 설정을 덮어쓰지 않게).
+     */
+    personalHistory: PersonalHistorySettingsRecord | null;
     updatedAt: string;
   };
   terminal: {
@@ -763,6 +770,7 @@ function createDefaultStateFile(): DesktopStateFile {
       rdpMonitorsByHostId: {},
       rdpDrivesByHostId: {},
       developerMode: null,
+      personalHistory: null,
       updatedAt: timestamp
     },
     terminal: {
@@ -1033,6 +1041,29 @@ function normalizeStoredRdpMonitorsByHost(
     }
   }
   return result;
+}
+
+/**
+ * 개인 기록·리플레이 동기화 설정. 모양이 맞지 않으면 null(고른 적 없음 — 꺼짐, 올리지 않음)이다. 받은 레코드에도 같은
+ * 정규화를 쓴다(sync-service).
+ */
+export function normalizePersonalHistorySettings(value: unknown): PersonalHistorySettingsRecord | null {
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+  const record = value as Partial<PersonalHistorySettingsRecord>;
+  if (typeof record.enabled !== 'boolean' || typeof record.updatedAt !== 'string' || !record.updatedAt) {
+    return null;
+  }
+  const excluded = Array.isArray(record.excludedDeviceIds)
+    ? [...new Set(record.excludedDeviceIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))]
+    : [];
+  return {
+    id: PERSONAL_HISTORY_SETTINGS_ID,
+    enabled: record.enabled,
+    excludedDeviceIds: excluded,
+    updatedAt: record.updatedAt,
+  };
 }
 
 /**
@@ -1598,6 +1629,7 @@ function normalizeStateFile(value: unknown): DesktopStateFile {
       rdpMonitorsByHostId: normalizeStoredRdpMonitorsByHost(settings.rdpMonitorsByHostId),
       rdpDrivesByHostId: normalizeStoredRdpDrivesByHost(settings.rdpDrivesByHostId),
       developerMode: typeof settings.developerMode === 'boolean' ? settings.developerMode : null,
+      personalHistory: normalizePersonalHistorySettings(settings.personalHistory),
       updatedAt: typeof settings.updatedAt === 'string' ? settings.updatedAt : fallback.settings.updatedAt
     },
     terminal: {

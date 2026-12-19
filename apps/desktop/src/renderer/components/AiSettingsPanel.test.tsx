@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import type { AiSettings, CodexModel } from '@shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -17,6 +17,7 @@ const { storeState } = vi.hoisted(() => ({
     codexLogout: vi.fn(),
     getCodexUsage: vi.fn(),
     listCodexModels: vi.fn(),
+    listAnthropicModels: vi.fn(),
   },
 }));
 
@@ -44,12 +45,12 @@ function codexModel(overrides: Partial<CodexModel> & Pick<CodexModel, 'id'>): Co
   };
 }
 
-// codex 0.162.1 의 model/list 와 같은 모양. GPT-5.6-Sol 은 서버가 설명을 고친 경우를 흉내 낸다.
+// codex 0.179.0 의 model/list 와 같은 모양. GPT-5.6-Sol 은 서버가 설명을 고친 경우를 흉내 낸다.
 const LIVE_MODELS: CodexModel[] = [
   codexModel({
-    id: 'gpt-6.1-sol',
-    displayName: 'GPT-6.1-Sol',
-    description: 'Latest workhorse model for coding and everyday work.',
+    id: 'gpt-6.3-astra',
+    displayName: 'GPT-6.3-Astra',
+    description: 'Our most capable and intuitive model.',
     isDefault: true,
   }),
   codexModel({
@@ -65,9 +66,13 @@ const LIVE_MODELS: CodexModel[] = [
 ];
 
 describe('buildCodexModelOptions', () => {
-  it('uses the fallback list (0.162.1 catalog order) before model/list arrives', () => {
+  it('uses the fallback list (0.179.0 catalog order) before model/list arrives', () => {
     const fallbackIds = [
       'auto',
+      'gpt-6.3-astra',
+      'gpt-6.2-sol',
+      'gpt-6.2-astra',
+      'gpt-6.1-terra',
       'gpt-6.1-sol',
       'gpt-6-astra',
       'gpt-6-sol',
@@ -86,12 +91,12 @@ describe('buildCodexModelOptions', () => {
     expect(auto).toMatchObject({
       id: 'auto',
       descriptionKey: 'ai.model.autoDescriptionWithDefault',
-      descriptionParams: { model: 'GPT-6.1 Sol' },
+      descriptionParams: { model: 'GPT-6.3 Astra' },
     });
     expect(latest).toMatchObject({
-      id: 'gpt-6.1-sol',
-      label: 'GPT-6.1 Sol',
-      descriptionKey: 'ai.model.gpt61sol',
+      id: 'gpt-6.3-astra',
+      label: 'GPT-6.3 Astra',
+      descriptionKey: 'ai.model.gpt63astra',
     });
     expect(changed).toEqual({
       id: 'gpt-5.6-sol',
@@ -135,10 +140,10 @@ describe('AiSettingsPanel codex model select', () => {
     render(<AiSettingsPanel settings={CODEX_SETTINGS} onUpdateSettings={vi.fn()} />);
 
     expect(
-      await screen.findByRole('option', { name: 'Auto (권장) - Codex 권장 모델 자동 선택 (현재: GPT-6.1 Sol)' }),
+      await screen.findByRole('option', { name: 'Auto (권장) - Codex 권장 모델 자동 선택 (현재: GPT-6.3 Astra)' }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('option', { name: 'GPT-6.1 Sol - 코딩과 일상 작업을 위한 최신 주력 모델' }),
+      screen.getByRole('option', { name: 'GPT-6.3 Astra - 가장 뛰어나고 직관적인 모델' }),
     ).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'GPT-5.6 Sol - Retired workhorse model.' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'GPT-6.2-Nova - Brand new model.' })).toBeInTheDocument();
@@ -155,10 +160,81 @@ describe('AiSettingsPanel codex model select', () => {
     render(<AiSettingsPanel settings={CODEX_SETTINGS} onUpdateSettings={vi.fn()} />);
 
     expect(
-      await screen.findByRole('option', { name: 'GPT-5.6 Sol - 구세대 주력 모델' }),
+      await screen.findByRole('option', { name: 'GPT-5.6 Sol - 코딩과 일상 작업을 위한 레거시 모델' }),
     ).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: 'GPT-6 Astra - 가장 까다로운 작업을 위한 프론티어 모델' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'GPT-6.3 Astra - 가장 뛰어나고 직관적인 모델' })).toBeInTheDocument();
+    expect(
+      screen.getByRole('option', { name: 'GPT-6 Astra - 복잡한 코딩과 전문 작업을 위한 이전 세대 모델' }),
+    ).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: /GPT-5\.4/ })).not.toBeInTheDocument();
     expect(storeState.listCodexModels).not.toHaveBeenCalled();
+  });
+});
+
+const CLAUDE_SETTINGS: AiSettings = {
+  ...CODEX_SETTINGS,
+  providerId: 'anthropic',
+  model: 'claude-sonnet-4-5',
+};
+
+const CLAUDE_MODELS = [
+  { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5' },
+  { id: 'claude-haiku-5-5', displayName: 'Claude Haiku 5.5' },
+];
+
+describe('AiSettingsPanel claude model select', () => {
+  beforeEach(() => {
+    for (const fn of Object.values(storeState)) {
+      fn.mockReset();
+    }
+    storeState.getAiSearchKeyStatus.mockResolvedValue({ hasKey: false });
+  });
+
+  it('lets you pick a Claude model from the list fetched with the saved key', async () => {
+    storeState.getAiApiKeyStatus.mockResolvedValue({ hasKey: true });
+    storeState.listAnthropicModels.mockResolvedValue(CLAUDE_MODELS);
+
+    render(<AiSettingsPanel settings={CLAUDE_SETTINGS} onUpdateSettings={vi.fn()} />);
+
+    expect(
+      await screen.findByRole('option', { name: 'Claude Opus 5.5 (claude-opus-5-5)' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Claude Haiku 5.5 (claude-haiku-5-5)' })).toBeInTheDocument();
+    // 저장된 값이 목록에 없어도 지우지 않고 그대로 보여 준다.
+    expect(screen.getByRole('option', { name: '현재 설정값 - claude-sonnet-4-5' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('claude-sonnet-4-5');
+    expect(screen.queryByRole('textbox', { name: 'AI Model' })).not.toBeInTheDocument();
+  });
+
+  it('asks to choose a model when none is set yet', async () => {
+    storeState.getAiApiKeyStatus.mockResolvedValue({ hasKey: true });
+    storeState.listAnthropicModels.mockResolvedValue(CLAUDE_MODELS);
+
+    render(<AiSettingsPanel settings={{ ...CLAUDE_SETTINGS, model: '' }} onUpdateSettings={vi.fn()} />);
+
+    expect(await screen.findByRole('option', { name: '모델을 고르세요' })).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'AI Model' })).toHaveValue('');
+    expect(screen.queryByRole('option', { name: /현재 설정값/ })).not.toBeInTheDocument();
+  });
+
+  it('keeps the model as a text field without a saved key', async () => {
+    storeState.getAiApiKeyStatus.mockResolvedValue({ hasKey: false });
+
+    render(<AiSettingsPanel settings={CLAUDE_SETTINGS} onUpdateSettings={vi.fn()} />);
+
+    await waitFor(() => expect(storeState.getAiApiKeyStatus).toHaveBeenCalledWith('anthropic'));
+    expect(screen.getByRole('textbox', { name: 'AI Model' })).toHaveValue('claude-sonnet-4-5');
+    expect(storeState.listAnthropicModels).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the text field when the list cannot be fetched', async () => {
+    storeState.getAiApiKeyStatus.mockResolvedValue({ hasKey: true });
+    storeState.listAnthropicModels.mockRejectedValue(new Error('401'));
+
+    render(<AiSettingsPanel settings={CLAUDE_SETTINGS} onUpdateSettings={vi.fn()} />);
+
+    await waitFor(() => expect(storeState.listAnthropicModels).toHaveBeenCalled());
+    expect(screen.getByRole('textbox', { name: 'AI Model' })).toHaveValue('claude-sonnet-4-5');
+    expect(screen.queryByRole('combobox', { name: 'AI Model' })).not.toBeInTheDocument();
   });
 });

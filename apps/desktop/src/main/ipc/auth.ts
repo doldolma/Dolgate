@@ -99,6 +99,17 @@ export function registerAuthIpcHandlers(ctx: MainIpcContext): void {
       bootstrapAfterSuccess: false,
     });
   });
+  // 새 동기화 암호로 초기화 — 새 볼트까지 열리므로 끝나면 곧바로 동기화를 시작한다(이 기기 데이터를 새 키로 다시 올린다).
+  ipcMain.handle(
+    ipcChannels.auth.resetVaultWithPassphrase,
+    async (_event, passphrase: string) => {
+      await runVaultTransition(
+        ctx,
+        () => ctx.authService.resetVaultWithPassphrase(passphrase),
+        { bootstrapAfterSuccess: true },
+      );
+    },
+  );
   ipcMain.handle(
     ipcChannels.auth.migrateVault,
     async (_event, passphrase: string) => {

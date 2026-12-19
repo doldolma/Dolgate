@@ -132,8 +132,10 @@ import {
   MobileServerPublicKeyInfo,
   describeOversizedSyncRecords,
   postVaultReset,
+  postVaultResetWithKey,
   postVaultSetup,
   putVaultRewrap,
+  type VaultMutationResult,
   getVaultMutationTimeoutMessage,
   VAULT_MUTATION_TIMEOUT_MS,
   refreshAuthSession,
@@ -789,6 +791,14 @@ type VaultOperationContext = {
   serverUrl: string;
 };
 
+// 새 동기화 암호로 감싼 새 DEK. 서버에는 감싼 DEK·검증자·KDF 만 간다(DEK 원문은 이 폰에만).
+type NewVaultKey = {
+  dek: Uint8Array;
+  kdf: ReturnType<typeof createVaultKdfDescriptor>;
+  wrappedDekBase64: string;
+  dekVerifierBase64: string;
+};
+
 function hasCoherentVaultDescriptor(vault: MobileVaultState): vault is Extract<
   MobileVaultState,
   { status: 'unlocked' }
@@ -988,6 +998,8 @@ interface MobileAppState {
   setupVault: (passphrase: string) => Promise<void>;
   unlockVault: (passphrase: string) => Promise<void>;
   resetVault: () => Promise<void>;
+  /** 새 동기화 암호로 초기화 — 지우기와 새 암호 설정을 한 번에 한다(다른 기기가 "암호 없음" 사이를 보지 않게). */
+  resetVaultWithPassphrase: (passphrase: string) => Promise<void>;
   /**
    * 동기화 암호를 초기화하면 빠질 팀들(초기화 확인 창의 안내). 서버 목록을 먼저 본다 — 혼자인 팀을 가리고, 이 폰이 아직 모르는
    * 팀도 알린다. 잠겨 있어도 된다(접근 토큰만 쓴다). 못 읽으면 이 폰이 아는 팀이고 혼자인지는 모른다.
@@ -1367,6 +1379,31 @@ function createAppStateStorage<S>(): PersistStorage<S> {
   };
 }
 let appStateSubscription: { remove: () => void } | null = null;
+// 다른 기기가 예전 방식(지우기 → 나중에 새 암호)으로 초기화해 "설정"(setup-required)에 섰을 때, 그 기기가 새 암호를 정했는지 다시
+// 묻는 간격(밀리초) — 데스크톱 auth-service 와 같다. 볼트가 없으면 동기화가 멈춰 알림을 못 받기 때문이다. 마지막 값을 반복하고,
+// 시작한 지 VAULT_REAPPEARANCE_WINDOW_MS 가 지나면 멈춘다. 그 뒤에는 앞으로 돌아올 때 다시 시작한다(폰은 내렸다 올리는 일이 잦다).
+const VAULT_REAPPEARANCE_DELAYS_MS = [2_000, 3_000, 5_000, 10_000, 15_000];
+const VAULT_REAPPEARANCE_WINDOW_MS = 10 * 60_000;
+let vaultReappearanceTimer: ReturnType<typeof setTimeout> | null = null;
+let vaultReappearanceStartedAt = 0;
+let vaultReappearanceAttempt = 0;
+// 다른 기기의 초기화를 알아채 "설정"에 서 있는 동안만 켜진다 — 앞으로 돌아올 때 다시 물을지 정한다.
+let vaultResetNoticedElsewhere = false;
+let startVaultReappearanceCheck: (() => void) | null = null;
+
+function stopVaultReappearanceCheck(): void {
+  if (vaultReappearanceTimer) {
+    clearTimeout(vaultReappearanceTimer);
+    vaultReappearanceTimer = null;
+  }
+  vaultReappearanceStartedAt = 0;
+  vaultReappearanceAttempt = 0;
+}
+
+function forgetVaultResetElsewhere(): void {
+  vaultResetNoticedElsewhere = false;
+  stopVaultReappearanceCheck();
+}
 let pendingServerKeyResolver: ((accepted: boolean) => void) | null = null;
 let pendingCredentialResolver:
   | ((value: HostSecretInput | null) => void)
@@ -1506,6 +1543,9 @@ function ensureSyncLifecycle(): void {
     appStateSubscription = AppState.addEventListener('change', nextState => {
       if (nextState === 'active') {
         const state = useMobileAppStore.getState();
+        if (vaultResetNoticedElsewhere && state.vault.status === 'setup-required') {
+          startVaultReappearanceCheck?.();
+        }
         // 로그아웃·잠김 상태에서는 맞추지 않는다.
         if (shouldPollSync(state)) {
           // 비밀 복원이 실패한 채였다면 여기서 다시 시도한다. 복원 전에는 루프가 서지 않으므로, 이 한 줄이 없으면 앱을
@@ -3114,6 +3154,14 @@ export const useMobileAppStore = create<MobileAppState>()(
             errorMessage: sameKey ? t('store.syncDecryptFailed') : t('store.vaultResetElsewhere'),
           },
         }));
+        // 볼트가 있던 폰이 "볼트 없음"을 받았다 = 다른 기기가 지우기만 하고 아직 새 암호를 정하지 않았다. 정하면 곧 알아채게 한다.
+        if (
+          reconciled?.status === 'setup-required' &&
+          (before.status === 'unlocked' || before.status === 'locked')
+        ) {
+          vaultResetNoticedElsewhere = true;
+          startVaultReappearanceCheck?.();
+        }
       };
 
       const handleSyncLoopStop = async (stop: SyncStop) => {
@@ -8165,9 +8213,247 @@ export const useMobileAppStore = create<MobileAppState>()(
         } catch {}
       };
 
+      // "설정"에 선 채로 세션을 다시 받아 새 볼트가 생겼는지 본다. 그 사이 이 폰에서 볼트를 만들었거나 상태가 바뀌었으면
+      // 덮지 않는다(설정 직후 DEK 를 저장하기 전에 판정하면 잠금으로 잘못 덮을 수 있다).
+      const recheckVaultReappearance = async (): Promise<void> => {
+        const session = get().auth.session;
+        if (!session || get().auth.status !== 'authenticated') {
+          return;
+        }
+        try {
+          const refreshed = await acceptAuthSession(
+            await refreshAuthSession(get().settings.serverUrl, session),
+          );
+          const nextVault = await resolveStoredVaultState(refreshed);
+          if (get().vault.status !== 'setup-required') {
+            return;
+          }
+          set({
+            auth: {
+              status: 'authenticated',
+              session: refreshed,
+              offline: null,
+              errorMessage: null,
+            },
+            vault: nextVault,
+          });
+        } catch {}
+      };
+
+      const scheduleVaultReappearanceCheck = (): void => {
+        const index = Math.min(
+          vaultReappearanceAttempt,
+          VAULT_REAPPEARANCE_DELAYS_MS.length - 1,
+        );
+        const delay = VAULT_REAPPEARANCE_DELAYS_MS[index] ?? 15_000;
+        if (Date.now() + delay - vaultReappearanceStartedAt > VAULT_REAPPEARANCE_WINDOW_MS) {
+          stopVaultReappearanceCheck();
+          return;
+        }
+        vaultReappearanceAttempt += 1;
+        vaultReappearanceTimer = setTimeout(() => {
+          vaultReappearanceTimer = null;
+          if (get().vault.status !== 'setup-required') {
+            forgetVaultResetElsewhere();
+            return;
+          }
+          void recheckVaultReappearance().then(() => {
+            if (get().vault.status !== 'setup-required') {
+              forgetVaultResetElsewhere();
+              return;
+            }
+            if (!vaultReappearanceTimer && vaultReappearanceStartedAt > 0) {
+              scheduleVaultReappearanceCheck();
+            }
+          });
+        }, delay);
+      };
+
+      startVaultReappearanceCheck = () => {
+        stopVaultReappearanceCheck();
+        vaultReappearanceStartedAt = Date.now();
+        vaultReappearanceAttempt = 0;
+        scheduleVaultReappearanceCheck();
+      };
+
+      // 새 DEK 를 만들어 새 동기화 암호로 감싼다(설정과 "새 암호로 초기화"가 같이 쓴다).
+      const createNewVaultKey = async (passphrase: string): Promise<NewVaultKey> => {
+        assertVaultPassphrase(passphrase);
+        const dek = createVaultDek();
+        const kdf = createVaultKdfDescriptor();
+        const kek = await deriveVaultKek(nativeArgon2idDerive, passphrase, kdf);
+        return {
+          dek,
+          kdf,
+          wrappedDekBase64: wrapVaultDek(dek, kek),
+          dekVerifierBase64: computeVaultDekVerifier(dek),
+        };
+      };
+
+      // 새 볼트 설정(POST /auth/vault). 409 면 다른 기기가 먼저 설정했다 — 세션을 갱신해 잠금해제로 간다.
+      const postNewVault = async (
+        key: NewVaultKey,
+        expectedEpoch: number,
+        operationContext: VaultOperationContext,
+      ): Promise<VaultMutationResult> => {
+        try {
+          return await callWithFreshAccessToken(
+            accessToken =>
+              postVaultSetup(operationContext.serverUrl, accessToken, {
+                wrappedDekBase64: key.wrappedDekBase64,
+                dekVerifierBase64: key.dekVerifierBase64,
+                kdf: key.kdf,
+                expectedEpoch,
+              }),
+            operationContext,
+          );
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 409) {
+            await refreshSessionAndResolveVault();
+          }
+          throw error;
+        }
+      };
+
+      // 서버가 받아들인 새 볼트로 연다 — DEK 를 저장하고 unlocked 로 바꾼 뒤 세션 descriptor 를 맞추고 동기화를 시작한다.
+      const adoptCreatedVault = async (
+        key: NewVaultKey,
+        mutation: VaultMutationResult,
+        operationContext: VaultOperationContext,
+        cacheOwner: ReturnType<typeof createVaultCacheOwner>,
+      ): Promise<void> => {
+        const { kdf, wrappedDekBase64, dekVerifierBase64 } = key;
+        const epoch = mutation.epoch ?? 0;
+        const wrapRevision = mutation.wrapRevision ?? 0;
+        const dekBase64 = fromByteArray(key.dek);
+        forgetVaultResetElsewhere();
+        // 볼트 세대의 경계 — 돌던 루프를 멈춘다(새 키·세대로 다시 선다). 새 세대의 첫 받기는 통째라, 이 기기에 남은 로컬
+        // 데이터(초기화 전의 것)는 서버에 없는 것으로 잡혀 새 DEK 로 다시 올라간다 — 데스크톱과 같은 자연 복구.
+        mobileSync?.stop();
+        set({
+          vault: {
+            status: 'unlocked',
+            dekBase64,
+            wrappedDekBase64,
+            kdf,
+            epoch,
+            wrapRevision,
+            owner: cacheOwner,
+            dekVerifierBase64,
+          },
+        });
+        await saveStoredVaultDek(dekBase64, epoch, cacheOwner, {
+          wrappedDekBase64,
+          kdf,
+          dekVerifierBase64,
+          wrapRevision,
+        }).catch(error => {
+          assertVaultOperationContext(operationContext);
+          console.warn('Failed to persist the mobile vault cache.', error);
+          set(state => ({
+            auth: {
+              ...state.auth,
+              errorMessage: t('store.vaultKeyStoreFailed'),
+            },
+          }));
+        });
+        assertVaultOperationContext(operationContext);
+        // 알고 있는 값으로 저장 세션 descriptor 를 즉시 합성(아래 refresh 실패 대비).
+        await persistSynthesizedVaultDescriptor();
+        assertVaultOperationContext(operationContext);
+
+        // 세션 descriptor 를 v2(새 epoch/verifier)로 갱신해 저장 세션과 캐시를 맞춘다.
+        // 갱신 전에 낡은 descriptor 가 와도 epoch 규칙(내 epoch 보다 낮으면 무시)이
+        // 방금 만든 DEK 를 보호한다. 실패해도 다음 refresh 에서 따라오므로 무해하다.
+        const setupSession = get().auth.session;
+        if (setupSession) {
+          try {
+            const refreshed = await acceptAuthSession(
+              await refreshAuthSession(
+                operationContext.serverUrl,
+                setupSession,
+              ),
+            );
+            set({
+              auth: {
+                status: 'authenticated',
+                session: refreshed,
+                offline: null,
+                errorMessage: null,
+              },
+            });
+          } catch {}
+        }
+        assertVaultOperationContext(operationContext);
+        await startSyncForSession();
+      };
+
+      const vaultEpochForReset = (): number => {
+        const currentVault = get().vault;
+        return 'epoch' in currentVault
+          ? currentVault.epoch
+          : (get().auth.session?.vaultBootstrap.epoch ?? 0);
+      };
+
+      // 초기화 요청. 세대가 어긋나면(다른 기기가 먼저 바꿈) 409 — 세션을 갱신해 지금 볼트로 다시 판정한다.
+      const requestVaultReset = async (
+        operationContext: VaultOperationContext,
+        run: (accessToken: string) => Promise<VaultMutationResult>,
+      ): Promise<VaultMutationResult> => {
+        let mutation: VaultMutationResult;
+        try {
+          mutation = await callWithFreshAccessToken(run, operationContext);
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 409) {
+            await refreshSessionAndResolveVault().catch(() => undefined);
+          }
+          throw error;
+        }
+        assertVaultOperationContext(operationContext);
+        return mutation;
+      };
+
+      // 서버가 지우기만 한 뒤의 이 폰 정리 — "설정"(version 0) 상태로 두고 옛 DEK·팀 것을 버린다.
+      const applyLocalVaultReset = async (
+        mutation: VaultMutationResult,
+        operationContext: VaultOperationContext,
+      ): Promise<void> => {
+        const currentAuth = get().auth;
+        const currentSession = currentAuth.session;
+        const previousEpoch = currentSession?.vaultBootstrap.epoch ?? 0;
+        const epoch = mutation.epoch ?? previousEpoch + 1;
+        const resetSession = currentSession
+          ? {
+              ...currentSession,
+              vaultBootstrap: { version: 0 as const, epoch },
+            }
+          : null;
+        // 초기화로 볼트 세대가 바뀌었다 — 돌던 루프를 멈춘다. 재설정 뒤 새 세대의 첫 받기는 통째다(커서의 세대가 다르다).
+        mobileSync?.stop();
+        set(state => ({
+          vault: { status: 'setup-required', epoch },
+          ...(resetSession
+            ? { auth: { ...state.auth, session: resetSession } }
+            : {}),
+        }));
+        // 서버 reset은 이미 커밋됐다. 이후 Keychain/세션 캐시 정리는 best effort로
+        // 처리해 로컬 IO 오류가 성공한 reset을 실패처럼 보이게 하지 않는다.
+        await Promise.allSettled([
+          clearStoredVaultDek(),
+          resetSession
+            ? saveStoredAuthSession(resetSession)
+            : Promise.resolve(),
+          // 서버는 볼트를 초기화한 사람을 모든 팀에서 뺐다 — 팀 키도 옛 DEK 로 감싼 것이라 못 연다. 폰의 팀
+          // 것도 지운다(다시 들어오려면 링크로). 팀마다 빠진 팀과 같이 닫으므로 그 팀 기록 대기열도 버려진다.
+          teamSync?.purge() ?? Promise.resolve(),
+        ]);
+        assertVaultOperationContext(operationContext);
+      };
+
       // 로그아웃·회원 탈퇴가 공유하는 로컬 정리 — keychain 자격증명과 메모리 상태를 모두 비운다.
       const resetToSignedOutState = async () => {
         mobileSync?.stop();
+        forgetVaultResetElsewhere();
         await Promise.allSettled([
           clearStoredAuthSession(),
           clearStoredSecrets(),
@@ -8627,6 +8913,8 @@ export const useMobileAppStore = create<MobileAppState>()(
             throw new Error(t('store.vaultAlreadySet'));
           }
           assertVaultPassphrase(passphrase);
+          // 이 폰에서 새 암호를 만든다 — 다시 묻기는 멈춘다(설정 도중 판정이 끼어들지 않게).
+          stopVaultReappearanceCheck();
           const ownerSession = get().auth.session;
           if (!ownerSession) {
             throw new Error(t('store.signInRequired'));
@@ -8636,109 +8924,21 @@ export const useMobileAppStore = create<MobileAppState>()(
             ownerSession,
             operationContext.serverUrl,
           );
-
-          const dek = createVaultDek();
-          const kdf = createVaultKdfDescriptor();
-          const kek = await deriveVaultKek(
-            nativeArgon2idDerive,
-            passphrase,
-            kdf,
+          const key = await createNewVaultKey(passphrase);
+          assertVaultOperationContext(operationContext);
+          const mutation = await postNewVault(
+            key,
+            setupState.epoch,
+            operationContext,
           );
-          const wrappedDekBase64 = wrapVaultDek(dek, kek);
-          const dekVerifierBase64 = computeVaultDekVerifier(dek);
           assertVaultOperationContext(operationContext);
-
-          let epoch = 0;
-          let wrapRevision = 0;
-          try {
-            const mutation = await callWithFreshAccessToken(
-              accessToken =>
-                postVaultSetup(operationContext.serverUrl, accessToken, {
-                  wrappedDekBase64,
-                  dekVerifierBase64,
-                  kdf,
-                  expectedEpoch: setupState.epoch,
-                }),
-              operationContext,
-            );
-            epoch = mutation.epoch ?? 0;
-            wrapRevision = mutation.wrapRevision ?? 0;
-          } catch (error) {
-            if (error instanceof ApiError && error.status === 409) {
-              // 다른 기기가 먼저 설정했다 — 세션을 갱신해 descriptor 를 받아
-              // 잠금해제 플로우로 전환한다.
-              await refreshSessionAndResolveVault();
-            }
-            throw error;
-          }
-          assertVaultOperationContext(operationContext);
-
-          const dekBase64 = fromByteArray(dek);
-          // 볼트 세대의 경계 — 돌던 루프를 멈춘다(새 키·세대로 다시 선다). 새 세대의 첫 받기는 통째라, 이 기기에 남은 로컬
-          // 데이터(초기화 전의 것)는 서버에 없는 것으로 잡혀 새 DEK 로 다시 올라간다 — 데스크톱과 같은 자연 복구.
-          mobileSync?.stop();
-          set({
-            vault: {
-              status: 'unlocked',
-              dekBase64,
-              wrappedDekBase64,
-              kdf,
-              epoch,
-              wrapRevision,
-              owner: cacheOwner,
-              dekVerifierBase64,
-            },
-          });
-          await saveStoredVaultDek(dekBase64, epoch, cacheOwner, {
-            wrappedDekBase64,
-            kdf,
-            dekVerifierBase64,
-            wrapRevision,
-          }).catch(error => {
-            assertVaultOperationContext(operationContext);
-            console.warn('Failed to persist the mobile vault cache.', error);
-            set(state => ({
-              auth: {
-                ...state.auth,
-                errorMessage: t('store.vaultKeyStoreFailed'),
-              },
-            }));
-          });
-          assertVaultOperationContext(operationContext);
-          // 알고 있는 값으로 저장 세션 descriptor 를 즉시 합성(아래 refresh 실패 대비).
-          await persistSynthesizedVaultDescriptor();
-          assertVaultOperationContext(operationContext);
-
-          // 세션 descriptor 를 v2(새 epoch/verifier)로 갱신해 저장 세션과 캐시를 맞춘다.
-          // 갱신 전에 낡은 descriptor 가 와도 epoch 규칙(내 epoch 보다 낮으면 무시)이
-          // 방금 만든 DEK 를 보호한다. 실패해도 다음 refresh 에서 따라오므로 무해하다.
-          const setupSession = get().auth.session;
-          if (setupSession) {
-            try {
-              const refreshed = await acceptAuthSession(
-                await refreshAuthSession(
-                  operationContext.serverUrl,
-                  setupSession,
-                ),
-              );
-              set({
-                auth: {
-                  status: 'authenticated',
-                  session: refreshed,
-                  offline: null,
-                  errorMessage: null,
-                },
-              });
-            } catch {}
-          }
-          assertVaultOperationContext(operationContext);
-          await startSyncForSession();
+          await adoptCreatedVault(key, mutation, operationContext, cacheOwner);
         },
         // 동기화 암호 입력(새 기기 로그인) — 암호가 틀리면 GCM 인증 실패로 unwrap 이
         // 던져진다. 성공하면 DEK 를 keychain 에 캐시해 재입력을 없앤다.
         unlockVault: async (passphrase: string) => {
-          const vault = get().vault;
-          if (vault.status !== 'locked') {
+          const lockedAtStart = get().vault;
+          if (lockedAtStart.status !== 'locked') {
             return;
           }
           const ownerSession = get().auth.session;
@@ -8751,15 +8951,41 @@ export const useMobileAppStore = create<MobileAppState>()(
             operationContext.serverUrl,
           );
 
-          let dek: Uint8Array;
-          try {
-            const kek = await deriveVaultKek(
-              nativeArgon2idDerive,
-              passphrase,
-              vault.kdf,
-            );
-            dek = unwrapVaultDek(vault.wrappedDekBase64, kek);
-          } catch {
+          const tryUnwrap = async (
+            locked: Extract<MobileVaultState, { status: 'locked' }>,
+          ): Promise<Uint8Array | null> => {
+            try {
+              const kek = await deriveVaultKek(
+                nativeArgon2idDerive,
+                passphrase,
+                locked.kdf,
+              );
+              return unwrapVaultDek(locked.wrappedDekBase64, kek);
+            } catch {
+              return null;
+            }
+          };
+          let vault = lockedAtStart;
+          let dek = await tryUnwrap(vault);
+          if (!dek) {
+            // 잠긴 동안 다른 기기가 동기화 암호를 바꿨을 수 있다(같은 DEK 를 새 암호로 다시 감쌈) — 이 폰은 로그인 때 받은 옛
+            // 감싼 키를 들고 있어 새 암호로는 못 푼다. 세션을 한 번 다시 받아 감싼 키가 바뀌었으면 그것으로 한 번 더 풀어 본다.
+            // 같으면 정말 틀린 암호다. 그 사이 볼트가 잠금이 아니게 됐으면(다른 기기의 초기화 등) 그 화면으로 넘어간다.
+            await refreshSessionAndResolveVault().catch(() => undefined);
+            assertVaultOperationContext(operationContext);
+            const latest = get().vault;
+            if (latest.status !== 'locked') {
+              return;
+            }
+            if (
+              latest.wrappedDekBase64 !== vault.wrappedDekBase64 ||
+              latest.wrapRevision !== vault.wrapRevision
+            ) {
+              vault = latest;
+              dek = await tryUnwrap(vault);
+            }
+          }
+          if (!dek) {
             throw new Error(t('store.vaultPassphraseWrong'));
           }
           assertVaultOperationContext(operationContext);
@@ -8989,60 +9215,53 @@ export const useMobileAppStore = create<MobileAppState>()(
         // 자연 복구 경로가 된다(모바일이 유일 기기여도 데이터가 살아남는다).
         resetVault: async () => {
           const operationContext = captureVaultOperationContext();
-          const currentVault = get().vault;
-          const expectedEpoch =
-            'epoch' in currentVault
-              ? currentVault.epoch
-              : (get().auth.session?.vaultBootstrap.epoch ?? 0);
-          let mutation;
-          try {
-            mutation = await callWithFreshAccessToken(
-              accessToken =>
-                postVaultReset(
-                  operationContext.serverUrl,
-                  accessToken,
-                  expectedEpoch,
-                ),
-              operationContext,
-            );
-          } catch (error) {
-            if (error instanceof ApiError && error.status === 409) {
-              await refreshSessionAndResolveVault().catch(() => undefined);
-            }
-            throw error;
+          const expectedEpoch = vaultEpochForReset();
+          const mutation = await requestVaultReset(operationContext, accessToken =>
+            postVaultReset(operationContext.serverUrl, accessToken, expectedEpoch),
+          );
+          await applyLocalVaultReset(mutation, operationContext);
+        },
+        // 새 동기화 암호로 초기화 — 지우기와 새 볼트 설정을 요청 한 번으로 한다. 두 번에 나누면 그 사이에 다른 기기가
+        // "볼트 없음"을 보고 갓 가입한 계정처럼 새 암호를 만들라는 화면을 띄운다. 이 기능을 모르는 옛 서버는 지우기만
+        // 하고 wrapRevision 없이 답하므로, 그때는 같은 새 키로 설정을 바로 이어서 보낸다.
+        resetVaultWithPassphrase: async (passphrase: string) => {
+          assertVaultPassphrase(passphrase);
+          const ownerSession = get().auth.session;
+          if (!ownerSession) {
+            throw new Error(t('store.signInRequired'));
           }
+          const operationContext = captureVaultOperationContext();
+          const cacheOwner = createVaultCacheOwner(
+            ownerSession,
+            operationContext.serverUrl,
+          );
+          const key = await createNewVaultKey(passphrase);
           assertVaultOperationContext(operationContext);
-
-          const currentAuth = get().auth;
-          const currentSession = currentAuth.session;
-          const previousEpoch = currentSession?.vaultBootstrap.epoch ?? 0;
-          const epoch = mutation.epoch ?? previousEpoch + 1;
-          const resetSession = currentSession
-            ? {
-                ...currentSession,
-                vaultBootstrap: { version: 0 as const, epoch },
-              }
-            : null;
-          // 초기화로 볼트 세대가 바뀌었다 — 돌던 루프를 멈춘다. 재설정 뒤 새 세대의 첫 받기는 통째다(커서의 세대가 다르다).
-          mobileSync?.stop();
-          set(state => ({
-            vault: { status: 'setup-required', epoch },
-            ...(resetSession
-              ? { auth: { ...state.auth, session: resetSession } }
-              : {}),
-          }));
-          // 서버 reset은 이미 커밋됐다. 이후 Keychain/세션 캐시 정리는 best effort로
-          // 처리해 로컬 IO 오류가 성공한 reset을 실패처럼 보이게 하지 않는다.
-          await Promise.allSettled([
-            clearStoredVaultDek(),
-            resetSession
-              ? saveStoredAuthSession(resetSession)
-              : Promise.resolve(),
-            // 서버는 볼트를 초기화한 사람을 모든 팀에서 뺐다 — 팀 키도 옛 DEK 로 감싼 것이라 못 연다. 폰의 팀
-            // 것도 지운다(다시 들어오려면 링크로). 팀마다 빠진 팀과 같이 닫으므로 그 팀 기록 대기열도 버려진다.
-            teamSync?.purge() ?? Promise.resolve(),
-          ]);
+          const expectedEpoch = vaultEpochForReset();
+          const mutation = await requestVaultReset(operationContext, accessToken =>
+            postVaultResetWithKey(operationContext.serverUrl, accessToken, {
+              wrappedDekBase64: key.wrappedDekBase64,
+              dekVerifierBase64: key.dekVerifierBase64,
+              kdf: key.kdf,
+              expectedEpoch,
+            }),
+          );
+          if (mutation.wrapRevision !== null) {
+            // 새 볼트까지 만들어졌다. 서버는 모든 팀에서 뺐다 — 옛 DEK 로 감싼 팀 키는 못 여니 폰의 팀 것도 지운다.
+            mobileSync?.stop();
+            await Promise.allSettled([teamSync?.purge() ?? Promise.resolve()]);
+            assertVaultOperationContext(operationContext);
+            await adoptCreatedVault(key, mutation, operationContext, cacheOwner);
+            return;
+          }
+          await applyLocalVaultReset(mutation, operationContext);
+          const resetState = get().vault;
+          if (resetState.status !== 'setup-required') {
+            return;
+          }
+          const created = await postNewVault(key, resetState.epoch, operationContext);
           assertVaultOperationContext(operationContext);
+          await adoptCreatedVault(key, created, operationContext, cacheOwner);
         },
         // 동기화 암호 변경(rewrap) — DEK 는 그대로라 데이터 재암호화도, 다른 기기의
         // 재입력도 필요 없다.
@@ -11413,6 +11632,7 @@ export function registerSftpRuntimeForTests(
 
 export function resetMobileStoreRuntimeForTests(): void {
   resetSyncedTailnetRuntimeForTests();
+  forgetVaultResetElsewhere();
   teamVaultStore = createTeamVaultStore(AsyncStorage);
   persistedStateUnreadable = false;
   initializePromise = null;

@@ -69,7 +69,7 @@ import {
 } from './database';
 import { encodeSecretForStorage, SecretStore } from './secret-store';
 import { AuthService, type AuthSyncContext } from './auth-service';
-import { getDesktopStateStorage } from './state-storage';
+import { getDesktopStateStorage, normalizePersonalHistorySettings } from './state-storage';
 import { createDesktopServerInfoReader } from './server-info';
 import { isDeveloperModeOn } from './developer-mode';
 import {
@@ -249,6 +249,7 @@ function emptySyncPayload(): SyncPayloadV2 {
     preferences: [],
     awsProfiles: [],
     tailnets: [],
+    historySettings: [],
   };
 }
 
@@ -269,7 +270,8 @@ export function normalizeSyncPayload(
     tailnets: Array.isArray(payload?.tailnets) ? payload.tailnets : [],
     preferences: Array.isArray(payload?.preferences) ? payload.preferences : [],
     awsProfiles:
-      includeAwsProfiles && Array.isArray(payload?.awsProfiles) ? payload.awsProfiles : []
+      includeAwsProfiles && Array.isArray(payload?.awsProfiles) ? payload.awsProfiles : [],
+    historySettings: Array.isArray(payload?.historySettings) ? payload.historySettings : []
   };
 }
 
@@ -480,6 +482,10 @@ export class SyncService {
   private counted: Map<string, PushCandidate> | null = null;
   private onAppliedSnapshot: (() => void | Promise<void>) | null = null;
   private onPurgedSyncedCache: (() => void | Promise<void>) | null = null;
+  // 개인 기록·리플레이 동기화 설정을 다른 기기에서 받아 바꿨다(personal-history-service 가 올리기를 켜고 끈다).
+  private onHistorySettingsChanged: (() => void) | null = null;
+  // 동기화 한 판이 끝났다(볼트가 열려 맞췄다) — 개인 기록이 기다리던 것을 보내 본다.
+  private onSyncIdle: (() => void) | null = null;
 
   constructor(
     private readonly authService: AuthService,
@@ -604,10 +610,10 @@ export class SyncService {
     const candidates = await this.collectPushCandidates(awsProfilesServerSupport);
     const payload = emptySyncPayload();
     for (const candidate of candidates) {
-      payload[candidate.kind].push(this.toSyncRecord(candidate, context.vaultKeyBase64));
+      (payload[candidate.kind] ??= []).push(this.toSyncRecord(candidate, context.vaultKeyBase64));
     }
     for (const tombstone of this.listSyncableDeletions(awsProfilesServerSupport)) {
-      payload[tombstone.kind].push({
+      (payload[tombstone.kind] ??= []).push({
         id: tombstone.recordId,
         encrypted_payload: '',
         updated_at: tombstone.deletedAt,
@@ -644,6 +650,13 @@ export class SyncService {
     this.tailnets.replaceAll([]);
     this.awsProfiles.replaceAll([]);
     this.settings.clearSyncedTerminalPreferences();
+    // 개인 기록 동기화 설정도 계정의 것이다 — 남기면 다음에 들어온 계정에 켜짐이 그대로 올라간다.
+    if (this.stateStorage.getState().settings.personalHistory) {
+      this.stateStorage.updateState((state) => {
+        state.settings.personalHistory = null;
+      });
+      this.onHistorySettingsChanged?.();
+    }
     this.outbox.clearAll();
     this.stateStorage.updateSyncPosition(PERSONAL_VAULT, (position) => {
       position.cursor = null;
@@ -792,6 +805,7 @@ export class SyncService {
         void Promise.resolve(this.onAppliedSnapshot?.()).catch(() => undefined);
       },
       onIdle: () => {
+        this.onSyncIdle?.();
         if (this.droppedInPass) {
           // 이 판에서 못 올린 레코드(너무 큼·거절)를 알렸다 — 판이 끝났다고 그 알림을 지우지 않는다(다음 판까지 둔다).
           this.droppedInPass = false;
@@ -1064,6 +1078,7 @@ export class SyncService {
   ): boolean {
     let applied = 0;
     let duplicateGroupIds: string[] = [];
+    let historySettingsChanged = false;
     const revived = new Set(revivedDeletions.map((entry) => `${entry.kind}:${entry.recordId}:${entry.deletedAt}`));
     this.stateStorage.updateState((state) => {
       const byId = <T extends { id: string }>(records: readonly T[]) => new Map(records.map((record) => [record.id, record]));
@@ -1095,6 +1110,9 @@ export class SyncService {
         }
         if (kind === 'preferences') {
           return state.terminal.globalThemeUpdatedAt ?? null;
+        }
+        if (kind === 'historySettings') {
+          return state.settings.personalHistory?.updatedAt ?? null;
         }
         return plain[kind]?.get(id)?.updatedAt ?? null;
       };
@@ -1166,6 +1184,12 @@ export class SyncService {
             const preferences = value as TerminalPreferencesRecord | null;
             state.terminal.globalThemeId = preferences?.globalTerminalThemeId ?? 'system';
             state.terminal.globalThemeUpdatedAt = preferences?.updatedAt ?? nowIso();
+            break;
+          }
+          case 'historySettings': {
+            // 개인 기록·리플레이 동기화 설정(계정 단위). 지워졌으면(재설정 뒤 등) 고른 적 없음으로 돌린다 — 꺼짐.
+            state.settings.personalHistory = value ? normalizePersonalHistorySettings(value) : null;
+            historySettingsChanged = true;
             break;
           }
           case 'secrets': {
@@ -1243,7 +1267,20 @@ export class SyncService {
     if (duplicateGroupIds.length > 0) {
       this.outbox.upsertDeletions('groups', duplicateGroupIds);
     }
+    if (historySettingsChanged) {
+      this.onHistorySettingsChanged?.();
+    }
     return applied > 0;
+  }
+
+  /** 다른 기기에서 개인 기록·리플레이 동기화 설정을 받아 바꿨을 때 부른다. */
+  setHistorySettingsChangedHandler(handler: (() => void) | null): void {
+    this.onHistorySettingsChanged = handler;
+  }
+
+  /** 동기화 한 판이 끝날 때마다 부른다. */
+  setOnSyncIdle(handler: (() => void) | null): void {
+    this.onSyncIdle = handler;
   }
 
   private toSyncRecord(candidate: PushCandidate, vaultKeyBase64: string): SyncRecord {
@@ -1286,6 +1323,12 @@ export class SyncService {
     for (const record of this.tailnets.listPayloads()) add('tailnets', record.id, record.updatedAt, record);
     const preferences = this.settings.getSyncedTerminalPreferences();
     add('preferences', preferences.id, preferences.updatedAt, preferences);
+    // 개인 기록·리플레이 동기화 설정 — 이 기기가 고르거나 받은 적이 있을 때만 올린다. 고른 적 없는 새 기기가 기본값(꺼짐)을
+    // 더 새 시각으로 올려 계정 설정을 덮어쓰지 않게.
+    const historySettings = this.stateStorage.getState().settings.personalHistory;
+    if (historySettings) {
+      add('historySettings', historySettings.id, historySettings.updatedAt, historySettings);
+    }
     if (this.shouldSyncAwsProfiles(awsProfilesServerSupport)) {
       for (const record of this.awsProfiles.listPayloads()) add('awsProfiles', record.id, record.updatedAt, record);
     }
@@ -1362,4 +1405,5 @@ type SyncRecordKind =
   | 'workspaces'
   | 'preferences'
   | 'awsProfiles'
-  | 'tailnets';
+  | 'tailnets'
+  | 'historySettings';

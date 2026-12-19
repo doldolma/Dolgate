@@ -87,6 +87,18 @@ type serverInfoCapabilities struct {
 	Vault    serverInfoVaultCapabilities   `json:"vault"`
 	Auth     serverInfoAuthCapabilities    `json:"auth"`
 	Teams    serverInfoTeamsCapabilities   `json:"teams"`
+	History  serverInfoHistoryCapabilities `json:"history"`
+}
+
+// serverInfoHistoryCapabilities 는 개인 기록·녹화 API(/me/history)와 계정마다의 한도다(바이트). 없으면(옛 서버)
+// 앱은 개인 기록·녹화를 올리지 않는다.
+type serverInfoHistoryCapabilities struct {
+	Enabled                    bool  `json:"enabled"`
+	EventMaxCount              int64 `json:"eventMaxCount"`
+	ReplayMaxCount             int64 `json:"replayMaxCount"`
+	ReplayMaxBytes             int64 `json:"replayMaxBytes"`
+	ReplayMaxBytesPerRecording int64 `json:"replayMaxBytesPerRecording"`
+	SegmentMaxBytes            int64 `json:"segmentMaxBytes"`
 }
 
 // serverInfoTeamsCapabilities: 팀 볼트 API(/teams, /invite)가 있는가. 없으면 앱은 팀 메뉴를 숨긴다 —
@@ -228,6 +240,29 @@ type vaultSetupRequest struct {
 
 type vaultResetRequest struct {
 	ExpectedEpoch *int64 `json:"expectedEpoch"`
+	// 아래는 새 동기화 암호로 감싼 새 DEK 다(선택, 모양은 설정 POST 와 같다). 있으면 초기화와 새 볼트 설정을 한
+	// 트랜잭션에서 한다 — 다른 기기는 "암호 없음" 사이를 보지 않고 곧바로 새 암호의 잠금 해제로 간다. 이 필드를
+	// 모르는 옛 서버는 초기화만 하고 wrapRevision 없이 답한다. 앱은 그 답을 보고 설정(POST)을 이어서 보낸다.
+	WrappedDekBase64  string               `json:"wrappedDekBase64"`
+	DekVerifierBase64 string               `json:"dekVerifierBase64"`
+	Kdf               *vaultKdfParamsInput `json:"kdf"`
+}
+
+// newVaultSetup 은 초기화에 실린 새 볼트다. 새 볼트 필드가 하나라도 있으면 함께 설정하려는 요청으로 본다 —
+// 일부만 온 요청은 설정 검사에서 400 으로 막아, 새 볼트 없이 지우기만 하는 일이 없게 한다.
+func (r vaultResetRequest) newVaultSetup() (vaultSetupRequest, bool) {
+	if strings.TrimSpace(r.WrappedDekBase64) == "" && strings.TrimSpace(r.DekVerifierBase64) == "" && r.Kdf == nil {
+		return vaultSetupRequest{}, false
+	}
+	setup := vaultSetupRequest{
+		WrappedDekBase64:  r.WrappedDekBase64,
+		DekVerifierBase64: r.DekVerifierBase64,
+		ExpectedEpoch:     r.ExpectedEpoch,
+	}
+	if r.Kdf != nil {
+		setup.Kdf = *r.Kdf
+	}
+	return setup, true
 }
 
 type vaultKdfParamsInput struct {
@@ -660,6 +695,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 
 	router.GET("/api/info", func(ctx *gin.Context) {
 		teamHistoryLimits := store.TeamHistoryLimits()
+		personalHistoryLimits := store.PersonalHistoryLimits()
 		ctx.JSON(http.StatusOK, serverInfoResponse{
 			ServerVersion: resolveServerVersion(config.ServerVersion),
 			Capabilities: serverInfoCapabilities{
@@ -687,6 +723,15 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 						ReplayMaxBytesPerRecording: teamHistoryLimits.ReplayMaxBytesPerRecording,
 						SegmentMaxBytes:            teamReplaySegmentMaxBytes,
 					},
+				},
+				History: serverInfoHistoryCapabilities{
+					Enabled:                    true,
+					EventMaxCount:              personalHistoryLimits.EventMaxCount,
+					ReplayMaxCount:             personalHistoryLimits.ReplayMaxCount,
+					ReplayMaxBytes:             personalHistoryLimits.ReplayMaxBytes,
+					ReplayMaxBytesPerRecording: personalHistoryLimits.ReplayMaxBytesPerRecording,
+					// 구간 하나의 상한은 팀 녹화와 같다(같은 PUT 본문 한도).
+					SegmentMaxBytes: teamReplaySegmentMaxBytes,
 				},
 			},
 		})
@@ -1641,7 +1686,8 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		ctx.JSON(http.StatusOK, gin.H{"epoch": vault.Epoch, "wrapRevision": vault.WrapRevision})
 	})
 	// 볼트 초기화 — 동기화 암호 분실 최후 수단. 볼트와 모든 sync 레코드를 지운다(복구 불가).
-	// 계정은 남으므로 사용자는 곧바로 새 동기화 암호를 설정해 다시 시작한다.
+	// 계정은 남으므로 사용자는 곧바로 새 동기화 암호를 설정해 다시 시작한다. 새 암호로 감싼 DEK 를 같이 보내면
+	// 새 볼트 설정까지 한 번에 한다(vaultResetRequest 주석 참고).
 	vaultGroup.POST("/reset", func(ctx *gin.Context) {
 		userID := ctx.GetString("userId")
 		var request vaultResetRequest
@@ -1649,9 +1695,29 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": "볼트 세대 정보가 누락되었습니다. 앱을 최신 버전으로 업데이트해 주세요."})
 			return
 		}
+		var newVault *storepkg.UserVaultKey
+		if setup, ok := request.newVaultSetup(); ok {
+			// 지우기 전에 확인한다 — 지운 뒤 설정만 실패하면 "암호 없음"이 남는다.
+			if message := validateVaultSetupRequest(setup, true); message != "" {
+				ctx.JSON(http.StatusBadRequest, gin.H{"error": message})
+				return
+			}
+			vault := setup.toUserVaultKey(userID)
+			newVault = &vault
+		}
 		// 초기화는 그 사람을 모든 팀에서 뺀다. 같은 팀 사람들의 팀 목록(멤버 수·잇는 소유자)이 바뀌므로 먼저 읽어 둔다.
 		mates := teamMatesForTouch(ctx, store, userID)
-		epoch, err := store.ResetUserVault(ctx.Request.Context(), userID, *request.ExpectedEpoch)
+		var answer gin.H
+		var err error
+		if newVault != nil {
+			var created storepkg.UserVaultKey
+			created, err = store.ResetUserVaultWithKey(ctx.Request.Context(), *newVault, *request.ExpectedEpoch)
+			answer = gin.H{"epoch": created.Epoch, "wrapRevision": created.WrapRevision}
+		} else {
+			var epoch int64
+			epoch, err = store.ResetUserVault(ctx.Request.Context(), userID, *request.ExpectedEpoch)
+			answer = gin.H{"epoch": epoch}
+		}
 		if err != nil {
 			if errors.Is(err, storepkg.ErrVaultEpochMismatch) {
 				ctx.JSON(http.StatusConflict, gin.H{"error": "동기화 볼트가 변경되었습니다. 세션을 갱신한 뒤 다시 시도해 주세요.", "code": vaultDekMismatchCode})
@@ -1662,7 +1728,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		}
 		syncWatch.notify(userID)
 		touchTeams(ctx, store, syncWatch, mates...)
-		ctx.JSON(http.StatusOK, gin.H{"epoch": epoch})
+		ctx.JSON(http.StatusOK, answer)
 	})
 
 	syncGroup := router.Group("/sync")
@@ -1858,6 +1924,7 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 	})
 
 	registerTeamRoutes(router, store, authService, syncWatch, syncWatchHold, requireExistingUser)
+	registerPersonalHistoryRoutes(router, store, authService, requireExistingUser)
 
 	return router, nil
 }

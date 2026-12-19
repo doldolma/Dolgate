@@ -763,8 +763,8 @@ export function SessionReplayWindow({
               {recording.connectionDetails}
             </div>
           ) : null}
-          {/* 팀 녹화 — 녹화한 멤버. */}
-          {recording?.team ? (
+          {/* 팀 녹화 — 녹화한 멤버. 개인 기록 동기화로 연 내 다른 기기의 녹화('personal')는 늘 나라 보이지 않는다. */}
+          {recording?.team && recording.team.teamId !== 'personal' ? (
             <div className="mt-[0.15rem] flex min-w-0 items-center gap-[0.3rem] text-[0.82rem] text-[var(--text-soft)]">
               <User className="h-[0.8rem] w-[0.8rem] shrink-0" aria-hidden />
               <span className="truncate">{recording.team.authorEmail}</span>

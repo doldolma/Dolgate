@@ -20,7 +20,7 @@ Hosts, credentials and snippets sync between devices with **end-to-end encryptio
 - **Command blocks** — every command you run shows its exit status and duration. Copy just the output, re-run it, or jump between failed commands.
 - **tmux control mode** — remote tmux windows become app tabs and panes become splits, and you can reattach to detached sessions.
 - **AI assistant** — open it with `Cmd/Ctrl+I` to ask questions grounded in the current SSH session's host details and recent terminal output, with approved tools for inspecting and running things.
-- **Session recording and replay** — finished terminal sessions are stored locally only, and replayable on a timeline.
+- **Session recording and replay** — finished terminal sessions are stored locally and replayable on a timeline. Optional history sync (off by default) shares your activity and replays end-to-end encrypted with your other desktops.
 - **Self-hosted sync & end-to-end encryption** — run your own `sync-api` to sync hosts, sessions and snippets between desktop and mobile. Data is encrypted on the device before upload and the decryption key is protected by your sync passphrase, so the server only ever holds ciphertext (zero-knowledge).
 - **Session sharing & collaboration** — share a running session as a browser viewer link and watch it together with live chat.
 
@@ -53,7 +53,7 @@ To run or build the app yourself, see the [building from source guide](./docs/bu
 - mosh connections — UDP connections that survive network changes and sleep/wake (requires `mosh-server` on the remote; shell integration features are disabled)
 - Command autocomplete — Fig specs, dynamic values from remote generators, file and folder paths, and snippets
 - Command snippets — with `{{variable}}` substitution
-- Session recording and replay — stored locally, never synced to the server
+- Session recording and replay — stored locally; synced end-to-end encrypted only when history sync is on
 - OS notification on command completion — for long-running or failed commands (threshold and conditions configurable)
 - Command blocks — per-command status via shell integration, hover actions (copy output/command, re-run, AI) and a command palette (`Cmd/Ctrl+Shift+P`)
 
@@ -158,7 +158,7 @@ SSH-over-SSM and AWS SFTP require EC2 Instance Connect public key injection perm
 
 ### Other
 
-- Session Replay is **stored locally only** and is never synced to the server.
+- Session Replay is **stored locally** by default. Turning on **History sync** (Settings > Account) uploads your personal activity and replays end-to-end encrypted so your other desktops can show them; team host activity only goes to the team vault.
 - When you add an SSH / AWS / Warpgate host, you can also **monitor the Docker or Podman containers** running on it.
 - The Containers feature and container tunnels require **Docker or Podman** to actually be installed on the remote host and runnable from a login shell.
 - To run browser login and sync yourself, self-host `sync-api` as above and point `Login Server` in the app's login screen at your server.

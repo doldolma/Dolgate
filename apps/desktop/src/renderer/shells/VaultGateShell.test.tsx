@@ -6,7 +6,7 @@ import { VaultGateShell } from './VaultGateShell';
 const vaultServiceMocks = vi.hoisted(() => ({
   setupVault: vi.fn(),
   unlockVault: vi.fn(),
-  resetVault: vi.fn(),
+  resetVaultWithPassphrase: vi.fn(),
   migrateVault: vi.fn(),
   listTeamsLeftOnVaultReset: vi.fn(),
 }));
@@ -14,7 +14,7 @@ const vaultServiceMocks = vi.hoisted(() => ({
 vi.mock('../services/desktop/auth-window-updater', () => ({
   setupVault: vaultServiceMocks.setupVault,
   unlockVault: vaultServiceMocks.unlockVault,
-  resetVault: vaultServiceMocks.resetVault,
+  resetVaultWithPassphrase: vaultServiceMocks.resetVaultWithPassphrase,
   migrateVault: vaultServiceMocks.migrateVault,
   listTeamsLeftOnVaultReset: vaultServiceMocks.listTeamsLeftOnVaultReset,
 }));
@@ -144,8 +144,10 @@ describe('VaultGateShell', () => {
     expect(vaultServiceMocks.unlockVault).toHaveBeenCalledWith('wrong');
   });
 
-  it('resets the vault only after the inline confirmation step', async () => {
-    vaultServiceMocks.resetVault.mockResolvedValue(undefined);
+  // 초기화는 새 동기화 암호와 함께 한 번에 한다 — 다른 기기가 "암호 없음" 사이를 보지 않게. 새 암호가 맞게 들어와야
+  // 지우기 버튼이 눌린다.
+  it('resets the vault with a new passphrase only after the inline confirmation step', async () => {
+    vaultServiceMocks.resetVaultWithPassphrase.mockResolvedValue(undefined);
     renderShell('locked');
 
     fireEvent.click(
@@ -153,14 +155,48 @@ describe('VaultGateShell', () => {
         name: '동기화 암호를 잊으셨나요? 데이터 초기화',
       }),
     );
-    expect(vaultServiceMocks.resetVault).not.toHaveBeenCalled();
+    expect(vaultServiceMocks.resetVaultWithPassphrase).not.toHaveBeenCalled();
+    // 초기화를 펼치면 위의 잠금 해제 칸·버튼은 숨긴다 — 암호 칸이 셋이 되지 않게.
+    expect(screen.queryByPlaceholderText('동기화 암호')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '잠금 해제' })).not.toBeInTheDocument();
+    const confirm = screen.getByRole('button', { name: '모두 삭제하고 새로 시작' });
+    expect(confirm).toBeDisabled();
 
-    fireEvent.click(
-      screen.getByRole('button', { name: '모두 삭제하고 새로 시작' }),
-    );
+    fireEvent.change(screen.getByLabelText('새 동기화 암호'), {
+      target: { value: 'new-sync-passphrase' },
+    });
+    fireEvent.change(screen.getByLabelText('새 동기화 암호 확인'), {
+      target: { value: 'different-passphrase' },
+    });
+    expect(screen.getByText('두 입력이 일치하지 않습니다.')).toBeInTheDocument();
+    expect(confirm).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText('새 동기화 암호 확인'), {
+      target: { value: 'new-sync-passphrase' },
+    });
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
     await waitFor(() =>
-      expect(vaultServiceMocks.resetVault).toHaveBeenCalledTimes(1),
+      expect(vaultServiceMocks.resetVaultWithPassphrase).toHaveBeenCalledWith(
+        'new-sync-passphrase',
+      ),
     );
+  });
+
+  it('brings the unlock field back when the reset is cancelled', () => {
+    renderShell('locked');
+    fireEvent.change(screen.getByPlaceholderText('동기화 암호'), {
+      target: { value: 'typed-before' },
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: '동기화 암호를 잊으셨나요? 데이터 초기화' }),
+    );
+    expect(screen.queryByPlaceholderText('동기화 암호')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '취소' }));
+    expect(screen.getByPlaceholderText('동기화 암호')).toHaveValue('typed-before');
+    expect(screen.getByRole('button', { name: '잠금 해제' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('새 동기화 암호')).not.toBeInTheDocument();
   });
 
   // 초기화하면 서버가 모든 팀에서 빼고 혼자인 팀은 지운다 — 확인 단계에서 알린다(새 기기라도 서버 목록으로).

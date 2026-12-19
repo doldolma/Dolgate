@@ -53,6 +53,7 @@ import {
   ToggleSwitch,
 } from '../ui';
 import { normalizeErrorMessage } from '../store/utils/errors-and-prompts';
+import { PersonalHistorySyncCard } from './PersonalHistorySyncCard';
 import { getAccountPasswordValidationMessage, getNewVaultPassphraseMessage } from '../../common/shared-messages';
 
 // shared-core의 clampCommandNotificationThresholdSeconds 범위와 동일하게 유지.
@@ -117,10 +118,10 @@ interface SettingsPanelProps {
     currentPassphrase: string,
     nextPassphrase: string,
   ) => Promise<void>;
-  // 동기화 볼트 초기화(암호 분실 시 최후 수단). 서버 동기화 데이터를 지우고 새 암호 설정
-  // 게이트로 이동한다. 설정 진입 = 볼트가 unlocked 이므로 이 기기의 로컬 데이터는 유지되어
-  // 새 암호로 다시 업로드된다(자연 복구). v1(레거시)에는 숨김.
-  onResetVault?: () => Promise<void>;
+  // 동기화 볼트 초기화(암호 분실 시 최후 수단). 서버 동기화 데이터를 지우고 받은 새 암호로 바로 다시
+  // 시작한다(지우기와 새 암호 설정을 한 번에 — 다른 기기가 "암호 없음" 사이를 보지 않게). 설정 진입 = 볼트가
+  // unlocked 이므로 이 기기의 로컬 데이터는 유지되어 새 암호로 다시 업로드된다(자연 복구). v1(레거시)에는 숨김.
+  onResetVault?: (passphrase: string) => Promise<void>;
 }
 
 // 모듈 최상위 상수는 i18n 초기화보다 먼저 평가되므로 문구가 아니라 키를 담고,
@@ -416,6 +417,18 @@ export function SettingsPanel({
   const [vaultResetOpen, setVaultResetOpen] = useState(false);
   const [vaultResetBusy, setVaultResetBusy] = useState(false);
   const [vaultResetError, setVaultResetError] = useState<string | null>(null);
+  const [vaultResetPassphrase, setVaultResetPassphrase] = useState('');
+  const [vaultResetConfirm, setVaultResetConfirm] = useState('');
+  const vaultResetValidationMessage = vaultResetPassphrase
+    ? (getNewVaultPassphraseMessage(vaultResetPassphrase) ??
+      (vaultResetConfirm && vaultResetPassphrase !== vaultResetConfirm
+        ? translate('vaultGate.mismatch')
+        : null))
+    : null;
+  const canResetVault =
+    !vaultResetBusy &&
+    getNewVaultPassphraseMessage(vaultResetPassphrase) === null &&
+    vaultResetPassphrase === vaultResetConfirm;
   // 리플레이 보관 설정 옆에 실제 디스크 사용량을 보여준다. 보관 개수를 줄이면 프루닝으로
   // 용량이 줄 수 있으므로 retention 값이 바뀔 때마다 다시 조회한다.
   const [replayStorageUsage, setReplayStorageUsage] =
@@ -471,6 +484,8 @@ export function SettingsPanel({
     setVaultPassphraseError(null);
     setVaultResetOpen(false);
     setVaultResetError(null);
+    setVaultResetPassphrase('');
+    setVaultResetConfirm('');
   }, [vaultStatus]);
 
   const visibleTerminalFontOptions =
@@ -665,17 +680,28 @@ export function SettingsPanel({
     }
   }
 
+  function closeVaultResetDialog() {
+    if (vaultResetBusy) {
+      return;
+    }
+    setVaultResetOpen(false);
+    setVaultResetPassphrase('');
+    setVaultResetConfirm('');
+  }
+
   async function handleResetVault() {
-    if (!onResetVault) {
+    if (!onResetVault || !canResetVault) {
       return;
     }
     setVaultResetBusy(true);
     setVaultResetError(null);
     try {
-      await onResetVault();
-      // 성공하면 볼트가 setup-required 로 바뀌어 앱 전체가 동기화 암호 설정 게이트로
-      // 전환된다(이 패널은 언마운트). 다이얼로그 닫기는 위 vaultStatus effect 가 겸한다.
+      await onResetVault(vaultResetPassphrase);
+      // 성공하면 새 볼트가 곧바로 열린다(unlocked 그대로) — 창을 닫고 다시 시작했다고 알린다.
       setVaultResetOpen(false);
+      setVaultResetPassphrase('');
+      setVaultResetConfirm('');
+      setVaultPassphraseNotice(translate('settings.vault.resetDone'));
     } catch (error) {
       const fallback = translate('settings.vault.resetFailed');
       setVaultResetError(normalizeErrorMessage(error, fallback) || fallback);
@@ -1308,6 +1334,8 @@ export function SettingsPanel({
                     className="cursor-pointer border-none bg-transparent p-0 text-[0.82rem] font-semibold text-[var(--danger-text)]"
                     onClick={() => {
                       setVaultResetError(null);
+                      setVaultResetPassphrase('');
+                      setVaultResetConfirm('');
                       setVaultResetOpen(true);
                     }}
                   >
@@ -1317,6 +1345,9 @@ export function SettingsPanel({
               ) : null}
             </section>
           ) : null}
+
+          {/* 개인 기록·리플레이 동기화 — 서버가 모르면(옛 자체 호스팅 서버) 스스로 숨는다. */}
+          <PersonalHistorySyncCard />
 
           {vaultStatus === 'unlocked' &&
           vaultPassphraseOpen &&
@@ -1493,11 +1524,7 @@ export function SettingsPanel({
           {vaultStatus === 'unlocked' && vaultResetOpen && onResetVault ? (
             <DialogBackdrop
               dismissDisabled={vaultResetBusy}
-              onDismiss={() => {
-                if (!vaultResetBusy) {
-                  setVaultResetOpen(false);
-                }
-              }}
+              onDismiss={closeVaultResetDialog}
             >
               <ModalShell
                 size="sm"
@@ -1517,6 +1544,30 @@ export function SettingsPanel({
                   <p className="m-0 text-[0.82rem] leading-[1.55] text-[var(--text-soft)]">
                     {translate('settings.vault.resetDialog.localNote')}
                   </p>
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    value={vaultResetPassphrase}
+                    placeholder={translate('settings.vault.changeDialog.new')}
+                    aria-label={translate('settings.vault.changeDialog.new')}
+                    onChange={(event) => setVaultResetPassphrase(event.target.value)}
+                  />
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    value={vaultResetConfirm}
+                    placeholder={translate('settings.vault.changeDialog.confirm')}
+                    aria-label={translate('settings.vault.changeDialog.confirm')}
+                    onChange={(event) => setVaultResetConfirm(event.target.value)}
+                  />
+                  {vaultResetValidationMessage ? (
+                    <p className="m-0 text-sm text-[var(--warning-text,var(--text-soft))]">
+                      {vaultResetValidationMessage}
+                    </p>
+                  ) : null}
+                  <p className="m-0 text-[0.82rem] leading-[1.55] text-[var(--text-soft)]">
+                    {translate('vaultGate.warning')}
+                  </p>
                   {vaultResetError ? (
                     <p role="alert" className="m-0 text-sm text-[var(--danger-text)]">
                       {vaultResetError}
@@ -1527,13 +1578,13 @@ export function SettingsPanel({
                   <Button
                     variant="secondary"
                     disabled={vaultResetBusy}
-                    onClick={() => setVaultResetOpen(false)}
+                    onClick={closeVaultResetDialog}
                   >
                     {translate('common.cancel')}
                   </Button>
                   <Button
                     variant="danger"
-                    disabled={vaultResetBusy}
+                    disabled={!canResetVault}
                     onClick={() => void handleResetVault()}
                   >
                     {translate(vaultResetBusy ? 'settings.vault.resetDialog.submitting' : 'settings.vault.resetDialog.submit')}

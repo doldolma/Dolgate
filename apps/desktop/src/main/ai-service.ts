@@ -7,6 +7,7 @@ import type {
   AiChatMessage,
   AiChatRequest,
   AiChatStartInput,
+  AiModelInfo,
   AiTerminalOutputResponse,
   AiProviderId,
   AiSearchBackend,
@@ -179,6 +180,29 @@ export class AiService {
     } catch (error) {
       const normalized = normalizeAiError(error);
       return { ok: false, reason: normalized.reason, message: normalized.message };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  // 설정의 Claude 모델 선택 칸용 — 키체인의 Claude 키로 Models API 목록을 받는다. 키가 없으면 null
+  // (화면은 직접 입력으로 둔다). Claude 는 늘 기본 호스트로 묻는다(testConnection 과 같은 규칙).
+  async listAnthropicModels(): Promise<AiModelInfo[] | null> {
+    const apiKey = await this.secretStore.load(apiKeyAccount("anthropic"));
+    if (!apiKey) {
+      return null;
+    }
+    const adapter = new AnthropicAdapter({
+      providerId: "anthropic",
+      baseUrl: undefined,
+      model: "",
+      apiKey,
+      temperature: undefined,
+    });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), TEST_CONNECTION_TIMEOUT_MS);
+    try {
+      return await adapter.listModels({ signal: controller.signal });
     } finally {
       clearTimeout(timeout);
     }

@@ -183,6 +183,38 @@ describe("AnthropicAdapter", () => {
     expect(result.reason).toBe("model-not-found");
   });
 
+  it("lists every Claude model across pages for the settings picker", async () => {
+    mocks.list
+      .mockResolvedValueOnce({
+        data: [
+          { id: "claude-opus-5-5", display_name: "Claude Opus 5.5" },
+          { id: "claude-sonnet-5-5", display_name: "  " },
+        ],
+        has_more: true,
+        last_id: "claude-sonnet-5-5",
+      })
+      .mockResolvedValueOnce({
+        data: [{ id: "claude-haiku-5-5", display_name: "Claude Haiku 5.5" }],
+        has_more: false,
+        last_id: "claude-haiku-5-5",
+      });
+    const adapter = new AnthropicAdapter({ providerId: "anthropic", model: "", apiKey: "k" });
+    const signal = new AbortController().signal;
+
+    expect(await adapter.listModels({ signal })).toEqual([
+      { id: "claude-opus-5-5", displayName: "Claude Opus 5.5" },
+      // 표시 이름이 비면 id 를 그대로 보인다.
+      { id: "claude-sonnet-5-5", displayName: "claude-sonnet-5-5" },
+      { id: "claude-haiku-5-5", displayName: "Claude Haiku 5.5" },
+    ]);
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(mocks.list).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ after_id: "claude-sonnet-5-5" }),
+      expect.objectContaining({ signal }),
+    );
+  });
+
   // 주의: 컨텍스트 창 캐시는 모듈 레벨이라 테스트 간 공유된다 — 케이스마다 고유 모델명을 쓴다.
   describe("getModelContextTokens", () => {
     it("returns max_input_tokens from the Models API and caches per model", async () => {

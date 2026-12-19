@@ -79,6 +79,11 @@ export function resetVault() {
   return desktopApi.auth.resetVault();
 }
 
+// 새 동기화 암호로 초기화 — 지우기와 새 암호 설정을 한 번에 한다.
+export function resetVaultWithPassphrase(passphrase: string) {
+  return desktopApi.auth.resetVaultWithPassphrase(passphrase);
+}
+
 /** 동기화 암호를 초기화하거나 탈퇴하면 빠질 팀들(두 확인 창의 안내). */
 export function listTeamsLeftOnVaultReset() {
   return desktopApi.teams.listForVaultReset();

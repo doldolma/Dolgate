@@ -156,6 +156,20 @@ type VaultOperationContext = {
   serverUrl: string;
 };
 
+// 새 동기화 암호로 감싼 새 DEK. 서버에는 감싼 DEK·검증자·KDF 만 간다(DEK 원문은 이 기기에만).
+type NewVaultKey = {
+  dek: Uint8Array;
+  kdf: VaultKdfDescriptor;
+  wrappedDekBase64: string;
+  dekVerifierBase64: string;
+};
+
+// 다른 기기의 초기화로 "설정"에 선 뒤 새 볼트가 생겼는지 다시 묻는 간격(밀리초). 마지막 값을 반복하며(사람이 새 암호를
+// 치는 동안이니 늦어도 15초 안에 알아챈다), 시작한 지 VAULT_REAPPEARANCE_WINDOW_MS 가 지나면 멈춘다 — 그 뒤로는
+// 평소 로그인 갱신이 같은 일을 한다(약 14분마다).
+const VAULT_REAPPEARANCE_DELAYS_MS = [2_000, 3_000, 5_000, 10_000, 15_000];
+const VAULT_REAPPEARANCE_WINDOW_MS = 10 * 60_000;
+
 function hasCoherentVaultDescriptor(
   vault: InternalVaultState,
 ): vault is Extract<InternalVaultState, { status: "unlocked" }> & {
@@ -539,6 +553,11 @@ export class AuthService {
   private serverDataFloorSupported: boolean | null = null;
   private serverDataFloorSupportServerUrl: string | null = null;
   private refreshTimer: NodeJS.Timeout | null = null;
+  // 다른 기기의 초기화를 알아채 "설정"(setup-required)에 선 뒤, 그 기기가 새 암호를 정했는지 다시 묻는 타이머.
+  // 동기화는 볼트가 없으면 멈춰 있어 알림을 받지 못하므로, 정해지면 곧 잠금 해제로 가도록 잠깐 따로 묻는다.
+  private vaultReappearanceTimer: NodeJS.Timeout | null = null;
+  private vaultReappearanceStartedAt = 0;
+  private vaultReappearanceAttempt = 0;
   // 서버 정보(/api/info) 읽기. 앱에서는 개인 동기화·팀 동기화·팀 기록과 하나를 함께 쓴다(main 이 붙인다).
   private serverInfo: ServerInfoReader = createDesktopServerInfoReader();
   private offlineRetryTimer: NodeJS.Timeout | null = null;
@@ -1450,24 +1469,45 @@ export class AuthService {
     }
     const setupState = this.vaultState;
     const operationContext = this.captureVaultOperationContext();
-    assertVaultPassphrase(passphrase);
+    const key = await this.createNewVaultKey(passphrase);
+    const mutation = await this.postNewVault(
+      key,
+      setupState.epoch,
+      operationContext,
+    );
+    await this.adoptCreatedVault(key, mutation, operationContext);
+  }
 
+  // 새 DEK 를 만들어 새 동기화 암호로 감싼다(설정과 "새 암호로 초기화"가 같이 쓴다).
+  private async createNewVaultKey(passphrase: string): Promise<NewVaultKey> {
+    assertVaultPassphrase(passphrase);
     const dek = createVaultDek();
     const kdf = createVaultKdfDescriptor();
     const kek = await deriveVaultKek(desktopArgon2idDerive, passphrase, kdf);
-    const wrappedDekBase64 = wrapVaultDek(dek, kek);
-    const dekVerifierBase64 = computeVaultDekVerifier(dek);
+    return {
+      dek,
+      kdf,
+      wrappedDekBase64: wrapVaultDek(dek, kek),
+      dekVerifierBase64: computeVaultDekVerifier(dek),
+    };
+  }
 
-    let mutation: VaultMutationResponse | null = null;
+  // 새 볼트 설정(POST /auth/vault). 서버에 이미 볼트가 있으면(다른 기기가 먼저 설정) 409 다.
+  private async postNewVault(
+    key: NewVaultKey,
+    expectedEpoch: number,
+    operationContext: VaultOperationContext,
+  ): Promise<VaultMutationResponse | null> {
+    let mutation: VaultMutationResponse | null;
     try {
       mutation = await this.requestVaultApi(
         "POST",
         "/auth/vault",
         {
-          wrappedDekBase64,
-          dekVerifierBase64,
-          kdf,
-          expectedEpoch: setupState.epoch,
+          wrappedDekBase64: key.wrappedDekBase64,
+          dekVerifierBase64: key.dekVerifierBase64,
+          kdf: key.kdf,
+          expectedEpoch,
         },
         operationContext,
       );
@@ -1480,8 +1520,17 @@ export class AuthService {
       throw error;
     }
     this.assertVaultOperationContext(operationContext);
+    return mutation;
+  }
 
-    const dekBase64 = fromByteArray(dek);
+  // 서버가 받아들인 새 볼트로 연다 — DEK 캐시를 저장하고 unlocked 로 바꾼 뒤 저장 세션의 descriptor 를 맞춘다.
+  private async adoptCreatedVault(
+    key: NewVaultKey,
+    mutation: VaultMutationResponse | null,
+    operationContext: VaultOperationContext,
+  ): Promise<void> {
+    const { kdf, wrappedDekBase64, dekVerifierBase64 } = key;
+    const dekBase64 = fromByteArray(key.dek);
     const epoch = mutation?.epoch ?? 0;
     const wrapRevision = mutation?.wrapRevision ?? 0;
     const owner = this.getCurrentVaultCacheOwner();
@@ -1501,6 +1550,7 @@ export class AuthService {
       owner,
       dekVerifierBase64,
     };
+    this.stopVaultReappearanceCheck();
     this.log({
       level: "info",
       category: "audit",
@@ -1525,20 +1575,32 @@ export class AuthService {
     }
 
     const operationContext = this.captureVaultOperationContext();
-    let dek: Uint8Array;
-    try {
-      const kek = await deriveVaultKek(
-        desktopArgon2idDerive,
-        passphrase,
-        this.vaultState.kdf,
-      );
-      dek = unwrapVaultDek(this.vaultState.wrappedDekBase64, kek);
-    } catch {
+    let locked = this.vaultState;
+    let dek = await this.tryUnwrapLockedVault(passphrase, locked);
+    this.assertVaultOperationContext(operationContext);
+    if (!dek) {
+      // 잠긴 동안 다른 기기가 동기화 암호를 바꿨을 수 있다(같은 DEK 를 새 암호로 다시 감쌈) — 이 기기는 세션에서 받은 옛 감싼
+      // 키를 들고 있어 새 암호로는 못 푼다. 세션을 한 번 다시 받아 감싼 키가 바뀌었으면 그것으로 한 번 더 풀어 본다. 같으면 정말
+      // 틀린 암호다. 그 사이 잠금이 아니게 됐으면(다른 기기의 초기화 등) 그 상태를 따른다.
+      await this.refreshSession().catch(() => undefined);
+      this.assertVaultOperationContext(operationContext);
+      const latest = this.vaultState as InternalVaultState;
+      if (latest.status !== "locked") {
+        return;
+      }
+      if (
+        latest.wrappedDekBase64 !== locked.wrappedDekBase64 ||
+        latest.wrapRevision !== locked.wrapRevision
+      ) {
+        locked = latest;
+        dek = await this.tryUnwrapLockedVault(passphrase, locked);
+        this.assertVaultOperationContext(operationContext);
+      }
+    }
+    if (!dek) {
       throw new Error(t("auth.vaultPassphraseWrong"));
     }
-    this.assertVaultOperationContext(operationContext);
 
-    const locked = this.vaultState;
     const dekBase64 = fromByteArray(dek);
     const dekVerifierBase64 = computeVaultDekVerifier(dek);
     if (
@@ -1596,21 +1658,86 @@ export class AuthService {
     }
   }
 
+  // 이 암호로 잠긴 볼트의 감싼 DEK 를 풀어 본다. 틀리면(GCM 인증 실패) null.
+  private async tryUnwrapLockedVault(
+    passphrase: string,
+    locked: Extract<InternalVaultState, { status: "locked" }>,
+  ): Promise<Uint8Array | null> {
+    try {
+      const kek = await deriveVaultKek(
+        desktopArgon2idDerive,
+        passphrase,
+        locked.kdf,
+      );
+      return unwrapVaultDek(locked.wrappedDekBase64, kek);
+    } catch {
+      return null;
+    }
+  }
+
   // 볼트 초기화 — 동기화 암호 분실 최후 수단. 서버의 볼트와 sync 데이터를 지우고 새
   // 설정부터 다시 시작한다. 이 기기의 로컬 데이터(state-storage)는 남으므로, 새 암호
   // 설정 후 첫 push 때 로컬 데이터가 서버로 다시 올라간다(자연 복구 경로).
   async resetVault(): Promise<void> {
     const operationContext = this.captureVaultOperationContext();
-    const expectedEpoch =
-      "epoch" in this.vaultState
-        ? this.vaultState.epoch
-        : (this.state.session?.vaultBootstrap.epoch ?? 0);
+    const mutation = await this.requestVaultReset(
+      { expectedEpoch: this.vaultEpochForReset() },
+      operationContext,
+    );
+    await this.applyLocalVaultReset(mutation, operationContext);
+  }
+
+  // 새 동기화 암호로 초기화 — 지우기와 새 볼트 설정을 요청 한 번으로 한다. 두 번에 나누면 그 사이에 다른 기기가
+  // "볼트 없음"을 보고 갓 가입한 계정처럼 새 암호를 만들라는 화면을 띄운다. 한 번이면 다른 기기는 곧바로 새 암호의
+  // 잠금 해제로 간다. 이 기능을 모르는 옛 서버는 지우기만 하고 wrapRevision 없이 답하므로, 그때는 같은 새 키로
+  // 설정을 바로 이어서 보낸다(사이가 생기지만 사람이 새 암호를 치는 동안이 아니라 요청 한 번 사이다).
+  async resetVaultWithPassphrase(passphrase: string): Promise<void> {
+    const operationContext = this.captureVaultOperationContext();
+    const key = await this.createNewVaultKey(passphrase);
+    this.assertVaultOperationContext(operationContext);
+    const mutation = await this.requestVaultReset(
+      {
+        expectedEpoch: this.vaultEpochForReset(),
+        wrappedDekBase64: key.wrappedDekBase64,
+        dekVerifierBase64: key.dekVerifierBase64,
+        kdf: key.kdf,
+      },
+      operationContext,
+    );
+    if (typeof mutation?.wrapRevision === "number") {
+      this.logVaultReset();
+      await this.adoptCreatedVault(key, mutation, operationContext);
+      return;
+    }
+    await this.applyLocalVaultReset(mutation, operationContext);
+    if (this.vaultState.status !== "setup-required") {
+      return;
+    }
+    const created = await this.postNewVault(
+      key,
+      this.vaultState.epoch,
+      operationContext,
+    );
+    await this.adoptCreatedVault(key, created, operationContext);
+  }
+
+  private vaultEpochForReset(): number {
+    return "epoch" in this.vaultState
+      ? this.vaultState.epoch
+      : (this.state.session?.vaultBootstrap.epoch ?? 0);
+  }
+
+  // 초기화 요청. 세대가 어긋나면(다른 기기가 먼저 바꿈) 409 — 세션을 갱신해 지금 볼트로 다시 판정한다.
+  private async requestVaultReset(
+    body: Record<string, unknown>,
+    operationContext: VaultOperationContext,
+  ): Promise<VaultMutationResponse | null> {
     let mutation: VaultMutationResponse | null;
     try {
       mutation = await this.requestVaultApi(
         "POST",
         "/auth/vault/reset",
-        { expectedEpoch },
+        body,
         operationContext,
       );
     } catch (error) {
@@ -1620,6 +1747,14 @@ export class AuthService {
       throw error;
     }
     this.assertVaultOperationContext(operationContext);
+    return mutation;
+  }
+
+  // 서버가 지우기만 한 뒤의 이 기기 정리 — 옛 DEK 캐시를 버리고 "설정"(version 0) 상태로 둔다.
+  private async applyLocalVaultReset(
+    mutation: VaultMutationResponse | null,
+    operationContext: VaultOperationContext,
+  ): Promise<void> {
     const resetUserId = this.state.session?.user.id;
     if (resetUserId) {
       await this.secretStore
@@ -1642,13 +1777,17 @@ export class AuthService {
       );
       this.assertVaultOperationContext(operationContext);
     }
+    this.logVaultReset();
+    this.patchState({});
+  }
+
+  private logVaultReset(): void {
     this.log({
       level: "warn",
       category: "audit",
       ...logMessage("auth.vaultReset"),
       metadata: { userId: this.state.session?.user.id ?? null },
     });
-    this.patchState({});
   }
 
   // 기존(v1) 유저의 E2EE 전환 — 서버가 알고 있던 기존 DEK 를 동기화 암호로 감싸
@@ -2077,6 +2216,7 @@ export class AuthService {
     // 판정 결과보다 낡은 descriptor(자기 재설정 직후의 in-flight 응답)를 그대로
     // 저장하면 저장 세션이 keychain 캐시보다 낡아져, 콜드 부팅이 "새 DEK + 옛
     // wrapped/kdf" 조합의 unlocked 를 만들어 암호 변경의 현재암호 확인이 어긋난다.
+    const previousVaultStatus = this.vaultState.status;
     this.vaultState = await this.resolveVaultStateForSession(session);
     const flooredSession = this.applyVaultEpochFloor(session);
 
@@ -2121,6 +2261,60 @@ export class AuthService {
     });
     this.offlineRetryDelayMs = OFFLINE_RETRY_INITIAL_DELAY_MS;
     this.scheduleRefresh(session.tokens.expiresInSeconds);
+    this.followVaultReappearance(previousVaultStatus);
+  }
+
+  // 볼트가 있던 기기가 "볼트 없음"(setup-required)을 받았다 = 다른 기기가 초기화했다. 동기화는 볼트 없이 멈춰 있어
+  // 그 기기가 새 암호를 정해도 알림을 못 받으니, 잠깐 직접 다시 묻는다. 새 볼트가 보이면(locked) 곧 잠금 해제 화면이
+  // 뜬다. 처음부터 볼트가 없던 계정(갓 가입)은 묻지 않는다 — 기다릴 다른 기기가 없다.
+  private followVaultReappearance(previousStatus: InternalVaultState["status"]): void {
+    if (this.vaultState.status !== "setup-required") {
+      this.stopVaultReappearanceCheck();
+      return;
+    }
+    if (previousStatus !== "unlocked" && previousStatus !== "locked") {
+      return;
+    }
+    this.stopVaultReappearanceCheck();
+    this.vaultReappearanceStartedAt = Date.now();
+    this.vaultReappearanceAttempt = 0;
+    this.scheduleVaultReappearanceCheck();
+  }
+
+  private scheduleVaultReappearanceCheck(): void {
+    const index = Math.min(
+      this.vaultReappearanceAttempt,
+      VAULT_REAPPEARANCE_DELAYS_MS.length - 1,
+    );
+    const delay = VAULT_REAPPEARANCE_DELAYS_MS[index] ?? 60_000;
+    if (Date.now() + delay - this.vaultReappearanceStartedAt > VAULT_REAPPEARANCE_WINDOW_MS) {
+      this.stopVaultReappearanceCheck();
+      return;
+    }
+    this.vaultReappearanceAttempt += 1;
+    this.vaultReappearanceTimer = setTimeout(() => {
+      this.vaultReappearanceTimer = null;
+      if (this.vaultState.status !== "setup-required" || this.state.status !== "authenticated") {
+        return;
+      }
+      void this.refreshSession()
+        .catch(() => undefined)
+        .then(() => {
+          // 갱신이 볼트를 다시 판정했다. 그대로 "설정"이고 다른 타이머가 서지 않았으면 다음 차례를 잡는다.
+          if (this.vaultState.status === "setup-required" && !this.vaultReappearanceTimer && this.vaultReappearanceStartedAt > 0) {
+            this.scheduleVaultReappearanceCheck();
+          }
+        });
+    }, delay);
+  }
+
+  private stopVaultReappearanceCheck(): void {
+    if (this.vaultReappearanceTimer) {
+      clearTimeout(this.vaultReappearanceTimer);
+      this.vaultReappearanceTimer = null;
+    }
+    this.vaultReappearanceStartedAt = 0;
+    this.vaultReappearanceAttempt = 0;
   }
 
   // epoch floor: 서버 epoch 은 단조이므로 버전과 무관하게 내 coherent cache 보다 낮은
@@ -2390,6 +2584,7 @@ export class AuthService {
     },
   ): Promise<void> {
     this.clearRefreshTimer();
+    this.stopVaultReappearanceCheck();
     this.clearOfflineTimers();
     this.cancelServerWait();
     await this.closeLoopbackCallbackServer();

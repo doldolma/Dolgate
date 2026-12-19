@@ -49,6 +49,8 @@ import { registerLogsExportIpcHandlers } from "./ipc/logs-export";
 import { registerTailnetIpcHandlers } from "./ipc/tailnet";
 import { registerPortForwardAndDnsIpcHandlers } from "./ipc/port-forwards-dns";
 import { registerSessionShareIpcHandlers } from "./ipc/session-shares";
+import { registerPersonalHistoryIpcHandlers } from "./ipc/personal-history";
+import type { PersonalHistoryService } from "./personal-history-service";
 import { registerSnippetsIpcHandlers } from "./ipc/snippets";
 import { registerSavedWorkspacesIpcHandlers } from "./ipc/saved-workspaces";
 import { registerSerialIpcHandlers } from "./ipc/serial";
@@ -97,6 +99,8 @@ export function registerIpcHandlers(
   teamSync: TeamSyncService,
   windowRuntime?: DesktopWindowIpcRuntime,
   teamHistory?: TeamHistoryService,
+  // 새 인자는 끝에 붙인다.
+  personalHistory?: PersonalHistoryService,
 ): void {
   const baseCtx = createMainIpcContext({
     hosts,
@@ -152,8 +156,10 @@ export function registerIpcHandlers(
     },
   });
   // 팀 기록은 기록의 볼트를 여기서 만든 카탈로그로 찾는다.
-  const ctx = { ...baseCtx, teamHistory, teamRestore };
+  const ctx = { ...baseCtx, teamHistory, teamRestore, personalHistory };
   teamHistory?.setTeamResolver((metadata) => resolveLogTeamId(ctx.vaults, metadata));
+  // 개인 기록 동기화는 팀 볼트 줄을 올리지 않는다 — 같은 카탈로그로 가른다.
+  personalHistory?.setTeamResolver((metadata) => resolveLogTeamId(ctx.vaults, metadata));
   // 팀 호스트 세션의 녹화는 그 팀으로도 간다(team-replay-uploads).
   sessionReplayService.setTeamOfHost((hostId) => {
     const vaultId = ctx.vaults.scopeOfHost(hostId).id;
@@ -167,6 +173,7 @@ export function registerIpcHandlers(
   registerSyncIpcHandlers(ctx);
   registerTeamsIpcHandlers(ctx);
   registerSessionShareIpcHandlers(ctx);
+  registerPersonalHistoryIpcHandlers(ctx);
   registerHostsGroupsIpcHandlers(ctx);
   registerAwsIpcHandlers(ctx);
   registerImportIpcHandlers(ctx);

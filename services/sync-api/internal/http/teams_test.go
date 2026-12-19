@@ -1,6 +1,7 @@
 package http_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -438,30 +439,40 @@ func TestTeamDataFloorGatesOnlyThatTeam(t *testing.T) {
 	expectStatus(t, teamCall(router, owner, http.MethodGet, "/teams/"+gated+"/sync", "", newDesktop), http.StatusOK, "new desktop on gated team")
 }
 
-// 볼트를 초기화하면 모든 팀에서 빠지고, 소유자였으면 가장 먼저 들어온 멤버가 잇는다.
+// 볼트를 초기화하면 모든 팀에서 빠지고, 소유자였으면 가장 먼저 들어온 멤버가 잇는다. 새 동기화 암호와 함께
+// 초기화해도 같다.
 func TestTeamVaultResetLeavesEveryTeam(t *testing.T) {
-	env := newWatchTestEnv(t)
-	router := env.router(t, httpserver.RouterConfig{SyncWatch: env.hub(t, time.Hour)})
-	owner := newWatchTestAccount(t, router, "reset-owner@example.com")
-	member := newWatchTestAccount(t, router, "reset-member@example.com")
-	teamID := createTeamOverHTTP(t, router, owner, "Acme")
-	addMemberOverHTTP(t, router, teamID, owner, member)
+	for _, withNewKey := range []bool{false, true} {
+		t.Run(fmt.Sprintf("withNewKey=%v", withNewKey), func(t *testing.T) {
+			env := newWatchTestEnv(t)
+			router := env.router(t, httpserver.RouterConfig{SyncWatch: env.hub(t, time.Hour)})
+			owner := newWatchTestAccount(t, router, "reset-owner@example.com")
+			member := newWatchTestAccount(t, router, "reset-member@example.com")
+			teamID := createTeamOverHTTP(t, router, owner, "Acme")
+			addMemberOverHTTP(t, router, teamID, owner, member)
 
-	reset := teamCall(router, owner, http.MethodPost, "/auth/vault/reset", fmt.Sprintf(`{"expectedEpoch":%d}`, owner.epoch), nil)
-	expectStatus(t, reset, http.StatusOK, "vault reset")
-	var list struct {
-		Teams []struct {
-			ID   string `json:"id"`
-			Role string `json:"role"`
-		} `json:"teams"`
-	}
-	decodeJSON(t, teamCall(router, owner, http.MethodGet, "/teams", "", nil), &list)
-	if len(list.Teams) != 0 {
-		t.Fatalf("owner still in teams after reset: %#v", list.Teams)
-	}
-	decodeJSON(t, teamCall(router, member, http.MethodGet, "/teams", "", nil), &list)
-	if len(list.Teams) != 1 || list.Teams[0].ID != teamID || list.Teams[0].Role != "owner" {
-		t.Fatalf("member teams after owner reset = %#v", list.Teams)
+			body := fmt.Sprintf(`{"expectedEpoch":%d}`, owner.epoch)
+			if withNewKey {
+				wrappedDek := bytes.Repeat([]byte{0xC3}, 60)
+				body = buildVaultMutationBody(wrappedDek, bytes.Repeat([]byte{0xD4}, 16), owner.epoch, testVaultVerifier(wrappedDek), nil)
+			}
+			reset := teamCall(router, owner, http.MethodPost, "/auth/vault/reset", body, nil)
+			expectStatus(t, reset, http.StatusOK, "vault reset")
+			var list struct {
+				Teams []struct {
+					ID   string `json:"id"`
+					Role string `json:"role"`
+				} `json:"teams"`
+			}
+			decodeJSON(t, teamCall(router, owner, http.MethodGet, "/teams", "", nil), &list)
+			if len(list.Teams) != 0 {
+				t.Fatalf("owner still in teams after reset: %#v", list.Teams)
+			}
+			decodeJSON(t, teamCall(router, member, http.MethodGet, "/teams", "", nil), &list)
+			if len(list.Teams) != 1 || list.Teams[0].ID != teamID || list.Teams[0].Role != "owner" {
+				t.Fatalf("member teams after owner reset = %#v", list.Teams)
+			}
+		})
 	}
 }
 

@@ -4,6 +4,7 @@ import { ipcChannels } from "../../common/ipc-channels";
 import { invokeVaultList } from "./vault-list";
 import {
   subscribeActivityLogsChanged,
+  subscribePersonalHistoryChanged,
   subscribeTailnetStatus,
   subscribeCloseActiveTab,
   subscribeTabCommand,
@@ -213,6 +214,18 @@ export function buildLogsBridge(
     clear: () => ipcRenderer.invoke(ipcChannels.logs.clear),
     exportCsv: (input) => ipcRenderer.invoke(ipcChannels.logs.exportCsv, input),
     onChanged: (listener) => subscribeActivityLogsChanged(listener),
+  };
+}
+
+export function buildPersonalHistoryBridge(
+  ipcRenderer: IpcRenderer,
+): DesktopApi["personalHistory"] {
+  return {
+    getState: () => ipcRenderer.invoke(ipcChannels.personalHistory.getState),
+    setEnabled: (enabled: boolean) => ipcRenderer.invoke(ipcChannels.personalHistory.setEnabled, enabled),
+    setDeviceExcluded: (deviceId: string, excluded: boolean) =>
+      ipcRenderer.invoke(ipcChannels.personalHistory.setDeviceExcluded, deviceId, excluded),
+    onChanged: (listener) => subscribePersonalHistoryChanged(listener),
   };
 }
 

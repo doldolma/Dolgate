@@ -337,3 +337,66 @@ func TestLoadTeamsReplayAndEventLimits(t *testing.T) {
 		t.Fatalf("per-recording over total error = %v", err)
 	}
 }
+
+func TestLoadPersonalHistoryLimits(t *testing.T) {
+	t.Setenv("AUTH_SIGNING_PRIVATE_KEY_PATH", "/secure/key.pem")
+	cfg, _, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.History.EventMaxCount != 100000 || cfg.History.ReplayMaxCount != 10000 ||
+		cfg.History.ReplayMaxMegabytes != 10240 || cfg.History.ReplayMaxMegabytesPerRecording != 200 {
+		t.Fatalf("default personal limits = %#v", cfg.History)
+	}
+
+	t.Setenv("HISTORY_EVENT_MAX_COUNT", "500")
+	t.Setenv("HISTORY_REPLAY_MAX_COUNT", "10")
+	t.Setenv("HISTORY_REPLAY_MAX_MEGABYTES", "64")
+	t.Setenv("HISTORY_REPLAY_MAX_MEGABYTES_PER_RECORDING", "8")
+	cfg, _, err = Load()
+	if err != nil || cfg.History.EventMaxCount != 500 || cfg.History.ReplayMaxCount != 10 ||
+		cfg.History.ReplayMaxMegabytes != 64 || cfg.History.ReplayMaxMegabytesPerRecording != 8 {
+		t.Fatalf("env personal limits = %#v, %v", cfg.History, err)
+	}
+	// 개인 한도는 팀 한도를 건드리지 않는다.
+	if cfg.Teams.ReplayMaxCount != 1000 || cfg.Teams.ReplayMaxMegabytes != 2048 || cfg.Teams.EventMaxCount != 100000 {
+		t.Fatalf("team limits changed by personal env = %#v", cfg.Teams)
+	}
+
+	for name, value := range map[string]string{
+		"HISTORY_EVENT_MAX_COUNT":                    "0",
+		"HISTORY_REPLAY_MAX_COUNT":                   "0",
+		"HISTORY_REPLAY_MAX_MEGABYTES":               "0",
+		"HISTORY_REPLAY_MAX_MEGABYTES_PER_RECORDING": "0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if _, _, err := Load(); err == nil || !strings.Contains(err.Error(), "history.") {
+				t.Fatalf("%s=%s error = %v, want a history.* error", name, value, err)
+			}
+		})
+	}
+
+	// 한 개 최대가 계정 전체보다 크면 그 녹화는 들어갈 자리가 없다.
+	t.Setenv("HISTORY_REPLAY_MAX_MEGABYTES_PER_RECORDING", "65")
+	if _, _, err := Load(); err == nil || !strings.Contains(err.Error(), "history.replayMaxMegabytesPerRecording") {
+		t.Fatalf("per-recording over total error = %v", err)
+	}
+}
+
+func TestLoadPersonalHistoryLimitsFromConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	content := `{"auth":{"signingPrivateKeyPath":"/secure/key.pem"},"history":{"eventMaxCount":50,"replayMaxCount":5,"replayMaxMegabytes":100,"replayMaxMegabytesPerRecording":20}}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	t.Setenv("DOLSSH_API_CONFIG_PATH", path)
+	cfg, _, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.History != (HistoryConfig{EventMaxCount: 50, ReplayMaxCount: 5, ReplayMaxMegabytes: 100, ReplayMaxMegabytesPerRecording: 20}) {
+		t.Fatalf("file personal limits = %#v", cfg.History)
+	}
+}

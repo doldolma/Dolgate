@@ -58,6 +58,7 @@ import type { SessionShareService } from "../session-share-service";
 import type { SyncService } from "../sync-service";
 import type { TeamService } from "../team-service";
 import type { TeamHistoryService } from "../team-history-service";
+import type { PersonalHistoryService } from "../personal-history-service";
 import type { TeamRestoreService } from "../team-restore-service";
 import type { TermiusImportService } from "../termius-import-service";
 import type { UpdateService } from "../update-service";
@@ -158,6 +159,8 @@ export interface MainIpcContext {
   teams: TeamService;
   /** 팀 기록(서버의 팀 기록 읽기·녹화 상태). 시험에서는 없을 수 있다. */
   teamHistory?: TeamHistoryService;
+  /** 개인 기록·리플레이 동기화(다른 기기의 개인 기록 합치기, 설정). 시험에서는 없을 수 있다. */
+  personalHistory?: PersonalHistoryService;
   /** 팀 볼트의 바뀐 것과 복원(관리자 이상). 시험에서는 없을 수 있다. */
   teamRestore?: TeamRestoreService;
   termiusImportService: TermiusImportService;

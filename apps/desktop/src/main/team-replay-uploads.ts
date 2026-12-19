@@ -64,6 +64,13 @@ const RETRY_BASE_MS = 2000;
 const RETRY_MAX_MS = 60_000;
 /** 팀 녹화 공간이 진행 중인 녹화로 찼을 때 다시 해 보는 간격. */
 const QUOTA_RETRY_MS = 60_000;
+/**
+ * 예전 녹화 올리기(백필)가 한 번에 보내는 구간 수. 그만큼 보내면 차례를 넘겨, 진행 중인 세션의 녹화가 먼저 간다 — 백필은
+ * 몇 GB 가 될 수 있어 다 보낼 때까지 붙잡고 있으면 실시간 녹화가 그만큼 밀린다.
+ */
+const BACKFILL_SEGMENTS_PER_TURN = 4;
+/** 서버에서 녹화가 사라져(개인 기록을 지운 동기화 암호 재설정 등) 처음부터 다시 보내는 횟수의 상한. */
+const MAX_RESTARTS = 2;
 
 /** 팀 녹화의 시작 메타(녹화 열쇠로 잠가 올린다). 로컬 메타 파일의 시작 쪽 정보와 같다. */
 export interface TeamReplayStartMeta {
@@ -130,6 +137,12 @@ interface UploadState {
   /** 덧붙임이 한 개 최대를 넘어 더 보내지 않는다(구간은 다 갔다). */
   indexingStopped: boolean;
   createdAt: string;
+  /** 예전 녹화 올리기(백필) — 실시간 녹화 뒤에, 조금씩 보낸다. */
+  backfill?: boolean;
+  /** 이미 끝난 녹화의 끝(로컬 메타). 마지막 구간 번호는 보낼 때 녹화 파일에서 센다. */
+  knownEnd?: { disconnectedAt: string; durationMs: number };
+  /** 서버에서 녹화가 사라져 처음부터 다시 보낸 횟수. */
+  restarts?: number;
 }
 
 interface StateFile {
@@ -149,22 +162,34 @@ export interface TeamReplayRecordingStart {
   startMeta: Omit<TeamReplayStartMeta, "v" | "format">;
 }
 
+/** 이미 끝난 로컬 녹화를 올린다(예전 녹화 올리기, 또는 세션 중에 올리기를 켰을 때). */
+export interface TeamReplayFinishedRecording extends TeamReplayRecordingStart {
+  end: { disconnectedAt: string; durationMs: number };
+  /** 실시간 녹화 뒤로 미루고 조금씩 보낸다. */
+  backfill: boolean;
+}
+
 export interface TeamReplayUploadsOptions {
   api: Pick<TeamApi, "startTeamReplay" | "putTeamReplaySegment" | "putTeamReplayExtra" | "completeTeamReplay">;
-  /** 서버의 팀 기록·녹화 한도(팀 기록 서비스가 서버마다 기억한다). 모르는 서버면 null. */
-  getHistoryLimits(access: TeamAccess): Promise<TeamHistoryLimits | null>;
+  /**
+   * 서버의 녹화 한도(서버 정보를 서버마다 기억한다). 녹화를 모르는 서버면 null. 팀 ID 자리가 PERSONAL_HISTORY_OWNER 면
+   * 개인 기록의 한도다.
+   */
+  getHistoryLimits(access: TeamAccess, teamId: string): Promise<TeamHistoryLimits | null>;
   openTeamAccess(teamId: string): TeamAccess | null;
   scanHost: ReplayScanHost;
   /** 그 녹화가 이 실행에서 아직 녹화 중인가. 아니고 끝을 모르면 앱이 죽었던 녹화다. */
   isRecordingActive(recordingId: string): boolean;
   /** 녹화가 한 개 최대를 넘어 앞부분만 팀에 남았다 — 팀 기록에 남긴다. */
   onTruncated(state: { recordingId: string; teamId: string; startMeta: TeamReplayStartMeta }): void;
+  /** 녹화 하나를 다 보냈거나 더 보낼 수 없어 손을 뗐다(예전 녹화 올리기가 다음 것을 넣는다). */
+  onFinished?(state: { recordingId: string; teamId: string; backfill: boolean }): void;
   /** 시험용. */
   setTimer?: (callback: () => void, delayMs: number) => { cancel(): void };
   now?: () => Date;
 }
 
-type StepOutcome = "idle" | "retry" | "quota";
+type StepOutcome = "idle" | "retry" | "quota" | "more";
 
 function eventsPathOf(state: UploadState): string {
   return path.join(state.replayDirectoryPath, `${state.recordingId}.events.jsonl.gz`);
@@ -275,6 +300,44 @@ export class TeamReplayUploads {
   /** 다 보내기 전이다 — 보존 한도로 지우지 않는다. */
   isPending(recordingId: string): boolean {
     return this.states.has(recordingId);
+  }
+
+  /** 그 주인(팀 ID 또는 PERSONAL_HISTORY_OWNER)의 예전 녹화 올리기가 남아 있는가. */
+  hasPendingBackfill(teamId: string): boolean {
+    for (const state of this.states.values()) {
+      if (state.backfill && state.teamId === teamId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 이미 끝난 로컬 녹화를 올린다. 서버에 앞서 보낸 것이 있으면(끊겼다 다시) 그다음부터 보낸다. 이미 올리는 중이면 그대로 둔다.
+   */
+  enqueueFinished(input: TeamReplayFinishedRecording): boolean {
+    if (!this.directoryPath || this.states.has(input.recordingId)) {
+      return false;
+    }
+    this.states.set(input.recordingId, {
+      recordingId: input.recordingId,
+      teamId: input.teamId,
+      replayDirectoryPath: input.replayDirectoryPath,
+      startMeta: { v: TEAM_HISTORY_FORMAT_VERSION, format: "jsonl-gzip-v1", ...input.startMeta },
+      started: false,
+      sentThrough: -1,
+      indexedThrough: -1,
+      end: null,
+      completed: false,
+      truncated: false,
+      indexingStopped: false,
+      createdAt: this.now().toISOString(),
+      backfill: input.backfill,
+      knownEnd: input.end,
+    });
+    this.writeStates();
+    this.schedule(0);
+    return true;
   }
 
   onRecordingStarted(input: TeamReplayRecordingStart): void {
@@ -397,7 +460,12 @@ export class TeamReplayUploads {
 
   private async runPump(): Promise<void> {
     let retryAfter: number | null = null;
-    const ordered = [...this.states.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+    let more = false;
+    // 진행 중인 세션의 녹화가 먼저다 — 예전 녹화 올리기는 그 뒤에, 한 번에 조금씩 간다.
+    const ordered = [...this.states.values()].sort(
+      (left, right) =>
+        Number(Boolean(left.backfill)) - Number(Boolean(right.backfill)) || left.createdAt.localeCompare(right.createdAt),
+    );
     for (const state of ordered) {
       if (!this.directoryPath || this.states.get(state.recordingId) !== state) {
         continue;
@@ -420,7 +488,14 @@ export class TeamReplayUploads {
         retryAfter = Math.min(retryAfter ?? Infinity, this.retryDelayMs);
       } else if (outcome === "quota") {
         retryAfter = Math.min(retryAfter ?? Infinity, QUOTA_RETRY_MS);
+      } else if (outcome === "more") {
+        // 예전 녹화 하나에서 한 차례 몫을 보냈다 — 실시간 녹화부터 다시 돌고 이어서 보낸다. 한 판에 예전 녹화 하나만 나아간다.
+        more = true;
+        break;
       }
+    }
+    if (more && this.directoryPath) {
+      this.pumpAgain = true;
     }
     if (retryAfter !== null) {
       this.retryDelayMs = Math.min(RETRY_MAX_MS, this.retryDelayMs * 2);
@@ -446,6 +521,24 @@ export class TeamReplayUploads {
       this.writeStates();
       return true;
     }
+    if (isTeamApiError(error, "team_replay_not_found") && state.started) {
+      // 보내던 녹화가 서버에서 사라졌다(개인 기록을 지우는 동기화 암호 재설정 등) — 지금 열쇠로 처음부터 다시 보낸다.
+      if ((state.restarts ?? 0) >= MAX_RESTARTS) {
+        this.finish(state.recordingId, true);
+        return true;
+      }
+      state.restarts = (state.restarts ?? 0) + 1;
+      state.started = false;
+      state.sentThrough = -1;
+      state.indexedThrough = -1;
+      state.completed = false;
+      state.truncated = false;
+      state.indexingStopped = false;
+      this.closeScan(state.recordingId);
+      this.writeStates();
+      this.schedule(0);
+      return true;
+    }
     if (
       isTeamApiError(error, "team_replay_deleted") ||
       isTeamApiError(error, "team_not_found") ||
@@ -465,7 +558,7 @@ export class TeamReplayUploads {
       // 팀을 아직 열지 못했다. 팀 목록이 바뀌면 kick 이 깨운다.
       return "idle";
     }
-    if (!(await this.options.getHistoryLimits(access))) {
+    if (!(await this.options.getHistoryLimits(access, state.teamId))) {
       // 팀 녹화를 모르는 서버 — 쌓아 두지 않는다.
       this.finish(state.recordingId, true);
       return "idle";
@@ -474,7 +567,7 @@ export class TeamReplayUploads {
     const replayKey = deriveTeamReplayKey(base64ToBytes(access.teamKeyBase64), state.teamId, state.recordingId);
 
     if (!state.end && !this.options.isRecordingActive(state.recordingId)) {
-      // 앱이 죽어 끝을 알리지 못한 녹화 — 파일에 남은 데까지가 끝이다.
+      // 이미 끝난 녹화(예전 녹화 올리기)면 로컬 메타의 끝을, 앱이 죽어 끝을 알리지 못한 녹화면 파일에 남은 데까지를 끝으로 둔다.
       state.end = await this.recoverEnd(state);
       this.writeStates();
     }
@@ -486,6 +579,11 @@ export class TeamReplayUploads {
         state.recordingId,
         sealTeamReplayJson(replayKey, state.recordingId, "start", state.startMeta),
       );
+      if (replay.state === "deleted") {
+        // 한도로 지워진 녹화다 — 다시 보내도 받지 않는다.
+        this.finish(state.recordingId, true);
+        return "idle";
+      }
       state.started = true;
       // 앞서 보낸 것이 서버에 있으면(응답을 못 받았다) 그다음부터 보낸다.
       if (replay.segmentCount === replay.lastSegment + 1) {
@@ -499,7 +597,13 @@ export class TeamReplayUploads {
       this.writeStates();
     }
 
+    let sentThisTurn = 0;
     while (!state.truncated) {
+      if (state.backfill && sentThisTurn >= BACKFILL_SEGMENTS_PER_TURN) {
+        // 한 차례 몫을 보냈다 — 보낸 만큼 훑어 덧붙임을 보내고 차례를 넘긴다(끝에 몰아 훑지 않게).
+        const indexed = await this.index(state, replayKey, access);
+        return indexed === "idle" ? "more" : indexed;
+      }
       const next = state.sentThrough + 1;
       if (state.end && next > state.end.lastSegment) {
         break;
@@ -524,6 +628,7 @@ export class TeamReplayUploads {
         sealTeamReplayBytes(replayKey, state.recordingId, `segment:${next}`, segment.data),
       );
       state.sentThrough = next;
+      sentThisTurn += 1;
       this.writeStates();
     }
 
@@ -715,10 +820,22 @@ export class TeamReplayUploads {
     }
   }
 
-  /** 앱이 죽었던 녹화의 끝 — 파일에 남은 마지막 구간까지, 끊김으로. 파일이 없으면 보낸 데까지다. */
+  /**
+   * 앱이 죽었던 녹화의 끝 — 파일에 남은 마지막 구간까지, 끊김으로. 파일이 없으면 보낸 데까지다. 이미 끝난 녹화(knownEnd)면
+   * 그 끝을 쓰고 끊김이 아니다.
+   */
   private async recoverEnd(state: UploadState): Promise<TeamReplayEndMeta> {
     const records = await this.fileRecords(state);
     const last = records[records.length - 1];
+    if (state.knownEnd) {
+      return {
+        v: TEAM_HISTORY_FORMAT_VERSION,
+        disconnectedAt: state.knownEnd.disconnectedAt,
+        durationMs: Math.max(state.knownEnd.durationMs, last?.endAtMs ?? 0),
+        lastSegment: Math.max(records.length - 1, state.sentThrough),
+        cut: false,
+      };
+    }
     let disconnectedAt = this.now().toISOString();
     try {
       disconnectedAt = statSync(eventsPathOf(state)).mtime.toISOString();
@@ -736,11 +853,15 @@ export class TeamReplayUploads {
 
   /** 이 녹화는 끝났다(다 보냈거나 더 보낼 수 없다) — 상태를 지워 로컬 정리가 다시 지울 수 있게 한다. */
   private finish(recordingId: string, persist: boolean): void {
+    const state = this.states.get(recordingId);
     this.states.delete(recordingId);
     this.live.delete(recordingId);
     this.closeScan(recordingId);
     if (persist) {
       this.writeStates();
+    }
+    if (state) {
+      this.options.onFinished?.({ recordingId, teamId: state.teamId, backfill: Boolean(state.backfill) });
     }
   }
 
