@@ -541,6 +541,16 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     ]);
   }, 60_000);
 
+  it("recovers B's unreadable key using a valid invite without another membership", async () => {
+    const access = deviceB.service.openTeamAccess(teamId)!;
+    await deviceB.api.putTeamKey(access.lease, teamId, "invalid-copy");
+    await deviceB.teams.refresh();
+    expect(await deviceB.teams.previewInvite(link)).toMatchObject({ alreadyJoined: false });
+    await expect(deviceB.teams.join(link)).resolves.toMatchObject({ role: "member", syncState: "ready" });
+    expect(deviceB.service.openTeamAccess(teamId)?.teamKeyBase64).toBe(access.teamKeyBase64);
+    expect(await deviceA1.teams.listMembers(teamId)).toHaveLength(2);
+  }, 60_000);
+
   it("A's rename reaches B by waking B's waiting watch", async () => {
     // B 의 루프는 바뀐 것이 없으니 서버의 감시에 붙들려 있다. A 가 올리면 B 를 부르지 않아도 그 자리에서 깨어 받아야 한다.
     await deviceB.tick();
@@ -1022,7 +1032,11 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
 
   it("A restores a host B deleted with its password and jump host, though B removed those in a later push", async () => {
     // 녹화 보기 때 관리자로 올린 B 를 멤버로 — 지우는 것은 멤버도 하지만, 바뀐 것과 복원은 관리자 이상이다.
+    const adminLink = await deviceB.teams.createInvite(teamId);
+    const ownerLink = await deviceA1.teams.createInvite(teamId);
     await deviceA1.teams.setMemberRole(teamId, accountB.userId, "member");
+    expect(await deviceA1.teams.previewInvite(adminLink.link)).toEqual({ status: "expired" });
+    expect(await deviceA1.teams.previewInvite(ownerLink.link)).toMatchObject({ status: "ok" });
     await deviceB.tick();
     expect(deviceB.storage.getTeamState(teamId)?.info.role).toBe("member");
     const scope = deviceA1.catalog.getScope(teamId)!;

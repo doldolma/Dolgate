@@ -137,6 +137,12 @@ export function deriveTeamEventId(key: string): string {
 
 export const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** 수명 줄에 실린 녹화 ID. 없으면 null. */
+function recordingIdOf(record: ActivityLogRecord): string | null {
+  const recordingId = (record.metadata as { recordingId?: unknown } | null)?.recordingId;
+  return typeof recordingId === "string" && recordingId ? recordingId : null;
+}
+
 /** 수명 줄이면 시작·끝·버림, 아니면 null(한 줄 그대로). */
 function lifecyclePhase(record: ActivityLogRecord): "start" | "end" | "ignore" | null {
   if (!record.kind || !LIFECYCLE_KINDS.has(record.kind)) {
@@ -160,8 +166,15 @@ function defaultTimer(callback: () => void, delayMs: number): { cancel(): void }
 
 export class TeamHistoryService {
   private directoryPath: string | null = null;
-  /** 이번 실행에서 이미 대기열에 넣은 수명 줄 ID — 같은 줄을 여러 번 고쳐 써도 한 번만 넣는다. */
+  // 연결이 열린 동안은 화면에서 팀을 숨겨도 종료 기록의 소속을 유지한다.
+  private readonly activeTeams = new Map<string, string>();
+  /** 최근 기록의 중복 방지용 ID. */
   private readonly queuedIds = new Set<string>();
+  /**
+   * 이번 실행에서 넣은 수명 줄(처음 ID) → 그 기록의 가장 나중 줄 ID 와 거기 실은 녹화 ID. 이미 나간 줄은 고칠 수 없어서, 녹화가
+   * 나중에 붙으면 같은 기록의 줄을 새 ID 로 하나 더 넣는다.
+   */
+  private readonly lifecycleLines = new Map<string, { eventId: string; recordingId: string | null }>();
   /** 올리기 대기열 — 폰과 같은 공용 대기열이다. 저장은 이 계정 자리의 파일, 보내기는 팀 API. */
   private readonly events: TeamEventOutbox;
   private readonly serverInfo: ServerInfoReader;
@@ -171,6 +184,7 @@ export class TeamHistoryService {
     this.events = createTeamEventOutbox({
       send: (teamId, batch) => this.sendEvents(teamId, batch),
       save: (teams) => this.writeOutbox(teams),
+      batchCommits: true,
       limits: { perTeam: MAX_QUEUED_PER_TEAM },
       setTimer: options.setTimer ?? defaultTimer,
     });
@@ -201,23 +215,29 @@ export class TeamHistoryService {
     if (this.directoryPath === directoryPath) {
       return;
     }
+    if (this.directoryPath) this.events.persist();
     this.directoryPath = directoryPath;
     this.queuedIds.clear();
+    this.activeTeams.clear();
+    this.lifecycleLines.clear();
     this.events.reset();
     this.events.restore(this.readOutbox().teams);
     for (const entries of Object.values(this.events.teams())) {
       for (const entry of entries) {
-        this.queuedIds.add(entry.eventId);
+        this.remember(entry.eventId);
       }
     }
     this.events.schedule();
   }
 
   deactivate(): void {
+    if (this.directoryPath) this.events.persist();
     this.directoryPath = null;
     // 다음 계정은 다른 서버·앞단일 수 있다 — 대기열은 줄인 묶음 크기까지 잊는다.
     this.events.reset();
     this.queuedIds.clear();
+    this.activeTeams.clear();
+    this.lifecycleLines.clear();
   }
 
   /** 계정을 지운다 — 이 계정의 팀 기록 폴더(대기열·녹화 올리기 상태·팀 녹화 캐시)를 지우고 닫는다. */
@@ -234,6 +254,15 @@ export class TeamHistoryService {
     return this.directoryPath;
   }
 
+  private remember(eventId: string): void {
+    this.queuedIds.add(eventId);
+    while (this.queuedIds.size > MAX_QUEUED_PER_TEAM) {
+      const oldest = this.queuedIds.values().next().value!;
+      this.queuedIds.delete(oldest);
+      this.lifecycleLines.delete(oldest);
+    }
+  }
+
   /** 로컬 기록 하나가 쓰였다. 팀 볼트 것이면 대기열에 넣는다. */
   mirror(record: ActivityLogRecord): void {
     if (!this.directoryPath) {
@@ -246,10 +275,13 @@ export class TeamHistoryService {
     if (phase === "ignore") {
       return;
     }
-    const teamId = this.resolveTeamId((record.metadata as Record<string, unknown> | null) ?? null);
+    const teamId = (phase && this.activeTeams.get(record.id)) ??
+      this.resolveTeamId((record.metadata as Record<string, unknown> | null) ?? null);
     if (!teamId) {
       return;
     }
+    if (phase === "start") this.activeTeams.set(record.id, teamId);
+    if (phase === "end") this.activeTeams.delete(record.id);
     const eventId = phase
       ? deriveTeamEventId(`${record.id}|${phase}`)
       : CANONICAL_UUID.test(record.id)
@@ -257,14 +289,33 @@ export class TeamHistoryService {
         : deriveTeamEventId(record.id);
     const body = boundTeamEventBody({ v: TEAM_HISTORY_FORMAT_VERSION, ...(phase ? { phase } : {}), record });
     const createdAt = record.updatedAt ?? record.createdAt;
+    const recordingId = recordingIdOf(record);
     if (this.queuedIds.has(eventId)) {
+      const line = this.lifecycleLines.get(eventId);
       // 아직 보내지 않았으면 새 내용으로 바꾼다 — 접속 시작 줄에는 곧이어 녹화 ID 가 붙는다(진행 중인 접속의 Replay).
-      if (this.events.replace(teamId, eventId, { body, createdAt })) {
+      if (this.events.replace(teamId, line?.eventId ?? eventId, { body, createdAt })) {
+        if (line) {
+          line.recordingId = recordingId;
+        }
         this.events.persist();
+        return;
       }
+      // 이미 나갔거나 나가는 중이라 고칠 수 없다(서버는 같은 ID 를 다시 받지 않는다). 녹화가 새로 붙었을 때만 같은 기록의
+      // 줄을 하나 더 보낸다 — 읽는 쪽은 같은 기록의 나중 줄을 쓴다. 다른 고침(시각 등)으로는 다시 보내지 않는다.
+      if (!phase || !recordingId || line?.recordingId === recordingId) {
+        return;
+      }
+      const nextId = deriveTeamEventId(`${record.id}|${phase}|${recordingId}`);
+      this.lifecycleLines.set(eventId, { eventId: nextId, recordingId });
+      this.remember(nextId);
+      this.events.enqueue(teamId, { eventId: nextId, createdAt, body });
+      this.events.commit();
       return;
     }
-    this.queuedIds.add(eventId);
+    this.remember(eventId);
+    if (phase) {
+      this.lifecycleLines.set(eventId, { eventId, recordingId });
+    }
     this.events.enqueue(teamId, { eventId, createdAt, body });
     this.events.commit();
   }
@@ -276,6 +327,9 @@ export class TeamHistoryService {
 
   /** 그 팀을 이 기기에서 지웠다 — 그 팀의 대기열을 버린다. */
   forgetTeam(teamId: string): void {
+    for (const [id, team] of this.activeTeams) {
+      if (team === teamId) this.activeTeams.delete(id);
+    }
     this.events.forgetTeam(teamId);
   }
 

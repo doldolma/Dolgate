@@ -91,6 +91,26 @@ const ids = (teams: Readonly<Record<string, readonly TeamEventOutboxEntry[]>>) =
   Object.fromEntries(Object.entries(teams).map(([teamId, entries]) => [teamId, entries.map((item) => item.eventId)]));
 
 describe("team event outbox", () => {
+  it("coalesces a burst of saves and discards pending saves on account change", async () => {
+    const sizes: number[] = [];
+    const box = createTeamEventOutbox({
+      send: async () => "sent",
+      save: teams => sizes.push(teams.t?.length ?? 0),
+      batchCommits: true,
+    });
+    for (let i = 0; i < 100; i++) {
+      box.enqueue("t", entry());
+      box.commit();
+    }
+    await Promise.resolve();
+    expect(sizes).toEqual([1, 100]);
+    box.commit();
+    box.commit();
+    box.reset();
+    await Promise.resolve();
+    expect(sizes).toEqual([1, 100, 100]);
+  });
+
   it("saves what it queued, sends it a second after, and saves again as each batch goes", async () => {
     const harness = createHarness();
     const first = entry();
@@ -169,6 +189,51 @@ describe("team event outbox", () => {
     expect(harness.outbox.replace("t1", line.eventId, { body: body("changed"), createdAt: "2026-11-21T01:00:00.000Z" })).toBe(true);
     expect(harness.outbox.teams().t1![0]).toMatchObject({ body: { record: { message: "changed" } }, createdAt: "2026-11-21T01:00:00.000Z" });
     expect(harness.outbox.replace("t1", "missing", { body: body(), createdAt: "" })).toBe(false);
+  });
+
+  // 보내는 묶음은 이미 잠가 나갔다 — 그 줄을 고쳤다고 하면, 답이 오며 줄이 빠질 때 고친 내용이 소리 없이 사라진다.
+  it("does not change a line that is being sent, and leaves it to go as it was", async () => {
+    const harness = createHarness();
+    const line = entry();
+    harness.outbox.enqueue("t1", line);
+    let release!: (outcome: TeamEventSendOutcome) => void;
+    harness.answers.push(new Promise<TeamEventSendOutcome>((resolve) => { release = resolve; }));
+    const flushing = harness.outbox.flush();
+    await vi.waitFor(() => expect(harness.sent).toHaveLength(1));
+
+    expect(harness.outbox.replace("t1", line.eventId, { body: body("changed"), createdAt: "" })).toBe(false);
+    release("sent");
+    await flushing;
+    expect(harness.outbox.hasPending()).toBe(false);
+    // 보내기가 실패해 남은 줄은 다시 고칠 수 있다.
+    const kept = entry();
+    harness.outbox.enqueue("t1", kept);
+    harness.answers.push(new Error("offline"));
+    await harness.outbox.flush();
+    expect(harness.outbox.replace("t1", kept.eventId, { body: body("changed"), createdAt: "" })).toBe(true);
+  });
+
+  // 폰은 대기열을 1MB 로 묶는다. 줄을 넣을 때마다 쌓인 줄 전부의 크기를 다시 재면, 오래 끊겨 꽉 찬 대기열에서는 기록 한 줄마다
+  // 1MB 를 JSON 으로 바꾼다.
+  it("measures each line once to keep the stored size, not the whole queue on every line", () => {
+    const harness = createHarness({ total: 1000, totalBytes: 1024 * 1024 });
+    const lines = Array.from({ length: 300 }, () => entry());
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      for (const line of lines) {
+        harness.outbox.enqueue("t1", line);
+      }
+      expect(stringify.mock.calls.length).toBeLessThanOrEqual(lines.length);
+    } finally {
+      stringify.mockRestore();
+    }
+    // 고친 줄은 다시 잰다 — 커진 줄이 상한을 넘기면 먼저 넣은 줄이 빠진다.
+    const tight = createHarness({ totalBytes: teamEventStoredBytes(lines[0]!) * 2 });
+    tight.outbox.enqueue("t1", entry({ eventId: "a", queuedAt: 1 }));
+    tight.outbox.enqueue("t1", entry({ eventId: "b", queuedAt: 2 }));
+    tight.outbox.replace("t1", "b", { body: body("x".repeat(200)), createdAt: "2026-11-21T00:00:00.000Z" });
+    tight.outbox.enqueue("t1", entry({ eventId: "c", queuedAt: 3 }));
+    expect(ids(tight.outbox.teams())).toEqual({ t1: ["c"] });
   });
 
   it("puts lines left from the last run in front, without one it already has, and within the limits", () => {

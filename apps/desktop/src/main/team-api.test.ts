@@ -43,7 +43,7 @@ describe("TeamApi", () => {
         const authorization = new Headers(init.headers).get("Authorization") ?? "";
         seen.push(authorization);
         return authorization === "Bearer access-new"
-          ? json({ teams: [{ id: "t1", name: "Acme", role: "owner", wrappedTeamDek: "", dataFloor: 0 }] }, 200)
+          ? json({ teams: [{ id: "11111111-1111-4111-8111-111111111111", name: "Acme", role: "owner", wrappedTeamDek: "", dataFloor: 0 }] }, 200)
           : json({ error: "token is expired" }, 401);
       }),
     );
@@ -53,7 +53,7 @@ describe("TeamApi", () => {
     expect(seen).toEqual(["Bearer access-old", "Bearer access-new"]);
     expect(auth.refreshSession).toHaveBeenCalledTimes(1);
     // 사본을 아직 안 올린 멤버는 빈 문자열로 온다.
-    expect(teams).toEqual([expect.objectContaining({ id: "t1", role: "owner", wrappedTeamDek: null })]);
+    expect(teams).toEqual([expect.objectContaining({ id: "11111111-1111-4111-8111-111111111111", role: "owner", wrappedTeamDek: null })]);
   });
 
   it("gives up as signed out when the refresh fails", async () => {

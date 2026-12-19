@@ -5,6 +5,7 @@ import {
   normalizeTeamRole,
   toTeamSummary,
   VAULT_EPOCH_HEADER,
+  parseTeamList,
   type RawTeamSummary,
   type ServerInfoResponse,
   type TeamSummary,
@@ -181,7 +182,7 @@ export class TeamApi {
 
   async listTeams(lease: TeamRequestLease): Promise<TeamSummary[]> {
     const body = await this.json<{ teams?: RawTeamSummary[] }>(lease, "GET", "/teams");
-    return (body.teams ?? []).map(toTeamSummary);
+    return parseTeamList(body);
   }
 
   async createTeam(
@@ -255,9 +256,9 @@ export class TeamApi {
     return { ...body, role: normalizeTeamInviteRole(body.role) };
   }
 
-  async joinTeam(lease: TeamRequestLease, code: string, token: string): Promise<TeamJoinResult> {
+  async joinTeam(lease: TeamRequestLease, code: string, token: string, recoverKey = false): Promise<TeamJoinResult> {
     const body = await this.json<TeamJoinResult>(lease, "POST", `/invite/${encodeURIComponent(code)}/join`, {
-      headers: { "X-Dolgate-Invite-Token": token },
+      headers: { "X-Dolgate-Invite-Token": token, ...(recoverKey ? { "X-Dolgate-Recover-Team-Key": "1" } : {}) },
     });
     return { ...body, rejoined: body.rejoined === true, role: body.role ? normalizeTeamRole(body.role) : null };
   }

@@ -134,6 +134,23 @@ function auditRecord(id: string, metadata: Record<string, unknown> | null, messa
 }
 
 describe("TeamHistoryService mirroring", () => {
+  it("retains the original team for the end line while teams are hidden", async () => {
+    let visible = true;
+    const { service, runTimers, sentBodies } = createHarness({ open: () => visible });
+    service.activate(tempScope());
+    service.mirror(sessionRecord("connected"));
+    await runTimers();
+    visible = false;
+    service.setTeamResolver(() => null);
+    service.mirror(sessionRecord("closed"));
+    await runTimers();
+    expect(sentBodies().map(b => b.phase)).toEqual(["start"]);
+    visible = true;
+    service.kick();
+    await runTimers();
+    expect(sentBodies().map(b => b.phase)).toEqual(["start", "end"]);
+  });
+
   it("sends the start and the end of a team host session once each, sealed with the team key", async () => {
     const { service, runTimers, sentBodies, server } = createHarness();
     service.activate(tempScope());
@@ -198,6 +215,54 @@ describe("TeamHistoryService mirroring", () => {
     const bodies = sentBodies();
     expect(bodies).toHaveLength(1);
     expect(bodies[0]!.record.metadata).toMatchObject({ status: "connected", recordingId: "rec-1", hasReplay: true });
+  });
+
+  // 녹화는 터미널이 붙은 뒤에 시작해, 시작 줄이 이미 나간 뒤에 ID 가 붙기도 한다. 그 줄은 고칠 수 없으니(서버는 같은 ID 를
+  // 다시 받지 않는다) 같은 기록의 줄을 하나 더 보낸다 — 읽는 쪽은 같은 기록의 나중 줄을 쓴다.
+  it("sends the start once more when the recording is attached after the start went out", async () => {
+    const { service, runTimers, sentBodies } = createHarness();
+    service.activate(tempScope());
+    const noRecording = { sessionId: "s1", hostId: "team-host", hostLabel: "web-1", status: "connected", recordingId: null, hasReplay: false };
+    service.mirror(sessionRecord("connected", { metadata: noRecording }));
+    await runTimers();
+    service.mirror(sessionRecord("connected", { updatedAt: "2026-10-21T01:00:03.000Z" }));
+    // 같은 녹화를 다시 적은 것은 보내지 않는다.
+    service.mirror(sessionRecord("connected", { updatedAt: "2026-10-21T01:00:04.000Z" }));
+    await runTimers();
+    service.mirror(sessionRecord("connected", { updatedAt: "2026-10-21T01:00:09.000Z" }));
+    await runTimers();
+
+    const bodies = sentBodies();
+    expect(bodies.map((body) => [body.phase, body.record.id, (body.record.metadata as { recordingId: unknown }).recordingId])).toEqual([
+      ["start", "session-log-1", null],
+      ["start", "session-log-1", "rec-1"],
+    ]);
+  });
+
+  // 보내는 중인 시작 줄은 이미 잠가 나갔다 — 그때 붙은 녹화가 그 줄과 함께 사라지면 안 된다.
+  it("keeps the recording attached while the start line is on its way", async () => {
+    const { service, api, timers, sentBodies } = createHarness();
+    service.activate(tempScope());
+    const noRecording = { sessionId: "s1", hostId: "team-host", hostLabel: "web-1", status: "connected", recordingId: null, hasReplay: false };
+    service.mirror(sessionRecord("connected", { metadata: noRecording }));
+    const append = api.appendTeamEvents.getMockImplementation()!;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    api.appendTeamEvents.mockImplementationOnce(async (...args) => {
+      await gate;
+      return append(...args);
+    });
+    for (const timer of timers.splice(0)) {
+      timer.callback();
+    }
+    await vi.waitFor(() => expect(api.appendTeamEvents).toHaveBeenCalledTimes(1));
+    service.mirror(sessionRecord("connected", { updatedAt: "2026-10-21T01:00:00.900Z" }));
+    release();
+    await service.flush();
+    await service.flush();
+
+    const bodies = sentBodies();
+    expect(bodies.at(-1)!.record.metadata).toMatchObject({ recordingId: "rec-1", hasReplay: true });
   });
 
   it("leaves personal hosts, account events and my-credentials changes on this device only", async () => {

@@ -28,6 +28,23 @@ export interface RawTeamSummary {
   createdAt?: string;
 }
 
+/** 목록에서 빠진 팀은 기기에서 삭제되므로 응답 전체를 먼저 검사한다. */
+export function parseTeamList(body: unknown): TeamSummary[] {
+  const rows = (body as { teams?: unknown } | null)?.teams;
+  if (!Array.isArray(rows)) throw new Error("Invalid team list");
+  const ids = new Set<string>();
+  return rows.map((row: RawTeamSummary) => {
+    if (!row || typeof row.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.id) ||
+        ids.has(row.id) || typeof row.name !== "string" ||
+        !row.name.trim() || typeof row.role !== "string" || !row.role.trim() ||
+        (row.wrappedTeamDek != null && typeof row.wrappedTeamDek !== "string")) {
+      throw new Error("Invalid team summary");
+    }
+    ids.add(row.id);
+    return toTeamSummary(row);
+  });
+}
+
 export function toTeamSummary(raw: RawTeamSummary): TeamSummary {
   return {
     id: raw.id,

@@ -533,7 +533,11 @@ func registerTeamRoutes(
 			return
 		}
 		userID := ctx.GetString("userId")
-		result, err := dataStore.JoinTeam(ctx.Request.Context(), ctx.Param("code"), token, userID)
+		join := dataStore.JoinTeam
+		if ctx.GetHeader("X-Dolgate-Recover-Team-Key") == "1" {
+			join = dataStore.RecoverTeamKey
+		}
+		result, err := join(ctx.Request.Context(), ctx.Param("code"), token, userID)
 		if err != nil {
 			respondTeamError(ctx, err)
 			return

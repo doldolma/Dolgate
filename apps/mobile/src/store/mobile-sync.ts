@@ -223,7 +223,7 @@ export function createMobileSync(deps: MobileSyncDeps): MobileSync {
       stop();
       return;
     }
-    const key = contextKey(access);
+    const key = JSON.stringify([contextKey(access), deps.teamsEnabled?.() ?? true]);
     accessToken = access.accessToken;
     if (loop && loopKey === key) {
       return;

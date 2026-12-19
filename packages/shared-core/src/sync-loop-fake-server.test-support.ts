@@ -139,7 +139,7 @@ export class FakeSyncServer {
   // ── 팀 관리(앱의 일반 API 호출 자리) ─────────────────────────────────────────
 
   createTeam(ownerId: string, name: string): string {
-    const id = `team-${this.nextTeam++}`;
+    const id = `00000000-0000-4000-8000-${String(this.nextTeam++).padStart(12, "0")}`;
     this.teams.set(id, {
       id,
       name,

@@ -64,6 +64,8 @@ export interface TeamEventOutboxOptions {
   send(teamId: string, batch: readonly TeamEventOutboxEntry[]): Promise<TeamEventSendOutcome>;
   /** 대기열이 바뀌었다 — 저장한다. 비었으면 빈 것을 준다. */
   save(teams: Readonly<Record<string, readonly TeamEventOutboxEntry[]>>): void;
+  /** 같은 호출 스택에서 잇달아 넣은 줄은 첫 저장 뒤 마이크로태스크에서 한 번 더 저장한다. */
+  batchCommits?: boolean;
   limits?: TeamEventOutboxLimits;
   /** 보내기 전에 기다릴 것 — 앞선 실행이 남긴 대기열을 다 읽을 때까지(폰). */
   ready?: () => Promise<void>;
@@ -74,7 +76,10 @@ export interface TeamEventOutboxOptions {
 export interface TeamEventOutbox {
   /** 줄을 넣는다(상한을 넘으면 먼저 넣은 줄부터 버린다). 저장·보내기 예약은 commit 이 한다. */
   enqueue(teamId: string, entry: TeamEventOutboxEntry): void;
-  /** 아직 보내지 않은 그 줄의 본문(과 시각)을 바꾼다. 그런 줄이 있으면 true. 저장은 persist 가 한다. */
+  /**
+   * 아직 보내지 않은 그 줄의 본문(과 시각)을 바꾼다. 그런 줄이 있으면 true. 보내는 중인 줄은 이미 잠가 나갔으므로 바꾸지 않고
+   * false 다 — 부르는 쪽이 새 줄로 넣는다. 저장은 persist 가 한다.
+   */
   replace(teamId: string, eventId: string, update: Pick<TeamEventOutboxEntry, "body" | "createdAt">): boolean;
   /** 앞선 실행이 남긴 줄을 앞에 들인다(이미 있는 줄은 빼고). 상한을 넘으면 먼저 넣은 줄부터 버린다. */
   restore(teams: Readonly<Record<string, readonly TeamEventOutboxEntry[]>>): void;
@@ -123,14 +128,54 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
   let eventBatchBytes = SYNC_PUSH_BATCH_BYTES;
   // reset 마다 오른다 — 늦게 끝난 보내기가 그 뒤의 대기열을 건드리지 않게.
   let generation = 0;
+  // 지금 보내는 묶음의 줄(팀\0ID) — 이미 잠가 나갔으니 고치지 않는다(replace).
+  const sending = new Set<string>();
+  // 줄마다 잰 저장 크기 — 줄을 넣을 때마다 쌓인 줄 전부를 다시 JSON 으로 바꾸지 않게. 고친 줄은 다시 잰다.
+  const measured = new WeakMap<TeamEventOutboxEntry, number>();
 
-  const hasPending = () => Object.values(teams).some((entries) => entries.length > 0);
-  const persist = () => options.save(teams);
+  const storedBytes = (entry: TeamEventOutboxEntry): number => {
+    let bytes = measured.get(entry);
+    if (bytes === undefined) {
+      bytes = teamEventStoredBytes(entry);
+      measured.set(entry, bytes);
+    }
+    return bytes;
+  };
+  const sendingKey = (teamId: string, eventId: string) => `${teamId}\0${eventId}`;
+
+  let total = 0;
+  let bytes = 0;
+  const account = (entry: TeamEventOutboxEntry, delta: 1 | -1) => {
+    total += delta;
+    if (limits.totalBytes !== undefined) bytes += delta * storedBytes(entry);
+  };
+  const hasPending = () => total > 0;
+  let batching = false;
+  let pendingSave = false;
+  const persist = () => {
+    pendingSave = false;
+    options.save(teams);
+  };
+  const commitChanges = () => {
+    if (!options.batchCommits) return persist();
+    if (batching) {
+      pendingSave = true;
+      return;
+    }
+    persist();
+    batching = true;
+    const current = generation;
+    void Promise.resolve().then(() => {
+      if (generation !== current) return;
+      batching = false;
+      if (pendingSave) persist();
+    });
+  };
 
   const trimTeam = (teamId: string) => {
     const entries = teams[teamId];
     if (limits.perTeam !== undefined && entries && entries.length > limits.perTeam) {
-      entries.splice(0, entries.length - limits.perTeam);
+      for (const entry of entries.splice(0, entries.length - limits.perTeam)) account(entry, -1);
     }
   };
 
@@ -138,16 +183,6 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
   const trimTotal = () => {
     if (limits.total === undefined && limits.totalBytes === undefined) {
       return;
-    }
-    let total = 0;
-    let bytes = 0;
-    for (const entries of Object.values(teams)) {
-      total += entries.length;
-      if (limits.totalBytes !== undefined) {
-        for (const entry of entries) {
-          bytes += teamEventStoredBytes(entry);
-        }
-      }
     }
     const over = () =>
       (limits.total !== undefined && total > limits.total) ||
@@ -166,13 +201,10 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
         return;
       }
       const dropped = teams[oldest]!.shift()!;
-      if (limits.totalBytes !== undefined) {
-        bytes -= teamEventStoredBytes(dropped);
-      }
+      account(dropped, -1);
       if (teams[oldest]!.length === 0) {
         delete teams[oldest];
       }
-      total -= 1;
     }
   };
 
@@ -194,6 +226,7 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
 
   const dropTeam = (teamId: string) => {
     if (teams[teamId]) {
+      for (const entry of teams[teamId]) account(entry, -1);
       delete teams[teamId];
       persist();
     }
@@ -207,7 +240,18 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
         return;
       }
       const batch = takeTeamEventBatch(entries, eventBatchBytes);
-      const outcome = await options.send(teamId, batch);
+      const keys = batch.map((entry) => sendingKey(teamId, entry.eventId));
+      for (const key of keys) {
+        sending.add(key);
+      }
+      let outcome: TeamEventSendOutcome;
+      try {
+        outcome = await options.send(teamId, batch);
+      } finally {
+        for (const key of keys) {
+          sending.delete(key);
+        }
+      }
       if (generation !== current || outcome === "not-open") {
         return;
       }
@@ -230,7 +274,11 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
         warn("the server rejected a batch of team activity");
       }
       const sent = new Set(batch.map((entry) => entry.eventId));
-      const rest = (teams[teamId] ?? []).filter((entry) => !sent.has(entry.eventId));
+      const rest = (teams[teamId] ?? []).filter((entry) => {
+        if (!sent.has(entry.eventId)) return true;
+        account(entry, -1);
+        return false;
+      });
       if (rest.length > 0) {
         teams[teamId] = rest;
       } else {
@@ -284,16 +332,20 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
   return {
     enqueue(teamId, entry) {
       (teams[teamId] ??= []).push(entry);
+      account(entry, 1);
       trimTeam(teamId);
       trimTotal();
     },
     replace(teamId, eventId, update) {
       const queued = teams[teamId]?.find((entry) => entry.eventId === eventId);
-      if (!queued) {
+      if (!queued || sending.has(sendingKey(teamId, eventId))) {
         return false;
       }
+      account(queued, -1);
       queued.body = update.body;
       queued.createdAt = update.createdAt;
+      measured.delete(queued);
+      account(queued, 1);
       return true;
     },
     restore(restored) {
@@ -303,13 +355,15 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
         }
         const fresh = teams[teamId] ?? [];
         const known = new Set(fresh.map((entry) => entry.eventId));
-        teams[teamId] = [...entries.filter((entry) => !known.has(entry.eventId)), ...fresh];
+        const restoredEntries = entries.filter((entry) => !known.has(entry.eventId));
+        for (const entry of restoredEntries) account(entry, 1);
+        teams[teamId] = [...restoredEntries, ...fresh];
         trimTeam(teamId);
       }
       trimTotal();
     },
     commit(delayMs = TEAM_EVENT_FLUSH_DELAY_MS) {
-      persist();
+      commitChanges();
       schedule(delayMs);
     },
     persist,
@@ -341,9 +395,11 @@ export function createTeamEventOutbox(options: TeamEventOutboxOptions): TeamEven
     teams: () => teams,
     reset() {
       generation += 1;
+      batching = pendingSave = false;
       timer?.cancel();
       timer = null;
       teams = {};
+      total = bytes = 0;
       retryDelayMs = TEAM_EVENT_FLUSH_DELAY_MS;
       // 다음 계정·서버는 다른 앞단일 수 있다.
       eventBatchBytes = SYNC_PUSH_BATCH_BYTES;

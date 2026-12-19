@@ -7,6 +7,8 @@ import {
   removeSentSyncOutbox,
   resetSyncPushBatchBytes,
   SyncRejectedError,
+  SyncStopError,
+  parseTeamList,
   SyncTooLargeError,
   type SyncOutboxEntry,
   type SyncRecord,
@@ -605,7 +607,38 @@ describe("동기화 루프 — 팀", () => {
     expect(bRequests[0]).toMatchObject({ full: false, records: 1 });
   });
 
-  it("읽기 전용이 되면 못 올린 팀 변경을 버리고 서버 것으로 돌아간다", async () => {
+  it("rejects incomplete team lists before pruning local teams", () => {
+    const row = { id: "11111111-1111-4111-8111-111111111111", name: "A", role: "member" };
+    for (const teams of [null, undefined, [row, {}], [row, row], [{ ...row, id: "" }]]) {
+      expect(() => parseTeamList({ teams })).toThrow();
+    }
+    expect(parseTeamList({ teams: [row] })).toHaveLength(1);
+    expect(parseTeamList({ teams: [] })).toEqual([]);
+  });
+
+  it.each(["decode", "http", "disabled"])("isolates a team failure (%s)", async (mode) => {
+    const server = new FakeSyncServer();
+    server.addUser("A");
+    const first = server.createTeam("A", "First");
+    const second = server.createTeam("A", "Second");
+    const d = device(server, "A");
+    const send = server.handle.bind(server);
+    server.handle = async (user, request) => {
+      if (mode === "disabled" && request.path === "/teams") d.teamsOn = false;
+      if (request.path.startsWith(`/teams/${first}/sync`)) {
+        if (mode === "decode") throw new SyncStopError({ reason: "outdated", vault: team(first) });
+        return { status: 500, body: {}, etag: null };
+      }
+      return send(user, request);
+    };
+    await startAll(d);
+    expect(d.teamList.length).toBe(mode === "disabled" ? 0 : 2);
+    expect(server.log.some(r => r.path === `/teams/${second}/sync`)).toBe(mode !== "disabled");
+    d.edit(P, "hosts", "ok", "ok");
+    await waitUntil(() => d.outbox(P).length === 0, "personal still syncs");
+  });
+
+  it.each([true, false])("읽기 전용이 되면 서버 것으로 돌아간다 (재시작 %s)", async (restart) => {
     const server = new FakeSyncServer();
     server.addUser("A");
     server.addUser("B");
@@ -617,10 +650,12 @@ describe("동기화 루프 — 팀", () => {
     await waitUntil(() => b.value(team(teamId), "hosts", "kept") === "server", "B has the team host");
 
     b.offline = true;
+    if (restart) b.loop.stop();
     b.edit(team(teamId), "hosts", "localOnly", "x");
     server.setRole(teamId, "B", "viewer");
     b.offline = false;
-    b.loop.wake("reconnect");
+    if (restart) b.loop.start();
+    else b.loop.wake("reconnect");
     await waitUntil(
       () => b.value(team(teamId), "hosts", "localOnly") === undefined && b.outbox(team(teamId)).length === 0,
       "B drops the local-only team record",

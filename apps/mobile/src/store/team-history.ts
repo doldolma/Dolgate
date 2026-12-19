@@ -296,6 +296,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
           ? JSON.stringify({ version: FILE_VERSION, teams })
           : null,
       ),
+    batchCommits: true,
     limits: { total: MAX_QUEUED_EVENTS, totalBytes: MAX_QUEUED_BYTES },
     // 앞선 실행이 남긴 대기열을 다 읽은 뒤에 보낸다.
     ready: () => loading,
@@ -735,6 +736,7 @@ export function createTeamHistory(deps: TeamHistoryDeps): TeamHistory {
     unsubscribe?.();
     unsubscribe = null;
     epoch += 1;
+    if (events.hasPending()) events.persist();
     events.reset();
     openLines.clear();
     loading = Promise.resolve();

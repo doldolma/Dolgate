@@ -396,15 +396,9 @@ export class TeamSyncService implements TeamVaultSyncPorts {
     this.joining.add(info.teamId);
     try {
       await this.secretStore.save(pendingTeamJoinAccount(info.teamId), link);
-      this.storage.upsertTeamInfo(info.teamId, {
-        name: info.teamName,
-        // 링크의 역할로 미리 둔다 — 읽기 전용 링크면 처음부터 편집 길이 닫힌다. 팀 목록 읽기가 맞춘다.
-        role: info.role,
-        wrappedTeamDek: null,
-        dataFloor: 0,
-        updatedAt: nowIso(),
-      });
-      await this.completeJoin(lease, context, info.teamId, link);
+      assertActive(lease);
+      const recover = Boolean(this.storage.getTeamState(info.teamId)?.info.wrappedTeamDek);
+      await this.completeJoin(lease, context, info.teamId, link, recover, true);
     } catch (error) {
       this.joining.delete(info.teamId);
       throw error;
@@ -516,8 +510,9 @@ export class TeamSyncService implements TeamVaultSyncPorts {
     let changed = false;
     const listed = new Set(teams.map((team) => team.id));
     for (const teamId of this.storage.listTeamIds()) {
+      assertActive(lease);
       if (!listed.has(teamId) && !this.joining.has(teamId)) {
-        changed = (await this.forgetTeam(teamId)) || changed;
+        changed = (await this.forgetTeam(teamId, lease)) || changed;
       }
     }
     for (const team of teams) {
@@ -577,6 +572,7 @@ export class TeamSyncService implements TeamVaultSyncPorts {
   }
 
   noteLoopStopped(): void {
+    this.joining.clear();
     this.abort.abort();
     this.abort = new AbortController();
     this.open.clear();
@@ -632,10 +628,11 @@ export class TeamSyncService implements TeamVaultSyncPorts {
   }
 
   /** 링크의 상자에서 팀 키를 꺼내 내 개인 DEK 로 감싸 올린다. 끝나면 링크를 지운다. */
-  private async completeJoin(lease: TeamRequestLease, context: AuthSyncContext, teamId: string, link: string): Promise<void> {
+  private async completeJoin(lease: TeamRequestLease, context: AuthSyncContext, teamId: string, link: string, recover = false, interactive = false): Promise<void> {
     try {
       const parsed = parseTeamInviteLink(link);
-      const joined = await this.api.joinTeam(lease, parsed.code, deriveTeamInviteJoinToken(parsed.secret));
+      const joined = await this.api.joinTeam(lease, parsed.code, deriveTeamInviteJoinToken(parsed.secret), recover);
+      assertActive(lease);
       if (joined.teamId !== teamId) {
         throw new Error(t("teams.inviteOtherTeam"));
       }
@@ -644,6 +641,7 @@ export class TeamSyncService implements TeamVaultSyncPorts {
       await this.api.putTeamKey(lease, teamId, wrappedTeamDek);
       assertActive(lease);
       await this.secretStore.remove(pendingTeamJoinAccount(teamId));
+      assertActive(lease);
       const current = this.storage.getTeamState(teamId)?.info;
       this.storage.upsertTeamInfo(teamId, {
         name: joined.teamName,
@@ -660,6 +658,7 @@ export class TeamSyncService implements TeamVaultSyncPorts {
       // 링크가 만료·취소됐거나 상자가 안 열린다 — 이 링크로는 더 못 들어간다. 새 링크로 들어와야 한다.
       if (isTeamCryptoError(error) || isTeamApiError(error, "team_invite_invalid")) {
         await this.secretStore.remove(pendingTeamJoinAccount(teamId)).catch(() => undefined);
+        if (interactive) throw error;
         this.markBlocked(teamId, "needs-rejoin", error.message);
         return;
       }
@@ -682,12 +681,13 @@ export class TeamSyncService implements TeamVaultSyncPorts {
   }
 
   /** 팀에서 빠졌다(목록에서 사라짐). 이 기기의 그 팀 데이터와 링크를 지운다. 지웠으면 true. */
-  private async forgetTeam(teamId: string): Promise<boolean> {
+  private async forgetTeam(teamId: string, lease?: TeamRequestLease): Promise<boolean> {
     this.open.delete(teamId);
     this.statuses.delete(teamId);
     this.counted.delete(vaultKey({ kind: "team", teamId }));
     this.counted.delete(vaultKey({ kind: "teamMine", teamId }));
     await this.secretStore.remove(pendingTeamJoinAccount(teamId)).catch(() => undefined);
+    if (lease) assertActive(lease);
     return this.removeTeamData(teamId);
   }
 
