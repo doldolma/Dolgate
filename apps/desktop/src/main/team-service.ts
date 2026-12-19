@@ -119,7 +119,10 @@ export class TeamService {
         // 서버에 못 닿았다(오프라인·옛 서버 등) — 이 기기가 아는 팀으로 알린다.
       }
     }
-    return this.list().map((team) => ({ name: team.name, soleMember: null }));
+    return this.storage.listTeamIds().flatMap((id) => {
+      const info = this.storage.getTeamState(id)?.info;
+      return info ? [{ name: info.name, soleMember: null }] : [];
+    }).sort((a, b) => a.name.localeCompare(b.name));
   }
 
   /** 이 기기의 팀 목록. 개발자 모드가 꺼져 있으면 비어 있다 — 팀 데이터는 그대로 두고 화면에 보이지 않게만 한다. */
@@ -262,6 +265,10 @@ export class TeamService {
     await this.api.revokeInvite(this.requireLease(), teamId, code);
   }
 
+  private alreadyJoined(teamId: string, lease: ManagementLease): boolean {
+    return this.teamSync.listStatuses()[teamId]?.state !== "needs-rejoin" && this.teamDekOf(teamId, lease) !== null;
+  }
+
   /** 참여 카드에 보일 것. 상자는 받지 않는다 — 상자는 참여할 때만 온다. */
   async getInviteInfo(link: string): Promise<TeamInviteInfo> {
     const lease = this.requireLease();
@@ -270,7 +277,7 @@ export class TeamService {
       throw new Error(t("teams.inviteOtherServer"));
     }
     const info = await this.api.getInviteInfo(lease, parsed.code, deriveTeamInviteJoinToken(parsed.secret));
-    return { ...info, alreadyJoined: Boolean(this.storage.getTeamState(info.teamId)?.info.wrappedTeamDek) };
+    return { ...info, alreadyJoined: this.alreadyJoined(info.teamId, lease) };
   }
 
   /**
@@ -290,7 +297,7 @@ export class TeamService {
     }
     try {
       const info = await this.api.getInviteInfo(lease, parsed.code, deriveTeamInviteJoinToken(parsed.secret));
-      return { status: "ok", ...info, alreadyJoined: Boolean(this.storage.getTeamState(info.teamId)?.info.wrappedTeamDek) };
+      return { status: "ok", ...info, alreadyJoined: this.alreadyJoined(info.teamId, lease) };
     } catch (error) {
       // 기한이 지났거나 취소됐거나 없는 링크 — 서버는 셋을 가리지 않는다(번호만 아는 사람에게 알리지 않으려고).
       if (isTeamApiError(error, "team_invite_invalid")) {

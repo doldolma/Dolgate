@@ -12,7 +12,7 @@
 import type { SyncRecord } from "./api";
 import { isPushableSyncRecord, type SyncOutboxEntry } from "./sync-loop-merge";
 import { pushSyncRecordsInBatches, type SyncPushEntry } from "./sync-push-batches";
-import { toTeamSummary, type RawTeamSummary, type TeamSummary } from "./team-api-types";
+import { parseTeamList, type RawTeamSummary, type TeamSummary } from "./team-api-types";
 import { canEditTeamVault } from "./team-roles";
 import { formatSyncRevisionEtag, parseSyncRevisionEtag } from "./vault";
 
@@ -98,6 +98,7 @@ export class SyncHttpError extends Error {
 }
 
 class TeamGoneError extends Error {}
+class RetryTeamsError extends Error {}
 class OutdatedError extends Error {}
 
 export interface SyncLoopPorts {
@@ -280,7 +281,7 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
   }
 
   function isOpen(vault: SyncVault): boolean {
-    return vault.kind === "personal" || openTeams.has(vault.teamId);
+    return vault.kind === "personal" || (teamsEnabled() && openTeams.has(vault.teamId));
   }
 
   function allVaults(): SyncVault[] {
@@ -336,6 +337,7 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
       return;
     }
     const response = await send({ method: "GET", path: "/teams" });
+    if (!alive() || !teamsEnabled()) return;
     if (response.status === 404) {
       // 팀을 모르는 옛 서버. 로컬 팀 데이터는 그대로 두고 맞추지 않는다.
       openTeams = new Map();
@@ -346,11 +348,9 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
       throw classify(response, null);
     }
     const body = response.body as { teams?: RawTeamSummary[]; teamsRevision?: unknown };
-    const teams = (body.teams ?? []).map(toTeamSummary);
-    if (!alive()) {
-      return;
-    }
+    const teams = parseTeamList(body);
     const opened = new Set(await options.applyTeams(teams));
+    if (!alive() || !teamsEnabled()) return;
     const next = new Map<string, OpenTeam>();
     for (const team of teams) {
       if (!opened.has(team.id)) {
@@ -393,6 +393,10 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
     if (response.status === 413) {
       return "too-large";
     }
+    if (response.status === 403 && vault.kind === "team") {
+      // 목록을 받은 뒤 권한이 바뀌었을 수 있다. 다음 판에 권한을 확인하기 전에는 전송 완료로 처리하지 않는다.
+      throw classify(response, vault);
+    }
     if (response.status === 400 || response.status === 403) {
       const records = Object.entries(batch).flatMap(([kind, list]) => list.map((record) => ({ kind, id: record.id })));
       options.onError?.(new SyncRejectedError(vault, response.status, records), vault);
@@ -404,7 +408,7 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
   /** 대기열을 올린다. 서버에 보낸 묶음이 있으면 true. */
   async function push(vault: SyncVault, alive: () => boolean): Promise<boolean> {
     const entries = await options.outbox(vault);
-    if (entries.length === 0 || !alive()) {
+    if (entries.length === 0 || !alive() || !isOpen(vault)) {
       return false;
     }
     if (!writable(vault)) {
@@ -481,8 +485,10 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
         : vault.kind === "team"
           ? `${vaultPath(vault)}?since=${since}`
           : vaultPath(vault);
+    if (!alive() || !isOpen(vault)) return;
     const response = await send({ method: "GET", path, headers });
     if (response.status === 304) {
+      if (!usable) throw new SyncHttpError(304);
       return;
     }
     if (!isOk(response.status)) {
@@ -503,9 +509,8 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
         cursor: revision === null ? null : { revision, epoch },
       };
     }
-    if (!alive()) {
-      return;
-    }
+    if (!alive() || !isOpen(vault)) return;
+    if (forceFull.has(key) && !answer.full) throw new Error("Expected a full team snapshot");
     const changed = await options.applyRemote(vault, answer, writable(vault));
     forceFull.delete(key);
     if (changed) {
@@ -525,18 +530,30 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
     editOnly.clear();
     nextTeamsState = null;
 
+    let listFailure: { error: unknown } | undefined;
+    let retry = false;
     if (teams) {
-      await refreshTeams(alive, all);
+      try {
+        await refreshTeams(alive, all);
+      } catch (error) {
+        if (error instanceof SyncStopError) throw error;
+        listFailure = { error };
+      }
     }
+
     for (const vault of vaults ?? allVaults()) {
       if (!alive()) {
         return;
       }
-      if (!isOpen(vault) || outdated.has(syncVaultKey(vault))) {
+      if ((listFailure && vault.kind !== "personal") || !isOpen(vault) || outdated.has(syncVaultKey(vault))) {
         continue;
       }
       try {
-        if ((await options.cursor(vault)) === null) {
+        if (!writable(vault) && (await options.outbox(vault)).length > 0) {
+          // 재시작 중 강등된 경우에도 서버 원본을 받기 전까지 미전송 변경을 보존한다.
+          forceFull.add(syncVaultKey(vault));
+        }
+        if ((await options.cursor(vault)) === null || forceFull.has(syncVaultKey(vault))) {
           // 처음 맞추는 볼트는 받기부터 — 서버와 같은 로컬 레코드를 다시 올리지 않고, 서버가 더 새로운 것은 받는다.
           await pull(vault, alive);
           await push(vault, alive);
@@ -558,9 +575,18 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
           options.onStopped?.({ reason: "outdated", vault });
           continue;
         }
-        throw error;
+        if (error instanceof SyncStopError && error.stop.reason === "outdated" && vault.kind !== "personal") {
+          openTeams.delete(vault.teamId);
+          options.onStopped?.(error.stop);
+          continue;
+        }
+        if (error instanceof SyncStopError || vault.kind === "personal") throw error;
+        options.onError?.(error, vault);
+        retry = true;
       }
     }
+    if (listFailure) throw listFailure.error;
+    if (retry) throw new RetryTeamsError();
     if (stateAfter !== null) {
       teamsState = stateAfter;
     }
@@ -729,7 +755,7 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
           stopWith(error.stop);
           return;
         }
-        options.onError?.(error, null);
+        if (!(error instanceof RetryTeamsError)) options.onError?.(error, null);
         const delay = timing.retryMs[Math.min(failures, timing.retryMs.length - 1)];
         failures += 1;
         // 실패한 판 뒤에는 아래에서 쉰다 — 잇달아 돈 판으로 세지 않는다.
@@ -750,6 +776,7 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
       if (running) {
         return;
       }
+      openTeams.clear();
       running = true;
       generation += 1;
       runAbort = new AbortController();

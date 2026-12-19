@@ -467,6 +467,7 @@ export class SyncService {
   private readonly stateStorage = getDesktopStateStorage();
   private state: SyncStatus;
   private loop: SyncLoop | null = null;
+  private loopTeamsEnabled = false;
   private loopContext: AuthSyncContext | null = null;
   /** 이 판에서 못 올린 레코드를 알렸는가 — 판 끝(onIdle)이 그 알림을 바로 지우지 않게. */
   private droppedInPass = false;
@@ -698,10 +699,12 @@ export class SyncService {
       this.stopLoop();
       return null;
     }
-    if (this.loop && this.loopContext && this.authService.isSyncContextCurrent(this.loopContext)) {
+    const teamsEnabled = isDeveloperModeOn();
+    if (this.loop && this.loopTeamsEnabled === teamsEnabled && this.loopContext && this.authService.isSyncContextCurrent(this.loopContext)) {
       return this.loop;
     }
     this.stopLoop();
+    this.loopTeamsEnabled = teamsEnabled;
     this.loopContext = context;
     const loop = this.createLoop(context);
     this.loop = loop;

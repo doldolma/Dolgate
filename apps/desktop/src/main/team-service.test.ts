@@ -120,6 +120,31 @@ describe("TeamService", () => {
     await expect(harness.teams.getInviteInfo(link)).resolves.toMatchObject({ alreadyJoined: true, memberCount: 2 });
   });
 
+  it("recovers an unreadable owner copy without changing membership", async () => {
+    const h = await createTeamHarness(tempDir);
+    const team = await h.teams.create("Recovery");
+    const { link } = await h.teams.createInvite(team.id);
+    h.server.teams.get(team.id)!.members.get("user-1")!.wrapped = "invalid";
+    await h.teams.refresh();
+    expect(await h.teams.previewInvite(link)).toMatchObject({ alreadyJoined: false });
+    expect(await h.teams.join(link)).toMatchObject({ syncState: "ready", role: "owner" });
+    expect(await h.teams.previewInvite(link)).toMatchObject({ alreadyJoined: true });
+  });
+
+  it("rejects an invite withdrawn between lookup and join without a placeholder", async () => {
+    const h = await createTeamHarness(tempDir);
+    const team = await h.teams.create("Withdrawn");
+    const { link } = await h.teams.createInvite(team.id);
+    await h.service.purgeAll();
+    signInAs(h, "user-2", OTHER_PERSONAL_KEY);
+    const send = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/join") ? Response.json({ code: "team_invite_invalid" }, { status: 404 }) : send(input, init));
+    await expect(h.teams.join(link)).rejects.toMatchObject({ code: "team_invite_invalid" });
+    expect(await h.teams.refresh()).toEqual([]);
+    expect(await h.secretStore.load(h.pendingTeamJoinAccount(team.id))).toBeNull();
+  });
+
   it("keeps a created team on this device even when reading the team list fails right after", async () => {
     const harness = await createTeamHarness(tempDir);
     harness.server.failNextList = true;
@@ -355,6 +380,10 @@ describe("TeamService.listForVaultReset", () => {
       dataFloor: 0,
       updatedAt: T0,
     });
+    const { TeamService } = await import("./team-service");
+    const hidden = new TeamService({ auth: harness.auth, teamSync: harness.service, serverUrl: () => SERVER, teamsEnabled: () => false });
+    harness.server.failNextList = true;
+    expect(await hidden.listForVaultReset()).toEqual([{ name: "Acme", soleMember: null }]);
     harness.server.failNextList = true;
 
     expect(await teams.listForVaultReset()).toEqual([{ name: "Acme", soleMember: null }]);

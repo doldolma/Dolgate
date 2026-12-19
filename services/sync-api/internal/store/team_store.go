@@ -416,6 +416,7 @@ type TeamStore interface {
 	// GetTeamInvitePage 는 로그인 없이 여는 링크 페이지에 보일 팀 이름이다. 쓸 수 없는 링크면 ErrTeamInviteInvalid.
 	GetTeamInvitePage(ctx context.Context, code string) (TeamInvitePage, error)
 	JoinTeam(ctx context.Context, code string, joinToken string, userID string) (TeamJoinResult, error)
+	RecoverTeamKey(ctx context.Context, code string, joinToken string, userID string) (TeamJoinResult, error)
 
 	GetTeamGate(ctx context.Context, teamID string, userID string) (TeamGate, error)
 	// ListTeamMemberIDs 는 그 팀의 지금 멤버 ID 다(팀 목록 리비전을 올릴 사람들). 팀이 없으면 빈 목록이다.
@@ -973,6 +974,12 @@ func (s *GormStore) SetTeamMemberRole(ctx context.Context, teamID string, actorI
 		if actor.Role != TeamRoleOwner && (role == TeamRoleAdmin || target.Role == TeamRoleAdmin) {
 			return ErrTeamOwnerOnly
 		}
+		if target.Role == TeamRoleAdmin && role != TeamRoleAdmin {
+			if err := tx.Model(&teamInviteRow{}).Where("team_id = ? AND created_by = ? AND revoked_at IS NULL", teamID, targetID).
+				Updates(map[string]any{"invite_box": nil, "sealed_secret": nil, "revoked_at": time.Now().UTC()}).Error; err != nil {
+				return err
+			}
+		}
 		if target.Role == role {
 			return nil
 		}
@@ -1273,6 +1280,15 @@ func (s *GormStore) GetTeamInvitePage(ctx context.Context, code string) (TeamInv
 }
 
 func (s *GormStore) JoinTeam(ctx context.Context, code string, joinToken string, userID string) (TeamJoinResult, error) {
+	return s.joinTeam(ctx, code, joinToken, userID, false)
+}
+
+// 복구는 유효한 초대와 현재 멤버 자격을 모두 요구한다. 역할과 참여 횟수는 그대로 둔다.
+func (s *GormStore) RecoverTeamKey(ctx context.Context, code string, joinToken string, userID string) (TeamJoinResult, error) {
+	return s.joinTeam(ctx, code, joinToken, userID, true)
+}
+
+func (s *GormStore) joinTeam(ctx context.Context, code string, joinToken string, userID string, recoverKey bool) (TeamJoinResult, error) {
 	var result TeamJoinResult
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := s.requireTeamVaultTx(tx, userID, nil); err != nil {
@@ -1308,7 +1324,7 @@ func (s *GormStore) JoinTeam(ctx context.Context, code string, joinToken string,
 		result = TeamJoinResult{TeamID: team.ID, TeamName: team.Name, InviteBox: *invite.InviteBox}
 		existing, err := s.lockTeamMemberTx(tx, team.ID, userID)
 		if err == nil {
-			if existing.WrappedTeamDek != nil && *existing.WrappedTeamDek != "" {
+			if !recoverKey && existing.WrappedTeamDek != nil && *existing.WrappedTeamDek != "" {
 				return ErrTeamAlreadyMember
 			}
 			// 참여 직후 사본을 올리기 전에 끊긴 경우다 — 상자만 다시 준다.
@@ -1318,6 +1334,9 @@ func (s *GormStore) JoinTeam(ctx context.Context, code string, joinToken string,
 		}
 		if !errors.Is(err, ErrTeamNotFound) {
 			return err
+		}
+		if recoverKey {
+			return ErrTeamNotFound
 		}
 		joinedVia := invite.Code
 		role := storedTeamInviteRole(invite.Role)

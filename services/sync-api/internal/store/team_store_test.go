@@ -217,6 +217,9 @@ func TestTeamInviteJoinFlow(t *testing.T) {
 				t.Fatalf("JoinTeam without vault error = %v, want ErrTeamVaultRequired", err)
 			}
 
+			if _, err := store.RecoverTeamKey(ctx, invite.Code, token, joiner.ID); !errors.Is(err, ErrTeamNotFound) {
+				t.Fatalf("recovery admitted a non-member: %v", err)
+			}
 			joined, err := store.JoinTeam(ctx, invite.Code, token, joiner.ID)
 			if err != nil {
 				t.Fatalf("JoinTeam() error = %v", err)
@@ -242,6 +245,10 @@ func TestTeamInviteJoinFlow(t *testing.T) {
 			}
 			if _, err := store.JoinTeam(ctx, invite.Code, token, joiner.ID); !errors.Is(err, ErrTeamAlreadyMember) {
 				t.Fatalf("JoinTeam after key error = %v, want ErrTeamAlreadyMember", err)
+			}
+			recovered, err := store.RecoverTeamKey(ctx, invite.Code, token, owner.ID)
+			if err != nil || !recovered.Rejoined || recovered.Role != TeamRoleOwner || recovered.InviteBox != "sealed-team-key" {
+				t.Fatalf("owner recovery = %#v, %v", recovered, err)
 			}
 			teams, err = store.ListTeamsForUser(ctx, joiner.ID)
 			if err != nil || len(teams) != 1 || teams[0].WrappedTeamDek != "joiner-copy" {
@@ -1097,6 +1104,38 @@ func TestTeamConcurrentWritesDoNotDeadlock(t *testing.T) {
 			revision, payload, err := store.GetTeamSyncSnapshot(ctx, teamID, owner.ID)
 			if err != nil || len(payload["hosts"]) != 10 || revision != 10 {
 				t.Fatalf("team records after race = %d records, revision %d, %v", len(payload["hosts"]), revision, err)
+			}
+		})
+	}
+}
+
+func TestTeamDemotionRevokesOnlyFormerAdminLinks(t *testing.T) {
+	for _, tc := range storeTestCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := tc.open(t), context.Background()
+			owner := createTeamTestUser(t, s, "owner-demote@example.com", true)
+			admin := createTeamTestUser(t, s, "admin-demote@example.com", true)
+			id := createTestTeam(t, s, owner, "Demote")
+			inviteTestMember(t, s, id, owner, admin)
+			if err := s.SetTeamMemberRole(ctx, id, owner.ID, admin.ID, TeamRoleAdmin); err != nil {
+				t.Fatal(err)
+			}
+			makeInvite := func(by string) TeamInvite {
+				link, err := s.CreateTeamInvite(ctx, CreateTeamInviteInput{TeamID: id, CreatedBy: by, InviteBox: "box", SealedSecret: "sealed", JoinTokenHash: HashTeamJoinToken(by), ExpiresAt: time.Now().Add(time.Hour)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return link
+			}
+			kept, revoked := makeInvite(owner.ID), makeInvite(admin.ID)
+			if err := s.SetTeamMemberRole(ctx, id, owner.ID, admin.ID, TeamRoleViewer); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.GetTeamInviteInfo(ctx, revoked.Code, admin.ID); !errors.Is(err, ErrTeamInviteInvalid) {
+				t.Fatalf("former admin link: %v", err)
+			}
+			if _, err := s.GetTeamInviteInfo(ctx, kept.Code, owner.ID); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
