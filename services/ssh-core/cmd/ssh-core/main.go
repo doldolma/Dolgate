@@ -59,7 +59,8 @@ type coreRuntime interface {
 	StopAutocomplete(sessionID string)
 	RunCompletionQuery(sessionID, requestID, command string, background, elevate bool) error
 	CollectHostMetrics(sessionID, requestID string, processLimit int, system bool) error
-	RunCommand(sessionID, requestID, command string, timeoutMs int) error
+	StartCommand(sessionID, requestID, command string, timeoutMs int)
+	CancelCommand(sessionID, requestID string)
 	InstallShellIntegration(sessionID string) error
 	ReinjectShellIntegration(sessionID string, shell string) error
 	ProbeHostKey(requestID string, payload protocol.HostKeyProbePayload) error
@@ -496,9 +497,10 @@ func dispatch(core coreRuntime, writer *eventWriter, request protocol.Request) e
 		// event (correlated by requestID), so it is NOT wrapped in emitAsyncError —
 		// a failed AI command must never surface a session-fatal error that would
 		// tear down the terminal.
-		go func() {
-			_ = core.RunCommand(request.SessionID, request.ID, payload.Command, payload.TimeoutMs)
-		}()
+		core.StartCommand(request.SessionID, request.ID, payload.Command, payload.TimeoutMs)
+		return nil
+	case protocol.CommandCancelRunCommand:
+		core.CancelCommand(request.SessionID, request.ID)
 		return nil
 	case protocol.CommandShellIntegrationInstall:
 		// Best-effort, fire-and-forget: install shell integration (OSC 7/133)

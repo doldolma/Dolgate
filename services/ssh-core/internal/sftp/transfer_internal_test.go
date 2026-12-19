@@ -929,3 +929,22 @@ func (info fakeFileInfo) IsDir() bool {
 func (info fakeFileInfo) Sys() any {
 	return nil
 }
+
+func TestExclusivePublication(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "tmp"), filepath.Join(dir, "final")
+	for _, name := range []string{src, dst} {
+		if err := os.WriteFile(name, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := publishExclusive(localFilesystemAccessor{}, src, dst); err == nil || err.Error() != "destination_exists" {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dst); string(b) != dst {
+		t.Fatal("overwritten")
+	}
+	if err := publishExclusive(localFilesystemAccessor{}, src, dst+"2"); err != nil {
+		t.Fatal(err)
+	}
+}

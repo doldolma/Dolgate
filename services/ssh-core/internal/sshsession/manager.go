@@ -113,6 +113,9 @@ func (h *sessionHandle) denySudo() {
 func (h *sessionHandle) writeStdin(p []byte) (int, error) {
 	h.stdinMu.Lock()
 	defer h.stdinMu.Unlock()
+	if h.stdin == nil {
+		return 0, errors.New("no interactive shell")
+	}
 	return h.stdin.Write(p)
 }
 
@@ -121,6 +124,9 @@ func (h *sessionHandle) writeStdin(p []byte) (int, error) {
 func (h *sessionHandle) closeStdin() error {
 	h.stdinMu.Lock()
 	defer h.stdinMu.Unlock()
+	if h.stdin == nil {
+		return nil
+	}
 	return h.stdin.Close()
 }
 
@@ -281,6 +287,31 @@ func (m *Manager) Connect(sessionID, requestID string, payload protocol.ConnectP
 		return err
 	}
 
+	if payload.ExecOnly {
+		h := &sessionHandle{client: client, closed: make(chan struct{}), reinjectGate: autocomplete.NewPromptSettleGate(0, 0)}
+		m.mu.Lock()
+		if ctx.Err() != nil || m.sessions[sessionID] != nil {
+			m.mu.Unlock()
+			client.Close()
+			return errors.New("connection cancelled or already active")
+		}
+		m.sessions[sessionID] = h
+		m.mu.Unlock()
+		m.emit(protocol.Event{Type: protocol.EventConnected, RequestID: requestID, SessionID: sessionID, Payload: protocol.StatusPayload{Status: "connected"}})
+		go func() {
+			client.Wait()
+			select {
+			case <-h.closed:
+				return
+			default:
+				m.closeSession(sessionID, "SSH connection closed", "remote")
+			}
+		}()
+		if m.config.SSHKeepAliveInterval > 0 {
+			go m.keepAlive(sessionID, h)
+		}
+		return nil
+	}
 	session, err := client.NewSession()
 	if err != nil {
 		client.Close()
@@ -594,6 +625,9 @@ const (
 // stderr and the exit status. A non-zero exit is NOT an error (err==nil,
 // exitCode set); err is returned only when the command could not be run at all.
 func (m *Manager) RunHostCommand(sessionID, command string, timeoutMs int) (string, string, int, bool, error) {
+	return m.RunHostCommandContext(context.Background(), sessionID, command, timeoutMs)
+}
+func (m *Manager) RunHostCommandContext(ctx context.Context, sessionID, command string, timeoutMs int) (string, string, int, bool, error) {
 	session, err := m.getSession(sessionID)
 	if err != nil {
 		return "", "", -1, false, err
@@ -602,13 +636,19 @@ func (m *Manager) RunHostCommand(sessionID, command string, timeoutMs int) (stri
 	if timeout <= 0 {
 		timeout = runHostCommandDefaultTimeout
 	}
-	if timeout > runHostCommandMaxTimeout {
-		timeout = runHostCommandMaxTimeout
+	maximum := runHostCommandMaxTimeout
+	if session.session == nil {
+		maximum = 30 * time.Minute
+	}
+	if timeout > maximum {
+		timeout = maximum
 	}
 	// 로그인 셸로 감싸 대화형 세션과 같은 PATH/환경을 로드한다(그냥 exec 하면 docker 등이
 	// PATH 에 없어 "command not found" 가 나기 쉽다 — Synology 등에서 흔함).
 	wrapped := "sh -lc " + sshcmd.QuotePosix(command)
-	stdout, stderr, runErr := sshcmd.RunWithTimeout(session.client, wrapped, timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stdout, stderr, runErr := sshcmd.Capture(ctx, session.client, wrapped, runHostCommandMaxBytes)
 	exitCode := 0
 	var execErr error
 	if runErr != nil {
@@ -871,6 +911,9 @@ func (m *Manager) Resize(sessionID string, cols, rows int) error {
 	if rows <= 0 {
 		rows = 32
 	}
+	if session.session == nil {
+		return errors.New("no PTY")
+	}
 	return session.session.WindowChange(rows, cols)
 }
 
@@ -1091,7 +1134,9 @@ func (m *Manager) closeSession(sessionID string, message string, reason string) 
 		_ = session.client.Close()
 		session.closeCompletionWorker()
 		_ = session.closeStdin()
-		_ = session.session.Close()
+		if session.session != nil {
+			_ = session.session.Close()
+		}
 	})
 
 	// closed 이벤트는 UI 탭 상태와 버퍼 정리를 유도하는 최종 신호다.

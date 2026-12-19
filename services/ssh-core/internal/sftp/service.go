@@ -844,6 +844,15 @@ func (s *Service) runTransfer(
 	failedItems := make([]protocol.TransferFailedItemPayload, 0)
 	completedItems := 0
 	for _, item := range payload.Items {
+		if payload.ConflictResolution == "exclusive" {
+			info, err := sourceFS.Stat(item.Path)
+			if err != nil || !info.Mode().IsRegular() {
+				s.emitTransferFailed(jobID, errors.New("regular file required"))
+				return
+			}
+			progress.bytesTotal += info.Size()
+			continue
+		}
 		size, sizeErr := calculateTotalSize(ctx, sourceFS, item.Path)
 		if sizeErr != nil {
 			if errors.Is(sizeErr, context.Canceled) || errors.Is(sizeErr, context.DeadlineExceeded) {
@@ -941,6 +950,12 @@ func (s *Service) copyPath(
 		return annotateTransferError("source_stat", sourcePath, err)
 	}
 
+	if conflictResolution == "exclusive" {
+		if !sourceInfo.Mode().IsRegular() {
+			return errors.New("regular file required")
+		}
+		metadataOptions.exclusive = true
+	}
 	nextTargetPath, skip, mergeIntoExistingDir, replaceExisting, err := prepareDestination(targetFS, sourceInfo, targetPath, conflictResolution)
 	if err != nil {
 		return err

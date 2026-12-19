@@ -80,6 +80,7 @@ const (
 	CommandHostMetricsQuery            = coretypes.CommandHostMetricsQuery
 	CommandShellIntegrationInstall     = coretypes.CommandShellIntegrationInstall
 	CommandShellIntegrationReinject    = coretypes.CommandShellIntegrationReinject
+	CommandCancelRunCommand            = coretypes.CommandCancelRunCommand
 	CommandRunCommand                  = coretypes.CommandRunCommand
 	CommandTmuxConnect                 = coretypes.CommandTmuxConnect
 	CommandTmuxSplitPane               = coretypes.CommandTmuxSplitPane

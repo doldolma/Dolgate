@@ -8,6 +8,7 @@ import {
   type MenuItemConstructorOptions,
 } from 'electron';
 import path from 'node:path';
+import { registerExternalMcp } from './ipc/external-mcp';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -1058,7 +1059,7 @@ if (termiusHelperArgIndex >= 0) {
       app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
     }
     authService.registerProtocolClient();
-    registerIpcHandlers(
+    const mcpContext = registerIpcHandlers(
       hostRepository,
       groupRepository,
       settingsRepository,
@@ -1103,6 +1104,7 @@ if (termiusHelperArgIndex >= 0) {
       personalHistoryService,
     );
     registerNotificationsIpcHandlers(notificationService);
+    registerExternalMcp(mcpContext);
     await awsService.initializeManagedProfiles();
     await reconcileAwsHostProfileReferences();
     const openNewWindow = () => {

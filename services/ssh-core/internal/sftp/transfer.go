@@ -183,6 +183,7 @@ type transferProgress struct {
 }
 
 type transferMetadataOptions struct {
+	exclusive           bool
 	preserveMtime       bool
 	preservePermissions bool
 }
@@ -627,6 +628,7 @@ func (writer *countingWriter) Write(buffer []byte) (int, error) {
 }
 
 type transferStreamCloser struct {
+	err     error
 	once    sync.Once
 	closers []io.Closer
 }
@@ -639,7 +641,7 @@ func (closer *transferStreamCloser) Close() {
 	closer.once.Do(func() {
 		for _, handle := range closer.closers {
 			if handle != nil {
-				_ = handle.Close()
+				closer.err = errors.Join(closer.err, handle.Close())
 			}
 		}
 	})
@@ -708,6 +710,8 @@ func prepareDestination(
 	}
 
 	switch conflictResolution {
+	case "exclusive":
+		return "", false, false, false, errors.New("destination_exists")
 	case "skip":
 		return targetPath, true, false, false, nil
 	case "keepBoth":
@@ -813,13 +817,33 @@ func copyFileWithProgress(
 	if partialPath == "" || partialPath == targetPath {
 		partialPath = targetPath
 	}
-	if partialPath != targetPath {
+	if !metadata.exclusive && partialPath != targetPath {
 		_ = targetFS.Remove(partialPath)
 		cleanupTracker.Add(partialPath)
 		reporter.emitPartialPath(sourceFS.Base(sourcePath), partialPath)
 	}
 
-	targetFile, err := targetFS.Create(partialPath)
+	var targetFile io.WriteCloser
+	if metadata.exclusive {
+		if partialPath == targetPath {
+			sourceFile.Close()
+			return errors.New("invalid temporary path")
+		}
+		switch target := targetFS.(type) {
+		case localFilesystemAccessor:
+			targetFile, err = os.OpenFile(partialPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		case remoteFilesystemAccessor:
+			targetFile, err = target.client.OpenFile(partialPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
+		default:
+			err = errors.New("unsupported")
+		}
+		if err == nil {
+			cleanupTracker.Add(partialPath)
+			defer func() { _ = targetFS.Remove(partialPath); cleanupTracker.Remove(partialPath) }()
+		}
+	} else {
+		targetFile, err = targetFS.Create(partialPath)
+	}
 	if err != nil {
 		_ = sourceFile.Close()
 		return annotateTransferError("target_create", partialPath, err)
@@ -843,20 +867,23 @@ func copyFileWithProgress(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if partialPath != targetPath {
+		if !metadata.exclusive && partialPath != targetPath {
 			_ = targetFS.Remove(partialPath)
 			cleanupTracker.Remove(partialPath)
 		}
 		return annotateTransferError("target_write", partialPath, err)
 	}
 	if ctx.Err() != nil {
-		if partialPath != targetPath {
+		if !metadata.exclusive && partialPath != targetPath {
 			_ = targetFS.Remove(partialPath)
 			cleanupTracker.Remove(partialPath)
 		}
 		return ctx.Err()
 	}
 	closer.Close()
+	if metadata.exclusive && closer.err != nil {
+		return closer.err
+	}
 
 	metadataErr := applyTransferMetadata(targetFS, partialPath, sourceInfo, metadata)
 	if metadataErr != nil && metadata.preservePermissions {
@@ -867,6 +894,12 @@ func copyFileWithProgress(
 
 	if partialPath == targetPath {
 		return nil
+	}
+	if metadata.exclusive {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return publishExclusive(targetFS, partialPath, targetPath)
 	}
 	if replaceExisting {
 		if err := removePath(targetFS, targetPath); err != nil {
@@ -1018,4 +1051,24 @@ func isNotExist(err error) bool {
 		return false
 	}
 	return errors.Is(err, os.ErrNotExist) || os.IsNotExist(err)
+}
+
+// Never fall back to Rename: some SFTP servers replace an existing file.
+func publishExclusive(target filesystemAccessor, src, dst string) error {
+	var err error
+	switch fs := target.(type) {
+	case localFilesystemAccessor:
+		err = os.Link(src, dst)
+	case remoteFilesystemAccessor:
+		err = fs.client.Link(src, dst)
+	default:
+		return errors.New("unsupported")
+	}
+	if err != nil {
+		if _, e := target.Stat(dst); e == nil {
+			return errors.New("destination_exists")
+		}
+		return fmt.Errorf("unsupported: %w", err)
+	}
+	return nil
 }

@@ -113,6 +113,11 @@ func TestServiceBrowseAndManagePaths(t *testing.T) {
 }
 
 func TestServiceTransfersLocalAndRemoteFiles(t *testing.T) {
+	for _, mode := range []string{"overwrite", "exclusive"} {
+		t.Run(mode, func(t *testing.T) { testTransfer(t, mode) })
+	}
+}
+func testTransfer(t *testing.T, mode string) {
 	server, cleanup := newSFTPTestServer(t)
 	defer cleanup()
 
@@ -160,7 +165,7 @@ func TestServiceTransfersLocalAndRemoteFiles(t *testing.T) {
 				Size:        int64(len("hello from local")),
 			},
 		},
-		ConflictResolution: "overwrite",
+		ConflictResolution: mode,
 	}); err != nil {
 		t.Fatalf("start transfer failed: %v", err)
 	}
@@ -194,7 +199,7 @@ func TestServiceTransfersLocalAndRemoteFiles(t *testing.T) {
 				Size:        int64(len("hello from local")),
 			},
 		},
-		ConflictResolution: "overwrite",
+		ConflictResolution: mode,
 	}); err != nil {
 		t.Fatalf("start download failed: %v", err)
 	}

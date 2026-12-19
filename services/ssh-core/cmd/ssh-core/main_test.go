@@ -559,3 +559,8 @@ func mustMarshal(t *testing.T, value any) []byte {
 	}
 	return encoded
 }
+
+func (stub *stubCoreRuntime) StartCommand(sessionID, requestID, command string, timeout int) {
+	go stub.RunCommand(sessionID, requestID, command, timeout)
+}
+func (stub *stubCoreRuntime) CancelCommand(sessionID, requestID string) {}

@@ -884,3 +884,51 @@ func TestConnectFailsWhenTheTailnetDialerCannotBeBuilt(t *testing.T) {
 		t.Fatalf("Connect() error = %v, want the dialer failure", err)
 	}
 }
+
+func TestExecOnlyChannels(t *testing.T) {
+	server, _, cleanup := newSSHTestServer(t)
+	defer cleanup()
+	server.shellPath = "/bin/sh"
+	started := make(chan bool, 1)
+	release := make(chan struct{})
+	server.execResponder = func(cmd string) (string, string, uint32, bool) {
+		if strings.Contains(cmd, "slow") {
+			started <- true
+			<-release
+		}
+		return strings.Repeat("x", 300000), "done", 0, true
+	}
+	defer close(release)
+	manager := sshsession.NewManager(func(protocol.Event) {}, func(protocol.StreamFrame, []byte) {})
+	if err := manager.Connect("exec", "id", protocol.ConnectPayload{ExecOnly: true, Host: "127.0.0.1", Port: server.port(), Username: "tester", AuthType: "password", Password: "s3cret", TrustedHostKeyBase64: server.hostKeyBase64, Command: "ignored"}); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Disconnect("exec")
+	select {
+	case r := <-server.sessionRequests:
+		t.Fatalf("unexpected channel: %s", r)
+	default:
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, _, _, _, e := manager.RunHostCommandContext(ctx, "exec", "slow", 5000); done <- e }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("not started")
+	}
+	cancel()
+	select {
+	case e := <-done:
+		if e == nil {
+			t.Fatal("cancel ignored")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel timeout")
+	}
+	out, stderr, code, trunc, e := manager.RunHostCommand("exec", "fast", 5000)
+	if e != nil || code != 0 || !trunc || len(out) != 256<<10 || stderr != "done" {
+		t.Fatalf("output %d %q %d %v %v", len(out), stderr, code, trunc, e)
+	}
+}

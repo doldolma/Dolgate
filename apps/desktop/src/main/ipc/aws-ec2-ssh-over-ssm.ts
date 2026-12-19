@@ -26,6 +26,8 @@ export interface AwsEc2OverSsmConnectOptions {
   tmuxVersion?: string;
   startupCommand?: string;
   awaitReady?: boolean;
+  execOnly?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
@@ -110,12 +112,13 @@ export async function connectAwsEc2OverSsm(
   // Agent forwarding은 SSH 채널 레벨 기능이라 전송(SSM 터널/서버프록시)과 무관하게 ssh-core가
   // 로컬 agent에 붙어 처리한다(EIC 임시키 인증과 별개로 진짜 로컬 agent를 인스턴스로 포워딩).
   // bastion에서 사설 호스트로 hop할 때 로컬 키를 그대로 쓰는 정석 유스케이스.
-  const agentForwardingRequested = hydratedHost.agentForwarding === true;
+  const agentForwardingRequested = !options.execOnly && hydratedHost.agentForwarding === true;
   const agentForwardingEndpoint = agentForwardingRequested
     ? await resolveLocalAgentEndpoint()
     : null;
 
   const baseConnect = {
+    ...(options.execOnly ? { execOnly: true } : {}),
     username: sshUsername,
     authType: "privateKey" as const,
     privateKeyPem,
@@ -174,7 +177,7 @@ export async function connectAwsEc2OverSsm(
         }),
       };
       return options.awaitReady === true
-        ? ctx.coreManager.connectAndAwaitReady(payload)
+        ? ctx.coreManager.connectAndAwaitReady(payload, ...(options.signal ? [options.signal] : []))
         : ctx.coreManager.connect(payload);
     });
   }
@@ -224,7 +227,7 @@ export async function connectAwsEc2OverSsm(
         port: tunnel.bindPort,
       };
       return options.awaitReady === true
-        ? ctx.coreManager.connectAndAwaitReady(payload)
+        ? ctx.coreManager.connectAndAwaitReady(payload, ...(options.signal ? [options.signal] : []))
         : ctx.coreManager.connect(payload);
     });
     // Tear the tunnel down when the session closes (core-event-bridge stops it on

@@ -106,10 +106,7 @@ function assertTransferEndpointAccess(
   }
 }
 
-export function registerSftpIpcHandlers(ctx: MainIpcContext): void {
-  ipcMain.handle(
-    ipcChannels.sftp.connect,
-    async (event, input: DesktopSftpConnectInput) => runWithSftpEndpointOwner(ctx, event, input.endpointId, async () => {
+export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSftpConnectInput) {
       const host = ctx.vaults.getHost(input.hostId);
       ctx.assertSftpCompatibleHost(host);
       const typedHost = host as SftpCompatibleHostRecord;
@@ -419,6 +416,13 @@ export function registerSftpIpcHandlers(ctx: MainIpcContext): void {
       }
 
       return endpoint;
+}
+
+export function registerSftpIpcHandlers(ctx: MainIpcContext): void {
+  ipcMain.handle(
+    ipcChannels.sftp.connect,
+    async (event, input: DesktopSftpConnectInput) => runWithSftpEndpointOwner(ctx, event, input.endpointId, async () => {
+      return connectSftpEndpoint(ctx, input);
     }),
   );
 

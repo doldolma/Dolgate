@@ -1,3 +1,4 @@
+import { McpTabs } from "./McpTabs";
 import {
   useCallback,
   useEffect,
@@ -2313,6 +2314,7 @@ export function AppTitleBar({
               onReorderDynamicTab(sourceTab, drop.target, drop.placement);
             }}
           >
+            <McpTabs />
             {dynamicItems.map((item, idx) => {
               const slideX = tabSlideX(idx, dragSourceIndex, dropGap);
               const isDragSource = idx === dragSourceIndex;

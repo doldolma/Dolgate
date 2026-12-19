@@ -31,6 +31,7 @@ import { KeychainPanel } from './KeychainPanel';
 import { KnownHostsPanel } from './KnownHostsPanel';
 import { TailnetSettingsPanel } from './TailnetSettingsPanel';
 import { AwsProfilesPanel } from './AwsProfilesPanel';
+import { ExternalMcpCard } from './ExternalMcpCard';
 import { AiSettingsPanel } from './AiSettingsPanel';
 import { TeamsPanel } from './teams/TeamsPanel';
 import { VaultResetTeamsNote } from './VaultResetTeamsNote';
@@ -1763,7 +1764,10 @@ export function SettingsPanel({
       {activeSection === 'tailnet' ? <TailnetSettingsPanel /> : null}
 
       {activeSection === 'ai' ? (
-        <AiSettingsPanel settings={settings.ai} onUpdateSettings={onUpdateSettings} />
+        <div className="grid gap-4">
+          <AiSettingsPanel settings={settings.ai} onUpdateSettings={onUpdateSettings} />
+          <ExternalMcpCard />
+        </div>
       ) : null}
 
       {activeSection === 'teams' && teamsAvailable ? (

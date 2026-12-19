@@ -1568,8 +1568,25 @@ export class CoreManager {
     );
   }
 
+  private readonly mcpPrompts = new Map<string, import("../common/external-mcp").McpPrompt>();
+  private readonly mcpEndpoints = new Set<string>();
+  trackMcpEndpoint(id: string, active: boolean) {
+    if (active) this.mcpEndpoints.add(id);
+    else {
+      this.mcpEndpoints.delete(id);
+      this.mcpPrompts.delete(id);
+    }
+  }
+  mcpPrompt(hostId: string, endpointId?: string) {
+    if (endpointId) return this.mcpPrompts.get(endpointId);
+    for (const id of this.execSessions) {
+      if (this.tabs.get(id)?.hostId === hostId) return this.mcpPrompts.get(id);
+    }
+  }
+  private readonly execSessions = new Set<string>();
+  hasExecSession(id: string) { return this.execSessions.has(id) && this.tabs.get(id)?.status === "connected"; }
   listTabs(ownerWebContentsId?: number): TerminalTab[] {
-    const tabs = Array.from(this.tabs.values());
+    const tabs = Array.from(this.tabs.values()).filter(tab => !this.execSessions.has(tab.sessionId));
     if (ownerWebContentsId === undefined) {
       return tabs;
     }
@@ -1878,6 +1895,7 @@ export class CoreManager {
     await this.start();
     // 세션 ID는 Electron 쪽에서 먼저 발급해서 탭과 SSH 세션을 동일한 식별자로 묶는다.
     const sessionId = randomUUID();
+    if (payload.execOnly) this.execSessions.add(sessionId);
     this.assignCurrentSessionOwner(sessionId);
     const startupCommand = this.normalizeStartupCommand(payload.startupCommand);
     if (startupCommand) {
@@ -1968,13 +1986,25 @@ export class CoreManager {
 
   async connectAndAwaitReady(
     payload: CoreSessionConnectPayload,
+    signal?: AbortSignal,
   ): Promise<{ sessionId: string }> {
     const { sessionId, ready } = await this.startCoreSession(payload, {
       awaitReady: true,
       suppressReadyFailureEvent: true,
     });
-    await ready;
-    this.replayConnectedEventSoon(sessionId);
+    const abort = () => {
+      this.pendingSessionReadyWaiters.get(sessionId)?.reject(new Error("cancelled"));
+      this.pendingSessionReadyWaiters.delete(sessionId);
+      this.disconnect(sessionId);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    try {
+      await ready;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
+    if (!payload.execOnly) this.replayConnectedEventSoon(sessionId);
     return { sessionId };
   }
 
@@ -3657,6 +3687,9 @@ export class CoreManager {
   }
 
   async sftpDisconnect(endpointId: string): Promise<void> {
+    if (this.connectingEndpoints.get(endpointId)?.kind === "sftp") {
+      await this.cancelConnectingEndpoint("sftp", endpointId);
+    }
     if (!this.sftpEndpoints.has(endpointId)) {
       return;
     }
@@ -3887,7 +3920,10 @@ export class CoreManager {
     }
   }
 
-  async startSftpTransfer(input: TransferStartInput): Promise<TransferJob> {
+  private readonly privateTransfers = new Set<string>();
+  readPrivateTransfer(id: string) { return this.privateTransfers.has(id) ? this.transferJobs.get(id) : undefined; }
+  releasePrivateTransfer(id: string) { if (this.privateTransfers.delete(id)) this.transferJobs.delete(id); }
+  async startSftpTransfer(input: TransferStartInput, exclusive = false): Promise<TransferJob> {
     await this.start();
     const jobId = randomUUID();
     const now = new Date().toISOString();
@@ -3903,14 +3939,15 @@ export class CoreManager {
       updatedAt: now,
       request: input,
     };
-    this.assignCurrentTransferOwner(jobId);
+    if (exclusive) this.privateTransfers.add(jobId);
+    else this.assignCurrentTransferOwner(jobId);
     this.transferJobs.set(jobId, job);
     this.broadcastTransferEvent({ job });
     this.sendControl({
       id: randomUUID(),
       type: "sftpTransferStart",
       jobId,
-      payload: input,
+      payload: exclusive ? { ...input, conflictResolution: "exclusive" } : input,
     });
     return job;
   }
@@ -4268,9 +4305,13 @@ export class CoreManager {
   async runCommand(
     sessionId: string,
     command: string,
-    options?: { timeoutMs?: number },
+    options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<{ stdout: string; stderr: string; exitCode: number; truncated: boolean }> {
     await this.start();
+    options?.signal?.throwIfAborted();
+    const id = randomUUID();
+    const cancel = () => { if (this.writableCoreStdin()) this.sendControl({ id, type: "cancelRunCommand", payload: {}, sessionId }); };
+    options?.signal?.addEventListener("abort", cancel, {once:true});
     const commandTimeoutMs = options?.timeoutMs ?? AI_RUN_COMMAND_DEFAULT_TIMEOUT_MS;
     const response = await this.requestResponse<{
       stdout?: string;
@@ -4280,14 +4321,14 @@ export class CoreManager {
       error?: string;
     }>(
       {
-        id: randomUUID(),
+        id,
         type: "runCommand",
         sessionId,
         payload: { command, timeoutMs: commandTimeoutMs },
       },
       ["runCommandResult"],
       { timeoutMs: commandTimeoutMs + 5_000 },
-    );
+    ).finally(() => options?.signal?.removeEventListener("abort", cancel));
     if (typeof response.error === "string" && response.error.length > 0) {
       throw new Error(response.error);
     }
@@ -4777,6 +4818,7 @@ export class CoreManager {
   }
 
   disconnect(sessionId: string): void {
+    if (this.execSessions.has(sessionId) && !this.writableCoreStdin()) return;
     this.desiredResizeBySession.delete(sessionId);
     this.sentResizeBySession.delete(sessionId);
     const tab = this.tabs.get(sessionId);
@@ -4791,6 +4833,7 @@ export class CoreManager {
     if (!this.process || tab.status !== "connected") {
       this.sessionTransportById.delete(sessionId);
       this.tmuxControlSessionIds.delete(sessionId);
+      this.execSessions.delete(sessionId);
       this.tabs.delete(sessionId);
       // 앱이 닫는 것이면(팀에서 빠짐 등) 그 까닭을 싣는다. 코어가 뒤에 보내는 닫힘에도 실어야 하므로 아직 지우지 않는다.
       const notice = this.closeNotices.get(sessionId);
@@ -5115,6 +5158,8 @@ export class CoreManager {
     this.clearPendingStartupCommand(sessionId);
     this.sessionTransportById.delete(sessionId);
     this.tmuxControlSessionIds.delete(sessionId);
+    this.mcpPrompts.delete(sessionId);
+    this.execSessions.delete(sessionId);
     this.tabs.delete(sessionId);
     this.desiredResizeBySession.delete(sessionId);
     this.sentResizeBySession.delete(sessionId);
@@ -5133,6 +5178,9 @@ export class CoreManager {
   }
 
   private handleControlEvent(event: CoreEvent<Record<string, unknown>>): void {
+    if (["connected", "closed", "error", "keyboardInteractiveResolved", "sftpConnected", "sftpDisconnected"].includes(event.type)) {
+      this.mcpPrompts.delete(event.sessionId ?? event.endpointId ?? "");
+    }
     this.resolvePendingResponse(event);
     this.openTailnetAuthUrlIfNeeded(event);
     this.broadcastTailnetStatus(event);
@@ -5300,6 +5348,7 @@ export class CoreManager {
           this.clearPendingStartupCommand(event.sessionId);
           this.sessionTransportById.delete(event.sessionId);
           this.tmuxControlSessionIds.delete(event.sessionId);
+          this.execSessions.delete(event.sessionId);
           this.tabs.delete(event.sessionId);
           this.desiredResizeBySession.delete(event.sessionId);
           this.sentResizeBySession.delete(event.sessionId);
@@ -5988,6 +6037,8 @@ export class CoreManager {
     }
     this.pendingAwsAutocompleteResponses.clear();
     this.rejectAllPendingSessionReady("SSH core process stopped");
+    this.mcpPrompts.clear();
+    this.execSessions.clear();
     this.tabs.clear();
     this.sftpEndpoints.clear();
     this.sftpEndpointOwnerById.clear();
@@ -6100,6 +6151,22 @@ export class CoreManager {
   private broadcastTerminalEvent(
     event: CoreEvent<Record<string, unknown>>,
   ): void {
+    const privateId = event.sessionId && this.execSessions.has(event.sessionId)
+      ? event.sessionId : event.endpointId && this.mcpEndpoints.has(event.endpointId) ? event.endpointId : null;
+    if (privateId && event.type === "keyboardInteractiveChallenge") {
+      const payload = event.payload;
+      this.mcpPrompts.set(privateId, {
+        sessionId: event.sessionId, endpointId: event.endpointId,
+        challengeId: String(payload.challengeId),
+        instruction: String(payload.instruction ?? ""),
+        labels: Array.isArray(payload.prompts) ? payload.prompts.map(p => String(p.label ?? "")) : [],
+      });
+      void this.onTerminalEvent?.(event);
+      return;
+    }
+    if (privateId && event.type === "hostKeyTrustChallenge") {
+      event = { ...event, payload: { ...event.payload, mcpHostId: this.tabs.get(privateId)?.hostId ?? this.connectingEndpoints.get(privateId)?.hostId } };
+    }
     if (
       event.endpointId &&
       this.sendToSftpEndpointOwner(
@@ -6163,6 +6230,7 @@ export class CoreManager {
   }
 
   private broadcastTransferEvent(event: TransferJobEvent): void {
+    if (this.privateTransfers.has(event.job.id)) return;
     const ownerWebContentsId = this.transferOwnerById.get(event.job.id);
     if (
       ownerWebContentsId !== undefined &&

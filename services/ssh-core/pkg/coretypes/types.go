@@ -79,6 +79,7 @@ const (
 	CommandHostMetricsQuery            CommandType = "hostMetricsQuery"
 	CommandShellIntegrationInstall     CommandType = "terminalShellIntegrationInstall"
 	CommandShellIntegrationReinject    CommandType = "terminalShellIntegrationReinject"
+	CommandCancelRunCommand            CommandType = "cancelRunCommand"
 	CommandRunCommand                  CommandType = "runCommand"
 	CommandTmuxConnect                 CommandType = "tmuxConnect"
 	CommandTmuxSendKeys                CommandType = "tmuxSendKeys"
@@ -329,6 +330,7 @@ type EnvVar struct {
 }
 
 type ConnectPayload struct {
+	ExecOnly                    bool           `json:"execOnly,omitempty"`
 	Host                        string         `json:"host"`
 	Port                        int            `json:"port"`
 	Username                    string         `json:"username"`

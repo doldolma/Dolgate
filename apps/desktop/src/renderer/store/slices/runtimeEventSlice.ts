@@ -938,8 +938,9 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
         const currentTab = sessionId
           ? state.tabs.find((tab) => tab.sessionId === sessionId)
           : undefined;
-        const tabHost =
-          currentTab?.source === "host" && currentTab.hostId
+        const tabHost = typeof payload.mcpHostId === "string"
+          ? state.hosts.find((record) => record.id === payload.mcpHostId)
+          : currentTab?.source === "host" && currentTab.hostId
             ? state.hosts.find((record) => record.id === currentTab.hostId)
             : undefined;
         // 이 연결이 붙는 호스트. 라벨과 hostId 는 여기서 온다.
@@ -983,7 +984,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
             // 이 값은 "답을 기다리는 **탭**" 을 뜻한다 — AppShell 이 그 탭으로 화면을 옮기고,
             // 거절하면 그 탭을 오류로 표시한다. 설치는 탭이 없으므로 담으면 있지도 않은
             // `session:keyinstall:…` 로 화면이 튄다. 신뢰 대화상자는 전역이라 이것 없이도 뜬다.
-            sessionId: hostIdFromKeyInstallCorrelation(sessionId)
+            sessionId: payload.mcpHostId || hostIdFromKeyInstallCorrelation(sessionId)
               ? null
               : (sessionId ?? null),
             liveChallengeId: String(payload.challengeId ?? ""),

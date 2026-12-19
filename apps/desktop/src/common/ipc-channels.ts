@@ -266,6 +266,8 @@ export const ipcChannels = {
     event: 'updater:event'
   },
   settings: {
+    mcpJobs: 'settings:mcp-jobs',
+    mcp: 'settings:external-mcp',
     get: 'settings:get',
     update: 'settings:update'
   },

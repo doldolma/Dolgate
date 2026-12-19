@@ -299,6 +299,7 @@ export type CoreCommandType =
   | "hostMetricsQuery"
   | "terminalShellIntegrationInstall"
   | "terminalShellIntegrationReinject"
+  | "cancelRunCommand"
   | "runCommand"
   | "tmuxConnect"
   | "tmuxSplitPane"
@@ -733,6 +734,7 @@ import type {
 export type { AwsSshTunnelStartMessage, WsProxyTarget };
 
 export interface ResolvedCoreConnectPayload {
+  execOnly?: boolean;
   host: string;
   port: number;
   username: string;
@@ -2270,6 +2272,8 @@ export interface DesktopApi {
     onEvent: (listener: (event: UpdateEvent) => void) => () => void;
   };
   settings: {
+    mcpJobs?: (action?: import('../common/external-mcp').McpControl) => Promise<import('../common/external-mcp').McpRow[]>;
+    mcp?: (action: import('../common/external-mcp').McpAction) => Promise<import('../common/external-mcp').McpSettings | null>;
     get: () => Promise<AppSettings>;
     update: (input: Partial<AppSettings>) => Promise<AppSettings>;
   };

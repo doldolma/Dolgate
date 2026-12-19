@@ -2,6 +2,7 @@ package sshcmd
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -96,4 +97,42 @@ func RunWithInputWithTimeout(
 		err = fmt.Errorf("command timed out after %s", timeout)
 		return stdout.Bytes(), stderr.Bytes(), err
 	}
+}
+
+// Capture keeps one overflow byte to distinguish exactly-full from truncated.
+// Cancellation closes only this channel, even if NewSession is still waiting.
+func Capture(ctx context.Context, client *ssh.Client, command string, limit int) ([]byte, []byte, error) {
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	out, errout := NewBoundedBuffer(limit+1), NewBoundedBuffer(limit+1)
+	done := make(chan error, 1)
+	go func() {
+		s, err := client.NewSession()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer s.Close()
+		if ctx.Err() != nil {
+			done <- ctx.Err()
+			return
+		}
+		stop := context.AfterFunc(ctx, func() { _ = s.Close() })
+		defer stop()
+		s.Stdout = out
+		s.Stderr = errout
+		done <- s.Run(command)
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		select {
+		case err = <-done:
+		default:
+			err = ctx.Err()
+		}
+	}
+	return out.Take(), errout.Take(), err
 }

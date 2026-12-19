@@ -101,7 +101,7 @@ export function registerIpcHandlers(
   teamHistory?: TeamHistoryService,
   // 새 인자는 끝에 붙인다.
   personalHistory?: PersonalHistoryService,
-): void {
+) {
   const baseCtx = createMainIpcContext({
     hosts,
     groups,
@@ -199,4 +199,5 @@ export function registerIpcHandlers(
   registerTailnetIpcHandlers(ctx);
   registerSshKeyIpcHandlers(ctx);
   registerWindowUpdaterSettingsFilesIpcHandlers(ctx, windowRuntime);
+  return ctx;
 }

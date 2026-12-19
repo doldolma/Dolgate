@@ -266,9 +266,9 @@ func (m *Manager) RunHostCommand(
 	// 로그인 셸로 감싸는 이유는 SSH 쪽 주석과 같다 — 그냥 exec 하면 docker 처럼 rc 파일이
 	// 넣어 주는 PATH 항목을 못 찾는다.
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-lc", command)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout, stderr := sshcmd.NewBoundedBuffer(runHostCommandMaxBytes+1), sshcmd.NewBoundedBuffer(runHostCommandMaxBytes+1)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	runErr := cmd.Run()
 	exitCode := 0
 	var execErr error
@@ -283,8 +283,8 @@ func (m *Manager) RunHostCommand(
 			execErr = runErr
 		}
 	}
-	outStr, outTrunc := capRunCommandOutput(stdout.Bytes())
-	errStr, errTrunc := capRunCommandOutput(stderr.Bytes())
+	outStr, outTrunc := capRunCommandOutput(stdout.Take())
+	errStr, errTrunc := capRunCommandOutput(stderr.Take())
 	return outStr, errStr, exitCode, outTrunc || errTrunc, execErr
 }
 

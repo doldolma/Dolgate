@@ -184,6 +184,7 @@ type hostKeyProbeFunc func(requestID string, payload coretypes.HostKeyProbePaylo
 type certificateInspectFunc func(payload coretypes.CertificateInspectPayload) coretypes.CertificateInspectedPayload
 
 type Runtime struct {
+	commands   sync.Map
 	emitEvent  func(coretypes.Event)
 	emitStream func(coretypes.StreamFrame, []byte)
 	ssh        sshSessionManager
@@ -739,6 +740,26 @@ func (runtime *Runtime) CollectHostMetrics(
 	return nil
 }
 
+// Register before dispatch so a cancellation in the next frame cannot race startup.
+func (runtime *Runtime) StartCommand(sessionID, id, command string, timeout int) {
+	ctx, cancel := context.WithCancel(context.Background())
+	key := [2]string{sessionID, id}
+	if _, exists := runtime.commands.LoadOrStore(key, cancel); exists {
+		cancel()
+		return
+	}
+	go func() {
+		defer runtime.commands.Delete(key)
+		defer cancel()
+		_ = runtime.runCommand(ctx, sessionID, id, command, timeout)
+	}()
+}
+func (runtime *Runtime) CancelCommand(sessionID, id string) {
+	if cancel, ok := runtime.commands.Load([2]string{sessionID, id}); ok {
+		cancel.(context.CancelFunc)()
+	}
+}
+
 // RunCommand runs an arbitrary command on the session's auxiliary exec channel
 // for the AI assistant's run_command tool, and emits the result correlated by
 // requestID. SSH 세션(일반 SSH / Warpgate / EC2-over-SSM)과 **로컬 셸**을 지원한다 — 둘 다
@@ -746,6 +767,9 @@ func (runtime *Runtime) CollectHostMetrics(
 // 결과 payload 로 지원하지 않는다고 알린다. RunCompletionQuery 와 같이 best-effort 이며
 // 터미널을 내리는 세션 오류는 절대 올리지 않는다.
 func (runtime *Runtime) RunCommand(sessionID, requestID, command string, timeoutMs int) error {
+	return runtime.runCommand(context.Background(), sessionID, requestID, command, timeoutMs)
+}
+func (runtime *Runtime) runCommand(ctx context.Context, sessionID, requestID, command string, timeoutMs int) error {
 	var (
 		stdout    string
 		stderr    string
@@ -755,7 +779,13 @@ func (runtime *Runtime) RunCommand(sessionID, requestID, command string, timeout
 	)
 	switch {
 	case runtime.ssh.HasSession(sessionID):
-		stdout, stderr, exitCode, truncated, err = runtime.ssh.RunHostCommand(sessionID, command, timeoutMs)
+		if runner, ok := runtime.ssh.(interface {
+			RunHostCommandContext(context.Context, string, string, int) (string, string, int, bool, error)
+		}); ok {
+			stdout, stderr, exitCode, truncated, err = runner.RunHostCommandContext(ctx, sessionID, command, timeoutMs)
+		} else {
+			stdout, stderr, exitCode, truncated, err = runtime.ssh.RunHostCommand(sessionID, command, timeoutMs)
+		}
 	case runtime.local.HasSession(sessionID):
 		// 로컬도 같은 규약이다(로그인 셸·타임아웃·출력 상한). Windows 는 POSIX 셸이 없어
 		// 매니저가 오류를 돌려주고, 그것이 아래 payload 의 Error 로 그대로 나간다.
