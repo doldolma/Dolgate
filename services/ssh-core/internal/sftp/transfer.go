@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -829,16 +830,33 @@ func copyFileWithProgress(
 			sourceFile.Close()
 			return errors.New("invalid temporary path")
 		}
-		switch target := targetFS.(type) {
-		case localFilesystemAccessor:
-			targetFile, err = os.OpenFile(partialPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		case remoteFilesystemAccessor:
-			targetFile, err = target.client.OpenFile(partialPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
-		default:
-			err = errors.New("unsupported")
+		for attempt := 0; attempt < 4; attempt++ {
+			if attempt != 0 {
+				var nonce [12]byte
+				if _, err = rand.Read(nonce[:]); err != nil {
+					break
+				}
+				partialPath = buildPartialTransferPath(targetFS, targetPath, fmt.Sprintf("%s-%x", jobID, nonce))
+			}
+			switch target := targetFS.(type) {
+			case localFilesystemAccessor:
+				targetFile, err = os.OpenFile(partialPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			case remoteFilesystemAccessor:
+				targetFile, err = target.client.OpenFile(partialPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
+			default:
+				err = errors.New("unsupported")
+			}
+
+			if err == nil {
+				break
+			}
+			if _, statErr := targetFS.Stat(partialPath); statErr != nil {
+				break
+			}
 		}
 		if err == nil {
 			cleanupTracker.Add(partialPath)
+			reporter.emitPartialPath(sourceFS.Base(sourcePath), partialPath)
 			defer func() { _ = targetFS.Remove(partialPath); cleanupTracker.Remove(partialPath) }()
 		}
 	} else {

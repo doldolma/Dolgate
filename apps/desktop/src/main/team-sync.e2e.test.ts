@@ -716,7 +716,10 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     deviceA1.catalog.setMyHostCredentials("team-host", { username: "alice", authType: "password", password: "a-own-pw" });
     await deviceA1.service.pushDirty();
     await deviceA2.tick();
-    expect(deviceA2.catalog.getMyHostCredentials("team-host")).toMatchObject({ username: "alice", password: "a-own-pw" });
+    // settled() also resolves before backoff. Wait for the watch to apply this change without forcing another push.
+    await vi.waitFor(() => {
+      expect(deviceA2.catalog.getMyHostCredentials("team-host")).toMatchObject({ username: "alice", password: "a-own-pw" });
+    }, { timeout: 10_000, interval: 100 });
 
     // 서버에는 A 의 개인 칸에만, A 의 개인 DEK 로 잠겨 있다 — 팀 키로는 안 열린다.
     const { unwrapTeamDek } = await import("@shared");
@@ -741,7 +744,9 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     deviceA1.catalog.setMyHostCredentials("team-host", null);
     await deviceA1.service.pushDirty();
     await deviceA2.tick();
-    expect(deviceA2.catalog.getMyHostCredentials("team-host")).toBeNull();
+    await vi.waitFor(() => expect(deviceA2.catalog.getMyHostCredentials("team-host")).toBeNull(), {
+      timeout: 10_000, interval: 100,
+    });
   }, 60_000);
 
   it("A shares a host without its password: B gets the host only, while A and A2 connect with A's own", async () => {

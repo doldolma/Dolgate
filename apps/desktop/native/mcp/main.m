@@ -40,7 +40,17 @@ static NSDictionary *identify(BOOL packaged) {
     if (proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&after,sizeof(after)) != sizeof(after) ||
         after.pbi_ppid!=b.pbi_ppid || after.pbi_start_tvsec!=b.pbi_start_tvsec ||
         after.pbi_start_tvusec!=b.pbi_start_tvusec) return nil;
-    return parent ?: @{@"id":@"unverified",@"team":@""};
+    char executable[PROC_PIDPATHINFO_MAXSIZE];
+    if (!parent || !proc_pidpath(b.pbi_ppid,executable,sizeof(executable))) return nil;
+    NSString *path=[NSString stringWithUTF8String:executable];
+    // Bind the product identifier to the actual executable and its bundle layout.
+    NSDictionary *products=@{@"codex":@"codex", @"com.openai.codex":@"Codex.app/Contents/MacOS/Codex",
+        @"com.anthropic.claudefordesktop":@"Claude.app/Contents/MacOS/Claude",
+        @"com.anthropic.claude-code":@"claude"};
+    NSString *suffix=products[parent[@"id"]];
+    BOOL matches=suffix && [path hasSuffix:[@"/" stringByAppendingString:suffix]];
+    if ([parent[@"id"] isEqual:@"com.anthropic.claude-code"] && [path containsString:@"/claude/versions/"]) matches=YES;
+    return @{@"team":parent[@"team"],@"id":parent[@"id"],@"productPath":@(matches),@"pid":@(pid)};
 }
 
 static void emit(NSDictionary *value) {
@@ -76,7 +86,7 @@ static NSDictionary *request(const char *path, NSDictionary *params) {
             NSDictionary *app=signature(@{(__bridge id)kSecGuestAttributeAudit:[NSData dataWithBytes:&token length:size]});
             if(![app[@"team"] isEqual:selfSig[@"team"]]||![app[@"id"] isEqual:@"com.electron.dolgate"]){close(fd);return failure(@"unverified_server");}
         }
-        NSMutableData *data=[[NSJSONSerialization dataWithJSONObject:@{@"owner":owner,@"name":params[@"name"],@"arguments":params[@"arguments"]?:@{},@"version":@1} options:0 error:nil] mutableCopy];
+        NSMutableData *data=[[NSJSONSerialization dataWithJSONObject:@{@"owner":owner,@"minVersion":@1,@"maxVersion":@1,@"name":params[@"name"],@"arguments":params[@"arguments"]?:@{},@"version":@1} options:0 error:nil] mutableCopy];
         [data appendBytes:"\n" length:1];
         setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
         for(size_t off=0;off<data.length;){
@@ -110,7 +120,12 @@ static NSDictionary *handle(NSDictionary *req, const char *path, NSArray *tools)
     id name = params[@"name"];
     if (![[tools valueForKey:@"name"] containsObject:name]) return nil;
     BOOL query = [name isEqual:@"get_status"];
+    id meta=params[@"_meta"];
+    id token=[meta isKindOfClass:NSDictionary.class] ? meta[@"progressToken"] : nil;
+    BOOL report=[token isKindOfClass:NSNumber.class] || [token isKindOfClass:NSString.class];
+    if(report) emit(@{@"jsonrpc":@"2.0",@"method":@"notifications/progress",@"params":@{@"progressToken":token,@"progress":@0,@"message":@"Contacting Dolgate"}});
     NSDictionary *value = request(path,params);
+    if(report) emit(@{@"jsonrpc":@"2.0",@"method":@"notifications/progress",@"params":@{@"progressToken":token,@"progress":@1,@"message":value[@"state"]?:@"Response received"}});
     BOOL error = !query && ((!value[@"state"] && value[@"reason"] && value[@"reason"]!=NSNull.null) || [@[@"failed",@"unknown",@"cancelled"] containsObject:value[@"state"]?:@""]);
     NSData *json = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
     NSString *text = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];

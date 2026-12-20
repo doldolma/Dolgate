@@ -244,6 +244,8 @@ export interface MainIpcContext {
     endpointId: string;
     host: AwsEc2HostRecord;
     allowBrowserLogin: boolean;
+    signal?: AbortSignal;
+    onLogin?: (active: boolean) => void;
     emitProgress?: AwsConnectionProgressEmitter;
   }) => Promise<AwsEc2HostRecord>;
   /**

@@ -1,4 +1,4 @@
-import { mcpSettings } from "../services/desktop/external-mcp";
+import { subscribeMcp, mcpSettings } from "../services/desktop/external-mcp";
 import { McpTabs } from "./McpTabs";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -20,7 +20,9 @@ export function ExternalMcpCard() {
     }
   }, []);
   useEffect(() => {
-    void send({ type: "read" });
+    const refresh = () => void send({ type: "read" });
+    refresh();
+    return subscribeMcp(refresh);
   }, [send]);
   if (!data)
     return error ? (
@@ -52,11 +54,18 @@ export function ExternalMcpCard() {
       </label>
       <p>
         {lang(
-          "승인된 앱이 별도 확인 없이 호스트에서 명령을 실행하고 이 컴퓨터와 파일을 주고받을 수 있습니다.",
-          "Approved apps can execute commands on hosts and transfer files to and from this computer without additional prompts.",
+          "승인된 앱은 별도 확인 없이 개인·팀 볼트의 모든 연결 가능한 호스트에서 명령을 실행하고, Dolgate가 접근할 수 있는 로컬 파일을 주고받을 수 있습니다.",
+          "Approved apps can run commands on all available personal and team hosts and transfer local files accessible to Dolgate without additional prompts.",
         )}
       </p>
-      {data.enabled && <McpTabs files />}
+      {data.enabled && (
+        <>
+          <p>
+            {lang("연결된 에이전트", "Connected agents")} · {data.online ?? 0}
+          </p>
+          <McpTabs files />
+        </>
+      )}
       {(data.issue || error) && (
         <p role="alert">
           {data.issue || lang("설정 변경 실패", "Settings change failed")}
@@ -69,9 +78,10 @@ export function ExternalMcpCard() {
           client: "all",
         })}
       </div>
-      {data.clients.map(({ name, installed, state, error }) => (
+      {data.clients.map(({ name, installed, state, error, connected }) => (
         <div key={name} className="flex items-center gap-3">
           <span className="flex-1">{name}</span>
+          {connected && <span>{lang("연결됨", "Connected")}</span>}
           {error ||
             {
               registered: lang("등록됨", "Registered"),
@@ -81,6 +91,11 @@ export function ExternalMcpCard() {
                 : lang("감지 안 됨", "Not detected"),
               conflict: lang("설정 충돌", "Conflict"),
             }[state]}
+          {!installed &&
+            button(lang("경로 선택", "Locate"), {
+              type: "locate",
+              client: name,
+            })}
           {state !== "conflict" &&
             (installed || state !== "absent") &&
             button(

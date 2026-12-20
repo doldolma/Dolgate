@@ -15,6 +15,7 @@ import {
   clients,
   configPath,
   installed,
+  matchesClient,
   registration,
 } from "./registration";
 
@@ -24,21 +25,39 @@ const known = new Set([
   "2DC432GLL2/codex",
   "2DC432GLL2/com.openai.codex",
 ]);
-type Peer = { team: string; id: string };
+type Peer = { team: string; id: string; productPath?: boolean; pid?: number };
+export function negotiate(min: number, max: number) {
+  return Number.isInteger(min) && Number.isInteger(max) && min <= 1 && max >= 1
+    ? 1
+    : null;
+}
+// Approval for an unrecognized installation must be explicit even when
+// another installation with the same signing identity was auto-detected.
+function agentKey(peer: Peer) {
+  const key = peer.team + "/" + peer.id;
+  return known.has(key) && peer.productPath !== true
+    ? key + "/unrecognized-path"
+    : key;
+}
 type Guard = { enabled: boolean; agents: McpSettings["agents"] };
+function isUnlocked(auth: AuthState) {
+  return (
+    auth.status === "local-only" ||
+    (["authenticated", "offline-authenticated"].includes(auth.status) &&
+      (!auth.vault || ["unlocked", "legacy"].includes(auth.vault.status)))
+  );
+}
 export function status(auth: AuthState, guard: Guard, peer?: Peer) {
-  const key = peer?.team + "/" + peer?.id;
+  const key = peer ? agentKey(peer) : "";
   const allowed =
     !!peer?.team &&
-    (guard.agents.find((a) => a.key === key)?.allowed ?? known.has(key));
+    (guard.agents.find((a) => a.key === key)?.allowed ??
+      (peer?.productPath === true && known.has(key)));
   const local = auth.status === "local-only";
   const authenticated = ["authenticated", "offline-authenticated"].includes(
     auth.status,
   );
-  const unlocked =
-    local ||
-    (authenticated &&
-      (!auth.vault || ["unlocked", "legacy"].includes(auth.vault.status)));
+  const unlocked = isUnlocked(auth);
   const visible = guard.enabled && allowed;
   const reason = !guard.enabled
     ? "mcp_disabled"
@@ -114,6 +133,17 @@ export function createMcpService(
       /* fail closed */
     }
   }
+  const bridges = new Map<number, string>();
+  function connected() {
+    for (const pid of bridges.keys())
+      try {
+        process.kill(pid, 0);
+      } catch {
+        bridges.delete(pid);
+      }
+    return new Set(bridges.values());
+  }
+  const locations = new Map<string, string>();
   const save = () => atomic(file, JSON.stringify(guard));
   const base =
     "/tmp/dolgate-" +
@@ -128,9 +158,44 @@ export function createMcpService(
     hash(backend?.account(), auth().session?.user.id ?? auth().status);
   const sweep = () => {
     ops?.sweep();
+    if (backend && (!guard.enabled || !isUnlocked(auth())))
+      for (const key of backend.links.keys()) backend.close(key);
     backend?.sweep();
   };
-  const timer = setInterval(sweep, 2000);
+  let previous = "";
+  const listeners = new Set<() => void>();
+  let lastConnections = "";
+  const timer = setInterval(() => {
+    if (bridges.size || lastConnections) {
+      const next = [...connected()].sort().join(",");
+      if (next !== lastConnections) {
+        lastConnections = next;
+        for (const notify of listeners) notify();
+      }
+    }
+    if (!ops?.jobs.size && !backend?.links.size && !previous) return;
+    sweep();
+    const next = ops?.jobs.size
+      ? JSON.stringify(
+          [...ops.jobs.values()].map((j) => [
+            j.operationId,
+            j.state,
+            j.reason,
+            j.bytesCompleted,
+            j.hidden,
+            j.closed,
+            backend?.passwords.get(backend.passwordKey(j))?.challenge,
+            backend?.waiting(j),
+            backend?.prompt(j)?.challengeId,
+            backend?.links.get(j.stamp)?.id,
+          ]),
+        )
+      : "";
+    if (next !== previous) {
+      previous = next;
+      for (const notify of listeners) notify();
+    }
+  }, 350);
   timer.unref();
   function jobs(action?: McpControl): McpRow[] {
     if (!ops || !backend) return [];
@@ -143,6 +208,7 @@ export function createMcpService(
             !j.hidden &&
             !j.closed &&
             j.stamp === (action?.type === "detail" ? action.id : "") &&
+            j.name === "run_command" &&
             j.result,
         )
         .slice(-20),
@@ -170,7 +236,24 @@ export function createMcpService(
       }
       const r = j.result;
       const prompt = backend.prompt(j);
+      const waiting = backend.waiting(j);
+      const challenge =
+        waiting === "credentials_required"
+          ? backend.passwords.get(backend.passwordKey(j))
+          : undefined;
+      const request =
+        challenge && !prompts.has(challenge.challenge) ? challenge : undefined;
+      if (request) prompts.add(request.challenge);
+      if (
+        action?.type === "password" &&
+        action.id === j.operationId &&
+        request?.challenge === action.challenge
+      )
+        request?.answer(action.value);
       rows.push({
+        passwordRequest: request
+          ? { challenge: request.challenge, label: request.label }
+          : undefined,
         start: j.start,
         end: j.end,
         id: j.operationId,
@@ -178,8 +261,8 @@ export function createMcpService(
         label: j.label,
         name: j.name,
         prompt: prompt && !prompts.has(prompt.challengeId) ? prompt : undefined,
-        state: prompt ? "waiting_auth" : j.state,
-        reason: j.reason,
+        state: waiting ? "waiting_auth" : j.state,
+        reason: waiting ?? j.reason,
         program: j.caller.program,
         command: ssh ? redactSecrets(j.args.command) : undefined,
         done: !!j.end,
@@ -202,7 +285,12 @@ export function createMcpService(
   async function dispatch(line: string, peer?: Peer) {
     try {
       const req = JSON.parse(line);
-      if (req.version !== 1) return { reason: "protocol_mismatch" };
+      if (
+        !negotiate(req.minVersion ?? req.version, req.maxVersion ?? req.version)
+      )
+        return { reason: "protocol_mismatch" };
+      if (peer?.pid && peer.team && guard.enabled)
+        bridges.set(peer.pid, agentKey(peer));
       const state = status(auth(), guard, peer);
       if (!state.ready || req.name === "get_status" || !peer) return state;
       if (!backend || !ops) return { reason: "tool_unavailable" };
@@ -214,14 +302,17 @@ export function createMcpService(
         return { reason: "invalid_arguments" };
       const scope = account();
       const caller = {
-        program: peer.team + "/" + peer.id,
+        program: agentKey(peer),
         owner: req.owner,
         account: scope,
         valid: () => status(auth(), guard, peer).ready && account() === scope,
       };
       if (req.name === "list_hosts") {
         validate(req.name, req.arguments);
-        return backend.hosts(req.arguments, scope);
+        return backend.hosts(
+          req.arguments,
+          hash(scope, caller.program, caller.owner),
+        );
       }
       return await ops.call(caller, req.name, req.arguments);
     } catch (e) {
@@ -235,7 +326,7 @@ export function createMcpService(
       .then((peer) => {
         if (socket.destroyed) return;
         if (peer?.team && guard.enabled) {
-          const key = peer.team + "/" + peer.id;
+          const key = agentKey(peer);
           const agent = guard.agents.find((a) => a.key === key);
           if (
             (!agent && guard.agents.length < 100) ||
@@ -245,7 +336,9 @@ export function createMcpService(
               ...guard.agents.filter((a) => a.key !== key),
               {
                 key,
-                allowed: agent?.allowed ?? (known.has(key) ? true : null),
+                allowed:
+                  agent?.allowed ??
+                  (known.has(key) && peer.productPath ? true : null),
                 seen: new Date().toISOString(),
               },
             ];
@@ -294,6 +387,7 @@ export function createMcpService(
   function settings(action: McpAction): McpSettings {
     if (action.type === "enable") {
       guard.enabled = action.enabled === true;
+      if (!guard.enabled) bridges.clear();
       save();
     }
     if (
@@ -310,8 +404,14 @@ export function createMcpService(
       }
     }
     sweep();
+    const online = connected();
     const rows = clients.map((name) => {
-      const found = installed(name, home);
+      if (action.type === "locate" && action.client === name && action.path)
+        locations.set(name, action.path);
+      const candidate = locations.get(name);
+      const found =
+        installed(name, home) ||
+        !!(candidate && matchesClient(name, candidate));
       try {
         const op =
           (action.type === "register" || action.type === "remove") &&
@@ -330,6 +430,13 @@ export function createMcpService(
         return {
           name,
           installed: found,
+          connected: [...online].some((k) =>
+            name === "Claude Desktop"
+              ? k.endsWith("/com.anthropic.claudefordesktop")
+              : name === "Claude Code"
+                ? k.endsWith("/com.anthropic.claude-code")
+                : k.startsWith("2DC432GLL2/"),
+          ),
           state: registration(configPath(name, home), binary, socketPath, op),
         };
       } catch (e) {
@@ -343,15 +450,17 @@ export function createMcpService(
     });
     return {
       ...guard,
+      online: online.size,
       clients: rows,
       issue:
         issue || (!fs.existsSync(binary) ? "Bridge unavailable" : undefined),
     };
   }
+  server.maxConnections = 64;
   server.on("close", () => {
     clearInterval(timer);
     for (const j of ops?.jobs.values() ?? []) ops?.cancel(j);
     if (backend) for (const k of backend.links.keys()) backend.close(k);
   });
-  return { settings, socketPath, server, jobs };
+  return { settings, socketPath, server, jobs, listeners };
 }

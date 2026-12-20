@@ -306,6 +306,7 @@ async function ensureSmokePackage({
     };
   }
 
+  if (process.platform === "darwin") runCommand(process.execPath, ["./scripts/build-mcp.cjs", "--release"]);
   runCommand(process.execPath, ["./scripts/generate-icons.cjs"]);
   runCommand(process.execPath, ["./scripts/sync-runtime-deps.cjs"]);
   // forge 는 패키징일 때 ssh-core(bin)와 codex-cli 둘 다를 요구한다. ssh-core 는 위쪽

@@ -87,6 +87,7 @@ export function buildSettingsBridge(
   ipcRenderer: IpcRenderer,
 ): DesktopApi["settings"] {
   return {
+    onMcpChanged: (fn)=>{const receive=()=>fn();ipcRenderer.on(ipcChannels.settings.mcpChanged,receive);return ()=>{ipcRenderer.removeListener(ipcChannels.settings.mcpChanged,receive)}},
     mcpJobs: (action) => ipcRenderer.invoke(ipcChannels.settings.mcpJobs, action),
     mcp: (action) => ipcRenderer.invoke(ipcChannels.settings.mcp, action),
     get: () => ipcRenderer.invoke(ipcChannels.settings.get),

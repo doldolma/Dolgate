@@ -40,7 +40,12 @@ it.skipIf(process.env.DOLGATE_MCP_TEST !== "1")(
         warpgateUsername: "test",
         warpgateTargetName: "target",
       };
+      let needsPassword = false;
+      const append = vi.fn(() => {
+        throw new Error("offline");
+      });
       const ctx = {
+        activityLogs: { append },
         settings: { get: () => ({ serverUrl: "local" }) },
         coreManager: core,
         vaults: {
@@ -48,10 +53,14 @@ it.skipIf(process.env.DOLGATE_MCP_TEST !== "1")(
           getHost: (id: string) => (id === "warp" ? warp : h),
           scopeOfHost: () => ({ id: "test" }),
         },
-        resolveSshAuth: async () => ({
+        resolveSshAuth: async (
+          _: unknown,
+          provided?: { password: string },
+        ) => ({
           username: "test",
           authType: "password",
-          secrets: { password: "fixture" },
+          secrets: { password: needsPassword ? provided?.password : "fixture" },
+          shouldPersistHostSecret: needsPassword,
         }),
         ensureCertificateAuthReady: async () => {},
         resolveJumpHostTarget: async () => undefined,
@@ -85,13 +94,26 @@ it.skipIf(process.env.DOLGATE_MCP_TEST !== "1")(
       } as Args);
 
       expect(response).toMatchObject({ state: "succeeded", exitCode: 0 });
+      expect(append).toHaveBeenCalledTimes(2);
+      expect(
+        await ops.call(caller, "run_command", {
+          hostId: "host",
+          requestId: "test",
+          command: "echo test",
+        } as Args),
+      ).toEqual(response);
+      expect(append).toHaveBeenCalledTimes(2);
       const outputs = await Promise.all(
-        ["first", "second", "third", "fourth"].map((command) =>
-          ops.call(caller, "run_command", {
-            hostId: "host",
-            requestId: command,
-            command,
-          } as Args),
+        ["first", "second", "third", "fourth"].map((command, i) =>
+          ops.call(
+            i % 2 ? { ...caller, program: "other", owner: "second" } : caller,
+            "run_command",
+            {
+              hostId: "host",
+              requestId: command,
+              command,
+            } as Args,
+          ),
         ),
       );
       outputs.forEach((r, i) =>
@@ -145,6 +167,32 @@ it.skipIf(process.env.DOLGATE_MCP_TEST !== "1")(
       await run("list_files", { remotePath: dir });
       await run("download_file", { localPath: dir + "/dest" });
       expect(fs.readFileSync(dir + "/dest", "utf8")).toBe("hello");
+      needsPassword = true;
+      const shared = Promise.all(
+        ["one", "two", "three", "four"].map((command) =>
+          ops.call(caller, "run_command", {
+            hostId: "host",
+            command,
+            requestId: "shared-" + command,
+          } as Args),
+        ),
+      );
+      await vi.waitFor(() => expect(backend.passwords.size).toBe(1));
+      expect(backend.passwords.has(backend.describe("host").stamp)).toBe(true);
+      backend.passwords.values().next().value!.answer("fixture");
+      for (const result of await shared) expect(result.state).toBe("succeeded");
+      expect(backend.passwords.size).toBe(0);
+      const listing = run("list_files", {
+        remotePath: dir,
+        requestId: "password-test",
+      });
+      await vi.waitFor(() => expect(backend.passwords.size).toBe(1));
+      backend.passwords.values().next().value!.answer("fixture");
+      await listing;
+      expect(backend.passwords.size).toBe(0);
+      expect(fs.readFileSync(dir + "/journal", "utf8")).not.toContain(
+        "fixture",
+      );
     } finally {
       await core.shutdown();
       proc.stdin.end();

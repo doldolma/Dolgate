@@ -27,6 +27,29 @@ export function configPath(name: McpClient, home: string) {
     "config.toml",
   );
 }
+export function matchesClient(name: McpClient, file: string) {
+  const base = path.basename(file);
+  try {
+    if (!path.isAbsolute(file)) return false;
+    if (base.endsWith(".app"))
+      return (
+        (name === "Claude Desktop"
+          ? base === "Claude.app"
+          : name === "Codex / ChatGPT" &&
+            ["Codex.app", "ChatGPT.app"].includes(base)) &&
+        fs.statSync(path.join(file, "Contents", "Info.plist")).isFile()
+      );
+    if (
+      name === "Claude Desktop" ||
+      base !== (name === "Claude Code" ? "claude" : "codex")
+    )
+      return false;
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
 export function installed(name: McpClient, home: string) {
   const bins =
     name === "Claude Code"
@@ -43,7 +66,7 @@ export function installed(name: McpClient, home: string) {
   return (
     apps.some((app) =>
       ["/Applications", path.join(home, "Applications")].some((dir) =>
-        fs.existsSync(path.join(dir, app + ".app")),
+        matchesClient(name, path.join(dir, app + ".app")),
       ),
     ) ||
     bins.some((bin) =>
@@ -52,7 +75,7 @@ export function installed(name: McpClient, home: string) {
         path.join(home, ".local/bin"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
-      ].some((dir) => dir && fs.existsSync(path.join(dir, bin))),
+      ].some((dir) => dir && matchesClient(name, path.join(dir, bin))),
     )
   );
 }

@@ -5,6 +5,7 @@ const answer = vi.hoisted(() => vi.fn());
 const jobs = vi.hoisted(() => vi.fn());
 vi.mock("../services/desktop/external-mcp", () => ({
   answerMcpPrompt: answer,
+  subscribeMcp: () => undefined,
   mcpJobApi: () => jobs,
 }));
 it("groups commands in one read-only tab, keeps transfers separate and cancels only the selected operation", async () => {

@@ -1,4 +1,8 @@
-import { mcpJobApi, answerMcpPrompt } from "../services/desktop/external-mcp";
+import {
+  subscribeMcp,
+  mcpJobApi,
+  answerMcpPrompt,
+} from "../services/desktop/external-mcp";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -16,8 +20,7 @@ export function McpTabs({ files = false }: { files?: boolean }) {
   const control = (action: McpControl) => void jobs?.(action).then(setRows);
   useEffect(() => {
     if (!jobs) return;
-    let live = true,
-      timer: number;
+    let live = true;
     const update = async () => {
       try {
         const data = await jobs(
@@ -26,14 +29,13 @@ export function McpTabs({ files = false }: { files?: boolean }) {
         if (live) setRows(data);
       } catch {
         if (live) setRows([]);
-      } finally {
-        if (live) timer = window.setTimeout(update, 1000);
       }
     };
+    const off = subscribeMcp(update);
     void update();
     return () => {
       live = false;
-      window.clearTimeout(timer);
+      off?.();
     };
   }, [active, jobs]);
   useEffect(() => {
@@ -63,13 +65,58 @@ export function McpTabs({ files = false }: { files?: boolean }) {
   useEffect(() => {
     if (active && !selected) select("");
   }, [active, selected]);
-  if (!visible.length) return null;
+  useEffect(() => {
+    if (files || !active) return;
+    if (panel.current && !panel.current.contains(document.activeElement))
+      panel.current.focus();
+    const closeSelected = (event: Event) => {
+      event.preventDefault();
+      close(active);
+    };
+    const cycle = (event: Event) => {
+      const direction = (event as CustomEvent).detail;
+      const keys = [...tabs.keys()];
+      const next = keys[keys.indexOf(active) + (direction === "prev" ? -1 : 1)];
+      if (next && ["prev", "next"].includes(direction)) {
+        event.preventDefault();
+        select(next);
+      } else select("");
+    };
+    window.addEventListener("mcp-close", closeSelected);
+    window.addEventListener("mcp-cycle", cycle);
+    return () => {
+      window.removeEventListener("mcp-close", closeSelected);
+      window.removeEventListener("mcp-cycle", cycle);
+    };
+  }, [files, active, rows]);
+  if (!visible.length && !files) return null;
+  const states: Record<string, string> = {
+    queued: t("대기 중", "Queued"),
+    connecting: t("연결 중", "Connecting"),
+    waiting_auth: t("인증 대기", "Waiting for authentication"),
+    running: t("실행 중", "Running"),
+    succeeded: t("완료", "Completed"),
+    failed: t("실패", "Failed"),
+    cancelled: t("취소됨", "Cancelled"),
+    cancelling: t("취소 중", "Cancelling"),
+    unknown: t("결과 미확인", "Unknown"),
+  };
+  const names: Record<string, string> = {
+    upload_file: t("업로드", "Upload"),
+    download_file: t("다운로드", "Download"),
+    list_files: t("파일 목록", "List files"),
+    run_command: t("명령", "Command"),
+  };
   const item = (r: McpRow) => (
     <article key={r.id} className="border-b border-[var(--border)] py-3">
       <div className="flex items-center gap-3 text-sm">
-        <strong>{files ? r.label : r.program.split("/").pop()}</strong>
-        {new Date(r.start).toLocaleTimeString()} · {r.name} · {r.state}{" "}
-        {r.reason} · {(((r.end ?? Date.now()) - r.start) / 1000) | 0}s
+        <strong>
+          {files ? r.label + " · " : ""}
+          {r.program?.split("/").pop()}
+        </strong>
+        {new Date(r.start).toLocaleTimeString()} · {names[r.name]} ·{" "}
+        {states[r.state] ?? r.state} {r.reason} ·{" "}
+        {(((r.end ?? Date.now()) - r.start) / 1000).toFixed(1)}s
         {files && r.bytes !== undefined && (
           <span>
             {r.bytes} / {r.total} B
@@ -119,13 +166,37 @@ export function McpTabs({ files = false }: { files?: boolean }) {
           </button>
         </form>
       )}
-      {r.reason === "credentials_required" && (
-        <p>
-          {t(
-            "호스트 설정에서 로그인 정보를 저장하면 계속합니다.",
-            "Save credentials in host settings to continue.",
-          )}
-        </p>
+      {r.passwordRequest && (
+        <form
+          key={r.passwordRequest.challenge}
+          onSubmit={(event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const value = String(new FormData(form).get("password") ?? "");
+            form.reset();
+            control({
+              type: "password",
+              id: r.id,
+              challenge: r.passwordRequest!.challenge,
+              value,
+            });
+          }}
+        >
+          <label>
+            {r.passwordRequest.label} ·{" "}
+            {t(
+              "이번 연결에만 사용할 비밀번호",
+              "Password for this connection only",
+            )}{" "}
+            <input
+              required
+              autoComplete="off"
+              type="password"
+              name="password"
+            />
+          </label>
+          <button type="submit">{t("연결", "Connect")}</button>
+        </form>
       )}
       {r.command && (
         <pre className="mt-3 whitespace-pre-wrap break-all text-[var(--text)]">
@@ -139,7 +210,20 @@ export function McpTabs({ files = false }: { files?: boolean }) {
       )}
     </article>
   );
-  if (files) return <div>{visible.map(item)}</div>;
+  if (files) {
+    const running = rows.filter((r) => !r.done);
+    if (!running.length) return null;
+    return (
+      <details open>
+        <summary>
+          {t("진행 중인 작업", "Active operations")} · SSH{" "}
+          {running.filter((r) => r.name === "run_command").length} · SFTP{" "}
+          {running.filter((r) => r.name !== "run_command").length}
+        </summary>
+        {running.map(item)}
+      </details>
+    );
+  }
   function close(host?: string) {
     const count = visible.filter(
       (r) => !r.done && (!host || host === r.host),

@@ -181,6 +181,12 @@ func testTransfer(t *testing.T, mode string) {
 	}
 
 	destinationDir := t.TempDir()
+	collision := filepath.Join(destinationDir, ".hello.txt.dolgate-partial.job-2")
+	if mode == "exclusive" {
+		if err := os.WriteFile(collision, []byte("untouched"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := service.StartTransfer("job-2", protocol.SFTPTransferStartPayload{
 		Source: protocol.TransferEndpointPayload{
 			Kind:       "remote",
@@ -206,6 +212,12 @@ func testTransfer(t *testing.T, mode string) {
 
 	waitForEvent(t, events, protocol.EventSFTPTransferCompleted)
 
+	if mode == "exclusive" {
+		b, err := os.ReadFile(collision)
+		if err != nil || string(b) != "untouched" {
+			t.Fatalf("collision damaged %q %v", b, err)
+		}
+	}
 	content, err := os.ReadFile(filepath.Join(destinationDir, "hello.txt"))
 	if err != nil {
 		t.Fatalf("read downloaded file: %v", err)

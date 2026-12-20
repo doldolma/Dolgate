@@ -62,6 +62,8 @@ export interface AwsSftpCoordinator {
     endpointId: string;
     host: AwsEc2HostRecord;
     allowBrowserLogin: boolean;
+    signal?: AbortSignal;
+    onLogin?: (active: boolean) => void;
     emitProgress?: AwsConnectionProgressEmitter;
   }) => Promise<AwsEc2HostRecord>;
   storePreflight: (endpointId: string, hydratedHost: AwsEc2HostRecord) => void;
@@ -479,10 +481,13 @@ export function createAwsSftpCoordinator(deps: {
     return cached.hydratedHost;
   };
 
+  const logins = new Map<string, Promise<unknown>>();
   const resolvePreflight = async (input: {
     endpointId: string;
     host: AwsEc2HostRecord;
     allowBrowserLogin: boolean;
+    signal?: AbortSignal;
+    onLogin?: (active: boolean) => void;
     emitProgress?: AwsConnectionProgressEmitter;
   }): Promise<AwsEc2HostRecord> => {
     const {
@@ -530,7 +535,20 @@ export function createAwsSftpCoordinator(deps: {
           stage: "browser-login",
           message: t("awsSftp.progress.browserLogin", { profile: resolvedProfileName }),
         });
-        await awsService.login(resolvedProfileName);
+        input.signal?.throwIfAborted();
+        input.onLogin?.(true);
+        try {
+          const loginKey = JSON.stringify([host.awsProfileId, resolvedProfileName, vaults.scopeOfHost?.(host.id)?.id]);
+          let login = logins.get(loginKey);
+          if (!login) {
+            login = awsService.login(resolvedProfileName).finally(() => logins.delete(loginKey));
+            logins.set(loginKey, login);
+          }
+          await login;
+          input.signal?.throwIfAborted();
+        } finally {
+          input.onLogin?.(false);
+        }
 
         currentStage = "checking-profile";
         emitProgress({
@@ -555,6 +573,7 @@ export function createAwsSftpCoordinator(deps: {
         stage: "checking-ssm",
         message: t("awsSftp.progress.checkingSsm", { label: host.label }),
       });
+      input.signal?.throwIfAborted();
       const refreshedHost = await hydrateHostForSftp(host);
       const isManaged = await awsService.isManagedInstance(
         awsService.requireManagedProfileName(
@@ -585,6 +604,7 @@ export function createAwsSftpCoordinator(deps: {
         stage: "loading-instance-metadata",
         message: t("awsSftp.progress.checkingSshConfig"),
       });
+      input.signal?.throwIfAborted();
       return await loadHostSshMetadataRecord(refreshedHost);
     } catch (error) {
       if (error instanceof Error && /^\[/.test(error.message)) {

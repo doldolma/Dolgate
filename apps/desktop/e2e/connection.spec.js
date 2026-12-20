@@ -61,6 +61,24 @@ test.describe("연결 화면", () => {
       .first();
   }
 
+  test("MCP 설정은 기본 비활성이고 켰다가 다시 끌 수 있다", async () => {
+    test.skip(process.platform !== "darwin");
+    const page = await boot();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("tab", {name:"AI", exact:true}).click();
+    const toggle = page.getByRole("switch", { name: /MCP/ });
+    await expect(toggle).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    await toggle.click();
+    await expect(toggle).toBeChecked();
+    await expect(page.getByText(/Connected agents|연결된 에이전트/)).toBeVisible();
+    const settings = await page.evaluate(() => window.dolssh.settings.mcp({ type: "read" }));
+    expect(settings.enabled).toBe(true);
+    expect(settings.issue).toBeUndefined();
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+  });
+
   /**
    * 처음 보는 호스트는 **그 탭 안에서** 신뢰를 묻고, 수락하면 같은 연결이 이어져야 한다.
    *

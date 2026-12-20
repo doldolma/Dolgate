@@ -1,14 +1,17 @@
 export type McpClient = "Claude Desktop" | "Claude Code" | "Codex / ChatGPT";
 export type McpAction =
+  | { type: "locate"; client: McpClient; path?: string }
   | { type: "read" }
   | { type: "enable"; enabled: boolean }
   | { type: "register" | "remove"; client: McpClient | "all" }
   | { type: "allow" | "block" | "forget"; key: string };
 export interface McpSettings {
   enabled: boolean;
+  online?: number;
   issue?: string;
   clients: {
     name: McpClient;
+    connected?: boolean;
     installed: boolean;
     state: "absent" | "registered" | "repair" | "conflict";
     error?: string;
@@ -17,9 +20,11 @@ export interface McpSettings {
 }
 
 export type McpControl =
+  | { type: "password"; id: string; challenge: string; value: string }
   | { type: "stop" | "close" | "detail"; id: string }
   | { type: "closeAll" | "clearFinished" };
 export interface McpRow {
+  passwordRequest?: { challenge: string; label: string };
   prompt?: McpPrompt;
   start: number;
   end?: number;

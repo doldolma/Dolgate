@@ -83,6 +83,7 @@ export function NetworkBridge() {
     const offCloseActiveTab =
       typeof desktopApi.window?.onCloseActiveTab === "function"
         ? desktopApi.window.onCloseActiveTab(() => {
+            if(!window.dispatchEvent(new Event("mcp-close",{cancelable:true})))return;
             if (!appStore.getState().closeActiveTab()) {
               void desktopApi.window.close();
             }
@@ -93,7 +94,7 @@ export function NetworkBridge() {
     const offTabCommand =
       typeof desktopApi.window?.onTabCommand === "function"
         ? desktopApi.window.onTabCommand((payload) => {
-            appStore.getState().runTabCommand(payload);
+            if(window.dispatchEvent(new CustomEvent("mcp-cycle",{cancelable:true,detail:payload.kind})))appStore.getState().runTabCommand(payload);
           })
         : () => undefined;
 
@@ -116,6 +117,7 @@ export function NetworkBridge() {
       ) {
         event.preventDefault();
         event.stopPropagation();
+        if(!window.dispatchEvent(new CustomEvent("mcp-cycle",{cancelable:true,detail:event.shiftKey?"prev":"next"})))return;
         appStore
           .getState()
           .runTabCommand({ kind: event.shiftKey ? "prev" : "next" });

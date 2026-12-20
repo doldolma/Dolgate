@@ -28,6 +28,7 @@ export interface AwsEc2OverSsmConnectOptions {
   awaitReady?: boolean;
   execOnly?: boolean;
   signal?: AbortSignal;
+  onLogin?:(active:boolean)=>void;
 }
 
 /**
@@ -70,6 +71,7 @@ export async function connectAwsEc2OverSsm(
     endpointId: progressEndpointId,
     host,
     allowBrowserLogin: true,
+    ...(options.signal ? { signal: options.signal, onLogin: options.onLogin } : {}),
     emitProgress: (event) => ctx.emitContainersConnectionProgress(event),
   });
   const profileName = ctx.awsService.requireManagedProfileName(
@@ -140,6 +142,7 @@ export async function connectAwsEc2OverSsm(
     agentForwardingEndpointKind: agentForwardingEndpoint?.kind,
     agentForwardingEndpoint: agentForwardingEndpoint?.endpoint,
   };
+  options.signal?.throwIfAborted();
   ensureHostPresent();
 
   if (hydratedHost.awsSsmServerProxyEnabled === true) {
@@ -160,6 +163,7 @@ export async function connectAwsEc2OverSsm(
       publicKey,
     });
     return runWithAwsServerProxyAuthRetry(ctx.authService, (accessToken) => {
+      options.signal?.throwIfAborted();
       ensureHostPresent();
       emitProgress(
         "connecting-sftp",
@@ -188,6 +192,7 @@ export async function connectAwsEc2OverSsm(
     t('ssmSsh.pushingKey'),
     hydratedHost.id,
   );
+  options.signal?.throwIfAborted();
   await ctx.awsService.sendSshPublicKey({
     profileName,
     region: hydratedHost.awsRegion,
@@ -202,6 +207,7 @@ export async function connectAwsEc2OverSsm(
     hydratedHost.id,
   );
   const bindPort = await ctx.reserveLoopbackPort();
+  options.signal?.throwIfAborted();
   ensureHostPresent();
   const tunnel = await ctx.awsSsmTunnelService.start({
     runtimeId: `aws-ec2-ssh:${hydratedHost.id}:${randomUUID()}`,
@@ -220,6 +226,7 @@ export async function connectAwsEc2OverSsm(
     );
     const connection = await retryAwsSsmSshOperation(async () => {
       // 터널이 열리는 사이 빠졌을 수 있다 — 붙지 않고, 아래에서 터널을 닫는다.
+      options.signal?.throwIfAborted();
       ensureHostPresent();
       const payload = {
         ...baseConnect,

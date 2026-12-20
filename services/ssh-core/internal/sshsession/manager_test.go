@@ -932,3 +932,36 @@ func TestExecOnlyChannels(t *testing.T) {
 		t.Fatalf("output %d %q %d %v %v", len(out), stderr, code, trunc, e)
 	}
 }
+
+func TestExecOnlyLongCommand(t *testing.T) {
+	if os.Getenv("DOLGATE_LONG_SSH_TEST") != "1" {
+		t.Skip("opt-in wall clock integration")
+	}
+	server, _, cleanup := newSSHTestServer(t)
+	defer cleanup()
+	stopDrain := make(chan struct{})
+	defer close(stopDrain)
+	go func() {
+		for {
+			select {
+			case <-stopDrain:
+				return
+			case <-server.globalRequests:
+			}
+		}
+	}()
+	server.shellPath = "/bin/sh"
+	server.execResponder = func(cmd string) (string, string, uint32, bool) {
+		time.Sleep(125 * time.Second)
+		return "finished", "", 0, true
+	}
+	m := sshsession.NewManager(func(protocol.Event) {}, func(protocol.StreamFrame, []byte) {})
+	if err := m.Connect("long", "id", protocol.ConnectPayload{ExecOnly: true, Host: "127.0.0.1", Port: server.port(), Username: "tester", AuthType: "password", Password: "s3cret", TrustedHostKeyBase64: server.hostKeyBase64}); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Disconnect("long")
+	out, _, code, _, err := m.RunHostCommand("long", "long", 150000)
+	if err != nil || code != 0 || out != "finished" {
+		t.Fatal(err, code, out)
+	}
+}

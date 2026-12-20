@@ -275,13 +275,17 @@ export class TeamHistoryService {
     if (phase === "ignore") {
       return;
     }
-    const teamId = (phase && this.activeTeams.get(record.id)) ??
-      this.resolveTeamId((record.metadata as Record<string, unknown> | null) ?? null);
+    // Commands have separate activity rows for start and finish, linked by operationId.
+    const meta = record.metadata as Record<string, unknown> | null;
+    const operation = typeof meta?.operationId === "string" && (meta.operationPhase === "start" || meta.operationPhase === "end");
+    const key = operation ? "op:" + meta!.operationId : record.id;
+    const boundary = operation ? meta!.operationPhase : phase;
+    const teamId = (boundary ? this.activeTeams.get(key) : undefined) ?? this.resolveTeamId(meta);
     if (!teamId) {
       return;
     }
-    if (phase === "start") this.activeTeams.set(record.id, teamId);
-    if (phase === "end") this.activeTeams.delete(record.id);
+    if (boundary === "start") this.activeTeams.set(key, teamId);
+    if (boundary === "end") this.activeTeams.delete(key);
     const eventId = phase
       ? deriveTeamEventId(`${record.id}|${phase}`)
       : CANONICAL_UUID.test(record.id)

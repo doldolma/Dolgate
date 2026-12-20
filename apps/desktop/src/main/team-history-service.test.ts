@@ -134,6 +134,16 @@ function auditRecord(id: string, metadata: Record<string, unknown> | null, messa
 }
 
 describe("TeamHistoryService mirroring", () => {
+  it("pairs distinct operation rows even when team visibility changes",async()=>{
+    const {service,runTimers,sentBodies}=createHarness({});
+    service.activate(tempScope());
+    const row=(operationPhase:string)=>auditRecord(operationPhase,{hostId:"team-host",operationId:"job",operationPhase})
+    service.mirror(row("start"));
+    service.setTeamResolver(()=>null);
+    service.mirror(row("end"));
+    await runTimers();
+    expect(sentBodies().map(b=>b.record.id)).toEqual(["start","end"]);
+  });
   it("retains the original team for the end line while teams are hidden", async () => {
     let visible = true;
     const { service, runTimers, sentBodies } = createHarness({ open: () => visible });

@@ -89,8 +89,8 @@ test.describe("pane 리사이즈", () => {
     await writeDesktopState(userDataDir, { hosts: [], knownHosts: [] });
     const app = await launchDesktop({ DOLSSH_USER_DATA_DIR: userDataDir, DOLSSH_E2E_AUTH_SESSION_JSON: createFakeAuthSessionJson(), DOLSSH_E2E_DISABLE_SYNC: "1", DOLSSH_E2E_CAPTURE_TERMINAL: "1" });
     trackCleanup(async () => { await app.close(); await removeFixtureDir(userDataDir); });
-    await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; w.setSize(1600, 1000); w.center(); });
     const page = await app.firstWindow();
+    await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; w.setSize(1600, 1000); w.center(); });
     await expect(page.getByRole("button", { name: "New Host" })).toBeVisible({ timeout: 30000 });
     await page.evaluate(async ([d, p]) => { await window.dolssh.hosts.create(d, { password: p }); },
       [{ kind: "ssh", label: "E2E VM", hostname: VM_HOST, port: 22, username: VM_USER, authType: "password", groupName: null, tags: [], terminalThemeId: null }, VM_PASS]);

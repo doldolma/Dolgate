@@ -2,7 +2,7 @@ import { it, expect, vi, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Operations, type Args, type Job, validate } from "./operations";
+import { Fault, Operations, type Args, type Job, validate } from "./operations";
 const caller = { program: "p", account: "a", owner: "one", valid: () => true };
 const args = { hostId: "h", command: "private text", requestId: "1" } as Args;
 const roots: string[] = [];
@@ -35,7 +35,7 @@ it("reserves before dispatch, keeps output out of the journal, never replays aft
   ).rejects.toThrow("request_conflict");
   expect(
     await new Operations(file, backend).call(caller, "run_command", args),
-  ).toMatchObject({ state: "unknown" });
+  ).toMatchObject({ state: "succeeded", reason: "result_expired" });
   expect(backend.run).toHaveBeenCalledOnce();
 });
 it("rejects foreign reads, retries and cancellation even with known ids", async () => {
@@ -111,7 +111,32 @@ it("never reruns a command when audit delivery fails or its result expires", asy
   });
   vi.advanceTimersByTime(901000);
   expect(await ops.call(caller, "run_command", args)).toMatchObject({
-    state: "unknown",
+    state: "succeeded",
+    reason: "result_expired",
   });
   expect(backend.run).toHaveBeenCalledOnce();
+});
+
+it("distinguishes nonzero exit and retains completed results across edits", async () => {
+  const { ops, backend } = setup();
+  backend.run.mockResolvedValue({ stdout: "fail", exitCode: 2 } as {
+    stdout: string;
+  });
+  expect(await ops.call(caller, "run_command", args)).toMatchObject({
+    state: "failed",
+    exitCode: 2,
+  });
+  backend.describe = () => ({ label: "new", stamp: "v2" });
+  expect(await ops.call(caller, "run_command", args)).toMatchObject({
+    exitCode: 2,
+  });
+});
+
+it("does not report a definite failure when a timed out remote command may still run", async () => {
+  const { ops, backend } = setup();
+  backend.run.mockRejectedValue(new Fault("timeout"));
+  expect(await ops.call(caller, "run_command", args)).toMatchObject({
+    state: "unknown",
+    reason: "timeout",
+  });
 });

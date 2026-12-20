@@ -41,18 +41,21 @@ export interface Job {
   label: string;
   hidden?: boolean;
   closed?: boolean;
+  weight?: number;
   vaultId?: string;
   endpointId?: string;
 }
 interface Ticket {
+  state?: string;
+  exitCode?: number;
   id: string;
   owner: string;
   digest: string;
   created: number;
 }
 export interface Backend {
-  describe(id: string): { stamp: string; label: string };
-  prompt?(job: Job): unknown;
+  describe(id: string): { vaultId?: string; stamp: string; label: string };
+  waiting?(job: Job): string | undefined;
   run(job: Job): Promise<Record<string, unknown>>;
   audit(job: Job): void;
 }
@@ -127,11 +130,23 @@ export class Operations {
       this.broken = true;
     }
   }
+  private trim() {
+    const done = [...this.jobs.values()]
+      .filter((j) => j.end)
+      .sort((a, b) => b.end! - a.end!);
+    let size = 0;
+    for (const [i, j] of done.entries()) {
+      size += j.weight ?? 0;
+      if (i >= 512 || size > 32 * 1024 * 1024) this.jobs.delete(j.operationId);
+    }
+  }
   private safe(j: Job) {
     try {
       return (
         j.caller.valid() &&
-        j.stamp === this.backend.describe(j.args.hostId).stamp
+        (j.end
+          ? j.vaultId === this.backend.describe(j.args.hostId).vaultId
+          : j.stamp === this.backend.describe(j.args.hostId).stamp)
       );
     } catch {
       return false;
@@ -161,17 +176,39 @@ export class Operations {
       if (!this.safe(j)) throw new Fault("access_denied");
       this.log(j);
       j.result = await this.backend.run(j);
-      j.state = "succeeded";
+      j.state =
+        typeof j.result.exitCode === "number" && j.result.exitCode !== 0
+          ? "failed"
+          : "succeeded";
+      if (j.state === "failed") j.reason = "nonzero_exit";
+      if (j.name.endsWith("_file"))
+        j.result.direction = j.name === "upload_file" ? "upload" : "download";
     } catch (e) {
       j.reason = e instanceof Fault ? e.message : "execution_failed";
       j.state =
-        j.reason === "unknown"
+        j.reason === "unknown" ||
+        (j.reason === "timeout" && j.name === "run_command")
           ? "unknown"
           : j.controller.signal.aborted
             ? "cancelled"
             : "failed";
     } finally {
       j.end = Date.now();
+      j.weight = Buffer.byteLength(JSON.stringify([j.args, j.result]));
+      const t = this.tickets.get(
+        hash(j.caller.account, j.caller.program, j.args.requestId),
+      );
+      if (t && t.id === j.operationId) {
+        t.state = j.state;
+        if (typeof j.result?.exitCode === "number")
+          t.exitCode = j.result.exitCode;
+        try {
+          atomic(this.file, JSON.stringify([...this.tickets]));
+        } catch {
+          this.broken = true;
+        }
+      }
+      this.trim();
       this.log(j);
     }
   }
@@ -208,14 +245,14 @@ export class Operations {
     } else if (ticket)
       return {
         operationId: ticket.id,
-        state: "unknown",
-        reason: "result_unavailable",
+        state: ticket.state ?? "unknown",
+        exitCode: ticket.exitCode,
+        reason: ticket.state ? "result_expired" : "result_unavailable",
       };
     else if (lookup) throw new Fault("not_found");
     else {
       if (this.broken) throw new Fault("journal_unavailable");
       if (
-        this.jobs.size >= 1024 ||
         this.tickets.size >= 50000 ||
         [...this.jobs.values()].filter((x) => !x.end).length >= 128
       )
@@ -256,7 +293,7 @@ export class Operations {
       ]).finally(() => clearTimeout(timer));
     }
     if (!this.safe(j) || j.hidden) throw new Fault("access_denied");
-    const waiting = this.backend.prompt?.(j);
+    const waiting = this.backend.waiting?.(j);
     const { operationId, state, reason, bytesCompleted, bytesTotal, result } =
       j;
     return {
@@ -264,7 +301,7 @@ export class Operations {
       requestId: j.args.requestId,
       durationMs: (j.end ?? Date.now()) - j.start,
       state: waiting ? "waiting_auth" : state,
-      reason: waiting ? "keyboard_interactive" : reason,
+      reason: waiting ?? reason,
       bytesCompleted,
       bytesTotal,
       ...result,

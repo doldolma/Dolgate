@@ -106,7 +106,11 @@ function assertTransferEndpointAccess(
   }
 }
 
-export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSftpConnectInput) {
+export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSftpConnectInput, options?: { ephemeral?: boolean; signal: AbortSignal; onLogin: (active: boolean) => void }) {
+      const connect = (payload: Parameters<typeof ctx.coreManager.sftpConnect>[0]) => {
+        options?.signal.throwIfAborted();
+        return ctx.coreManager.sftpConnect(payload);
+      };
       const host = ctx.vaults.getHost(input.hostId);
       ctx.assertSftpCompatibleHost(host);
       const typedHost = host as SftpCompatibleHostRecord;
@@ -120,7 +124,7 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
           (await ctx.resolveAwsSftpPreflight({
             endpointId,
             host: typedHost as AwsEc2HostRecord,
-            allowBrowserLogin: true,
+            allowBrowserLogin: true, ...options,
           }));
         const sshPort = getAwsEc2HostSshPort(hydratedHost);
         const profileName = ctx.awsService.requireManagedProfileName(
@@ -178,6 +182,7 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
           message: t('sftpIpc.generatingTempKey'),
         });
         const { privateKeyPem, publicKey } = ctx.createEphemeralAwsSftpKeyPair();
+        options?.signal.throwIfAborted();
         ensureHostPresent();
 
         if (hydratedHost.awsSsmServerProxyEnabled === true) {
@@ -207,8 +212,9 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
             return await runWithAwsServerProxyAuthRetry(
               ctx.authService,
               (accessToken) => {
+                options?.signal.throwIfAborted();
                 ensureHostPresent();
-                return ctx.coreManager.sftpConnect({
+                return connect({
                   endpointId,
                   host: hydratedHost.awsInstanceId,
                   port: sshPort,
@@ -250,6 +256,7 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
           message: t('sftpIpc.pushingKey'),
         });
         try {
+          options?.signal.throwIfAborted();
           await ctx.awsService.sendSshPublicKey({
             profileName,
             region: hydratedHost.awsRegion,
@@ -276,6 +283,7 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
         const bindPort = await ctx.reserveLoopbackPort();
         let tunnelRuntimeId = "";
         try {
+          options?.signal.throwIfAborted();
           ensureHostPresent();
           const tunnel = await ctx.awsSsmTunnelService.start({
             runtimeId: `aws-sftp:${endpointId}`,
@@ -296,8 +304,9 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
           });
           const endpoint = await retryAwsSsmSshOperation(async () => {
             // 터널이 열리는 사이 빠졌을 수 있다 — 붙지 않고, 아래에서 터널을 닫는다.
+            options?.signal.throwIfAborted();
             ensureHostPresent();
-            return ctx.coreManager.sftpConnect({
+            return connect({
               endpointId,
               host: tunnel.bindAddress,
               port: tunnel.bindPort,
@@ -338,7 +347,7 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
           hostname: typedHost.warpgateSshHost,
           port: typedHost.warpgateSshPort,
         });
-        return ctx.coreManager.sftpConnect({
+        return connect({
           endpointId: input.endpointId,
           host: typedHost.warpgateSshHost,
           port: typedHost.warpgateSshPort,
@@ -366,7 +375,7 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
       const authAgentEndpoint =
         authType === "agent" ? await resolveLocalAgentEndpoint() : null;
 
-      const endpoint = await ctx.coreManager.sftpConnect({
+      const endpoint = await connect({
         endpointId: input.endpointId,
         host: sshHost.hostname,
         port: sshHost.port,
@@ -403,6 +412,7 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
         return endpoint;
       }
 
+      if (options?.ephemeral) return endpoint;
       if (shouldPersistHostSecret) {
         await ctx.persistHostSpecificSecret(sshHost.id, sshHost.label, secrets, typedUsername);
       }

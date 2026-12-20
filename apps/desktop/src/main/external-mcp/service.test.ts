@@ -3,10 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { registration } from "./registration";
-import { status } from "./service";
+import { status, negotiate } from "./service";
 
 describe("External MCP", () => {
-  const peer = { id: "codex", team: "2DC432GLL2" };
+  const peer = { id: "codex", team: "2DC432GLL2", productPath: true };
   const allowed = { enabled: true, agents: [] };
   it("hides account state from unknown and disabled clients", () => {
     for (const value of [
@@ -71,4 +71,19 @@ describe("External MCP", () => {
       }
     },
   );
+});
+
+it("negotiates overlap and rejects mismatched products", () => {
+  expect(negotiate(1, 3)).toBe(1);
+  expect(negotiate(2, 3)).toBeNull();
+  expect(
+    status(
+      { status: "local-only" },
+      {
+        enabled: true,
+        agents: [{ key: "2DC432GLL2/codex", allowed: true, seen: "" }],
+      },
+      { team: "2DC432GLL2", id: "codex", productPath: false },
+    ).reason,
+  ).toBe("approval_required");
 });

@@ -1312,9 +1312,17 @@ export class CoreManager {
     }
     const job = this.transferJobs.get(jobId);
     const target = job?.request?.target;
-    if (!target || target.kind !== "remote") {
+    if (target?.kind === "local" && this.privateTransfers.has(jobId)) {
+      // Remember only private partials reported by Core, never the final path.
+      const id = "local:" + jobId;
+      this.ensureSftpPartialCleanupLoaded();
+      this.sftpPartialCleanupRecords.set(id, {
+        id, jobId, hostId: "", path: partialPath, createdAt: new Date().toISOString(),
+      });
+      this.persistSftpPartialCleanupRecords();
       return;
     }
+    if (!target || target.kind !== "remote") return;
     const endpoint = this.sftpEndpoints.get(target.endpointId);
     if (!endpoint) {
       return;
@@ -1352,7 +1360,7 @@ export class CoreManager {
   ): Promise<void> {
     this.ensureSftpPartialCleanupLoaded();
     const records = Array.from(this.sftpPartialCleanupRecords.values()).filter(
-      (record) => record.hostId === hostId,
+      (record) => record.hostId === hostId && !this.transferJobs.has(record.jobId),
     );
     if (records.length === 0) {
       return;
@@ -1568,6 +1576,10 @@ export class CoreManager {
     );
   }
 
+  private readonly trustRequests=new Map<string,{hostId?:string;id:string}>();
+  mcpTrustPending(hostId:string,endpointId?:string){
+    return [...this.trustRequests.values()].some(p=>endpointId?p.id===endpointId:p.hostId===hostId&&this.execSessions.has(p.id))
+  }
   private readonly mcpPrompts = new Map<string, import("../common/external-mcp").McpPrompt>();
   private readonly mcpEndpoints = new Set<string>();
   trackMcpEndpoint(id: string, active: boolean) {
@@ -3923,8 +3935,9 @@ export class CoreManager {
   private readonly privateTransfers = new Set<string>();
   readPrivateTransfer(id: string) { return this.privateTransfers.has(id) ? this.transferJobs.get(id) : undefined; }
   releasePrivateTransfer(id: string) { if (this.privateTransfers.delete(id)) this.transferJobs.delete(id); }
-  async startSftpTransfer(input: TransferStartInput, exclusive = false): Promise<TransferJob> {
+  async startSftpTransfer(input: TransferStartInput, exclusive = false, signal?: AbortSignal): Promise<TransferJob> {
     await this.start();
+    signal?.throwIfAborted();
     const jobId = randomUUID();
     const now = new Date().toISOString();
     const job: TransferJob = {
@@ -5028,6 +5041,7 @@ export class CoreManager {
    * 서비스의 연결인지 고르는 분기가 생기지 않는다).
    */
   async respondHostKeyTrust(input: HostKeyTrustRespondInput): Promise<void> {
+    this.trustRequests.delete(input.challengeId);
     await this.start();
     this.sendControl({
       id: randomUUID(),
@@ -5179,6 +5193,7 @@ export class CoreManager {
 
   private handleControlEvent(event: CoreEvent<Record<string, unknown>>): void {
     if (["connected", "closed", "error", "keyboardInteractiveResolved", "sftpConnected", "sftpDisconnected"].includes(event.type)) {
+      for(const [key,p] of this.trustRequests)if(p.id===(event.sessionId??event.endpointId))this.trustRequests.delete(key);
       this.mcpPrompts.delete(event.sessionId ?? event.endpointId ?? "");
     }
     this.resolvePendingResponse(event);
@@ -5208,7 +5223,7 @@ export class CoreManager {
         next.job.status === "cancelled"
       ) {
         this.transferJobs.set(next.job.id, next.job);
-        this.recordSftpTransferLifecycle(next.job);
+        if (!this.privateTransfers.has(next.job.id)) this.recordSftpTransferLifecycle(next.job);
         this.clearSftpPartialRecordsForJob(next.job.id);
         const ownerWebContentsId = this.transferOwnerById.get(next.job.id);
         if (
@@ -6037,7 +6052,7 @@ export class CoreManager {
     }
     this.pendingAwsAutocompleteResponses.clear();
     this.rejectAllPendingSessionReady("SSH core process stopped");
-    this.mcpPrompts.clear();
+    this.trustRequests.clear();this.mcpPrompts.clear();
     this.execSessions.clear();
     this.tabs.clear();
     this.sftpEndpoints.clear();
@@ -6165,6 +6180,7 @@ export class CoreManager {
       return;
     }
     if (privateId && event.type === "hostKeyTrustChallenge") {
+      this.trustRequests.set(String(event.payload.challengeId),{id:privateId,hostId:this.tabs.get(privateId)?.hostId??undefined});
       event = { ...event, payload: { ...event.payload, mcpHostId: this.tabs.get(privateId)?.hostId ?? this.connectingEndpoints.get(privateId)?.hostId } };
     }
     if (

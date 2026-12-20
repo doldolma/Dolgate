@@ -1,3 +1,4 @@
+import { Slots } from "./queue";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -6,6 +7,7 @@ import {
   isAwsEc2WindowsPlatform,
   getAwsEc2HostSshPort,
   type HostRecord,
+  type HostSecretInput,
 } from "@shared";
 import type { MainIpcContext, SftpCompatibleHostRecord } from "../ipc/context";
 import { connectAwsEc2OverSsm } from "../ipc/aws-ec2-ssh-over-ssm";
@@ -45,6 +47,7 @@ export function page<T>(
   };
 }
 interface Link {
+  login?: boolean;
   credentials?: string;
   controller: AbortController;
   id?: string;
@@ -53,10 +56,49 @@ interface Link {
   last: number;
   valid: () => boolean;
 }
+type Answers = Record<string, HostSecretInput>;
 export class DesktopBackend implements Backend {
+  readonly passwords = new Map<
+    string,
+    { challenge: string; label: string; answer: (value: string) => void }
+  >();
+  private ask(j: Job, label: string, signal: AbortSignal) {
+    const key = this.passwordKey(j);
+    signal.throwIfAborted();
+    return new Promise<string>((resolve, reject) => {
+      const clear = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        this.passwords.delete(key);
+      };
+      const abort = () => {
+        clear();
+        reject(signal.reason);
+      };
+      const timer = setTimeout(
+        () => {
+          clear();
+          reject(new Fault("authentication_timeout"));
+        },
+        Math.max(0, j.start + 300000 - Date.now()),
+      );
+      signal.addEventListener("abort", abort, { once: true });
+      this.passwords.set(key, {
+        challenge: randomUUID(),
+        label,
+        answer: (value) => {
+          if (typeof value === "string" && value) {
+            clear();
+            resolve(value);
+          }
+        },
+      });
+    });
+  }
   links = new Map<string, Link>();
-  private commands = 0;
-  private files = 0;
+  private commands = new Slots(10);
+  private hostsInUse = new Map<string, { slots: Slots; count: number }>();
+  private files = new Slots(3);
   constructor(private ctx: MainIpcContext) {}
   describe(id: string) {
     const host = this.ctx.vaults.getHost(id);
@@ -76,7 +118,22 @@ export class DesktopBackend implements Backend {
     const hops =
       host.kind === "ssh"
         ? normalizeJumpHostIds(host.jumpHostIds, host.jumpHostId).map((hop) =>
-            this.ctx.vaults.getHostInSameVault(host.id, hop),
+            (() => {
+              const record = this.ctx.vaults.getHostInSameVault(host.id, hop);
+              if (!record) return null;
+              const {
+                updatedAt,
+                createdAt,
+                detectedOs,
+                favorite,
+                tags,
+                groupName,
+                label,
+                terminalThemeId,
+                ...route
+              } = record;
+              return route;
+            })(),
           )
         : [];
     return {
@@ -86,7 +143,15 @@ export class DesktopBackend implements Backend {
         this.account(),
         this.ctx.authService?.getState().session?.user.id,
         vaultId,
-        connection,
+        host.kind === "aws-ec2"
+          ? [
+              host.id,
+              host.awsProfileId ?? host.awsProfileName,
+              host.awsRegion,
+              host.awsInstanceId,
+              !!host.awsSsmServerProxyEnabled,
+            ]
+          : connection,
         hops,
       ),
     };
@@ -160,7 +225,7 @@ export class DesktopBackend implements Backend {
           ))
     )
       return;
-    if (this.ctx.vaults.scopeOfHost(hostId).id !== j.vaultId) return;
+    if (!j.end && this.ctx.vaults.scopeOfHost(hostId).id !== j.vaultId) return;
     this.ctx.activityLogs.append(
       "info",
       "audit",
@@ -170,6 +235,17 @@ export class DesktopBackend implements Backend {
         vaultId: j.vaultId,
         operationId: j.operationId,
         actor: j.caller.program,
+        operationPhase: j.end ? "end" : "start",
+        status: j.end ? j.state : "started",
+        direction:
+          j.name === "upload_file"
+            ? "upload"
+            : j.name === "download_file"
+              ? "download"
+              : undefined,
+        fileName: remotePath
+          ? redactSecrets(path.posix.basename(remotePath))
+          : undefined,
         durationMs: Date.now() - j.start,
         command: command ? redactSecrets(command).slice(0, 160) : undefined,
         remotePath: remotePath ? redactSecrets(remotePath) : undefined,
@@ -178,13 +254,18 @@ export class DesktopBackend implements Backend {
       },
     );
   }
-  private async credentials(h: SftpCompatibleHostRecord) {
+  private async credentials(h: SftpCompatibleHostRecord, answers: Answers) {
     if (h.kind !== "ssh") return undefined;
-    const auth = await this.ctx.resolveSshAuth(h, undefined);
-    const jump = await this.ctx.resolveJumpHostTarget(h, undefined);
+    const auth = await this.ctx.resolveSshAuth(h, answers[h.id]);
+    const jump = await this.ctx.resolveJumpHostTarget(h, answers);
     return hash(auth.username, auth.authType, auth.secrets, jump);
   }
-  private async open(h: SftpCompatibleHostRecord, signal: AbortSignal) {
+  private async open(
+    h: SftpCompatibleHostRecord,
+    signal: AbortSignal,
+    answers: Answers,
+    onLogin: (active: boolean) => void,
+  ) {
     const c = this.ctx;
     const common = {
       hostId: h.id,
@@ -198,6 +279,7 @@ export class DesktopBackend implements Backend {
       return connectAwsEc2OverSsm(c, h, {
         ...common,
         awaitReady: true,
+        onLogin,
         signal,
       });
     if (h.kind === "warpgate-ssh") {
@@ -206,6 +288,7 @@ export class DesktopBackend implements Backend {
         hostname: h.warpgateSshHost,
         port: h.warpgateSshPort,
       });
+      signal.throwIfAborted();
       return c.coreManager.connectAndAwaitReady(
         {
           ...common,
@@ -222,13 +305,14 @@ export class DesktopBackend implements Backend {
     }
     const { username, authType, secrets } = await c.resolveSshAuth(
       h,
-      undefined,
+      answers[h.id],
     );
     await c.ensureCertificateAuthReady(h, secrets, authType);
-    const jump = await c.resolveJumpHostTarget(h, undefined);
+    const jump = await c.resolveJumpHostTarget(h, answers);
     const keys = c.resolveTrustedHostKeys(h);
     const agent =
       authType === "agent" ? await resolveLocalAgentEndpoint() : null;
+    signal.throwIfAborted();
     return c.coreManager.connectAndAwaitReady(
       {
         ...common,
@@ -271,128 +355,185 @@ export class DesktopBackend implements Backend {
     if (!j.caller.valid() || this.describe(j.args.hostId).stamp !== j.stamp)
       throw new Fault("access_denied");
   }
+  private async collectAnswers(
+    h: SftpCompatibleHostRecord,
+    j: Job,
+    signal: AbortSignal,
+  ) {
+    const answers: Answers = Object.create(null);
+    if (h.kind === "ssh") {
+      for (;;) {
+        const id = await findHostNeedingPassword(
+          this.ctx,
+          h,
+          answers[h.id],
+          answers,
+        );
+        if (!id) break;
+        signal.throwIfAborted();
+        if (answers[id]) throw new Fault("credentials_required");
+        const hop =
+          id === h.id ? h : this.ctx.vaults.getHostInSameVault(h.id, id);
+        if (!hop) throw new Fault("host_unavailable");
+
+        answers[id] = { password: await this.ask(j, hop.label, signal) };
+        signal.throwIfAborted();
+      }
+    }
+    return answers;
+  }
+  passwordKey(j: Job) {
+    return j.name === "run_command" ? j.stamp : j.operationId;
+  }
   async run(j: Job) {
     const h = this.ctx.vaults.getHost(j.args.hostId);
     if (!supported(h)) throw new Fault("host_unavailable");
     const signal = j.controller.signal;
     const pause = () => wait(150, undefined, { signal });
-    if (h.kind === "ssh") {
-      while (await findHostNeedingPassword(this.ctx, h)) {
-        this.check(j);
-        j.state = "waiting_auth";
-        j.reason = "credentials_required";
-        if (Date.now() - j.start >= 300000)
-          throw new Fault("authentication_timeout");
-        await wait(1000, undefined, { signal });
-      }
-      j.reason = undefined;
-      j.state = "queued";
-    }
     if (j.name !== "run_command") {
-      while (this.files >= 3) await pause();
-      this.check(j);
-      this.files++;
+      j.state = "connecting";
+      const answers = await this.collectAnswers(h, j, signal);
+      j.state = "queued";
+
+      const release = await this.files.acquire(signal);
       try {
-        return await this.transfer(j);
+        this.check(j);
+        return await this.transfer(j, answers);
       } finally {
-        this.files--;
+        release();
       }
     }
     const key = j.stamp,
       core = this.ctx.coreManager;
-    const credentials = await this.credentials(h);
-    let link: Link;
-    for (;;) {
-      this.check(j);
-      this.sweep();
-      const existing = this.links.get(key);
-      if (existing && existing.credentials !== credentials) {
-        if (existing.users) {
-          await pause();
+    const group = this.hostsInUse.get(key) ?? { slots: new Slots(3), count: 0 };
+    group.count++;
+    this.hostsInUse.set(key, group);
+    let unlock: (() => void) | undefined;
+    try {
+      unlock = await group.slots.acquire(signal);
+      const credentials = await this.credentials(h, {});
+      let link: Link;
+      for (;;) {
+        this.check(j);
+        this.sweep();
+        const existing = this.links.get(key);
+        if (existing && existing.credentials !== credentials) {
+          if (existing.users) {
+            await pause();
+            continue;
+          }
+          this.close(key);
           continue;
         }
-        this.close(key);
-        continue;
-      }
-      if (existing) {
-        if (existing.users >= 3) {
-          await pause();
-          continue;
+        if (existing) {
+          if (existing.users >= 3) {
+            await pause();
+            continue;
+          }
+          link = existing;
+          break;
         }
-        link = existing;
+        if (this.links.size >= 20) {
+          const idle = [...this.links]
+            .filter(([, l]) => !l.users)
+            .sort((a, b) => a[1].last - b[1].last)[0];
+          if (!idle) {
+            await pause();
+            continue;
+          }
+          this.close(idle[0]);
+        }
+        let awsTarget: string | undefined;
+        const target = () => {
+          const record = this.ctx.vaults.getHost(h.id);
+          return record?.kind === "aws-ec2"
+            ? hash(record.awsSshUsername, getAwsEc2HostSshPort(record))
+            : undefined;
+        };
+        const valid = () => {
+          try {
+            return (
+              this.describe(h.id).stamp === key &&
+              (!awsTarget || target() === awsTarget)
+            );
+          } catch {
+            return false;
+          }
+        };
+        const controller = new AbortController();
+        link = {
+          controller,
+          credentials,
+          valid,
+          users: 0,
+          last: Date.now(),
+          ready: this.collectAnswers(h, j, controller.signal)
+            .then(async (answers) => {
+              controller.signal.throwIfAborted();
+              if (credentials !== (await this.credentials(h, {})) || !valid())
+                throw new Fault("access_denied");
+              controller.signal.throwIfAborted();
+              return this.open(h, controller.signal, answers, (active) => {
+                if (link) link.login = active;
+              });
+            })
+            .then(({ sessionId }) => {
+              if (this.links.get(key) !== link || !valid()) {
+                core.disconnect(sessionId);
+                throw new Fault("access_denied");
+              }
+              awsTarget = target();
+              link.id = sessionId;
+              return sessionId;
+            }),
+        };
+        this.links.set(key, link);
         break;
       }
-      if (this.links.size >= 20) {
-        const idle = [...this.links]
-          .filter(([, l]) => !l.users)
-          .sort((a, b) => a[1].last - b[1].last)[0];
-        if (!idle) {
-          await pause();
-          continue;
-        }
-        this.close(idle[0]);
-      }
-      const valid = () => {
-        try {
-          return j.caller.valid() && this.describe(h.id).stamp === key;
-        } catch {
-          return false;
-        }
-      };
-      const controller = new AbortController();
-      link = {
-        controller,
-        credentials,
-        valid,
-        users: 0,
-        last: Date.now(),
-        ready: this.open(h, controller.signal).then(({ sessionId }) => {
-          if (this.links.get(key) !== link || !valid()) {
-            core.disconnect(sessionId);
-            throw new Fault("access_denied");
-          }
-          link.id = sessionId;
-          return sessionId;
-        }),
-      };
-      this.links.set(key, link);
-      break;
-    }
-    link.users++;
-    try {
-      j.state = "connecting";
-      const sessionId = await this.ready(j, link.ready);
-      j.state = "queued";
-      while (this.commands >= 10) await pause();
-      this.check(j);
-      if (this.links.get(key) !== link) throw new Fault("connection_lost");
-      this.commands++;
-      j.state = "running";
+      link.users++;
       try {
-        const r = await core.runCommand(sessionId, j.args.command, {
-          timeoutMs: (j.args.timeout ?? 60) * 1000,
-          signal,
-        });
-        return {
-          ...r,
-          stdout: redactSecrets(r.stdout),
-          stderr: redactSecrets(r.stderr),
-        };
-      } catch (e) {
-        throw new Fault(
-          signal.aborted
-            ? "unknown"
-            : /timeout|deadline exceeded/i.test(String(e))
-              ? "timeout"
-              : "unknown",
-        );
+        j.state = "connecting";
+        const sessionId = await this.ready(j, link.ready);
+        j.state = "queued";
+        const release = await this.commands.acquire(signal);
+        try {
+          this.check(j);
+          if (credentials !== (await this.credentials(h, {})))
+            throw new Fault("access_denied");
+          this.check(j);
+          if (!link.valid() || this.links.get(key) !== link)
+            throw new Fault("connection_lost");
+
+          j.state = "running";
+          const r = await core.runCommand(sessionId, j.args.command, {
+            timeoutMs: (j.args.timeout ?? 60) * 1000,
+            signal,
+          });
+          return {
+            ...r,
+            stdout: redactSecrets(r.stdout),
+            stderr: redactSecrets(r.stderr),
+          };
+        } catch (e) {
+          if (e instanceof Fault || j.state !== "running") throw e;
+          throw new Fault(
+            signal.aborted
+              ? "unknown"
+              : /timeout|deadline exceeded/i.test(String(e))
+                ? "timeout"
+                : "unknown",
+          );
+        } finally {
+          release();
+        }
       } finally {
-        this.commands--;
+        link.last = Date.now();
+        if (!--link.users && !link.id && this.links.get(key) === link)
+          this.close(key);
       }
     } finally {
-      link.last = Date.now();
-      if (!--link.users && !link.id && this.links.get(key) === link)
-        this.close(key);
+      unlock?.();
+      if (!--group.count) this.hostsInUse.delete(key);
     }
   }
   private async ready<T>(j: Job, p: Promise<T>) {
@@ -408,7 +549,9 @@ export class DesktopBackend implements Backend {
           if (signal.aborted) stop();
           timer = setTimeout(
             () => reject(new Fault("authentication_timeout")),
-            300000,
+            j.state === "connecting"
+              ? Math.max(0, j.start + 300000 - Date.now())
+              : 300000,
           );
         }),
       ]);
@@ -417,11 +560,26 @@ export class DesktopBackend implements Backend {
       signal.removeEventListener("abort", stop);
     }
   }
+  waiting(j: Job) {
+    if (j.state !== "connecting") return undefined;
+    if (this.passwords.has(this.passwordKey(j))) return "credentials_required";
+    if (this.prompt(j)) return "keyboard_interactive";
+    if (
+      j.reason === "aws_sso" ||
+      (!j.endpointId && this.links.get(j.stamp)?.login)
+    )
+      return "aws_sso";
+    if (this.ctx.coreManager.mcpTrustPending(j.args.hostId, j.endpointId))
+      return "host_key";
+  }
   prompt(j: Job) {
     if (j.state !== "connecting") return;
     return this.ctx.coreManager.mcpPrompt(j.args.hostId, j.endpointId);
   }
-  private async transfer(j: Job): Promise<Record<string, unknown>> {
+  private async transfer(
+    j: Job,
+    answers: Answers,
+  ): Promise<Record<string, unknown>> {
     const a = j.args,
       endpointId = randomUUID(),
       core = this.ctx.coreManager;
@@ -433,10 +591,22 @@ export class DesktopBackend implements Backend {
     };
     j.state = "connecting";
     let pending = true;
-    const connection = connectSftpEndpoint(this.ctx, {
-      endpointId,
-      hostId: a.hostId,
-    }).finally(() => {
+    const connection = connectSftpEndpoint(
+      this.ctx,
+      {
+        endpointId,
+        hostId: a.hostId,
+        secrets: answers[a.hostId],
+        jumpSecrets: answers,
+      },
+      {
+        ephemeral: true,
+        signal: j.controller.signal,
+        onLogin: (active) => {
+          j.reason = active ? "aws_sso" : undefined;
+        },
+      },
+    ).finally(() => {
       pending = false;
     });
     try {
@@ -458,7 +628,7 @@ export class DesktopBackend implements Backend {
           ),
           a,
           (e) => e.name,
-          j.stamp,
+          hash(j.stamp, j.caller.program, j.caller.owner),
         );
       }
       const upload = j.name === "upload_file";
@@ -483,6 +653,7 @@ export class DesktopBackend implements Backend {
           conflictResolution: "skip",
         },
         true,
+        j.controller.signal,
       );
       let stopped = false;
       try {
@@ -493,16 +664,21 @@ export class DesktopBackend implements Backend {
           j.bytesTotal = job.bytesTotal;
           if (job.status === "completed") return {};
           if (job.status === "cancelled") throw new Fault("cancelled");
-          if (job.status === "failed")
+          if (job.status === "failed") {
+            const message = JSON.stringify([
+              job.detailMessage,
+              job.errorMessage,
+              job.failedItems,
+            ]);
             throw new Fault(
-              JSON.stringify([
-                job.detailMessage,
-                job.errorMessage,
-                job.failedItems,
-              ]).includes("destination_exists")
+              message.includes("destination_exists")
                 ? "destination_exists"
-                : (job.errorCode ?? "transfer_failed"),
+                : message.includes("unsupported") ||
+                    job.errorCode === "operation_unsupported"
+                  ? "unsupported"
+                  : (job.errorCode ?? "transfer_failed"),
             );
+          }
           if (!stopped && j.controller.signal.aborted) {
             stopped = true;
             await core.cancelSftpTransfer(id);
@@ -514,6 +690,7 @@ export class DesktopBackend implements Backend {
       }
     } finally {
       if (pending) void connection.then(cleanup, cleanup);
+      if (pending) j.controller.abort();
       await cleanup();
       core.trackMcpEndpoint(endpointId, false);
     }

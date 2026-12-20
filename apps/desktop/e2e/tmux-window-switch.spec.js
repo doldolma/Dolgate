@@ -304,13 +304,13 @@ test.describe("tmux 창 전환", () => {
       await removeFixtureDir(userDataDir);
     });
     // 분할된 두 pane 이 둘 다 넉넉히 넓도록 창을 키운다.
+    const page = await app.firstWindow();
     await app.evaluate(({ BrowserWindow }) => {
       const win = BrowserWindow.getAllWindows()[0];
       win.setSize(1600, 1000);
       win.center();
     });
 
-    const page = await app.firstWindow();
     await expect(page.getByRole("button", { name: "New Host" })).toBeVisible({
       timeout: 30_000,
     });

@@ -2272,6 +2272,7 @@ export interface DesktopApi {
     onEvent: (listener: (event: UpdateEvent) => void) => () => void;
   };
   settings: {
+    onMcpChanged?: (fn:()=>void)=>()=>void;
     mcpJobs?: (action?: import('../common/external-mcp').McpControl) => Promise<import('../common/external-mcp').McpRow[]>;
     mcp?: (action: import('../common/external-mcp').McpAction) => Promise<import('../common/external-mcp').McpSettings | null>;
     get: () => Promise<AppSettings>;
