@@ -367,11 +367,12 @@ describe('컨테이너', () => {
    * 목록과 한 왕복이라 이름 몇 줄을 그리는 데 그 시간을 통째로 기다렸다.
    */
   it('목록이 지표를 기다리지 않는다 — stats 가 늦어도 이름이 먼저 뜬다', async () => {
-    let releaseStats: () => void = () => undefined;
+    // 홀더에 담는다 — 지역 변수로 두면 콜백 안의 대입을 좁히기가 못 보고 never 가 된다.
+    const held: { releaseStats?: () => void } = {};
     query.mockImplementation((_sessionId: string, command: string) => {
       if (command.includes('stats --no-stream')) {
         return new Promise<string>((resolve) => {
-          releaseStats = () => resolve(METRICS);
+          held.releaseStats = () => resolve(METRICS);
         });
       }
       if (command.includes('ps -a --format')) {
@@ -387,8 +388,10 @@ describe('컨테이너', () => {
     expect(screen.getByText('loose')).toBeTruthy();
     expect(screen.queryByText('12.4%')).toBeNull();
 
-    // 뒤늦게 도착하면 그 자리에 채워진다.
-    releaseStats();
+    // 뒤늦게 도착하면 그 자리에 채워진다. 지표 왕복은 목록을 그린 뒤 effect 에서 나간다 — 그 요청이
+    // 실제로 나간 것을 본 뒤에 풀어 준다. 먼저 풀면 아무것도 풀리지 않아 느린 CI 에서 숫자가 끝내 안 뜬다.
+    await waitFor(() => expect(held.releaseStats).toBeDefined());
+    held.releaseStats?.();
     expect(await screen.findByText('12.4%')).toBeTruthy();
   });
 
@@ -582,6 +585,8 @@ describe('알아서 다시 받는다', () => {
     requestDockerRefresh('session-1');
     await waitFor(() => expect(screen.queryByText('gateway')).toBeNull());
 
+    // 스켈레톤은 목록 요청보다 먼저 뜰 수 있다 — 붙잡은 요청이 실제로 나간 뒤에 풀어 준다.
+    await waitFor(() => expect(held.release).toBeDefined());
     held.release?.();
     expect(await screen.findByText('gateway')).toBeTruthy();
   });
