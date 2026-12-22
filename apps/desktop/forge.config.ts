@@ -99,9 +99,21 @@ function resolveAppIcon(): string {
 // 만든다)는 Playwright 가 --inspect 로 메인에 붙으므로 그것만 켜 둔다 — 배포 스크립트는 언제나 새로 패키징한다.
 const smokePackage = process.env.DOLSSH_SMOKE_PACKAGE === '1';
 
+// 유니버설 맥 패키징은 x64·arm64 앱을 따로 만든 뒤 합친다. 퓨즈 플러그인은 서명 설정이 없으면 arm64 쪽만
+// 임시 서명을 다시 해서 그쪽에만 _CodeSignature 가 생기고 합치기가 실패한다. 합친 앱은 배포 서명
+// (scripts/sign-notarize-mac.cjs)이 모든 바이너리를 다시 서명하므로 유니버설일 때는 임시 서명을 하지 않는다.
+// arm64 만 만드는 스모크 패키지는 임시 서명이 있어야 켜진다. targetArch 는 맥 기본값이 universal 이라 쓰지 않는다.
+const packagingUniversal =
+  process.env.DOLSSH_TARGET_ARCH === 'universal' ||
+  process.argv.some(
+    (arg, index, args) =>
+      arg === '--arch=universal' || (arg === '--arch' && args[index + 1] === 'universal')
+  );
+
 function resolveFuses() {
   return new FusesPlugin({
     version: FuseVersion.V1,
+    ...(packagingUniversal ? { resetAdHocDarwinSignature: false } : {}),
     [FuseV1Options.RunAsNode]: false,
     [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
     [FuseV1Options.EnableNodeCliInspectArguments]: smokePackage,
