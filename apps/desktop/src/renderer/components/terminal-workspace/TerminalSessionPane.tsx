@@ -573,6 +573,7 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
           const result = await uploadLocalFilesToHost(
             {
               hostId,
+              sessionId,
               targetPath: getSessionCwd(sessionId),
               localPaths,
             },

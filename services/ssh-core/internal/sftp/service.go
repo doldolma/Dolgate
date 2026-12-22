@@ -17,6 +17,7 @@ import (
 
 	"dolssh/services/ssh-core/internal/hostkeytrust"
 	"dolssh/services/ssh-core/internal/inflight"
+	"dolssh/services/ssh-core/internal/neterr"
 	"dolssh/services/ssh-core/internal/protocol"
 	"dolssh/services/ssh-core/internal/sftpedit"
 	"dolssh/services/ssh-core/internal/sshcmd"
@@ -33,6 +34,11 @@ type endpointHandle struct {
 	sudoStatus   string
 	sudoPassword string
 	closer       sync.Once
+	// borrowed 는 이 SFTP 가 터미널 세션의 연결을 빌려 쓴다는 뜻이다(Attach). 연결은 세션의 것이라 닫을 때
+	// SFTP 만 닫는다.
+	borrowed bool
+	// done 은 이 SFTP 가 닫힐 때 닫힌다. 빌린 연결의 세션이 닫히기를 기다리는 고루틴이 함께 끝난다.
+	done chan struct{}
 }
 
 type transferHandle struct {
@@ -263,10 +269,7 @@ func (s *Service) Connect(endpointID, requestID string, payload protocol.SFTPCon
 		return fmt.Errorf("sftp client creation failed: %w", err)
 	}
 
-	rootPath := "/"
-	if resolvedPath, resolveErr := sftpClient.RealPath("."); resolveErr == nil && resolvedPath != "" {
-		rootPath = resolvedPath
-	}
+	rootPath, homeResolved := resolveHome(sftpClient.RealPath)
 
 	handle := &endpointHandle{
 		client:     client,
@@ -284,14 +287,86 @@ func (s *Service) Connect(endpointID, requestID string, payload protocol.SFTPCon
 		RequestID:  requestID,
 		EndpointID: endpointID,
 		Payload: protocol.SFTPConnectedPayload{
-			Path:       rootPath,
-			SudoStatus: "probing",
+			Path:         rootPath,
+			SudoStatus:   "probing",
+			HomeResolved: homeResolved,
 		},
 	})
 
 	go s.probeSudo(endpointID, payload.AuthType, payload.Password)
 
 	return nil
+}
+
+// Attach 는 이미 열린 SSH 연결 위에 SFTP 를 연다. 새로 로그인하지 않는다 — 터미널 세션이 쓰는 연결을 그대로
+// 쓰므로, 접속할 때마다 OTP 를 묻는 호스트도 다시 묻지 않는다(MCP 파일 작업·터미널 끌어다 놓기).
+//
+// 연결은 세션의 것이라 이 SFTP 를 닫아도 연결은 둔다. 세션이 닫히면(closed) 이 SFTP 도 정리하고
+// sftpDisconnected 를 알린다. sudo 저장(편집기)은 쓰지 않으므로 살펴보지 않는다.
+func (s *Service) Attach(endpointID, requestID string, client *ssh.Client, closed <-chan struct{}) error {
+	sftpClient, err := sftppkg.NewClient(
+		client,
+		sftppkg.UseConcurrentReads(true),
+		sftppkg.UseConcurrentWrites(true),
+		sftppkg.MaxConcurrentRequestsPerFile(transferConcurrentRequestsPerFile),
+	)
+	if err != nil {
+		return fmt.Errorf("sftp client creation failed: %w", err)
+	}
+
+	rootPath, homeResolved := resolveHome(sftpClient.RealPath)
+	handle := &endpointHandle{
+		client:     client,
+		sftp:       sftpClient,
+		rootPath:   rootPath,
+		sudoStatus: "unavailable",
+		borrowed:   true,
+		done:       make(chan struct{}),
+	}
+
+	s.mu.Lock()
+	if _, exists := s.endpoints[endpointID]; exists {
+		s.mu.Unlock()
+		_ = sftpClient.Close()
+		return fmt.Errorf("sftp endpoint %s is already open", endpointID)
+	}
+	s.endpoints[endpointID] = handle
+	s.mu.Unlock()
+
+	s.emit(protocol.Event{
+		Type:       protocol.EventSFTPConnected,
+		RequestID:  requestID,
+		EndpointID: endpointID,
+		Payload: protocol.SFTPConnectedPayload{
+			Path:         rootPath,
+			SudoStatus:   "unavailable",
+			HomeResolved: homeResolved,
+		},
+	})
+
+	go func() {
+		select {
+		case <-closed:
+			// 같은 이름으로 다시 연 SFTP 를 닫지 않게, 이 SFTP 가 아직 그 자리에 있을 때만 닫는다.
+			s.mu.RLock()
+			current := s.endpoints[endpointID]
+			s.mu.RUnlock()
+			if current == handle {
+				_ = s.Disconnect(endpointID, "")
+			}
+		case <-handle.done:
+		}
+	}()
+	return nil
+}
+
+// resolveHome 은 서버가 "." 으로 알려 주는 SFTP 홈이다. 알려 주지 못하면 "/" 에서 시작하되 그것을 홈이라고
+// 하지는 않는다(resolved=false) — 홈이 진짜 "/" 인 서버(chroot 된 NAS 등)와 구분해야 한다.
+func resolveHome(realPath func(string) (string, error)) (string, bool) {
+	if resolved, err := realPath("."); err == nil && resolved != "" {
+		return resolved, true
+	}
+	return "/", false
 }
 
 // CancelInFlight 는 아직 붙는 중인 연결을 끊는다(forwarding 과 같은 이유).
@@ -380,7 +455,19 @@ func (s *Service) List(endpointID, requestID string, payload protocol.SFTPListPa
 
 	items, err := handle.sftp.ReadDir(targetPath)
 	if err != nil {
-		return err
+		// 실패는 여기서 원인 코드와 함께 올린다. 라우터가 올리는 오류에는 문장만 있어서, 앱(MCP)이 경로가
+		// 섞인 문장을 뒤져야 했다. 문장과 failure 는 라우터와 같게 만든다 — 화면은 전과 같은 것을 받는다.
+		s.emit(protocol.Event{
+			Type:       protocol.EventSFTPError,
+			RequestID:  requestID,
+			EndpointID: endpointID,
+			Payload: protocol.ErrorPayload{
+				Message:   neterr.Normalize(err).Error(),
+				Failure:   neterr.Code(err),
+				ErrorCode: classifyListError(handle.sftp.Stat, targetPath, err),
+			},
+		})
+		return nil
 	}
 
 	ownerNames, groupNames := s.resolveEntryPrincipalNames(handle, items)
@@ -407,6 +494,20 @@ func (s *Service) List(endpointID, requestID string, payload protocol.SFTPListPa
 	})
 
 	return nil
+}
+
+// classifyListError 는 목록을 못 읽은 원인 코드다(전송의 errorCode 와 같은 값). 대상이 파일이면 서버마다
+// 다르게 답한다 — OpenSSH 는 ENOTDIR 을 NO_SUCH_FILE 로, pkg/sftp 는 FAILURE 로 보낸다. 그래서 그 셋이면
+// 한 번 더 보고 디렉터리가 아닌 것을 가른다.
+func classifyListError(stat func(string) (os.FileInfo, error), targetPath string, err error) string {
+	code := classifyTransferErrorAt(err, targetPath)
+	switch code {
+	case transferErrorNotFound, transferErrorFailure, transferErrorUnknown:
+		if info, statErr := stat(targetPath); statErr == nil && !info.IsDir() {
+			return transferErrorNotADirectory
+		}
+	}
+	return code
 }
 
 func (s *Service) Mkdir(endpointID, requestID string, payload protocol.SFTPMkdirPayload) error {
@@ -845,9 +946,13 @@ func (s *Service) runTransfer(
 	completedItems := 0
 	for _, item := range payload.Items {
 		if payload.ConflictResolution == "exclusive" {
+			// 원인을 버리지 않는다 — 없는 파일과 권한 없음, 디렉터리를 에이전트가 구분해야 다음 수를 둔다.
 			info, err := sourceFS.Stat(item.Path)
-			if err != nil || !info.Mode().IsRegular() {
-				s.emitTransferFailed(jobID, errors.New("regular file required"))
+			if err == nil {
+				err = requireRegularFile(info, item.Path)
+			}
+			if err != nil {
+				s.emitTransferFailed(jobID, annotateTransferItem(annotateTransferError("source_stat", item.Path, err), item.Name))
 				return
 			}
 			progress.bytesTotal += info.Size()
@@ -951,8 +1056,8 @@ func (s *Service) copyPath(
 	}
 
 	if conflictResolution == "exclusive" {
-		if !sourceInfo.Mode().IsRegular() {
-			return errors.New("regular file required")
+		if err := requireRegularFile(sourceInfo, sourcePath); err != nil {
+			return err
 		}
 		metadataOptions.exclusive = true
 	}
@@ -1172,7 +1277,12 @@ func (s *Service) removeTransfer(jobID string) {
 func (handle *endpointHandle) close() {
 	handle.closer.Do(func() {
 		_ = handle.sftp.Close()
-		_ = handle.client.Close()
+		if !handle.borrowed {
+			_ = handle.client.Close()
+		}
+		if handle.done != nil {
+			close(handle.done)
+		}
 	})
 }
 

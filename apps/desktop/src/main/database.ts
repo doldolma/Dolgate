@@ -43,6 +43,7 @@ import {
   normalizeSftpBrowserColumnWidths,
   rebaseGroupPath,
   removeGroupFrom,
+  removeHostsFrom,
   renameGroupIn,
   stripRemovedGroupSegment,
   type RdpAwsSsmTarget,
@@ -1310,35 +1311,15 @@ export class HostRepository {
     this.removeMany([id]);
   }
 
-  /** 여러 개를 한 번에 지운다. 상태 파일은 한 번만 쓴다. */
+  /**
+   * 여러 개를 한 번에 지운다. 상태 파일은 한 번만 쓴다. 지우는 규칙(남은 호스트의 점프 호스트 목록에서도 빼기)은 그룹째
+   * 삭제·폰과 같은 removeHostsFrom 이다.
+   */
   removeMany(ids: readonly string[]): void {
-    const removed = new Set(ids);
+    const timestamp = nowIso();
     stateStorage.updateState((state) => {
-      this.root.edit(state).hosts = this.root.edit(state).hosts
-        .filter((entry) => !removed.has(entry.id))
-        // Drop dangling jump-host references so a removed bastion doesn't leave
-        // other hosts pointing at a host that no longer exists.
-        .map((entry) => {
-          if (!isSshHostRecord(entry)) {
-            return entry;
-          }
-          const currentChain = normalizeJumpHostIds(entry.jumpHostIds, entry.jumpHostId);
-          if (!currentChain.some((jumpId) => removed.has(jumpId))) {
-            return entry;
-          }
-          const nextChain = currentChain.filter((jumpId) => !removed.has(jumpId));
-          return {
-            ...entry,
-            jumpHostId: nextChain[0] ?? null,
-            jumpHostIds: nextChain.length > 0 ? nextChain : null,
-          };
-        });
-      // 이 호스트에 대해 기기 로컬로 골라 둔 모니터도 같이 버린다. 남겨 두면 없는 호스트의
-      // 설정이 계속 쌓이고, 같은 id 가 재사용되면(가져오기 등) 엉뚱한 배치가 되살아난다.
-      for (const id of removed) {
-        delete state.settings.rdpMonitorsByHostId[id];
-        delete state.settings.rdpDrivesByHostId[id];
-      }
+      this.root.edit(state).hosts = removeHostsFrom(this.root.edit(state).hosts, ids, timestamp);
+      forgetHostDeviceSettings(state, ids);
     });
   }
 
@@ -1415,6 +1396,17 @@ export class HostRepository {
     });
 
     return updatedHosts;
+  }
+}
+
+/**
+ * 지운 호스트에 대해 이 기기에서 골라 둔 설정(RDP 모니터·공유 폴더)을 버린다 — 호스트 삭제와 그룹째 삭제가 같이 쓴다. 남겨 두면
+ * 없는 호스트의 설정이 계속 쌓이고, 같은 id 가 재사용되면(가져오기 등) 엉뚱한 배치가 되살아난다.
+ */
+function forgetHostDeviceSettings(state: DesktopStateFile, ids: Iterable<string>): void {
+  for (const id of ids) {
+    delete state.settings.rdpMonitorsByHostId[id];
+    delete state.settings.rdpDrivesByHostId[id];
   }
 }
 
@@ -1577,6 +1569,7 @@ export class GroupRepository {
       }
       removedGroupIds = result.removedGroupIds;
       removedHostIds = result.removedHostIds;
+      forgetHostDeviceSettings(state, removedHostIds);
     });
 
     return {

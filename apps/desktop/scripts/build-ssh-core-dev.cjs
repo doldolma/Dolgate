@@ -56,8 +56,9 @@ function getRequiredOutputNames(target) {
     return ["ssh-core.exe", "dolgate-dns-helper.exe", "aws-conpty-wrapper.exe"];
   }
 
+  // build-ssh-core.cjs 가 Linux 에서는 MCP 브리지도 같은 폴더에 만든다.
   if (target.platform === "linux") {
-    return ["ssh-core", "dolgate-dns-helper"];
+    return ["ssh-core", "dolgate-dns-helper", "dolgate-mcp"];
   }
 
   throw new Error(

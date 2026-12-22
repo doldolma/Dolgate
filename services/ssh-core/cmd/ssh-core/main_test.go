@@ -345,6 +345,9 @@ func (stub *stubCoreRuntime) StopSSMPortForward(endpointID, requestID string) er
 func (stub *stubCoreRuntime) ConnectSFTP(endpointID, requestID string, payload protocol.SFTPConnectPayload) error {
 	return nil
 }
+func (stub *stubCoreRuntime) AttachSFTP(endpointID, requestID string, payload protocol.SFTPAttachPayload) error {
+	return nil
+}
 func (stub *stubCoreRuntime) DisconnectSFTP(endpointID, requestID string) error { return nil }
 func (stub *stubCoreRuntime) ListSFTP(endpointID, requestID string, payload protocol.SFTPListPayload) error {
 	return nil
@@ -560,7 +563,7 @@ func mustMarshal(t *testing.T, value any) []byte {
 	return encoded
 }
 
-func (stub *stubCoreRuntime) StartCommand(sessionID, requestID, command string, timeout int) {
-	go stub.RunCommand(sessionID, requestID, command, timeout)
+func (stub *stubCoreRuntime) StartCommand(sessionID, requestID string, payload protocol.RunCommandPayload) {
+	go stub.RunCommand(sessionID, requestID, payload.Command, payload.TimeoutMs)
 }
 func (stub *stubCoreRuntime) CancelCommand(sessionID, requestID string) {}

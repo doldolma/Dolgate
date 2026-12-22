@@ -127,6 +127,15 @@ jobs:
         run: |
           test -f apps/desktop/release/resources/linux/x64/bin/ssh-core
           test -f apps/desktop/release/resources/linux/x64/bin/dolgate-dns-helper
+          test -x apps/desktop/release/resources/linux/x64/bin/dolgate-mcp
+
+      # MCP 클라이언트가 띄우는 개발용 브리지. npm run dev 의 predev 가 이걸로 만든다.
+      - name: Build the Linux dev MCP bridge
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: apps/desktop
+        run: |
+          node ./scripts/build-mcp.cjs
+          test -x .tmp/mcp/dolgate-mcp
   desktop-test:
     runs-on: ubuntu-latest
     needs: verify-version
@@ -618,6 +627,30 @@ jobs:
         run: npm run release:dist:linux --workspace @dolssh/desktop
         env:
           NODE_OPTIONS: --max-old-space-size=4096
+
+      # MCP 브리지는 release:prepare:ssh:linux 가 ssh-core 와 함께 만든다. 빠지거나 실행 비트를 잃으면
+      # 패키지는 만들어져도 MCP 클라이언트가 등록된 명령(/opt/Dolgate/resources/bin/dolgate-mcp)을 못 띄운다.
+      - name: Verify the Linux MCP bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in x64 arm64; do
+            test -x "apps/desktop/release/resources/linux/${arch}/bin/dolgate-mcp"
+          done
+          for deb in apps/desktop/release/dist/*.deb; do
+            dpkg-deb -c "${deb}" | grep -E '^-rwxr-xr-x .* \./opt/Dolgate/resources/bin/dolgate-mcp$'
+          done
+          # 릴리스 브리지(-X main.releaseBuild=true)는 같은 사용자의 서버라도 함께 설치된 앱(<bin>/../../dolgate)이
+          # 아니면 요청을 보내지 않는다. 플래그가 빠져도 위 검사는 통과하므로, 다른 프로그램(python3)이 연 소켓에
+          # 실제로 물어 unverified_server 로 거절하는지 본다. 플래그가 없으면 요청을 보내고 app_unreachable 이 된다.
+          sock="${RUNNER_TEMP}/dolgate-mcp-check.sock"
+          timeout 30 python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); s.accept()[0].recv(1)' "${sock}" &
+          for _ in $(seq 100); do test -S "${sock}" && break; sleep 0.1; done
+          reply=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status"}}' |
+            apps/desktop/release/resources/linux/x64/bin/dolgate-mcp --socket "${sock}")
+          echo "${reply}"
+          grep -q unverified_server <<<"${reply}"
+          wait
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v7

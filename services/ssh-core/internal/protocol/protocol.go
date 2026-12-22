@@ -48,6 +48,7 @@ const (
 	CommandPortForwardStop             = coretypes.CommandPortForwardStop
 	CommandSSMPortForwardStop          = coretypes.CommandSSMPortForwardStop
 	CommandSFTPConnect                 = coretypes.CommandSFTPConnect
+	CommandSFTPAttach                  = coretypes.CommandSFTPAttach
 	CommandSFTPDisconnect              = coretypes.CommandSFTPDisconnect
 	CommandSFTPList                    = coretypes.CommandSFTPList
 	CommandSFTPMkdir                   = coretypes.CommandSFTPMkdir
@@ -197,6 +198,7 @@ type SerialPortsListedPayload = coretypes.SerialPortsListedPayload
 type SerialControlPayload = coretypes.SerialControlPayload
 type SerialControlCompletedPayload = coretypes.SerialControlCompletedPayload
 type SFTPConnectPayload = coretypes.SFTPConnectPayload
+type SFTPAttachPayload = coretypes.SFTPAttachPayload
 type ContainersConnectPayload = coretypes.ContainersConnectPayload
 type TailnetConfigPayload = coretypes.TailnetConfigPayload
 type TailnetTestPayload = coretypes.TailnetTestPayload

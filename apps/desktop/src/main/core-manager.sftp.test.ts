@@ -39,7 +39,11 @@ vi.mock("node:child_process", () => ({
   spawn: spawnMock,
 }));
 
-import { CoreManager, jumpDepthOfCoreError } from "./core-manager";
+import {
+  CoreManager,
+  coreErrorCodesOf,
+  jumpDepthOfCoreError,
+} from "./core-manager";
 
 function decodeControlFrame(
   buffer: Buffer,
@@ -1012,5 +1016,138 @@ describe("CoreManager SFTP sessions", () => {
 
     await expect(connectPromise).rejects.toThrow("authentication failed");
     expectSerializedNotToContain(logs, secrets);
+  });
+
+  // 서버가 홈을 알려 주지 않으면 화면은 "/" 에서 시작하되, MCP 에는 그것을 홈이라고 하지 않는다.
+  it("remembers the SFTP home only when the server resolved it", async () => {
+    const fakeProcess = createFakeChildProcess();
+    spawnMock.mockReturnValue(fakeProcess.child);
+    const manager = new CoreManager();
+    const connect = async (
+      endpointId: string,
+      writeIndex: number,
+      payload: Record<string, unknown>,
+    ) => {
+      const pending = manager.sftpConnect({
+        endpointId,
+        host: "nas.local",
+        port: 22,
+        username: "me",
+        authType: "password",
+        password: "pw",
+        trustedHostKeyBase64: "AAAATEST",
+        hostId: "nas",
+        title: "nas",
+      });
+      await resolveNextSftpRequest(
+        fakeProcess,
+        writeIndex,
+        "sftpConnected",
+        payload,
+      );
+      return pending;
+    };
+
+    await expect(
+      connect("unresolved", 0, { path: "/", homeResolved: false }),
+    ).resolves.toMatchObject({ path: "/" });
+    expect(manager.sftpHome("unresolved")).toBeUndefined();
+    await connect("chroot", 1, { path: "/", homeResolved: true });
+    expect(manager.sftpHome("chroot")).toBe("/");
+    // 옛 코어는 homeResolved 를 보내지 않는다 — 예전처럼 path 를 홈으로 본다.
+    await connect("old-core", 2, { path: "/home/me" });
+    expect(manager.sftpHome("old-core")).toBe("/home/me");
+
+    const disconnect = manager.sftpDisconnect("chroot");
+    await resolveNextSftpRequest(fakeProcess, 3, "sftpDisconnected");
+    await disconnect;
+    expect(manager.sftpHome("chroot")).toBeUndefined();
+  });
+
+  it("keeps the core's error code on a failed listing", async () => {
+    const fakeProcess = createFakeChildProcess();
+    spawnMock.mockReturnValue(fakeProcess.child);
+    const manager = new CoreManager();
+
+    const listing = manager.sftpList({
+      endpointId: "endpoint-1",
+      path: "/srv/timeout",
+    });
+    await waitForWriteCount(fakeProcess.writes, 1);
+    const request = decodeControlFrame(fakeProcess.writes[0]);
+    fakeProcess.emitControl({
+      type: "sftpError",
+      requestId: request.id,
+      endpointId: "endpoint-1",
+      payload: { message: "file does not exist", errorCode: "not_found" },
+    });
+
+    const error = await listing.catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("file does not exist");
+    expect(coreErrorCodesOf(error)).toEqual({
+      errorCode: "not_found",
+      failure: undefined,
+    });
+    expect(coreErrorCodesOf(new Error("plain"))).toEqual({
+      errorCode: undefined,
+      failure: undefined,
+    });
+  });
+
+  // MCP 전송은 화면용 요약 대신 코어가 준 원인(새 코드 포함)을 그대로 받는다. 화면에는 보내지 않는다.
+  it("keeps the raw cause of a private transfer failure without broadcasting it", async () => {
+    const fakeProcess = createFakeChildProcess();
+    spawnMock.mockReturnValue(fakeProcess.child);
+    const manager = new CoreManager();
+    const fakeWindow = createFakeWindow();
+    manager.registerWindow(fakeWindow.window as never);
+
+    const job = await manager.startSftpTransfer(
+      {
+        source: { kind: "local", path: "/Users/tester" },
+        target: { kind: "remote", endpointId: "endpoint-1", path: "/srv" },
+        items: [
+          {
+            name: "a.bin",
+            path: "/Users/tester/a.bin",
+            isDirectory: false,
+            size: 0,
+          },
+        ],
+        conflictResolution: "skip",
+      },
+      true,
+    );
+    await waitForWriteCount(fakeProcess.writes, 1);
+    expect(decodeControlFrame(fakeProcess.writes[0]).payload).toMatchObject({
+      conflictResolution: "exclusive",
+    });
+    fakeWindow.sent.length = 0;
+    fakeProcess.emitControl({
+      type: "sftpTransferFailed",
+      jobId: job.id,
+      payload: {
+        message: "write /srv/.a.bin.dolgate-partial.1: no space left on device",
+        detailMessage: "write /srv/.a.bin.dolgate-partial.1: no space left on device",
+        errorCode: "no_space",
+        errorOperation: "target_write",
+        errorPath: "/srv/.a.bin.dolgate-partial.1",
+      },
+    });
+
+    expect(manager.readPrivateTransfer(job.id)).toMatchObject({ status: "failed" });
+    // 화면의 TransferJob 은 아는 코드만 갖는다(문구는 그대로).
+    expect(manager.readPrivateTransfer(job.id)?.errorCode).toBeUndefined();
+    expect(manager.privateTransferFailure(job.id)).toEqual({
+      code: "no_space",
+      operation: "target_write",
+      path: "/srv/.a.bin.dolgate-partial.1",
+      message: "write /srv/.a.bin.dolgate-partial.1: no space left on device",
+    });
+    expect(getTransferEventPayloads(fakeWindow.sent)).toEqual([]);
+    manager.releasePrivateTransfer(job.id);
+    expect(manager.privateTransferFailure(job.id)).toBeUndefined();
+    expect(manager.readPrivateTransfer(job.id)).toBeUndefined();
   });
 });

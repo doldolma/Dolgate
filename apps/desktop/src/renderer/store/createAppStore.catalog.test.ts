@@ -56,6 +56,12 @@ describe("createAppStore catalog and settings", () => {
     await store.getState().bootstrap();
     vi.mocked(api.logs.list).mockClear();
     store.getState().openEditHostDrawer("host-1");
+    // 메인은 지우면서 남은 호스트도 고친다(지운 호스트를 점프 호스트 목록에서 뺀다). 화면은 그 결과를 다시 읽어야 한다 —
+    // 지운 것만 빼면 고치기 전 것이 남아, 그 호스트를 열어 저장하면 지운 점프 호스트가 다시 들어간다.
+    const kept = store.getState().hosts.find((host) => host.id === "host-1")!;
+    vi.mocked(api.hosts.list).mockResolvedValueOnce([
+      { ...kept, id: "host-2", label: "App (from main)", jumpHostIds: null, jumpHostId: null } as never,
+    ]);
 
     await store.getState().removeHosts(["host-1", "rdp-host-1"]);
 
@@ -64,6 +70,7 @@ describe("createAppStore catalog and settings", () => {
     expect(api.logs.list).toHaveBeenCalledTimes(1);
     expect(store.getState().hosts.map((host) => host.id)).not.toContain("host-1");
     expect(store.getState().hosts.map((host) => host.id)).not.toContain("rdp-host-1");
+    expect(store.getState().hosts.map((host) => host.label)).toEqual(["App (from main)"]);
     expect(store.getState().hostDrawer).toEqual({ mode: "closed" });
   });
 

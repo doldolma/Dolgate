@@ -3954,6 +3954,11 @@ export interface TerminalTab {
    * 알아채기 어렵다). 저장 가능 여부를 판정하려면 연결이 끝난 뒤에도 남는 표식이 필요하다.
    */
   containerId?: string;
+  /**
+   * MCP 가 부탁해 연 연결이면 그 요청 번호. 연결 과정은 사람이 연 것과 같고, 보던 화면을 바꾸지 않고 뒤에서
+   * 연다. 사람의 입력이 필요하면 앞으로 꺼내고, 붙으면 MCP 가 가져가 탭을 가린다.
+   */
+  mcpRequestId?: string;
   status: 'pending' | 'connecting' | 'connected' | 'disconnecting' | 'closed' | 'error';
   /**
    * 코어가 올려 보낸 **원문**. 화면에 쓸 때는 분류기를 지나게 한다

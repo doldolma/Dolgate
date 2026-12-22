@@ -58,6 +58,11 @@ function isTerminalUploadAwaitingHostTrustError(
 
 type TerminalUploadInput = {
   hostId: string;
+  /**
+   * 파일을 끌어다 놓은 터미널 세션. 있으면 그 세션의 연결 위에서 SFTP 를 연다 — 다시 로그인하지 않으므로
+   * 접속할 때마다 OTP 를 묻는 호스트도 된다. 그 위에서 열 수 없는 연결(mosh·SSM 셸)은 따로 연결한다.
+   */
+  sessionId?: string;
   targetPath: string | null;
   localPaths: string[];
   endpointId?: string;
@@ -74,6 +79,8 @@ export { upsertTransferJob } from "../utils";
 export const TERMINAL_UPLOAD_IDLE_TIMEOUT_MS = 5 * 60_000;
 
 const terminalUploadIdleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** 터미널 세션의 연결 위에서 연 SFTP. 세션이 닫히면 코어가 함께 닫는다. */
+const terminalSessionEndpoints = new Map<string, SftpEndpointSummary>();
 const terminalUploadJobIdsByHost = new Map<string, Set<string>>();
 
 const ACTIVE_TRANSFER_STATUSES = new Set<TransferJob["status"]>([
@@ -699,6 +706,37 @@ export function createSftpServices(deps: SliceDeps) {
     }
   };
 
+  /**
+   * 터미널 세션의 연결 위에서 SFTP 를 연다(한 번 열어 두고 같이 쓴다). 그 연결 위에서 열 수 없으면(mosh·SSM 셸 등)
+   * null — 부른 쪽이 따로 연결한다.
+   */
+  const attachToTerminalSession = async (
+    sessionId: string,
+  ): Promise<SftpEndpointSummary | null> => {
+    const cached = terminalSessionEndpoints.get(sessionId);
+    if (cached) {
+      try {
+        await api.sftp.list({ endpointId: cached.id, path: cached.path });
+        return cached;
+      } catch {
+        terminalSessionEndpoints.delete(sessionId);
+      }
+    }
+    if (!api.sftp.attach) {
+      return null;
+    }
+    try {
+      const endpoint = await api.sftp.attach({
+        sessionId,
+        endpointId: globalThis.crypto.randomUUID(),
+      });
+      terminalSessionEndpoints.set(sessionId, endpoint);
+      return endpoint;
+    } catch {
+      return null;
+    }
+  };
+
   const hasActiveTerminalUpload = (hostId: string): boolean => {
     const jobIds = terminalUploadJobIdsByHost.get(hostId);
     if (!jobIds || jobIds.size === 0) {
@@ -769,8 +807,12 @@ export function createSftpServices(deps: SliceDeps) {
 
     let endpoint: SftpEndpointSummary;
     const endpointId = input.endpointId ?? globalThis.crypto.randomUUID();
+    const attached =
+      input.sessionId && !input.forceReconnect
+        ? await attachToTerminalSession(input.sessionId)
+        : null;
     try {
-      endpoint = await ensureSftpEndpointForHost(
+      endpoint = attached ?? await ensureSftpEndpointForHost(
         set,
         get,
         input.hostId,
@@ -846,7 +888,10 @@ export function createSftpServices(deps: SliceDeps) {
     const job = await api.sftp.startTransfer(transferInput);
     markTerminalUploadJob(job.id);
     registerTerminalUploadJob(input.hostId, job.id);
-    scheduleTerminalUploadIdleDisconnect(set, input.hostId);
+    // 세션의 연결 위에서 연 SFTP 는 세션과 함께 닫힌다 — 따로 닫을 때를 잡지 않는다.
+    if (!attached) {
+      scheduleTerminalUploadIdleDisconnect(set, input.hostId);
+    }
     set((state) => ({
       sftp: {
         ...state.sftp,

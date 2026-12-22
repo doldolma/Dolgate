@@ -1,6 +1,11 @@
 package sshsession
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"dolssh/services/ssh-core/internal/sshcmd"
+)
 
 // 되물릴 비밀번호는 **비밀번호로 붙은 세션에만** 남긴다. 키·에이전트로 붙었으면 우리가 들고
 // 있는 값이 sudo 비밀번호일 이유가 없고, 그걸로 시도하면 헛되이 실패 카운터만 올린다.
@@ -18,9 +23,9 @@ func TestSudoPasswordIsKeptOnlyForPasswordAuth(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			handle := &sessionHandle{}
-			handle.setSudoPassword(testCase.authType, testCase.password)
-			if got := handle.takeSudoPassword(); got != testCase.want {
-				t.Fatalf("takeSudoPassword() = %q, want %q", got, testCase.want)
+			handle.sudo.SetLogin(testCase.authType, testCase.password)
+			if got, _ := handle.sudo.Take(context.Background()); got != testCase.want {
+				t.Fatalf("Take() = %q, want %q", got, testCase.want)
 			}
 		})
 	}
@@ -30,12 +35,13 @@ func TestSudoPasswordIsKeptOnlyForPasswordAuth(t *testing.T) {
 // 올려 계정을 잠그므로, 주기적으로 재시도하는 것이 실제 피해가 된다.
 func TestSudoIsNotRetriedAfterOneRefusal(t *testing.T) {
 	handle := &sessionHandle{}
-	handle.setSudoPassword("password", "s3cr3t")
-	if handle.takeSudoPassword() == "" {
+	handle.sudo.SetLogin("password", "s3cr3t")
+	password, attempt := handle.sudo.Take(context.Background())
+	if password == "" {
 		t.Fatal("first attempt must be allowed")
 	}
-	handle.denySudo()
-	if got := handle.takeSudoPassword(); got != "" {
-		t.Fatalf("takeSudoPassword() = %q after a refusal, want %q", got, "")
+	attempt.Done(sshcmd.SudoRefused)
+	if got, _ := handle.sudo.Take(context.Background()); got != "" {
+		t.Fatalf("Take() = %q after a refusal, want %q", got, "")
 	}
 }

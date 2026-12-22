@@ -180,6 +180,29 @@ describe("core event bridge", () => {
     ).toHaveBeenCalledWith("session-1");
   });
 
+  // 붙어 있는 SFTP 의 명령 하나가 실패한 것(없는 경로 목록 등)으로 터널을 닫지 않는다 — 닫으면 그 뒤의 파일 작업이 모두
+  // 끊긴다. 붙지 못한 끝점의 실패(연결 실패)면 닫는다.
+  it("keeps an open SFTP endpoint's tunnel when one of its commands fails", async () => {
+    const { deps, terminalHandler } = createBridge();
+    deps.coreManager.isSftpEndpointOpen = vi.fn(
+      (endpointId: string) => endpointId === "open",
+    );
+    await terminalHandler()({
+      type: "sftpError",
+      endpointId: "open",
+      payload: { message: "no such file" },
+    });
+    expect(deps.tunnelRegistry.stopSftpTunnelForEndpoint).not.toHaveBeenCalled();
+    await terminalHandler()({
+      type: "sftpError",
+      endpointId: "connecting",
+      payload: { message: "handshake failed" },
+    });
+    expect(deps.tunnelRegistry.stopSftpTunnelForEndpoint).toHaveBeenCalledWith(
+      "connecting",
+    );
+  });
+
   it("cleans endpoint-scoped resources on SFTP and container endpoint events", async () => {
     const { deps, terminalHandler } = createBridge();
 

@@ -72,7 +72,7 @@ import {
   PERSONAL_HISTORY_SETTINGS_ID
 } from '@shared';
 import type { HostDetectedOs, SyncKind, TeamHostPrefsRecord, TeamRole, TeamWorkspacePrefsRecord } from '@shared';
-import { normalizeTeamHostPrefsRecord, normalizeTeamWorkspacePrefsRecord } from '@shared';
+import { isHostAuthType, normalizeTeamHostPrefsRecord, normalizeTeamWorkspacePrefsRecord } from '@shared';
 import { normalizeAppLanguage } from '../common/i18n/locale';
 import {
   resolveLocalHistoryScope,
@@ -1434,12 +1434,9 @@ export function normalizeHostRecord(value: unknown): HostRecord | null {
     hostname: value.hostname,
     port: value.port,
     username: value.username,
-    authType:
-      value.authType === 'privateKey'
-        ? 'privateKey'
-        : value.authType === 'certificate'
-          ? 'certificate'
-          : 'password',
+    // 아는 인증 방식은 그대로 둔다. 예전에는 키·인증서만 남기고 나머지를 비밀번호로 바꿔서, SSH Agent·키보드
+    // 대화형 인증 호스트가 앱을 다시 켜면 비밀번호 인증으로 바뀌었다.
+    authType: isHostAuthType(value.authType) ? value.authType : 'password',
     privateKeyPath: typeof value.privateKeyPath === 'string' ? value.privateKeyPath : null,
     certificatePath: typeof value.certificatePath === 'string' ? value.certificatePath : null,
     secretRef: typeof value.secretRef === 'string' ? value.secretRef : null,

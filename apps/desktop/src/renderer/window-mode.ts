@@ -17,6 +17,10 @@ export type RendererWindowMode =
       kind: 'rdp-monitor';
       sessionId: string;
       monitorIndex: number;
+    }
+  | {
+      /** MCP 요청 창: 처음 보는 프로그램의 승인·sudo 비밀번호를 다른 앱 위에서 묻는 작은 창. */
+      kind: 'mcp-request';
     };
 
 export function resolveRendererWindowMode(search: string): RendererWindowMode {
@@ -45,6 +49,10 @@ export function resolveRendererWindowMode(search: string): RendererWindowMode {
       recordingId,
       teamId: params.get('teamId')?.trim() || null,
     };
+  }
+
+  if (windowKind === 'mcp-request') {
+    return { kind: 'mcp-request' };
   }
 
   if (windowKind === 'rdp-monitor') {

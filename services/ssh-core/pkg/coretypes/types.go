@@ -39,6 +39,7 @@ const (
 	CommandPortForwardStop             CommandType = "portForwardStop"
 	CommandSSMPortForwardStop          CommandType = "ssmPortForwardStop"
 	CommandSFTPConnect                 CommandType = "sftpConnect"
+	CommandSFTPAttach                  CommandType = "sftpAttach" // 열린 SSH 세션의 연결 위에 SFTP 를 연다(새로 로그인하지 않음)
 	CommandSFTPDisconnect              CommandType = "sftpDisconnect"
 	CommandSFTPList                    CommandType = "sftpList"
 	CommandSFTPMkdir                   CommandType = "sftpMkdir"
@@ -155,6 +156,7 @@ const (
 	EventTerminalCompletionResult       EventType = "terminalCompletionResult"
 	EventHostMetricsResult              EventType = "hostMetricsResult"
 	EventRunCommandResult               EventType = "runCommandResult"
+	EventRunCommandOutput               EventType = "runCommandOutput" // 실행 중인 명령의 출력 조각(RunCommandPayload.Stream 일 때만). 같은 요청의 runCommandResult 보다 먼저 다 온다.
 	EventMoshState                      EventType = "moshState"
 	EventAgentForwardingStatus          EventType = "agentForwardingStatus"
 	EventTmuxLayoutChange               EventType = "tmuxLayoutChange"
@@ -541,6 +543,22 @@ type HostMetricsResultPayload struct {
 type RunCommandPayload struct {
 	Command   string `json:"command"`
 	TimeoutMs int    `json:"timeoutMs,omitempty"`
+	// Sudo 면 명령 전체를 root 로 돌린다(SSH 세션만). 비밀번호가 필요하면 그 세션이 비밀번호로 붙었을 때
+	// 그 비밀번호를 한 번 되물린다. sudo 가 명령을 시작하지 못하면 결과의 Error 가 그 이유다.
+	Sudo bool `json:"sudo,omitempty"`
+	// SudoPassword 는 사용자가 방금 친 sudo 비밀번호다(Sudo 일 때만). 접속 비밀번호 대신 이것을 넣고,
+	// sudo 가 받아들이면 이 연결이 살아 있는 동안 기억한다.
+	SudoPassword string `json:"sudoPassword,omitempty"`
+	// Stream 이면 실행 중에도 출력을 조금씩 runCommandOutput 으로 보낸다(MCP). 결과(runCommandResult)는 예전 그대로다.
+	Stream bool `json:"stream,omitempty"`
+}
+
+// RunCommandOutputPayload 는 실행 중인 명령의 출력 조각이다. Data 는 바이트 그대로를 base64 로 싣는다 — UTF-8 글자가
+// 조각 사이에서 갈려도 받는 쪽이 이어 붙여 읽는다. Skipped 는 이 조각 앞에서 너무 많아 보내지 않고 버린 바이트 수다.
+type RunCommandOutputPayload struct {
+	Stream  string `json:"stream"`
+	Data    string `json:"data"`
+	Skipped int64  `json:"skipped,omitempty"`
 }
 
 // RunCommandResultPayload is the result of a RunCommandPayload. ExitCode is the
@@ -553,6 +571,19 @@ type RunCommandResultPayload struct {
 	ExitCode  int    `json:"exitCode"`
 	Truncated bool   `json:"truncated,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// 아래는 그 스트림이 상한을 넘어 Stdout/Stderr 가 앞부분뿐일 때만 싣는다. *Truncated 는 그 스트림이
+	// 잘렸다는 표시(Truncated 는 어느 쪽이든), *Tail 은 그 스트림의 마지막 부분(SSH 는 64KiB, 바이트 그대로라
+	// 글자 가운데서 시작하면 그 조각은 U+FFFD 가 된다), *Bytes 는 그 스트림의 실제 전체 바이트 수다. 끝부분을
+	// 담지 않는 경로(로컬 셸)는 싣지 않는다 — 그때는 Truncated 만 있다.
+	StdoutTruncated bool   `json:"stdoutTruncated,omitempty"`
+	StdoutTail      string `json:"stdoutTail,omitempty"`
+	StdoutBytes     int64  `json:"stdoutBytes,omitempty"`
+	StderrTruncated bool   `json:"stderrTruncated,omitempty"`
+	StderrTail      string `json:"stderrTail,omitempty"`
+	StderrBytes     int64  `json:"stderrBytes,omitempty"`
+	// Stopped 는 취소·시간 초과(Error 가 그 원인)로 그만둔 명령에 멈추라는 신호를 보낸 뒤 원격 명령이 끝난 것까지
+	// 확인했다는 뜻이다. 없으면 원격에서 아직 돌고 있을 수 있다.
+	Stopped bool `json:"stopped,omitempty"`
 }
 
 type SerialConnectPayload struct {
@@ -595,6 +626,11 @@ type SerialControlPayload struct {
 type SerialControlCompletedPayload struct {
 	Action  string `json:"action"`
 	Enabled *bool  `json:"enabled,omitempty"`
+}
+
+// SFTPAttachPayload 는 sftpAttach 의 대상이다 — 이 세션이 쓰는 SSH 연결 위에 SFTP 를 연다.
+type SFTPAttachPayload struct {
+	SessionID string `json:"sessionId"`
 }
 
 type SFTPConnectPayload struct {
@@ -1199,6 +1235,9 @@ type ErrorPayload struct {
 	// JumpDepth 는 실패가 점프 홉에서 났을 때 대상에서 거꾸로 센 홉 수다(1 = 대상 바로 앞). 대상 자신이거나
 	// 점프와 무관하면 0(생략). 앱은 이것으로 요청 창을 그 점프 호스트로 띄운다 — 문구를 뜯지 않는다.
 	JumpDepth int `json:"jumpDepth,omitempty"`
+	// ErrorCode 는 SFTP 파일 작업(목록 등)이 실패한 원인 코드다. 전송의 errorCode 와 같은 값이다
+	// (not_found, permission_denied, not_a_directory …). 모르면 생략한다.
+	ErrorCode string `json:"errorCode,omitempty"`
 }
 
 type ClosedPayload struct {
@@ -1242,6 +1281,9 @@ type ConnectionHopProgressPayload struct {
 type SFTPConnectedPayload struct {
 	Path       string `json:"path"`
 	SudoStatus string `json:"sudoStatus,omitempty"`
+	// HomeResolved 는 Path 가 서버가 알려 준 SFTP 홈인지다. false 면 서버가 홈을 알려 주지 않아 "/" 에서
+	// 시작했다는 뜻이다(그때 "/" 는 홈이 아니다).
+	HomeResolved bool `json:"homeResolved"`
 }
 
 type ContainersConnectedPayload struct {

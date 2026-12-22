@@ -9,8 +9,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	sftppkg "github.com/pkg/sftp"
@@ -30,6 +32,16 @@ const (
 	transferErrorOperationUnsupported = "operation_unsupported"
 	transferErrorConnectionLost       = "connection_lost"
 	transferErrorUnknown              = "unknown"
+	// 아래 코드는 원인을 더 정확히 알리려고 더했다. 화면(TransferJob.errorCode)은 위의 다섯만 알아서
+	// 이것들은 "모름" 과 같게 보이고 문구도 그대로다 — 원인을 쓰는 곳은 MCP 응답이다.
+	transferErrorFailure           = "failure" // SSH_FX_FAILURE: 서버가 원인을 말하지 않았다
+	transferErrorNotAFile          = "not_a_file"
+	transferErrorIsADirectory      = "is_a_directory"
+	transferErrorNotADirectory     = "not_a_directory"
+	transferErrorDestinationExists = "destination_exists"
+	transferErrorReadOnly          = "read_only"
+	transferErrorNoSpace           = "no_space"
+	transferErrorTimeout           = "timeout"
 )
 
 type filesystemAccessor interface {
@@ -317,7 +329,7 @@ func annotateTransferError(operation string, targetPath string, err error) error
 			next.Path = targetPath
 		}
 		if next.Code == "" {
-			next.Code = classifyTransferError(err)
+			next.Code = classifyTransferErrorAt(err, targetPath)
 		}
 		if next.Detail == "" {
 			next.Detail = err.Error()
@@ -325,7 +337,7 @@ func annotateTransferError(operation string, targetPath string, err error) error
 		return &next
 	}
 	return &transferError{
-		Code:      classifyTransferError(err),
+		Code:      classifyTransferErrorAt(err, targetPath),
 		Operation: operation,
 		Path:      targetPath,
 		Detail:    err.Error(),
@@ -354,6 +366,13 @@ func annotateTransferItem(err error, itemName string) error {
 }
 
 func classifyTransferError(err error) string {
+	return classifyTransferErrorAt(err)
+}
+
+// classifyTransferErrorAt 은 원인 코드를 고른다. 구조로 드러난 원인(SFTP 상태 코드, OS 오류 번호)을 먼저
+// 믿고, 문장은 마지막에 본다 — 그때도 경로(knownPaths 와 경로처럼 생긴 토큰)는 빼고 본다. 경로에 든
+// 단어("deepermind" 의 eperm, "timeout" 이라는 폴더)가 원인으로 읽히면 디스크 부족이 권한 문제로 보인다.
+func classifyTransferErrorAt(err error, knownPaths ...string) string {
 	if err == nil {
 		return transferErrorUnknown
 	}
@@ -364,50 +383,208 @@ func classifyTransferError(err error) string {
 	var statusErr *sftppkg.StatusError
 	if errors.As(err, &statusErr) {
 		switch statusErr.Code {
-		case 2:
+		case 2, 10: // NO_SUCH_FILE, NO_SUCH_PATH
 			return transferErrorNotFound
 		case 3:
 			return transferErrorPermissionDenied
+		case 4:
+			// 원인 없는 실패다. 서버가 문장에 원인을 적어 주면(pkg/sftp·ProFTPD 는 strerror 를 싣는다) 그것을
+			// 쓰고, OpenSSH 처럼 "Failure" 뿐이면 그대로 알린다 — 앱이 "모름" 과 구분할 수 있게.
+			if code := classifyTransferErrorText(err, knownPaths); code != "" {
+				return code
+			}
+			return transferErrorFailure
 		case 6, 7:
 			return transferErrorConnectionLost
 		case 8:
 			return transferErrorOperationUnsupported
+		case 11:
+			return transferErrorDestinationExists
+		case 12: // WRITE_PROTECT
+			return transferErrorReadOnly
+		case 14, 15: // NO_SPACE_ON_FILESYSTEM, QUOTA_EXCEEDED
+			return transferErrorNoSpace
+		case 19:
+			return transferErrorNotADirectory
+		case 24:
+			return transferErrorIsADirectory
 		default:
 			return transferErrorUnknown
 		}
 	}
-	if errors.Is(err, os.ErrPermission) || os.IsPermission(err) {
-		return transferErrorPermissionDenied
+	// pkg/sftp 는 연결을 잃으면 상태 패킷 없이 이 값을 준다.
+	if errors.Is(err, sftppkg.ErrSSHFxConnectionLost) || errors.Is(err, sftppkg.ErrSSHFxNoConnection) {
+		return transferErrorConnectionLost
 	}
-	if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
-		return transferErrorNotFound
-	}
-
-	message := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(message, "permission denied") ||
-		strings.Contains(message, "eacces") ||
-		strings.Contains(message, "eperm") ||
-		strings.Contains(message, "ssh_fx_permission_denied"):
-		return transferErrorPermissionDenied
-	case strings.Contains(message, "no such file") ||
-		strings.Contains(message, "not found") ||
-		strings.Contains(message, "ssh_fx_no_such_file"):
-		return transferErrorNotFound
-	case strings.Contains(message, "operation unsupported") ||
-		strings.Contains(message, "unsupported") ||
-		strings.Contains(message, "ssh_fx_op_unsupported"):
+	if errors.Is(err, sftppkg.ErrSSHFxOpUnsupported) {
 		return transferErrorOperationUnsupported
-	// "connection aborted" 는 tailnet 경유 전송이 끊길 때 gvisor netstack 이 주는 문구다.
-	case strings.Contains(message, "connection lost") ||
-		strings.Contains(message, "no connection") ||
-		strings.Contains(message, "connection reset") ||
-		strings.Contains(message, "connection aborted") ||
-		strings.Contains(message, "use of closed network connection"):
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return transferErrorNotFound
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return transferErrorPermissionDenied
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		if code := errnoTransferCode(errno); code != "" {
+			return code
+		}
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		return transferErrorOperationUnsupported
+	}
+	if code := classifyTransferErrorText(err, knownPaths); code != "" {
+		return code
+	}
+	return transferErrorUnknown
+}
+
+// errnoTransferCode 는 OS 오류 번호로 원인을 가른다. 없음·권한은 앞에서 os.ErrNotExist·ErrPermission 으로
+// 이미 걸렀다(윈도우의 같은 뜻 번호도 그쪽이 함께 받는다). 윈도우에서 아래 이름들은 Go 가 지어낸 값이라
+// 실제 오류와는 맞지 않는다 — 그쪽은 문장 판정이 받는다.
+func errnoTransferCode(errno syscall.Errno) string {
+	switch errno {
+	case syscall.EEXIST:
+		return transferErrorDestinationExists
+	case syscall.ENOTDIR:
+		return transferErrorNotADirectory
+	case syscall.EISDIR:
+		return transferErrorIsADirectory
+	case syscall.EROFS:
+		return transferErrorReadOnly
+	case syscall.ENOSPC, syscall.EDQUOT:
+		return transferErrorNoSpace
+	case syscall.ETIMEDOUT:
+		return transferErrorTimeout
+	case syscall.ECONNRESET, syscall.ECONNABORTED, syscall.EPIPE:
 		return transferErrorConnectionLost
 	default:
-		return transferErrorUnknown
+		return ""
 	}
+}
+
+// transferErrorPhrases 는 구조로 원인을 알 수 없을 때 보는 문장이다(경로를 뺀 뒤 소문자로 본다).
+var transferErrorPhrases = []struct {
+	code    string
+	phrases []string
+}{
+	{transferErrorPermissionDenied, []string{"permission denied", "access is denied", "operation not permitted", "ssh_fx_permission_denied"}},
+	{transferErrorNotFound, []string{"no such file", "does not exist", "file not found", "path not found", "cannot find the", "ssh_fx_no_such_file"}},
+	{transferErrorDestinationExists, []string{"file exists", "already exists"}},
+	{transferErrorNotADirectory, []string{"not a directory"}},
+	{transferErrorIsADirectory, []string{"is a directory"}},
+	{transferErrorReadOnly, []string{"read-only file system", "write protected"}},
+	{transferErrorNoSpace, []string{"no space left", "not enough space", "disk full", "quota exceeded"}},
+	{transferErrorOperationUnsupported, []string{"operation unsupported", "not supported", "ssh_fx_op_unsupported"}},
+	// "connection aborted" 는 tailnet 경유 전송이 끊길 때 gvisor netstack 이 주는 문구다.
+	{transferErrorConnectionLost, []string{"connection lost", "no connection", "connection reset", "connection aborted", "use of closed network connection", "broken pipe"}},
+	{transferErrorTimeout, []string{"timed out", "i/o timeout", "deadline exceeded"}},
+}
+
+// errnoNameToken 은 문장에 그대로 적힌 errno 이름이다. 대소문자를 가리고 단어로만 본다.
+var errnoNameToken = regexp.MustCompile(`\b(EACCES|EPERM|ENOENT|EEXIST|ENOTDIR|EISDIR|EROFS|ENOSPC|EDQUOT|ETIMEDOUT)\b`)
+
+var errnoNameCodes = map[string]string{
+	"EACCES":    transferErrorPermissionDenied,
+	"EPERM":     transferErrorPermissionDenied,
+	"ENOENT":    transferErrorNotFound,
+	"EEXIST":    transferErrorDestinationExists,
+	"ENOTDIR":   transferErrorNotADirectory,
+	"EISDIR":    transferErrorIsADirectory,
+	"EROFS":     transferErrorReadOnly,
+	"ENOSPC":    transferErrorNoSpace,
+	"EDQUOT":    transferErrorNoSpace,
+	"ETIMEDOUT": transferErrorTimeout,
+}
+
+// pathLikeToken 은 문장 속 경로처럼 생긴 토큰이다("/" 나 "C:\" 로 시작한다).
+var pathLikeToken = regexp.MustCompile(`(^|[\s"'(=\[])(?:[A-Za-z]:)?[\\/][^\s"')\]]*`)
+
+// classifyTransferErrorText 는 경로를 뺀 문장으로 원인을 본다. 모르면 빈 문자열이다.
+func classifyTransferErrorText(err error, knownPaths []string) string {
+	text := transferErrorTextWithoutPaths(err, knownPaths)
+	if name := errnoNameToken.FindString(text); name != "" {
+		return errnoNameCodes[name]
+	}
+	lowered := strings.ToLower(text)
+	for _, rule := range transferErrorPhrases {
+		for _, phrase := range rule.phrases {
+			if strings.Contains(lowered, phrase) {
+				return rule.code
+			}
+		}
+	}
+	return ""
+}
+
+// transferErrorTextWithoutPaths 는 오류 문장에서 경로를 뺀다. 아는 경로(공백이 든 것 포함)를 먼저 지우고,
+// 남은 경로처럼 생긴 토큰을 지운다.
+func transferErrorTextWithoutPaths(err error, knownPaths []string) string {
+	text := err.Error()
+	paths := append([]string{}, knownPaths...)
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		paths = append(paths, pathErr.Path)
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		paths = append(paths, linkErr.Old, linkErr.New)
+	}
+	var existing *transferError
+	if errors.As(err, &existing) {
+		paths = append(paths, existing.Path)
+	}
+	for _, known := range paths {
+		// 한 글자짜리("/")나 구분자 없는 이름은 지우지 않는다 — 문장 전체가 지워진다.
+		if len(known) > 1 && strings.ContainsAny(known, `/\`) {
+			text = strings.ReplaceAll(text, known, " ")
+		}
+	}
+	return pathLikeToken.ReplaceAllString(text, "$1")
+}
+
+// requireRegularFile 은 덮어쓰지 않는 전송(MCP)이 일반 파일만 옮긴다는 것을 원인과 함께 알린다.
+func requireRegularFile(info os.FileInfo, sourcePath string) error {
+	mode := info.Mode()
+	switch {
+	case mode.IsRegular():
+		return nil
+	case info.IsDir():
+		return &transferError{
+			Code:      transferErrorIsADirectory,
+			Operation: "source_stat",
+			Path:      sourcePath,
+			Detail:    "source is a directory; only regular files can be transferred",
+		}
+	default:
+		kind := "special file"
+		switch {
+		case mode&os.ModeNamedPipe != 0:
+			kind = "named pipe"
+		case mode&os.ModeSocket != 0:
+			kind = "socket"
+		case mode&os.ModeDevice != 0:
+			kind = "device"
+		}
+		return &transferError{
+			Code:      transferErrorNotAFile,
+			Operation: "source_stat",
+			Path:      sourcePath,
+			Detail:    "source is a " + kind + "; only regular files can be transferred",
+		}
+	}
+}
+
+// annotatedCloser 는 닫기 실패에도 어느 쪽(source/target)인지 붙인다.
+type annotatedCloser struct {
+	io.Closer
+	operation string
+	path      string
+}
+
+func (closer annotatedCloser) Close() error {
+	return annotateTransferError(closer.operation, closer.path, closer.Closer.Close())
 }
 
 func newTransferProgress(now time.Time) *transferProgress {
@@ -712,7 +889,12 @@ func prepareDestination(
 
 	switch conflictResolution {
 	case "exclusive":
-		return "", false, false, false, errors.New("destination_exists")
+		return "", false, false, false, &transferError{
+			Code:      transferErrorDestinationExists,
+			Operation: "target_stat",
+			Path:      targetPath,
+			Detail:    "destination already exists",
+		}
 	case "skip":
 		return targetPath, true, false, false, nil
 	case "keepBoth":
@@ -844,7 +1026,7 @@ func copyFileWithProgress(
 			case remoteFilesystemAccessor:
 				targetFile, err = target.client.OpenFile(partialPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
 			default:
-				err = errors.New("unsupported")
+				err = errors.ErrUnsupported
 			}
 
 			if err == nil {
@@ -867,7 +1049,10 @@ func copyFileWithProgress(
 		return annotateTransferError("target_create", partialPath, err)
 	}
 
-	closer := newTransferStreamCloser(sourceFile, targetFile)
+	closer := newTransferStreamCloser(
+		annotatedCloser{Closer: sourceFile, operation: "source_close", path: sourcePath},
+		annotatedCloser{Closer: targetFile, operation: "target_close", path: partialPath},
+	)
 	defer closer.Close()
 
 	stopCancellationWatcher := watchTransferCancellation(ctx, closer)
@@ -1071,6 +1256,8 @@ func isNotExist(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || os.IsNotExist(err)
 }
 
+// publishExclusive 는 임시 파일을 최종 이름에 하드 링크로 건다(로컬 link(2), 원격 hardlink@openssh.com).
+// 이름이 이미 있으면 링크가 실패하므로 덮어쓰지 않는다.
 // Never fall back to Rename: some SFTP servers replace an existing file.
 func publishExclusive(target filesystemAccessor, src, dst string) error {
 	var err error
@@ -1080,13 +1267,38 @@ func publishExclusive(target filesystemAccessor, src, dst string) error {
 	case remoteFilesystemAccessor:
 		err = fs.client.Link(src, dst)
 	default:
-		return errors.New("unsupported")
+		err = errors.ErrUnsupported
 	}
-	if err != nil {
-		if _, e := target.Stat(dst); e == nil {
-			return errors.New("destination_exists")
+	if err == nil {
+		return nil
+	}
+	if _, statErr := target.Stat(dst); statErr == nil {
+		return &transferError{
+			Code:      transferErrorDestinationExists,
+			Operation: "target_link",
+			Path:      dst,
+			Detail:    "destination already exists",
+			Cause:     err,
 		}
-		return fmt.Errorf("unsupported: %w", err)
 	}
-	return nil
+	return &transferError{
+		Code:      linkFailureCode(err, src, dst),
+		Operation: "target_link",
+		Path:      dst,
+		Detail:    err.Error(),
+		Cause:     err,
+	}
+}
+
+// linkFailureCode 는 대상이 없는데 링크가 실패한 원인이다. 임시 파일은 방금 같은 폴더에 만들었으니 쓰기
+// 권한은 있다 — 링크만 거절됐다면 하드 링크를 쓸 수 없는 곳이다(로컬 FAT·exFAT 의 EPERM·ENOTSUP, OpenSSH 는
+// link() 의 EPERM 을 PERMISSION_DENIED 로, 그 밖의 거절을 FAILURE 로 보낸다). 끊김·공간 부족 같은 원인은 그대로 둔다.
+func linkFailureCode(err error, src, dst string) string {
+	code := classifyTransferErrorAt(err, src, dst)
+	switch code {
+	case transferErrorPermissionDenied, transferErrorFailure, transferErrorUnknown:
+		return transferErrorOperationUnsupported
+	default:
+		return code
+	}
 }

@@ -805,6 +805,34 @@ describe("useMobileAppStore host mutations", () => {
     ).toBe(0);
   });
 
+  // 지우는 규칙은 데스크톱과 같은 것이다 — 지운 호스트를 남은 호스트의 점프 호스트 목록에서도 빼고, 그렇게 고친 호스트는
+  // 지움과 함께 올린다(안 올리면 다른 기기는 지운 베스천을 계속 가리켜 연결이 "점프 호스트를 찾을 수 없습니다" 로 멈춘다).
+  it("takes a deleted host out of other hosts' jump chains and pushes them with the tombstone", async () => {
+    const bastion = { ...createExistingHost(), id: "bastion", secretRef: null, jumpHostIds: null };
+    const app = { ...createExistingHost(), id: "app", secretRef: null, jumpHostIds: ["bastion"], jumpHostId: "bastion" };
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [bastion, app] });
+      useServer();
+    });
+
+    await act(async () => {
+      await useMobileAppStore.getState().deleteHost("bastion");
+    });
+    await flush();
+
+    const pushed = pushedPayloads().flatMap((payload) => payload.hosts);
+    expect(pushed.find((record) => record.id === "bastion")?.deleted_at).toBeTruthy();
+    const pushedApp = pushed.find((record) => record.id === "app");
+    expect(pushedApp?.deleted_at ?? null).toBeNull();
+    expect(decryptRecord<SshHostRecord>(pushedApp!.encrypted_payload)).toMatchObject({
+      jumpHostIds: null,
+      jumpHostId: null,
+    });
+    expect(useMobileAppStore.getState().hosts).toEqual([
+      expect.objectContaining({ id: "app", jumpHostIds: null, jumpHostId: null }),
+    ]);
+  });
+
   // 로그아웃 상태에서도 저장된다. 서버로 밀 수 없을 뿐이라 큐에 남고, 로그인하면 나간다.
   it("saves locally while signed out and queues the push", async () => {
     await act(async () => {

@@ -120,7 +120,13 @@ export function createCoreEventBridge(deps: {
       sessionReplayService.handleTerminalEvent(event);
     }
     if (event.endpointId) {
-      if (event.type === "sftpDisconnected" || event.type === "sftpError") {
+      // 터널은 SFTP 연결이 끝났을 때만 닫는다 — 붙지 못했거나(연결 실패) 닫혔다. 붙어 있는 끝점의 명령 하나가
+      // 실패한 것(없는 경로 목록 등)으로 닫으면 그 뒤의 파일 작업이 모두 끊긴다.
+      if (
+        event.type === "sftpDisconnected" ||
+        (event.type === "sftpError" &&
+          !coreManager.isSftpEndpointOpen?.(event.endpointId))
+      ) {
         awsSftpCoordinator.clearPreflight(event.endpointId);
         await tunnelRegistry.stopSftpTunnelForEndpoint(event.endpointId);
       }

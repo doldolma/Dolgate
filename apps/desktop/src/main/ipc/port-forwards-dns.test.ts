@@ -473,6 +473,20 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
       expect(personal.syncOutbox.upsertDeletion).not.toHaveBeenCalled();
     });
 
+    // 보기 권한뿐인 팀 볼트의 규칙은 지우기 전에 거절한다. 예전에는 포워딩을 끄고 삭제 기록을 올린 뒤에야 저장에서 거절당해,
+    // 규칙은 남는데 포워딩은 꺼지고 남의 볼트를 지우는 기록이 동기화로 나갈 수 있었다.
+    it("refuses to remove a rule from a team vault the user cannot edit, before touching anything", async () => {
+      const { team, ctx, call } = setup();
+      vi.spyOn(ctx.vaults, 'canEditVault').mockImplementation((vaultId: string) => vaultId !== 'team-1');
+
+      await expect(call(ipcChannels.portForwards.remove, 't-rule')).rejects.toThrow();
+
+      expect(ctx.stopPortForwardWithDnsOverrideCleanup).not.toHaveBeenCalled();
+      expect(team.dnsOverrides.remove).not.toHaveBeenCalled();
+      expect(team.syncOutbox.upsertDeletion).not.toHaveBeenCalled();
+      expect(team.portForwards.remove).not.toHaveBeenCalled();
+    });
+
     it("puts a static override in the vault the screen picked and a linked one in its rule's vault", async () => {
       const { personal, team, call } = setup();
       const staticDraft = { type: 'static', hostname: 'grafana.lab.test', address: '10.20.0.60' };

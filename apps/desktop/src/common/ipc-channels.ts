@@ -266,8 +266,31 @@ export const ipcChannels = {
     event: 'updater:event'
   },
   settings: {
-    mcpChanged:'settings:mcp-changed',
+    mcpChanged: 'settings:mcp-changed',
     mcpJobs: 'settings:mcp-jobs',
+    mcpSummary: 'settings:mcp-summary',
+    mcpSaveConfig: 'settings:mcp-save-config',
+    /** (예전 메인) 메인 → 메인 창: 이 호스트 연결을 뒤에서 열어 달라. 지금 메인은 mcpConnectionsWaiting 만 보낸다. */
+    mcpOpenConnection: 'settings:mcp-open-connection',
+    /** 메인 → 메인 창: 가져갈 연결 부탁이 있다. 받을 준비가 된 화면이 mcpPendingConnections 로 가져간다. */
+    mcpConnectionsWaiting: 'settings:mcp-connections-waiting',
+    /** 메인 → 메인 창: 부탁한 연결을 그만둔다. */
+    mcpCancelConnection: 'settings:mcp-cancel-connection',
+    /** 메인 창 → 메인: 아직 아무 창도 가져가지 않은 연결 부탁을 가져간다(화면이 받을 준비가 됐을 때·알림을 받았을 때). */
+    mcpPendingConnections: 'settings:mcp-pending-connections',
+    /** 메인 창 → 메인: 연결 탭의 상태(사람을 기다리는 이유). */
+    mcpConnectionState: 'settings:mcp-connection-state',
+    /** 메인 창 → 메인: 연결이 실패했거나 사용자가 탭을 닫았다. */
+    mcpConnectionEnded: 'settings:mcp-connection-ended',
+    /** 메인 → 메인 창: 이 포트포워딩 규칙을 사람이 시작을 누른 것처럼 켜 달라(비밀번호 등을 그 창에서 묻는다). */
+    mcpStartPortForward: 'settings:mcp-start-port-forward',
+    /** 메인 창 → 메인: 부탁받은 포트포워딩을 켜지 못했다(그 이유). */
+    mcpPortForwardFailed: 'settings:mcp-port-forward-failed',
+    /** 요청 창: 지금 묻는 것·답·바뀜 알림·창 높이 맞추기. */
+    mcpRequestCurrent: 'settings:mcp-request-current',
+    mcpRequestAnswer: 'settings:mcp-request-answer',
+    mcpRequestChanged: 'settings:mcp-request-changed',
+    mcpRequestFit: 'settings:mcp-request-fit',
     mcp: 'settings:external-mcp',
     get: 'settings:get',
     update: 'settings:update'
@@ -455,6 +478,7 @@ export const ipcChannels = {
   },
   sftp: {
     connect: 'sftp:connect',
+    attach: 'sftp:attach',
     disconnect: 'sftp:disconnect',
     list: 'sftp:list',
     mkdir: 'sftp:mkdir',

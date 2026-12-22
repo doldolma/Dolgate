@@ -37,6 +37,7 @@ import {
   dedupeGroupPaths,
   materializeImplicitHostGroups,
   isGroupWithinPath,
+  getParentGroupPath,
   keepPushableSyncRecords,
   mergeRemoteRecords,
   normalizeGroupPath,
@@ -153,9 +154,8 @@ interface GroupPathRename {
  * pull 로 들어온 그룹 목록에서 **경로가 바뀐 것**을 골라낸다.
  *
  * 그룹 레코드는 id 가 안정적이므로 같은 id 의 path 를 대조하면 rename 매핑이 정확히 나온다 —
- * 스냅샷만 보고 추측하는 것이 아니다. 삭제(레코드가 사라진 것)는 여기서 다루지 않는다:
- * delete-subtree 였는지 reparent 였는지 스냅샷으로는 복원할 수 없고, pull 이 사용자 데이터를
- * 지우거나 말없이 옮기는 것보다 눈에 보이는 채로 두는 편이 안전하다.
+ * 스냅샷만 보고 추측하는 것이 아니다. 삭제(레코드가 사라진 것)는 liftSavedWorkspacesFromRemovedGroups 가
+ * 다룬다.
  */
 export function collectRenamedGroupPaths(
   previousGroups: readonly GroupRecord[],
@@ -219,6 +219,51 @@ export function rebaseSavedWorkspaceGroups(
     return groupName === currentGroupName
       ? workspace
       : { ...workspace, groupName, updatedAt: timestamp };
+  });
+}
+
+/**
+ * pull 로 **사라진 그룹**(과 그 아래 경로)에 남은 저장된 Workspace 를, 남아 있는 가장 가까운 위 그룹으로 옮긴다(없으면 그룹
+ * 없음). 지우지는 않는다.
+ *
+ * 폰은 Workspace 를 모르고 그룹을 지운다. 데스크톱은 지울 때 안의 Workspace 도 함께 지우거나 올리는데(GroupRepository.remove),
+ * 폰이 지우면 그것이 빠져 지운 그룹이 Workspace 만 든 채로 다시 보였다. 받은 쪽은 delete-subtree 였는지 reparent 였는지
+ * 모르고, 폰 사용자는 Workspace 가 있는 줄 모르고 지웠다 — 그래서 지우지 않고 위로만 올린다. 데스크톱이 지운 것이면 그
+ * 데스크톱이 Workspace 까지 고쳐 함께 올리므로, 여기서 옮길 것이 남지 않는다.
+ *
+ * 그룹 **레코드**가 사라진 경우만 본다. 레코드 없이 호스트만으로 있던 경로가 호스트를 지워 사라진 것은 그룹을 지운 것이
+ * 아니다 — 지운 기기에서도 Workspace 는 그 경로에 그대로 있다. 이름 바꾸기를 따라 옮긴 뒤(rebaseSavedWorkspaceGroups)에
+ * 부르고, 바뀐 시각을 찍어 다시 올리게 한다(같은 이유).
+ */
+export function liftSavedWorkspacesFromRemovedGroups(
+  workspaces: readonly SavedWorkspaceRecord[],
+  previousGroups: readonly GroupRecord[],
+  nextGroups: readonly GroupRecord[],
+  survivingGroupPaths: ReadonlySet<string>,
+  timestamp: string
+): SavedWorkspaceRecord[] {
+  const nextIds = new Set(nextGroups.map((record) => record.id));
+  const removedPaths = previousGroups
+    .filter((record) => !nextIds.has(record.id))
+    .map((record) => normalizeGroupPath(record.path))
+    .filter((path): path is string => Boolean(path));
+  if (removedPaths.length === 0) {
+    return [...workspaces];
+  }
+  return workspaces.map((workspace) => {
+    const currentGroupName = normalizeGroupPath(workspace.groupName);
+    if (
+      !currentGroupName ||
+      survivingGroupPaths.has(currentGroupName) ||
+      !removedPaths.some((path) => isGroupWithinPath(currentGroupName, path))
+    ) {
+      return workspace;
+    }
+    let groupName = getParentGroupPath(currentGroupName);
+    while (groupName && !survivingGroupPaths.has(groupName)) {
+      groupName = getParentGroupPath(groupName);
+    }
+    return { ...workspace, groupName: groupName ?? null, updatedAt: timestamp };
   });
 }
 
@@ -1083,6 +1128,8 @@ export class SyncService {
     this.stateStorage.updateState((state) => {
       const byId = <T extends { id: string }>(records: readonly T[]) => new Map(records.map((record) => [record.id, record]));
       const previousGroups = materializeImplicitHostGroups(state.data.groups, state.data.hosts);
+      // 받기 전의 그룹 레코드(호스트만으로 있던 경로를 채운 것 말고) — 사라진 그룹을 가른다.
+      const previousGroupRecords = state.data.groups;
       const groups = byId(state.data.groups);
       const hosts = byId(state.data.hosts);
       const knownHosts = byId(state.data.knownHosts);
@@ -1229,18 +1276,20 @@ export class SyncService {
       state.data.portForwards = [...portForwards.values()];
       state.data.dnsOverrides = [...dnsOverrides.values()];
       state.data.snippets = [...snippets.values()];
-      // 이름이 바뀐 그룹을 따라 워크스페이스를 옮긴다(collectRenamedGroupPaths 주석 참고).
+      // 이름이 바뀐 그룹을 따라 워크스페이스를 옮기고, 사라진 그룹에 남은 것은 위로 올린다(두 함수의 주석 참고).
       const renamedGroupPaths = collectRenamedGroupPaths(previousGroups, deduped.groups);
+      const survivingGroupPaths = new Set(collectGroupPaths(deduped.groups, nextHosts));
+      const workspaceTime = nowIso();
       const nextWorkspaces = [...workspaces.values()];
-      state.data.savedWorkspaces =
+      state.data.savedWorkspaces = liftSavedWorkspacesFromRemovedGroups(
         renamedGroupPaths.length > 0
-          ? rebaseSavedWorkspaceGroups(
-              nextWorkspaces,
-              renamedGroupPaths,
-              new Set(collectGroupPaths(deduped.groups, nextHosts)),
-              nowIso(),
-            )
-          : nextWorkspaces;
+          ? rebaseSavedWorkspaceGroups(nextWorkspaces, renamedGroupPaths, survivingGroupPaths, workspaceTime)
+          : nextWorkspaces,
+        previousGroupRecords,
+        deduped.groups,
+        survivingGroupPaths,
+        workspaceTime,
+      );
       state.data.tailnets = [...tailnets.values()];
       if (includeAwsProfiles && awsChanged) {
         const { profiles, hadConflicts } = resolveManagedAwsProfileNameConflicts([...awsPayloads.values()]);

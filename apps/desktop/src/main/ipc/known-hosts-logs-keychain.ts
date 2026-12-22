@@ -64,6 +64,39 @@ function validateReplacementSecrets(secrets: HostSecretInput): string | null {
   return null;
 }
 
+/**
+ * 저장된 자격증명(비밀값)을 지운다 — 화면의 자격증명 삭제와 MCP 의 호스트 삭제 뒤 정리가 같이 쓴다. 볼트마다 지움 기록을 먼저
+ * 남기고(지우는 사이 팀 동기화가 돌면 서버 사본으로 되살아난다) 비밀값·메타데이터를 지운 뒤, 그것을 가리키던 호스트의 참조를
+ * 푼다. 고칠 수 없는 볼트가 하나라도 있으면 아무것도 하지 않고 거절한다.
+ */
+export async function removeSavedCredentials(ctx: MainIpcContext, secretRefs: readonly unknown[]) {
+  const refsByVault = new Map<string, string[]>();
+  for (const secretRef of new Set(secretRefs.filter((ref): ref is string => typeof ref === "string"))) {
+    const vaultId = ctx.vaults.scopeOfSecret(secretRef).id;
+    refsByVault.set(vaultId, [...(refsByVault.get(vaultId) ?? []), secretRef]);
+  }
+  for (const vaultId of refsByVault.keys()) {
+    ctx.vaults.assertCanEditVault(vaultId);
+  }
+  for (const [vaultId, refs] of refsByVault) {
+    // 그 볼트의 호스트만 이 비밀값을 가리킨다(볼트를 넘는 참조는 메인이 거절한다).
+    const vault = secretVaultOf(ctx, refs[0]!);
+    vault.syncOutbox.upsertDeletions("secrets", refs);
+    for (const secretRef of refs) {
+      await vault.secrets.remove(secretRef);
+    }
+    vault.metadata.removeMany(refs);
+    vault.hosts.clearSecretRefs(refs);
+    for (const secretRef of refs) {
+      ctx.activityLogs.append("warn", "audit", logMessage('knownHostsIpc.secretRemoved'), {
+        vaultId,
+        secretRef,
+      });
+    }
+  }
+  ctx.queueSync();
+}
+
 export function registerKnownHostsLogsKeychainIpcHandlers(
   ctx: MainIpcContext,
 ): void {
@@ -198,6 +231,8 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
   ipcMain.handle(ipcChannels.knownHosts.remove, async (_event, id: string) => {
     // 그 기록이 든 볼트에서 지운다 — 팀 것은 멤버 모두가 다음 접속에서 다시 확인한다.
     const scope = ctx.vaults.scopeOfKnownHost(id);
+    // 지움 기록을 먼저 남기므로 권한부터 본다(고칠 수 없는 팀이면 기록도 남기지 않는다).
+    ctx.vaults.assertCanEditVault(scope.id);
     if (scope.id === PERSONAL_VAULT_ID) {
       ctx.syncOutbox.upsertDeletion("knownHosts", id);
       ctx.knownHosts.remove(id);
@@ -322,35 +357,8 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
 
   // 여러 개를 한 번에 받는다(호스트를 지우며 안 쓰게 된 것, 안 쓰는 것 정리). 하나씩 부르면 지울 때마다 상태 쓰기·동기화·
   // 화면 새로 읽기가 한 바퀴씩 돌고, 그러다 화면이 죽으면 반쯤 지운 채 남았다. 볼트마다 모아 지운다.
-  ipcMain.handle(
-    ipcChannels.keychain.remove,
-    async (_event, secretRefs: string[]) => {
-      const refsByVault = new Map<string, string[]>();
-      for (const secretRef of new Set(
-        Array.isArray(secretRefs) ? secretRefs.filter((ref): ref is string => typeof ref === "string") : [],
-      )) {
-        const vaultId = ctx.vaults.scopeOfSecret(secretRef).id;
-        refsByVault.set(vaultId, [...(refsByVault.get(vaultId) ?? []), secretRef]);
-      }
-      for (const [vaultId, refs] of refsByVault) {
-        // 그 볼트의 호스트만 이 비밀값을 가리킨다(볼트를 넘는 참조는 메인이 거절한다). 지움 기록을 먼저 남긴다 —
-        // 비밀값을 지우고 메타데이터를 지우기 전(기다리는 사이)에 팀 동기화가 돌면, 기록 없이 빠진 것을 서버 사본으로 되살린다.
-        const vault = secretVaultOf(ctx, refs[0]!);
-        vault.syncOutbox.upsertDeletions("secrets", refs);
-        for (const secretRef of refs) {
-          await vault.secrets.remove(secretRef);
-        }
-        vault.metadata.removeMany(refs);
-        vault.hosts.clearSecretRefs(refs);
-        for (const secretRef of refs) {
-          ctx.activityLogs.append("warn", "audit", logMessage('knownHostsIpc.secretRemoved'), {
-            vaultId,
-            secretRef,
-          });
-        }
-      }
-      ctx.queueSync();
-    },
+  ipcMain.handle(ipcChannels.keychain.remove, (_event, secretRefs: string[]) =>
+    removeSavedCredentials(ctx, Array.isArray(secretRefs) ? secretRefs : []),
   );
 
   ipcMain.handle(

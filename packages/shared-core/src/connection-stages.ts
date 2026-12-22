@@ -651,13 +651,41 @@ function addressWithinRoute(address: string, route: string): boolean {
 }
 
 /**
+ * tailnet 에서 대상(주소)을 찾는다. 주소는 MagicDNS 짧은 이름·FQDN·tailnet IP 중 무엇이든 올 수 있어서 셋 다 본다.
+ * 기기 목록에 없으면 그 주소를 담당하는 서브넷 라우터(via)를 찾는다 — 사내 랜 주소는 기기가 아니라 그 대역을 통해
+ * 닿는다. 연결 단계 화면과 MCP(연결 실패 원인)가 같이 쓴다.
+ */
+export function findTailnetTarget<Peer extends TailnetStagePeer>(
+  target: string,
+  peers: readonly Peer[],
+): { peer?: Peer; via?: Peer } {
+  const wanted = target.trim().toLowerCase();
+  const peer = peers.find(
+    (candidate) =>
+      candidate.hostName?.toLowerCase() === wanted ||
+      candidate.dnsName?.toLowerCase() === wanted ||
+      candidate.dnsName?.toLowerCase().split(".")[0] === wanted ||
+      candidate.ips?.some((ip: string) => ip.toLowerCase() === wanted),
+  );
+  if (peer) return { peer };
+  const via = peers.find((candidate) =>
+    (candidate.routes ?? []).some((route: string) =>
+      addressWithinRoute(wanted, route),
+    ),
+  );
+  return via ? { via } : {};
+}
+
+/** IP 주소처럼 보이는지 — tailnet 에서 못 찾은 IP 는 tailnet 밖의 경로(점프 호스트 뒤, 랜)로 갈 수 있다. */
+export function isTailnetIpAddress(value: string): boolean {
+  return looksLikeIpAddress(value.trim().toLowerCase());
+}
+
+/**
  * 대상 기기까지의 경로.
  *
- * 주소는 MagicDNS 짧은 이름·FQDN·tailnet IP 중 무엇이든 올 수 있어서 셋 다 본다. 넷맵을 아직
- * 못 받았으면(기기 목록이 비었으면) 판정하지 않는다 — 그건 앞 단계가 말하고 있다.
- *
- * 기기 목록에 없을 때는 서브넷 라우터가 광고한 대역도 본다. 사내 랜 주소는 기기가 아니라 그 대역을
- * 통해 닿기 때문이다.
+ * 넷맵을 아직 못 받았으면(기기 목록이 비었으면) 판정하지 않는다 — 그건 앞 단계가 말하고 있다.
+ * 기기 목록에 없을 때는 서브넷 라우터가 광고한 대역도 본다(findTailnetTarget).
  */
 function resolveTargetStage(
   target: string,
@@ -676,24 +704,13 @@ function resolveTargetStage(
   }
 
   const wanted = target.trim().toLowerCase();
-  const peer = peers.find(
-    (candidate: TailnetStagePeer) =>
-      candidate.hostName?.toLowerCase() === wanted ||
-      candidate.dnsName?.toLowerCase() === wanted ||
-      candidate.dnsName?.toLowerCase().split(".")[0] === wanted ||
-      candidate.ips?.some((ip: string) => ip.toLowerCase() === wanted),
-  );
+  const { peer, via } = findTailnetTarget(target, peers);
 
   if (!peer) {
     // 기기 목록에 없다고 곧바로 실패는 아니다.
     //
     // tailnet 안의 주소는 기기 자신의 것만이 아니다. 서브넷 라우터가 광고한 대역(예: 사내
     // 192.168.x.x)도 이 네트워크를 통해 닿는다. 그 대역을 담당하는 기기가 있으면 경로는 있는 것이다.
-    const via = peers.find((candidate: TailnetStagePeer) =>
-      (candidate.routes ?? []).some((route: string) =>
-        addressWithinRoute(wanted, route),
-      ),
-    );
     if (via) {
       const peerName = via.hostName || via.dnsName;
       return {

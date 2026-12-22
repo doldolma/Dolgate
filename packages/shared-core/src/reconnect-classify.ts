@@ -1,4 +1,4 @@
-// 자동 재연결 판단용 오류 분류기.
+// 자동 재연결 판단용 오류 분류기. 화면(재연결)과 MCP(다시 시도해 볼 만한지)가 같이 쓴다.
 //
 // "예기치 않은 끊김" 이벤트를 보고 재연결할지 결정한다. 소켓 원인(거부·타임아웃·끊김·경로 없음)은
 // shared-core 의 분류기 한 벌에 맡기고, 여기서는 그 판정을 재연결 정책으로 옮기는 일만 한다.
@@ -9,7 +9,7 @@
 // - transient: 네트워크 단절/타임아웃/EOF 등 일시적 오류 → 재연결 대상.
 // - unknown: 어느 쪽도 매칭 안 됨 → 호출부에서 보수적으로 소수 횟수만 재시도.
 
-import { isTransientConnectionFailure } from "@dolssh/shared-core";
+import { isTransientConnectionFailure } from "./connection-failure";
 
 export type ReconnectClassification = "transient" | "permanent" | "unknown";
 

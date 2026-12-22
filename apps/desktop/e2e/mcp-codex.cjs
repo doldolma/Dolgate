@@ -29,11 +29,10 @@ async function main() {
     DOLSSH_E2E_AUTH_SESSION_JSON: createFakeAuthSessionJson(),
     DOLSSH_E2E_DISABLE_SYNC: "1",
   };
-  const proc = spawn(
-    "go",
-    ["run", "../../apps/desktop/native/mcp/testdata/server.go"],
-    { cwd: "../../services/ssh-core", stdio: ["pipe", "pipe", "inherit"] },
-  );
+  const proc = spawn("go", ["run", "./cmd/dolgate-mcp/testdata/server.go"], {
+    cwd: "../../services/ssh-core",
+    stdio: ["pipe", "pipe", "inherit"],
+  });
   try {
     const [p, key, dir] = String((await once(proc.stdout, "data"))[0])
       .trim()
@@ -173,20 +172,26 @@ async function main() {
         ),
       ),
     );
-    const tab = page.getByRole("button", { name: /MCP · MCP probe/ });
-    await expect(tab).toHaveCount(1);
-    await tab.click();
-    const password = page.locator('section input[name="password"]');
-    await expect(password).toHaveCount(1);
+    // The four requests share one connection. It opens as a tab in the main
+    // window, like a click on the host, and asks for the password there.
+    const password = page.locator('input[type="password"]');
+    await expect(password).toHaveCount(1, { timeout: 20000 });
     await password.fill("fixture");
-    await password.press("Enter");
-    const commands = await pending;
-    for (const [i, cmd] of commands.entries()) {
-      expect(cmd.state).toBe("succeeded");
-      await expect(
-        page.getByText(cmd.stdout, { exact: false }).first(),
-      ).toBeVisible();
-    }
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    // A reply can come back still waiting (the password came later): follow it.
+    const settle = async (op, id) => {
+      while (["queued", "connecting", "running", "waiting_auth"].includes(op.state)) {
+        await new Promise((r) => setTimeout(r, 500));
+        op = await invoke("get_operation", { operationId: op.operationId }, id);
+      }
+      return op;
+    };
+    const commands = await Promise.all(
+      (await pending).map((cmd, i) => settle(cmd, i % 2 ? b : a)),
+    );
+    for (const cmd of commands) expect(cmd.state).toBe("succeeded");
+    // Once connected the tab is hidden; the connection stays for later requests.
+    await expect(password).toHaveCount(0);
     expect(
       (
         await invoke(
@@ -205,32 +210,23 @@ async function main() {
         })
       ).operationId,
     ).toBe(commands[0].operationId);
-    await page
-      .getByRole("button", { name: /Back|돌아가기/ })
-      .first()
-      .click();
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
-    await page.getByRole("tab", { name: "AI", exact: true }).click();
     fs.writeFileSync(dir + "/input", "codex");
+    // Files go over SFTP on the open connection: no second sign-in.
     for (const [tool, localPath] of [
       ["upload_file", "input"],
       ["download_file", "output"],
     ]) {
-      const result = invoke(tool, {
+      const result = await invoke(tool, {
         hostId,
         localPath: dir + "/" + localPath,
         remotePath: dir + "/uploaded",
         requestId: tool,
       });
-      await expect(password).toHaveCount(1);
-      await password.fill("fixture");
-      await password.press("Enter");
-      expect((await result).state).toBe("succeeded");
+      expect(result.state).toBe("succeeded");
       await expect(password).toHaveCount(0);
     }
     expect(fs.readFileSync(dir + "/output", "utf8")).toBe("codex");
     await settings({ type: "enable", enabled: false });
-    await expect(tab).toHaveCount(0);
     expect((await invoke("get_status")).reason).toBe("mcp_disabled");
     console.log("Codex → Dolgate → SSH/SFTP passed");
   } finally {

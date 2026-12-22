@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react';
-import { MAX_HOST_STARTUP_COMMAND_LENGTH, describeRdpDrives, isAwsEc2HostRecord, isAwsEcsHostRecord, isRdpHostDraft, isRdpHostRecord, isVncHostDraft, isVncHostRecord, isSerialHostDraft, isSerialHostRecord, isSshHostDraft, isSshHostRecord, isWarpgateSshHostRecord } from '@shared';
+import { MAX_HOST_STARTUP_COMMAND_LENGTH, canUseSavedCredential, deriveDefaultHostLabel, describeRdpDrives, isAwsEc2HostRecord, isHostDraftValid, isAwsEcsHostRecord, isRdpHostDraft, isRdpHostRecord, isVncHostDraft, isVncHostRecord, isSerialHostDraft, isSerialHostRecord, isSshHostDraft, isSshHostRecord, isWarpgateSshHostRecord } from '@shared';
 import type { AwsProfileSummary, HostDraft, HostEnvVar, HostRecord, HostSecretInput, HostStartupCommand, RdpHostDraft, SecretMetadataRecord, SerialHostDraft, SerialPortSummary, SnippetRecord, SshAgentProbeResult, SshHostDraft, SshHostRecord, TerminalThemeId, VncHostDraft } from '@shared';
 import { useHostFormController } from '../controllers/useHostFormController';
 import { EnvironmentVariablesEditor } from './EnvironmentVariablesEditor';
@@ -359,32 +359,6 @@ function appendPendingTag(tags: string[], pendingInput: string): string[] {
   return dedupeTags([...tags, pendingInput]);
 }
 
-function deriveDefaultHostLabel(draft: HostDraft): string {
-  if (draft.kind === 'ssh') {
-    return draft.hostname.trim();
-  }
-  if (draft.kind === 'serial') {
-    if (draft.transport === 'local') {
-      return draft.devicePath?.trim() || '';
-    }
-    const host = draft.host?.trim() ?? '';
-    if (!host) {
-      return '';
-    }
-    return draft.port ? `${host}:${draft.port}` : host;
-  }
-  if (draft.kind === 'rdp' || draft.kind === 'vnc') {
-    return draft.hostname.trim();
-  }
-  if (draft.kind === 'aws-ec2') {
-    return draft.awsInstanceName?.trim() || draft.awsInstanceId.trim();
-  }
-  if (draft.kind === 'aws-ecs') {
-    return draft.awsEcsClusterName.trim();
-  }
-  return draft.label.trim();
-}
-
 export interface HostFormActionState {
   saveInFlight: boolean;
   saveStatusText: string | null;
@@ -460,56 +434,6 @@ interface AwsProfileSelectOption {
   profileName: string;
   isMissingCurrent?: boolean;
   isUnconfigured?: boolean;
-}
-
-function isHostDraftValid(draft: HostDraft): boolean {
-  if (!(draft.label.trim() || deriveDefaultHostLabel(draft))) {
-    return false;
-  }
-
-  if (draft.kind === 'aws-ec2') {
-    return true;
-  }
-
-  if (draft.kind === 'aws-ecs') {
-    return true;
-  }
-
-  if (draft.kind === 'ssh') {
-    return Boolean(draft.hostname.trim()) && Number.isInteger(draft.port) && draft.port >= 1 && draft.port <= 65535;
-  }
-  if (draft.kind === 'serial') {
-    if (draft.transport === 'local') {
-      return Boolean((draft.devicePath ?? '').trim());
-    }
-    return Boolean((draft.host ?? '').trim()) && Number.isInteger(draft.port) && (draft.port ?? 0) >= 1 && (draft.port ?? 0) <= 65535;
-  }
-
-  if (draft.kind === 'rdp') {
-    // 계정은 자격증명이 갖는다. 아래 isFormValid 의 hasRequiredRdpCredentials 가 본다.
-    return (
-      Boolean(draft.hostname.trim()) &&
-      Number.isInteger(draft.port) &&
-      draft.port >= 1 &&
-      draft.port <= 65535
-    );
-  }
-
-  if (draft.kind === 'vnc') {
-    // 비밀번호는 서버가 요구할 때만 필요하다(None 으로 열어 둔 서버가 흔하다) — 필수로 두지 않는다.
-    return (
-      Boolean(draft.hostname.trim()) &&
-      Number.isInteger(draft.port) &&
-      draft.port >= 1 &&
-      draft.port <= 65535
-    );
-  }
-
-  if (draft.kind === 'warpgate-ssh') {
-    return Boolean(draft.warpgateUsername.trim());
-  }
-
-  return true;
 }
 
 // @shared의 normalizeHostEnvVars를 인라인한다. vite dev가 shared-core의 export*로
@@ -939,41 +863,17 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
   );
   const currentSubmissionKey = useMemo(() => serializeHostFormSubmission(currentSubmission), [currentSubmission]);
   const isEditDirty = isEditMode && currentSubmissionKey !== lastSavedSubmissionKey;
-  const reusableEntries = useMemo(() => {
-    if (!sshDraft) {
-      return [];
-    }
-    return keychainEntries.filter((entry) => {
-      // RDP 자격증명은 여기 나오지 않는다. 계정이 자격증명에 딸려 있어 SSH 로는 쓸 수 없다.
-      // kind 가 없는 항목은 SSH 용이다 — 이 필드가 생기기 전에 만든 것들이다.
-      if (entry.kind === 'rdp') {
-        return false;
-      }
-      if (sshDraft.authType === 'password') {
-        return entry.hasPassword;
-      }
-      if (sshDraft.authType === 'certificate') {
-        return entry.hasManagedPrivateKey && entry.hasCertificate;
-      }
-      return entry.hasManagedPrivateKey;
-    });
-  }, [keychainEntries, sshDraft]);
-  // RDP 는 비밀번호만 쓴다. SSH 용 reusableEntries 를 고치지 않고 따로 둔다 — SSH 결과에 영향이
-  // 갈 여지를 아예 없앤다.
+  // 고를 수 있는 저장된 자격증명. 규칙(종류·인증 방식마다 필요한 것)은 MCP 의 호스트 저장과 같이 쓴다.
+  const reusableEntries = useMemo(
+    () => (sshDraft ? keychainEntries.filter((entry) => canUseSavedCredential(sshDraft, entry)) : []),
+    [keychainEntries, sshDraft],
+  );
   const rdpReusableEntries = useMemo(
-    () =>
-      rdpDraft
-        ? keychainEntries.filter((entry) => entry.kind === 'rdp' && entry.hasPassword)
-        : [],
+    () => (rdpDraft ? keychainEntries.filter((entry) => canUseSavedCredential(rdpDraft, entry)) : []),
     [keychainEntries, rdpDraft],
   );
-  // VNC 는 비밀번호 하나만 쓴다(계정도 키도 없다). SSH·RDP 목록에 섞으면 고를 수 없는 항목만
-  // 늘어난다 — 8자만 유효한 비밀번호라 다른 프로토콜에 쓸 수도 없다.
   const vncReusableEntries = useMemo(
-    () =>
-      vncDraft
-        ? keychainEntries.filter((entry) => entry.kind === 'vnc' && entry.hasPassword)
-        : [],
+    () => (vncDraft ? keychainEntries.filter((entry) => canUseSavedCredential(vncDraft, entry)) : []),
     [keychainEntries, vncDraft],
   );
   /**

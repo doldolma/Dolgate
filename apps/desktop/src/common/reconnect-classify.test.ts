@@ -3,7 +3,7 @@ import {
   classifyReconnect,
   isCoreExitedMessage,
   isRemoteScreenErrorFinal,
-} from "./reconnect-classify";
+} from "@dolssh/shared-core";
 
 describe("classifyReconnect", () => {
   // 거절·취소는 사용자의 결정이다. 자동으로 다시 붙으면 그 결정을 무시하는 셈이고, 실기기에서

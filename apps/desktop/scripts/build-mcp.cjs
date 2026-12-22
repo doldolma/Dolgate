@@ -1,97 +1,82 @@
+// Builds the MCP bridge (services/ssh-core/cmd/dolgate-mcp).
+// Dev: .tmp/mcp/dolgate-mcp (dolgate-mcp.exe on Windows) for this machine.
+// --release (macOS): a universal binary in release/resources/darwin/universal/bin
+// that refuses a server not signed by its own team as Dolgate (this keeps out
+// other users, not code running as the same user). Linux and Windows release
+// bridges are built with ssh-core (build-ssh-core.cjs).
+// The file is replaced in one rename because running bridges and Dolgate
+// start it from that path. Windows does not let a running program's file be
+// replaced, but it can be renamed: the old one moves aside first.
 const fs = require("node:fs"),
   path = require("node:path"),
   { execFileSync } = require("node:child_process");
-if (process.platform !== "darwin") process.exit(0);
 const release = process.argv.includes("--release");
+const linux = process.platform === "linux";
+const windows = process.platform === "win32";
+if (process.platform !== "darwin" && !((linux || windows) && !release))
+  process.exit(0);
+const name = windows ? "dolgate-mcp.exe" : "dolgate-mcp";
 const root = path.resolve(__dirname, "..");
+const service = path.resolve(root, "../../services/ssh-core");
 const out = path.join(
   root,
   release ? "release/resources/darwin/universal/bin" : ".tmp/mcp",
 );
-fs.mkdirSync(out, { recursive: true });
-const tools = Object.entries({
-  get_status: "",
-  list_hosts: "search? group? tag? cursor? limit?",
-  run_command: "hostId command requestId timeout?",
-  list_files: "hostId remotePath search? cursor? limit? requestId?",
-  upload_file: "hostId localPath remotePath requestId",
-  download_file: "hostId remotePath localPath requestId",
-  get_operation: "operationId? requestId?",
-  cancel_operation: "operationId? requestId?",
-}).map(([name, fields]) => {
-  const properties = {},
-    required = [];
-  for (const field of fields.split(" ").filter(Boolean)) {
-    const key = field.replace("?", "");
-    properties[key] = {
-      type: ["limit", "timeout"].includes(key) ? "integer" : "string",
-    };
-    if (key === field) required.push(key);
-  }
-  return {
-    name,
-    description:
-      name === "get_status"
-        ? "Check Dolgate availability. Does not start the app."
+// Security.framework is reached through cgo. Build for the oldest macOS the
+// app supports, not for the macOS of the build machine.
+const minimum = "-mmacosx-version-min=13.0";
+function build(output, arch, flags) {
+  execFileSync("go", ["build", ...flags, "-o", output, "./cmd/dolgate-mcp"], {
+    cwd: service,
+    stdio: "inherit",
+    env: linux
+      ? // Linux needs no cgo: a static binary runs with glibc and musl alike.
+        { ...process.env, CGO_ENABLED: "0", GOOS: "linux", GOARCH: arch }
+      : windows
+        ? { ...process.env, CGO_ENABLED: "0", GOOS: "windows", GOARCH: arch }
         : {
-            list_hosts:
-              "Search accessible SSH hosts. Filter by group, tag or search. Use hostId for operations.",
-            run_command:
-              "Execute once on the host. Timeout in seconds (1-1800, default 60).",
-            list_files:
-              "List a remote directory by absolute path. Page limit 1-500.",
-            upload_file:
-              "Upload one file using absolute paths. Never overwrites.",
-            download_file:
-              "Download one file using absolute paths. Never overwrites.",
-            get_operation: "Poll by operationId or requestId.",
-            cancel_operation: "Stop one operation by operationId or requestId.",
-          }[name] +
-          (fields.includes("requestId") && !name.endsWith("_operation")
-            ? " Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal."
-            : ""),
-    inputSchema: {
-      type: "object",
-      properties,
-      required,
-      additionalProperties: false,
-      ...(name.endsWith("_operation")
-        ? {
-            oneOf: [{ required: ["operationId"] }, { required: ["requestId"] }],
-          }
-        : {}),
-    },
-  };
-});
+          ...process.env,
+          CGO_ENABLED: "1",
+          CGO_CFLAGS: "-O2 -g " + minimum,
+          CGO_LDFLAGS: "-O2 -g " + minimum,
+          GOOS: "darwin",
+          GOARCH: arch,
+        },
+  });
+}
+fs.mkdirSync(out, { recursive: true });
 const temp = fs.mkdtempSync(path.join(out, "build-"));
+const binary = path.join(temp, name);
 try {
-  fs.writeFileSync(
-    path.join(temp, "tools.inc"),
-    "static const unsigned char tools_json[]={" +
-      Buffer.from(JSON.stringify(tools)).join(",") +
-      "};",
-  );
-  execFileSync(
-    "clang",
-    [
-      "-fobjc-arc",
-      "-O2",
-      "-framework",
-      "Foundation",
-      "-framework",
-      "Security",
-      "-I",
-      temp,
-      ...(release
-        ? ["-DRELEASE_BRIDGE", "-arch", "arm64", "-arch", "x86_64"]
-        : []),
-      path.join(root, "native/mcp/main.m"),
-      "-o",
-      path.join(temp, "dolgate-mcp"),
-    ],
-    { stdio: "inherit" },
-  );
-  fs.renameSync(path.join(temp, "dolgate-mcp"), path.join(out, "dolgate-mcp"));
+  if (release) {
+    const parts = ["arm64", "amd64"].map((arch) => {
+      const part = path.join(temp, "dolgate-mcp-" + arch);
+      build(part, arch, [
+        "-trimpath",
+        "-ldflags",
+        "-s -w -X main.releaseBuild=true",
+      ]);
+      return part;
+    });
+    execFileSync("lipo", ["-create", ...parts, "-output", binary], {
+      stdio: "inherit",
+    });
+  } else {
+    build(binary, process.arch === "x64" ? "amd64" : process.arch, []);
+  }
+  const target = path.join(out, name);
+  if (windows && fs.existsSync(target)) {
+    // A bridge an agent still runs holds the file. Moving it aside lets the new one in; the
+    // next build removes the old ones that are no longer running.
+    for (const old of fs.readdirSync(out).filter((file) => file.startsWith(name + ".old-")))
+      try {
+        fs.rmSync(path.join(out, old), { force: true });
+      } catch {
+        // Still running.
+      }
+    fs.renameSync(target, target + ".old-" + Date.now());
+  }
+  fs.renameSync(binary, target);
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }

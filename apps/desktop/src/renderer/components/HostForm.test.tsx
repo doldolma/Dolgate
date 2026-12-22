@@ -1132,6 +1132,41 @@ describe('HostForm RDP credential selection', () => {
     };
   }
 
+  // 고를 수 있는 것은 RDP 자격증명 중 비밀번호가 있는 것뿐이다(규칙은 MCP 의 save_host 와 같이 쓴다).
+  it('offers only RDP credentials that have a password', () => {
+    const entry = (secretRef: string, label: string, extra: Partial<SecretMetadataRecord>) => ({
+      secretRef,
+      label,
+      hasPassword: false,
+      hasPassphrase: false,
+      hasManagedPrivateKey: false,
+      hasCertificate: false,
+      linkedHostCount: 0,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      ...extra,
+    });
+    render(
+      <HostForm
+        host={createRdpHost({ secretRef: null }) as never}
+        keychainEntries={[
+          entry('secret:rdp', 'Win admin', { kind: 'rdp', hasPassword: true }),
+          entry('secret:rdp-empty', 'Win empty', { kind: 'rdp' }),
+          entry('secret:ssh', 'Linux password', { hasPassword: true }),
+          entry('secret:vnc', 'VNC screen', { kind: 'vnc', hasPassword: true }),
+        ]}
+        groupOptions={groupOptions}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '인증 정보' }));
+    const options = screen.getAllByRole('option').map((option) => option.textContent ?? '');
+    expect(options.some((text) => text.includes('Win admin'))).toBe(true);
+    for (const label of ['Win empty', 'Linux password', 'VNC screen']) {
+      expect(options.some((text) => text.includes(label))).toBe(false);
+    }
+  });
+
   it('keeps showing the stored credential even when it is not in the reusable list', () => {
     // kind 가 없는 옛 항목이거나 목록 갱신이 늦은 경우다. 빼 버리면 저장한 것이 풀린 것처럼 보인다.
     render(

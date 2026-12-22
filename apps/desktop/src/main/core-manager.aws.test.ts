@@ -448,6 +448,45 @@ describe("CoreManager AWS SSM sessions", () => {
     }
   });
 
+  // MCP 가 부탁한 연결은 Dolgate 서버를 거치는 SSM 셸이어도 표시가 붙는다 — 소켓이 열리는 때에는 부탁한 요청을
+  // 알 수 없어서 미리 잡아 둔다. 표시가 없으면 MCP 가 붙은 것을 모르고 기다리다 실패하고, 연결은 남는다.
+  it("tags a server-proxy session made for an MCP request", async () => {
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const manager = new CoreManager();
+    const events: unknown[] = [];
+    manager.mcpSessionListeners.add((event) => {
+      events.push(event);
+      return true;
+    });
+    const connectPromise = manager.runWithMcpRequest("req-proxy", () =>
+      manager.connectAwsServerProxySession({
+        serverUrl: "https://sync.example.com",
+        accessToken: "access-token",
+        profileName: "managed-prod",
+        region: "ap-southeast-2",
+        instanceId: "i-mcp",
+        cols: 120,
+        rows: 32,
+        title: "AWS MCP",
+        hostId: "host-proxy-mcp",
+        hostLabel: "AWS MCP",
+      }),
+    );
+    const socket = FakeWebSocket.instances[0]!;
+    await delay(0);
+    socket.open();
+    const { sessionId } = await connectPromise;
+    socket.receive({ type: "ready" });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "connected",
+        requestId: "req-proxy",
+        sessionId,
+      }),
+    );
+    expect(manager.isSessionHidden(sessionId)).toBe(true);
+  });
+
   it("sends a server-proxy startup command once the prompt appears", async () => {
     vi.stubGlobal("WebSocket", FakeWebSocket);
     const manager = new CoreManager();

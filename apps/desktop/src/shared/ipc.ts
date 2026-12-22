@@ -267,6 +267,7 @@ export type CoreCommandType =
   | "portForwardStop"
   | "ssmPortForwardStop"
   | "sftpConnect"
+  | "sftpAttach"
   | "sftpDisconnect"
   | "sftpList"
   | "sftpMkdir"
@@ -566,6 +567,7 @@ export type CoreEventType =
   | "terminalCompletionResult"
   | "hostMetricsResult"
   | "runCommandResult"
+  | "runCommandOutput"
   | "moshState"
   | "agentForwardingStatus"
   | "tmuxAvailable"
@@ -608,6 +610,10 @@ export interface DesktopConnectInput {
    * 붙으면 그 홉 제자리(팀 호스트는 내 자격 증명)에 저장한다.
    */
   jumpSecrets?: Record<string, HostSecretInput>;
+  /**
+   * MCP 가 부탁한 연결이면 그 요청 번호. 연결 과정은 사람이 연 것과 같고, 붙으면 MCP 가 가져가 화면에서 가린다.
+   */
+  mcpRequestId?: string;
 }
 
 /**
@@ -734,7 +740,6 @@ import type {
 export type { AwsSshTunnelStartMessage, WsProxyTarget };
 
 export interface ResolvedCoreConnectPayload {
-  execOnly?: boolean;
   host: string;
   port: number;
   username: string;
@@ -2272,8 +2277,35 @@ export interface DesktopApi {
     onEvent: (listener: (event: UpdateEvent) => void) => () => void;
   };
   settings: {
-    onMcpChanged?: (fn:()=>void)=>()=>void;
+    onMcpChanged?: (fn: () => void) => () => void;
+    /** (예전 메인) 메인이 이 창에 MCP 연결을 부탁한다(사람이 호스트를 눌렀을 때와 같은 연결을 뒤에서 연다). */
+    onMcpOpenConnection?: (fn: (request: import('../common/external-mcp').McpConnectionRequest) => void) => () => void;
+    /** 가져갈 MCP 연결 부탁이 있다 — mcpPendingConnections 로 가져간다. */
+    onMcpConnectionsWaiting?: (fn: () => void) => () => void;
+    /** 메인이 부탁한 연결을 그만둔다. */
+    onMcpCancelConnection?: (fn: (requestId: string) => void) => () => void;
+    /** 아직 아무 창도 가져가지 않은 연결 부탁을 가져간다. */
+    mcpPendingConnections?: () => Promise<import('../common/external-mcp').McpConnectionRequest[]>;
+    /** 연결 탭의 상태(사람을 기다리는 이유)를 알린다. */
+    mcpConnectionState?: (state: import('../common/external-mcp').McpConnectionState) => void;
+    /** 연결이 실패했거나 사용자가 탭을 닫았다고 알린다. */
+    mcpConnectionEnded?: (ended: import('../common/external-mcp').McpConnectionEnded) => void;
+    /** 메인이 이 창에 포트포워딩 규칙을 켜 달라고 한다(사람이 시작을 누른 것과 같다). */
+    onMcpStartPortForward?: (fn: (ruleId: string) => void) => () => void;
+    /** 부탁받은 포트포워딩을 켜지 못했다고 알린다. */
+    mcpPortForwardFailed?: (failed: { ruleId: string; message: string }) => void;
+    /** 요청 창: 지금 묻는 것. */
+    mcpRequestCurrent?: () => Promise<import('../common/external-mcp').McpRequestItem | null>;
+    /** 요청 창: 답한다(닫으면 null). */
+    mcpRequestAnswer?: (id: string, answer: import('../common/external-mcp').McpRequestAnswer | null) => Promise<void>;
+    onMcpRequestChanged?: (fn: () => void) => () => void;
+    /** 요청 창: 내용에 맞는 높이를 알린다. */
+    mcpRequestFit?: (height: number) => void;
     mcpJobs?: (action?: import('../common/external-mcp').McpControl) => Promise<import('../common/external-mcp').McpRow[]>;
+    /** 배지·제목 표시줄용 요약. 설정 파일을 읽지 않아 변경 알림마다 불러도 된다. */
+    mcpSummary?: () => Promise<import('../common/external-mcp').McpSummary | null>;
+    /** 수동 등록용 설정을 저장 창으로 파일에 쓴다. 내용은 메인이 만든다. */
+    mcpSaveConfig?: (format: import('../common/external-mcp').McpConfigFormat) => Promise<import('../common/external-mcp').McpSaveConfigResult>;
     mcp?: (action: import('../common/external-mcp').McpAction) => Promise<import('../common/external-mcp').McpSettings | null>;
     get: () => Promise<AppSettings>;
     update: (input: Partial<AppSettings>) => Promise<AppSettings>;
@@ -2556,6 +2588,8 @@ export interface DesktopApi {
   sftp: {
     /** 그 홉의 자격 증명을 넣어야 붙으면(없음·점프 홉 거절) 오류 대신 그 홉을 알린다. */
     connect: (input: DesktopSftpConnectInput) => Promise<SftpEndpointSummary | CredentialsNeededResult>;
+    /** 열린 터미널 세션의 SSH 연결 위에 SFTP 를 연다(다시 로그인하지 않는다). SSH 연결이 없는 세션이면 실패한다. */
+    attach: (input: { sessionId: string; endpointId: string }) => Promise<SftpEndpointSummary>;
     disconnect: (endpointId: string) => Promise<void>;
     list: (input: SftpListInput) => Promise<DirectoryListing>;
     mkdir: (input: SftpMkdirInput) => Promise<void>;

@@ -87,8 +87,74 @@ export function buildSettingsBridge(
   ipcRenderer: IpcRenderer,
 ): DesktopApi["settings"] {
   return {
-    onMcpChanged: (fn)=>{const receive=()=>fn();ipcRenderer.on(ipcChannels.settings.mcpChanged,receive);return ()=>{ipcRenderer.removeListener(ipcChannels.settings.mcpChanged,receive)}},
+    onMcpChanged: (fn) => {
+      const receive = () => fn();
+      ipcRenderer.on(ipcChannels.settings.mcpChanged, receive);
+      return () => {
+        ipcRenderer.removeListener(ipcChannels.settings.mcpChanged, receive);
+      };
+    },
     mcpJobs: (action) => ipcRenderer.invoke(ipcChannels.settings.mcpJobs, action),
+    mcpSummary: () => ipcRenderer.invoke(ipcChannels.settings.mcpSummary),
+    onMcpOpenConnection: (fn) => {
+      const receive = (_event: unknown, request: unknown) => {
+        const value = request as { requestId?: unknown; hostId?: unknown } | null;
+        if (typeof value?.requestId === "string" && typeof value.hostId === "string")
+          fn({ requestId: value.requestId, hostId: value.hostId });
+      };
+      ipcRenderer.on(ipcChannels.settings.mcpOpenConnection, receive);
+      return () => {
+        ipcRenderer.removeListener(ipcChannels.settings.mcpOpenConnection, receive);
+      };
+    },
+    onMcpConnectionsWaiting: (fn) => {
+      const receive = () => fn();
+      ipcRenderer.on(ipcChannels.settings.mcpConnectionsWaiting, receive);
+      return () => {
+        ipcRenderer.removeListener(ipcChannels.settings.mcpConnectionsWaiting, receive);
+      };
+    },
+    onMcpCancelConnection: (fn) => {
+      const receive = (_event: unknown, requestId: unknown) => {
+        if (typeof requestId === "string") fn(requestId);
+      };
+      ipcRenderer.on(ipcChannels.settings.mcpCancelConnection, receive);
+      return () => {
+        ipcRenderer.removeListener(ipcChannels.settings.mcpCancelConnection, receive);
+      };
+    },
+    mcpPendingConnections: () =>
+      ipcRenderer.invoke(ipcChannels.settings.mcpPendingConnections),
+    mcpConnectionState: (state) =>
+      ipcRenderer.send(ipcChannels.settings.mcpConnectionState, state),
+    mcpConnectionEnded: (ended) =>
+      ipcRenderer.send(ipcChannels.settings.mcpConnectionEnded, ended),
+    onMcpStartPortForward: (fn) => {
+      const receive = (_event: unknown, ruleId: unknown) => {
+        if (typeof ruleId === "string") fn(ruleId);
+      };
+      ipcRenderer.on(ipcChannels.settings.mcpStartPortForward, receive);
+      return () => {
+        ipcRenderer.removeListener(ipcChannels.settings.mcpStartPortForward, receive);
+      };
+    },
+    mcpPortForwardFailed: (failed) =>
+      ipcRenderer.send(ipcChannels.settings.mcpPortForwardFailed, failed),
+    mcpRequestCurrent: () =>
+      ipcRenderer.invoke(ipcChannels.settings.mcpRequestCurrent),
+    mcpRequestAnswer: (id, answer) =>
+      ipcRenderer.invoke(ipcChannels.settings.mcpRequestAnswer, id, answer),
+    onMcpRequestChanged: (fn) => {
+      const receive = () => fn();
+      ipcRenderer.on(ipcChannels.settings.mcpRequestChanged, receive);
+      return () => {
+        ipcRenderer.removeListener(ipcChannels.settings.mcpRequestChanged, receive);
+      };
+    },
+    mcpRequestFit: (height) =>
+      ipcRenderer.send(ipcChannels.settings.mcpRequestFit, height),
+    mcpSaveConfig: (format) =>
+      ipcRenderer.invoke(ipcChannels.settings.mcpSaveConfig, format),
     mcp: (action) => ipcRenderer.invoke(ipcChannels.settings.mcp, action),
     get: () => ipcRenderer.invoke(ipcChannels.settings.get),
     update: (input) => ipcRenderer.invoke(ipcChannels.settings.update, input),

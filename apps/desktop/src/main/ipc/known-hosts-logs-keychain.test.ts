@@ -653,6 +653,22 @@ describe('team vault saved credentials and host keys', () => {
     expect(ctx.queueSync).toHaveBeenCalledTimes(1);
   });
 
+  // 보기만 하는 팀의 것은 지움 기록을 남기기 전에 거절한다. 같이 고른 개인 것도 지우지 않는다(전부 아니면 아무것도).
+  it('refuses to remove a credential or host key of a team the user can only view, before recording anything', async () => {
+    const { ctx, team } = createTeamContext();
+    vi.spyOn(ctx.vaults, 'canEditVault').mockImplementation((vaultId: unknown) => vaultId !== 'team-1');
+
+    await expect(invoke(ipcChannels.keychain.remove, ['secret:personal', 'secret:team'])).rejects.toThrow();
+    expect(team.syncOutbox.upsertDeletions).not.toHaveBeenCalled();
+    expect(team.secrets.remove).not.toHaveBeenCalled();
+    expect(ctx.syncOutbox.upsertDeletions).not.toHaveBeenCalled();
+    expect(ctx.secretStore.remove).not.toHaveBeenCalled();
+
+    await expect(invoke(ipcChannels.knownHosts.remove, 'kh-team')).rejects.toThrow();
+    expect(team.syncOutbox.upsertDeletion).not.toHaveBeenCalled();
+    expect(team.knownHosts.remove).not.toHaveBeenCalled();
+  });
+
   it('removes a team host key from the team, a personal one from the personal vault', async () => {
     const { ctx, team } = createTeamContext();
 

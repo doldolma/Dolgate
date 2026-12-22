@@ -9,6 +9,12 @@ import type { HostBrowserModel } from './useHostBrowser';
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
+// 푸터 항목은 OS 마다 다르다(macOS·Linux 는 MCP, Windows 는 Snippets). jsdom 은 시험을 돌린 OS 를
+// 따라가므로 Windows 로 고정한다.
+vi.mock('../../store/utils/settings', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../store/utils/settings')>()),
+  detectRendererPlatform: () => 'win32',
+}));
 
 // 푸터만 검사한다. 목록·그룹 트리는 이 테스트의 관심이 아니라 비워 둔다.
 const model = () =>
@@ -87,7 +93,8 @@ describe('HomeSidebar 의 포트 포워딩 배지', () => {
         workspaceCount={0}
         favoriteWorkspaceCount={0}
       />);
-    for (const name of ['Snippets', 'Logs', 'Settings']) {
+    // Windows 에도 MCP 가 있다(에이전트 수 배지는 연결된 에이전트가 있을 때만).
+    for (const name of ['MCP', 'Logs', 'Settings']) {
       expect(screen.getByRole('button', { name }).textContent).toBe('');
     }
   });

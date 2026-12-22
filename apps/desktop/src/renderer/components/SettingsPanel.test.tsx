@@ -434,13 +434,22 @@ describe('SettingsPanel', () => {
     expect(screen.queryByRole('tab', { name: 'Teams' })).toBeNull();
   });
 
+  // 스니펫은 홈의 독립 메뉴였다가 설정 안으로 들어왔다(MCP 가 그 자리를 쓴다) — AI 다음, 팀·계정 앞이다.
   it('puts the Teams tab right before Account when teams can be used', () => {
     const { onSelectSection } = renderSettingsPanel({ teamsAvailable: true });
     const tabs = screen.getAllByRole('tab').map((tab) => tab.textContent);
-    expect(tabs.slice(-3)).toEqual(['AI', 'Teams', 'Account']);
+    expect(tabs.slice(-4)).toEqual(['AI', 'Snippets', 'Teams', 'Account']);
 
     fireEvent.click(screen.getByRole('tab', { name: 'Teams' }));
     expect(onSelectSection).toHaveBeenCalledWith('teams');
+  });
+
+  it('shows the snippets screen the shell hands in only on the Snippets tab', () => {
+    renderSettingsPanel({
+      activeSection: 'snippets',
+      snippetsPanel: <p>snippets screen</p>,
+    });
+    expect(screen.getByText('snippets screen')).toBeInTheDocument();
   });
 
   it('moves off the Teams tab when teams can no longer be used', () => {

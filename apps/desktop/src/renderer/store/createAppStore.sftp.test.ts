@@ -1049,6 +1049,69 @@ describe("createAppStore sftp", () => {
     expect(api.sftp.connect).toHaveBeenCalled();
   });
 
+  // 터미널에 끌어다 놓으면 그 터미널의 연결 위에서 SFTP 를 연다 — 다시 로그인하지 않아 OTP 호스트도 된다. 그 위에서
+  // 열 수 없는 연결(mosh·SSM 셸)은 예전처럼 따로 연결한다.
+  it("opens drop uploads on the terminal's own connection and falls back to a separate one", async () => {
+    const api = createMockApi();
+    const droppedPath = "/Users/tester/Drop/app.log";
+    api.files.getParentPath = vi.fn().mockResolvedValue("/Users/tester/Drop");
+    api.files.list = vi.fn().mockResolvedValue({
+      path: "/Users/tester/Drop",
+      entries: [
+        {
+          name: "app.log",
+          path: droppedPath,
+          isDirectory: false,
+          size: 42,
+          mtime: "2025-01-01T00:00:00.000Z",
+          kind: "file",
+          permissions: "rw-r--r--",
+        },
+      ],
+    });
+    api.sftp.attach = vi.fn().mockResolvedValue({
+      id: "attached",
+      kind: "remote",
+      hostId: "host-1",
+      title: "Host",
+      path: "/home/me",
+      connectedAt: "2025-01-01T00:00:00.000Z",
+      sudoStatus: "unknown",
+    });
+    const store = createAppStore(api);
+    await store.getState().bootstrap();
+
+    const drop = (sessionId: string) =>
+      store.getState().uploadLocalFilesToHost({
+        hostId: "host-1",
+        sessionId,
+        targetPath: "/srv/app",
+        localPaths: [droppedPath],
+      });
+    expect(await drop("session-9")).toMatchObject({ ok: true });
+    expect(api.sftp.attach).toHaveBeenCalledWith({
+      sessionId: "session-9",
+      endpointId: expect.any(String),
+    });
+    expect(api.sftp.connect).not.toHaveBeenCalled();
+    expect(api.sftp.startTransfer).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        target: { kind: "remote", endpointId: "attached", path: "/srv/app" },
+      }),
+    );
+    // 같은 터미널에 또 놓으면 열어 둔 것을 쓴다.
+    await drop("session-9");
+    expect(api.sftp.attach).toHaveBeenCalledOnce();
+
+    // 그 위에서 열 수 없는 연결이면 따로 연결한다.
+    vi.mocked(api.sftp.attach).mockRejectedValueOnce(new Error("no SSH connection"));
+    expect(await drop("mosh-1")).toMatchObject({ ok: true });
+    expect(api.sftp.connect).toHaveBeenCalledWith({
+      hostId: "host-1",
+      endpointId: expect.any(String),
+    });
+  });
+
   it("prompts for AWS host-key trust before terminal SFTP upload and resumes after trust", async () => {
     const api = createMockApi();
     const awsHost = createAwsEc2Host();

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import {
   getAwsEc2HostSshPort,
+  hostRecordToDraft,
   inferAwsSftpDiagnosticReasonCode,
   isAwsEc2HostRecord,
 } from "@shared";
@@ -24,6 +25,7 @@ import { t } from "../../i18n";
 import { getAwsSftpDiagnosticMessage } from "../../../common/aws-diagnostics";
 import { logMessage } from "../../activity-log-message";
 import { getAwsEc2SftpDisabledMessage } from '../../../common/shared-messages';
+import { Fault } from "../../external-mcp/operations";
 
 type AwsSftpStageErrorOptions = {
   reasonCode?: AwsSftpDiagnosticReasonCode;
@@ -112,29 +114,13 @@ export function createAwsSftpCoordinator(deps: {
     AwsSftpPreflightCacheEntry
   >();
 
+  // 지금 레코드를 그대로 옮긴 입력에 바꿀 값만 덮는다(공용 변환). 필드를 나열해 옮기던 때는 시작 명령·에이전트 포워딩을
+  // 빠뜨려서, AWS 정보를 새로 읽을 때마다 그 설정이 지워졌다.
   const toAwsHostDraft = (
     host: AwsEc2HostRecord,
     overrides: Partial<Extract<HostDraft, { kind: "aws-ec2" }>> = {},
   ): Extract<HostDraft, { kind: "aws-ec2" }> => ({
-    kind: "aws-ec2",
-    label: host.label,
-    groupName: host.groupName ?? "",
-    tags: host.tags ?? [],
-    terminalThemeId: host.terminalThemeId ?? null,
-    awsProfileId: host.awsProfileId ?? null,
-    awsProfileName: host.awsProfileName,
-    awsRegion: host.awsRegion,
-    awsInstanceId: host.awsInstanceId,
-    awsAvailabilityZone: host.awsAvailabilityZone ?? null,
-    awsInstanceName: host.awsInstanceName ?? null,
-    awsPlatform: host.awsPlatform ?? null,
-    awsPrivateIp: host.awsPrivateIp ?? null,
-    awsState: host.awsState ?? null,
-    awsSshUsername: host.awsSshUsername ?? null,
-    awsSshPort: host.awsSshPort ?? null,
-    awsSshMetadataStatus: host.awsSshMetadataStatus ?? null,
-    awsSshMetadataError: host.awsSshMetadataError ?? null,
-    awsSsmServerProxyEnabled: host.awsSsmServerProxyEnabled === true,
+    ...(hostRecordToDraft(host) as Extract<HostDraft, { kind: "aws-ec2" }>),
     ...overrides,
   });
 
@@ -316,7 +302,9 @@ export function createAwsSftpCoordinator(deps: {
       diagnosticId: diagnostic?.diagnosticId,
       details: diagnostic?.details,
     });
-    return formatted;
+    // MCP 가 정한 이유(호스트 키 거절 등)는 감싸지 않고 돌려준다. 일반 Error 로 감싸면 에이전트는
+    // execution_failed 만 받는다 — 명령 실행 쪽(aws-ec2-ssh-over-ssm)은 이미 그대로 넘긴다.
+    return input.error instanceof Fault ? input.error : formatted;
   };
 
   const hydrateHostForSftp = async (

@@ -46,7 +46,7 @@ import type {
   VaultCacheOwner,
   VaultKdfDescriptor,
 } from '@dolssh/shared-core';
-// 그룹 트리 변형 규칙. 데스크톱 메인도 같은 함수를 쓴다 — 두 벌이 되면 같은 그룹을 폰에서
+// 그룹 트리 변형과 호스트 지우기 규칙. 데스크톱 메인도 같은 함수를 쓴다 — 두 벌이 되면 같은 그룹을 폰에서
 // 지운 것과 PC 에서 지운 것이 다른 결과를 낳는다.
 import {
   LEGACY_TOLERATED_HOST_KINDS,
@@ -54,6 +54,7 @@ import {
   createGroupIn,
   findExistingQuickSshHost,
   removeGroupFrom,
+  removeHostsFrom,
   renameGroupIn,
 } from '@dolssh/shared-core';
 import { enqueueManySyncOutbox, type SyncOutboxEntry } from '../lib/sync-outbox';
@@ -9879,14 +9880,23 @@ export const useMobileAppStore = create<MobileAppState>()(
           // **로컬 먼저.** 오프라인이어도 지워지고, 큐가 다음 기회에 서버로 나른다. 지운 시각도
           // 그 레코드의 앞선 시각보다 뒤로 — 시계가 빠른 다른 기기가 쓴 레코드라면 그대로 적은
           // 지움은 서버가 받지 않아 되살아난다.
-          const deletedAt = writeTimeAfter(
-            new Date().toISOString(),
-            host.updatedAt,
+          const timestamp = new Date().toISOString();
+          const deletedAt = writeTimeAfter(timestamp, host.updatedAt);
+          // 지우는 규칙은 데스크톱과 같은 것이다(removeHostsFrom) — 남은 호스트의 점프 호스트 목록에서도 빼고, 그렇게
+          // 바뀐 호스트에는 바뀐 시각을 찍는다. 올리기는 바뀐 시각으로 고친 것을 세므로 지움과 함께 올라간다(안 올리면
+          // 다른 기기는 지운 호스트를 계속 가리킨다).
+          const before = get().hosts;
+          const next = settleStampedRecords(
+            removeHostsFrom(before, [hostId], timestamp),
+            before,
+            timestamp,
           );
-          const nextHosts = get().hosts.filter(item => item.id !== hostId);
           set({
-            hosts: nextHosts,
-            secretMetadata: deriveSecretMetadata(nextHosts, get().secretsByRef),
+            hosts: next.records,
+            secretMetadata: deriveSecretMetadata(
+              next.records,
+              get().secretsByRef,
+            ),
           });
           enqueueAndDrain([
             { kind: 'hosts', id: hostId, op: 'delete', deletedAt },

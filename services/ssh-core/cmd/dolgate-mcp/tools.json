@@ -1,0 +1,560 @@
+{
+  "instructions": "Use Dolgate for non-interactive SSH commands and SFTP. Check get_status first. If not ready, follow nextStep and ask the user to resolve approval or authentication in Dolgate. Find the intended personal or team host with list_hosts and use its hostId. Ask if ambiguous. Commands do not share shell state. For root, set sudo:true on run_command. If a result says truncated, narrow the output with head, tail or grep and run again. Use a fresh requestId per intent. After a lost response look up the original requestId with get_operation and reuse it for any retry. Poll pending operations by operationId with backoff; while a command runs, pass the previous output.cursor as outputCursor to read only its new output. For waiting_auth tell the user what nextStep says (Dolgate shows the prompt in its window); the operation continues by itself. When connecting fails, failure gives the cause (code), the stage that failed, retry (later, credentials, user, settings or no), the jump host that failed and, for hosts behind a tailnet, the tailnet state. Never automatically repeat unknown or expired outcomes. Cancelling asks the remote command to stop: state cancelled means it stopped, unknown means it may still be running. Call list_files without remotePath to discover sftpHome, which may differ from shell HOME. Use absolute localPath on the Dolgate computer and remotePath on the host. Transfers never overwrite existing files. port_forward runs the user's saved port forwards; save_host, save_group, snippet and port_forward save change the user's saved data, which syncs to their other devices. delete_host and delete_group delete it on all their devices, and Dolgate cannot undo that.",
+  "tools": [
+    {
+      "name": "get_status",
+      "description": "Check Dolgate availability. Does not start the app.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_hosts",
+      "description": "Search hosts saved in Dolgate. capabilities lists the tools that work on each host. Filter by group, tag or search. Use hostId for operations; vault and vaultId tell personal and team hosts apart.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "search": {
+            "type": "string",
+            "description": "Text to match in the listing."
+          },
+          "group": {
+            "type": "string",
+            "description": "Host group filter."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Host tag filter."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from the preceding page with identical filters."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum entries to return per page."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_host",
+      "description": "Read one saved host's settings, in the shape save_host takes. Saved secrets are never shown: credentials gives the credentialId of the saved credential the host uses and says only whether a password, private key, passphrase or certificate is saved.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Exact ID returned by list_hosts."
+          }
+        },
+        "required": [
+          "hostId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "run_command",
+      "description": "Run one non-interactive command on an SSH host saved in Dolgate. To run it as root, set sudo:true instead of writing sudo in command. On mosh or AWS SSM shell connections the command is typed into a terminal: stdout holds stdout and stderr together, and the exit code may be unknown. Timeout in seconds (1-1800, default 60). truncated:true means the output was cut. While it runs, replies carry output (what it printed so far, whole lines) with a cursor for get_operation. Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Exact ID returned by list_hosts."
+          },
+          "command": {
+            "type": "string",
+            "description": "Non-interactive shell command on the remote host."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "Command timeout in seconds (1–1800, default 60)."
+          },
+          "sudo": {
+            "type": "boolean",
+            "description": "Run the whole command as root. Dolgate tries sudo without a password first, then the password this host signs in with. If sudo still needs a password, Dolgate asks the user for it in a small window and the operation waits (waiting_auth, reason sudo_password) until they answer. On mosh or AWS SSM shell connections only sudo without a password works. Do not also write sudo in command."
+          }
+        },
+        "required": [
+          "hostId",
+          "command",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_files",
+      "description": "Omit remotePath to discover the SFTP home, or list an absolute SFTP path. Page limit 1-500. Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Exact ID returned by list_hosts."
+          },
+          "remotePath": {
+            "type": "string",
+            "description": "Omit to list the SFTP home. Otherwise an absolute SFTP path; it may differ from shell paths."
+          },
+          "search": {
+            "type": "string",
+            "description": "Text to match in the listing."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from the preceding page with identical filters."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum entries to return per page."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "hostId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "upload_file",
+      "description": "Upload one file using absolute paths. Never overwrites. Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Exact ID returned by list_hosts."
+          },
+          "localPath": {
+            "type": "string",
+            "description": "Absolute file path on the Dolgate computer."
+          },
+          "remotePath": {
+            "type": "string",
+            "description": "Absolute path on the remote host."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "hostId",
+          "localPath",
+          "remotePath",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "download_file",
+      "description": "Download one file using absolute paths. Never overwrites. Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Exact ID returned by list_hosts."
+          },
+          "remotePath": {
+            "type": "string",
+            "description": "Absolute path on the remote host."
+          },
+          "localPath": {
+            "type": "string",
+            "description": "Absolute file path on the Dolgate computer."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "hostId",
+          "remotePath",
+          "localPath",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_operation",
+      "description": "Poll by operationId or requestId. While a command runs, output holds what it printed so far (stdout, stderr, cursor); skipped counts characters you missed and more:true means more is ready now. Transfers report bytesCompleted and bytesTotal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "description": "ID returned by a previous operation."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          },
+          "outputCursor": {
+            "type": "string",
+            "description": "output.cursor from the previous reply, to get only output printed after it."
+          }
+        },
+        "required": [],
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "operationId"
+            ]
+          },
+          {
+            "required": [
+              "requestId"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "cancel_operation",
+      "description": "Stop one operation by operationId or requestId.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "description": "ID returned by a previous operation."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [],
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "operationId"
+            ]
+          },
+          {
+            "required": [
+              "requestId"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "list_port_forwards",
+      "description": "List saved port forward rules (ssh, aws-ssm for EC2, ecs-task, container) with their current runtime state. Each rule has the fields port_forward save takes.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Only rules of this host."
+          },
+          "search": {
+            "type": "string",
+            "description": "Text to match in the listing."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from the preceding page with identical filters."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum entries to return per page."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "port_forward",
+      "description": "Start, stop, save or delete a saved port forward rule, as the user would in Dolgate. start waits until it runs; if Dolgate needs the user (password, sign-in code, host key, AWS sign-in) it shows them the prompt and the operation waits (waiting_auth). A started forward keeps running until stopped or Dolgate quits. save creates a rule (no ruleId) or changes only the given fields of one; changes sync to the user's other devices. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "start",
+              "stop",
+              "save",
+              "delete"
+            ],
+            "description": "What to do."
+          },
+          "ruleId": {
+            "type": "string",
+            "description": "ruleId from list_port_forwards. Required except to save a new rule."
+          },
+          "rule": {
+            "type": "object",
+            "description": "Fields to save: label, hostId, transport (ssh, aws-ssm, ecs-task or container), bindAddress, bindPort. ssh: mode (local, remote or dynamic), targetHost, targetPort. aws-ssm: targetKind (instance-port or remote-host), targetPort, remoteHost. ecs-task: serviceName, containerName, targetPort. container: containerId, containerName, containerRuntime (docker or podman), networkName, targetPort."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "action",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "save_host",
+      "description": "Create a host (no hostId) or change only the given fields of one, with the same rules as Dolgate's host form. host.kind is ssh, aws-ec2, aws-ecs, warpgate-ssh, serial, rdp or vnc; get_host of a similar host shows the fields. Credentials go in host too: ssh takes password, privateKey (PEM text), passphrase and certificate; rdp and vnc take username, domain and password. Dolgate keeps them in its secret store and never shows them again (get_host only says which are saved); omit them to keep the saved ones. New values make a new saved credential. To use one that is already saved instead, give host.credentialId from list_credentials: it must be in the host's vault and fit the host as in the form (ssh password authentication needs a saved password, privateKey a saved key, certificate a saved key and certificate; rdp and vnc need a credential of their kind with a password). Give credentialId or new values, not both. Changes sync to the user's other devices. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Host to change. Omit to create one."
+          },
+          "vaultId": {
+            "type": "string",
+            "description": "Vault for a new host: personal (default), or a team's vaultId from list_hosts."
+          },
+          "host": {
+            "type": "object",
+            "description": "Host fields to save, plus credentials: for ssh password, privateKey (PEM text), passphrase and certificate; for rdp and vnc username, domain and password. Or credentialId from list_credentials to use a saved credential."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "host",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "delete_host",
+      "description": "Delete saved hosts, as the user would in Dolgate. Saved credentials that only these hosts used are deleted with them; ones other hosts still use stay. Other hosts stop using a deleted host as a jump host. If any hostId is unknown, or the user can only view a team vault, nothing is deleted. This deletes on all the user's devices and Dolgate cannot undo it, so be sure the user wants it. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Exact IDs returned by list_hosts, 1 to 100."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "hostIds",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_credentials",
+      "description": "List saved credentials in each vault, for save_host's host.credentialId. Secrets are never shown: password, privateKey, passphrase and certificate say only whether each is saved. kind is ssh, rdp or vnc; linkedHosts is how many hosts use it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vaultId": {
+            "type": "string",
+            "description": "personal, or a team's vaultId from list_hosts."
+          },
+          "search": {
+            "type": "string",
+            "description": "Text to match in the listing."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from the preceding page with identical filters."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum entries to return per page."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_groups",
+      "description": "List host groups by path (for example prod/web) in each vault.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vaultId": {
+            "type": "string",
+            "description": "personal, or a team's vaultId from list_hosts."
+          },
+          "search": {
+            "type": "string",
+            "description": "Text to match in the listing."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "save_group",
+      "description": "Create a group (newPath only) or rename or move one (path to newPath); its hosts and subgroups follow. Changes sync to the user's other devices. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vaultId": {
+            "type": "string",
+            "description": "personal, or a team's vaultId from list_hosts."
+          },
+          "path": {
+            "type": "string",
+            "description": "Current path of the group to rename or move. Omit to create newPath."
+          },
+          "newPath": {
+            "type": "string",
+            "description": "New group path, for example prod/web."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "newPath",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "delete_group",
+      "description": "Delete a host group, as the user would in Dolgate. mode reparent-descendants (default) deletes only the group and moves its hosts and subgroups up one level; delete-subtree also deletes its subgroups and every host in them, with the saved credentials only those hosts used; other hosts stop using those hosts as jump hosts. If the user can only view the team vault, nothing changes. This deletes on all the user's devices and Dolgate cannot undo it, so be sure the user wants it. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vaultId": {
+            "type": "string",
+            "description": "personal (default), or a team's vaultId from list_hosts."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path of the group to delete, from list_groups."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "reparent-descendants",
+              "delete-subtree"
+            ],
+            "description": "reparent-descendants (default) keeps its hosts and subgroups; delete-subtree deletes them too."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "path",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_snippets",
+      "description": "List saved command snippets (label, command, keyword). {{name}} in a command is a variable to fill in before running it with run_command.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vaultId": {
+            "type": "string",
+            "description": "personal, or a team's vaultId from list_hosts."
+          },
+          "search": {
+            "type": "string",
+            "description": "Text to match in the listing."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "nextCursor from the preceding page with identical filters."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum entries to return per page."
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "snippet",
+      "description": "Save a snippet (no snippetId creates one; otherwise only the given fields change) or delete one. Changes sync to the user's other devices. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "save",
+              "delete"
+            ],
+            "description": "What to do."
+          },
+          "snippetId": {
+            "type": "string",
+            "description": "snippetId from list_snippets. Required except to save a new snippet."
+          },
+          "vaultId": {
+            "type": "string",
+            "description": "Vault for a new snippet: personal (default), or a team's vaultId."
+          },
+          "snippet": {
+            "type": "object",
+            "description": "Fields to save: label, command, keyword."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Stable ID for one intent, reused for retries."
+          }
+        },
+        "required": [
+          "action",
+          "requestId"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

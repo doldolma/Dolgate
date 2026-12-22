@@ -6,6 +6,7 @@ import type {
   TeamHostCredentials,
   TeamMemberPrefsStore,
 } from "./team-member-prefs";
+import { TeamVaultReadOnlyError } from "./vault-root";
 import {
   createVaultCatalog,
   PERSONAL_VAULT_ID,
@@ -274,6 +275,35 @@ describe("createVaultCatalog", () => {
       expect(team1.hosts.removeMany).toHaveBeenCalledWith(["team-dup"]);
       expect(team2.hosts.removeMany).toHaveBeenCalledTimes(1);
       expect(team2.hosts.removeMany).toHaveBeenCalledWith(["team-2-only"]);
+    });
+
+    // 지움 기록은 권한을 보지 않고 쓰인다. 기록을 먼저 남기는 삭제는 그 앞에서 권한을 본다 — 보기만 하는 팀이 섞이면
+    // 아무것도 지우지 않고 기록도 남기지 않는다.
+    it("refuses hosts and a workspace of a team the user can only view, before recording anything", () => {
+      const personal = createRepositories([createHost("mine", "mine")]);
+      const team = createTeam([createHost("team-host", "team")], { workspaces: [createWorkspace("ws-t")] });
+      const teamWorkspaces = team.savedWorkspaces as unknown as Record<string, unknown>;
+      teamWorkspaces.remove = vi.fn();
+      const teamOutbox = { upsertDeletion: vi.fn(), upsertDeletions: vi.fn() };
+      (team as unknown as Record<string, unknown>).syncOutbox = teamOutbox;
+      const catalog = createVaultCatalog(asScope(personal), {
+        ...createTeams({ "team-1": asTeam(team) }),
+        canEdit: () => false,
+      });
+
+      expect(() => catalog.removeHosts(["mine", "team-host"])).toThrow(TeamVaultReadOnlyError);
+      expect(personal.syncOutbox.upsertDeletions).not.toHaveBeenCalled();
+      expect(personal.hosts.removeMany).not.toHaveBeenCalled();
+      expect(teamOutbox.upsertDeletions).not.toHaveBeenCalled();
+      expect(team.hosts.removeMany).not.toHaveBeenCalled();
+
+      expect(() => catalog.removeWorkspace("ws-t")).toThrow(TeamVaultReadOnlyError);
+      expect(teamOutbox.upsertDeletion).not.toHaveBeenCalled();
+      expect(teamWorkspaces.remove).not.toHaveBeenCalled();
+
+      // 개인 것만 지우면 그대로 지운다.
+      catalog.removeHosts(["mine"]);
+      expect(personal.hosts.removeMany).toHaveBeenCalledWith(["mine"]);
     });
 
     it("follows teams coming and going and reuses one scope per team", () => {

@@ -11,6 +11,7 @@ const {
   createContentFingerprint,
   ensureSshCoreDevBuild,
   getDevBuildMarkerPath,
+  getRequiredOutputNames,
   getTargetRoot,
   readLockOwnerPid,
   resolveDevBuildTarget,
@@ -361,6 +362,18 @@ test("skips unsupported platforms", async () => {
   } finally {
     await cleanupFixture(fixture);
   }
+});
+
+test("expects the MCP bridge among the linux outputs", () => {
+  assert.deepEqual(getRequiredOutputNames({ platform: "linux", arch: "arm64" }), [
+    "ssh-core",
+    "dolgate-dns-helper",
+    "dolgate-mcp",
+  ]);
+  assert.deepEqual(getRequiredOutputNames({ platform: "darwin", arch: "universal" }), [
+    "ssh-core",
+    "dolgate-dns-helper",
+  ]);
 });
 
 test("resolves the linux dev target from the host arch", () => {

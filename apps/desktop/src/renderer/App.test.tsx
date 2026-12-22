@@ -26,6 +26,8 @@ vi.mock('./store/appStore', () => ({
   },
   appStore: {
     setState: mocks.appStoreSetState,
+    getState: () => mocks.storeState,
+    subscribe: () => () => undefined,
   },
 }));
 

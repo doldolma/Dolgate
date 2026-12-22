@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,6 +118,8 @@ type serialSessionManager interface {
 
 type sftpService interface {
 	Connect(endpointID, requestID string, payload coretypes.SFTPConnectPayload) error
+	// Attach 는 열린 SSH 연결 위에 SFTP 를 연다(세션이 닫히면 closed 가 닫힌다).
+	Attach(endpointID, requestID string, client *ssh.Client, closed <-chan struct{}) error
 	Disconnect(endpointID, requestID string) error
 	CancelInFlight(endpointID string)
 	SetHostKeyTrustPrompt(prompt func(ctx context.Context, correlation hostkeytrust.Correlation) sshconn.HostKeyTrustFunc)
@@ -741,7 +744,8 @@ func (runtime *Runtime) CollectHostMetrics(
 }
 
 // Register before dispatch so a cancellation in the next frame cannot race startup.
-func (runtime *Runtime) StartCommand(sessionID, id, command string, timeout int) {
+// payload.Sudo 면 명령 전체를 root 로 돌린다(SSH 세션만 — rootCommandRunner).
+func (runtime *Runtime) StartCommand(sessionID, id string, payload coretypes.RunCommandPayload) {
 	ctx, cancel := context.WithCancel(context.Background())
 	key := [2]string{sessionID, id}
 	if _, exists := runtime.commands.LoadOrStore(key, cancel); exists {
@@ -751,7 +755,7 @@ func (runtime *Runtime) StartCommand(sessionID, id, command string, timeout int)
 	go func() {
 		defer runtime.commands.Delete(key)
 		defer cancel()
-		_ = runtime.runCommand(ctx, sessionID, id, command, timeout)
+		_ = runtime.runCommand(ctx, sessionID, id, payload)
 	}()
 }
 func (runtime *Runtime) CancelCommand(sessionID, id string) {
@@ -767,29 +771,77 @@ func (runtime *Runtime) CancelCommand(sessionID, id string) {
 // 결과 payload 로 지원하지 않는다고 알린다. RunCompletionQuery 와 같이 best-effort 이며
 // 터미널을 내리는 세션 오류는 절대 올리지 않는다.
 func (runtime *Runtime) RunCommand(sessionID, requestID, command string, timeoutMs int) error {
-	return runtime.runCommand(context.Background(), sessionID, requestID, command, timeoutMs)
+	return runtime.runCommand(context.Background(), sessionID, requestID, coretypes.RunCommandPayload{Command: command, TimeoutMs: timeoutMs})
 }
-func (runtime *Runtime) runCommand(ctx context.Context, sessionID, requestID, command string, timeoutMs int) error {
+
+// hostCommandResultRunner 는 run_command 를 취소할 수 있고, 상한을 넘은 스트림의 끝부분과 실제 전체
+// 길이까지 돌려주는 매니저다(SSH). 이것이 없는 매니저(로컬 셸 등)는 RunHostCommand 로 앞부분과 합친
+// truncated 만 준다.
+type hostCommandResultRunner interface {
+	RunHostCommandResult(ctx context.Context, sessionID, command string, timeoutMs int) (sshcmd.HostCommandResult, error)
+}
+
+// SSH 매니저가 이것을 놓치면 아래 타입 단언이 조용히 RunHostCommand 로 떨어져 취소와 끝부분이 함께
+// 사라진다 — 컴파일에서 막는다.
+var _ hostCommandResultRunner = (*sshsession.Manager)(nil)
+
+// rootCommandRunner 는 run_command 를 root 로 돌릴 수 있는 매니저다(SSH). MCP 의 sudo 가 쓴다.
+type rootCommandRunner interface {
+	RunHostCommandAsRoot(ctx context.Context, sessionID, command string, timeoutMs int, password string) (sshcmd.HostCommandResult, error)
+}
+
+var _ rootCommandRunner = (*sshsession.Manager)(nil)
+
+// errSudoUnsupported 는 root 로 돌릴 수 없는 세션(로컬 셸 등)에 sudo 를 청했다는 뜻이다.
+var errSudoUnsupported = errors.New("sudo is only supported on SSH sessions")
+
+func (runtime *Runtime) runCommand(ctx context.Context, sessionID, requestID string, request coretypes.RunCommandPayload) error {
+	command, timeoutMs := request.Command, request.TimeoutMs
+	// 실행 중에도 출력을 흘린다(MCP). 결과 이벤트를 내기 전에 남은 조각을 다 보낸다 — 받는 쪽은 결과를 받으면 끝이다.
+	var stream *sshcmd.OutputStream
+	if request.Stream {
+		stream = sshcmd.NewOutputStream(func(which int, data []byte, skipped int64) {
+			name := "stdout"
+			if which == sshcmd.StreamStderr {
+				name = "stderr"
+			}
+			runtime.emitEvent(coretypes.Event{
+				Type:      coretypes.EventRunCommandOutput,
+				RequestID: requestID,
+				SessionID: sessionID,
+				Payload: coretypes.RunCommandOutputPayload{
+					Stream:  name,
+					Data:    base64.StdEncoding.EncodeToString(data),
+					Skipped: skipped,
+				},
+			})
+		})
+		defer stream.Close()
+		ctx = sshcmd.WithOutputStream(ctx, stream)
+	}
 	var (
-		stdout    string
-		stderr    string
-		exitCode  int
+		result sshcmd.HostCommandResult
+		// truncated 는 스트림별로 알리지 않는 경로(RunHostCommand)가 주는, 합친 잘림 표시다.
 		truncated bool
 		err       error
 	)
 	switch {
-	case runtime.ssh.HasSession(sessionID):
-		if runner, ok := runtime.ssh.(interface {
-			RunHostCommandContext(context.Context, string, string, int) (string, string, int, bool, error)
-		}); ok {
-			stdout, stderr, exitCode, truncated, err = runner.RunHostCommandContext(ctx, sessionID, command, timeoutMs)
+	case request.Sudo:
+		if runner, ok := runtime.ssh.(rootCommandRunner); ok && runtime.ssh.HasSession(sessionID) {
+			result, err = runner.RunHostCommandAsRoot(ctx, sessionID, command, timeoutMs, request.SudoPassword)
 		} else {
-			stdout, stderr, exitCode, truncated, err = runtime.ssh.RunHostCommand(sessionID, command, timeoutMs)
+			result.ExitCode, err = -1, errSudoUnsupported
+		}
+	case runtime.ssh.HasSession(sessionID):
+		if runner, ok := runtime.ssh.(hostCommandResultRunner); ok {
+			result, err = runner.RunHostCommandResult(ctx, sessionID, command, timeoutMs)
+		} else {
+			result.Stdout.Text, result.Stderr.Text, result.ExitCode, truncated, err = runtime.ssh.RunHostCommand(sessionID, command, timeoutMs)
 		}
 	case runtime.local.HasSession(sessionID):
 		// 로컬도 같은 규약이다(로그인 셸·타임아웃·출력 상한). Windows 는 POSIX 셸이 없어
 		// 매니저가 오류를 돌려주고, 그것이 아래 payload 의 Error 로 그대로 나간다.
-		stdout, stderr, exitCode, truncated, err = runtime.local.RunHostCommand(sessionID, command, timeoutMs)
+		result.Stdout.Text, result.Stderr.Text, result.ExitCode, truncated, err = runtime.local.RunHostCommand(sessionID, command, timeoutMs)
 	default:
 		runtime.emitEvent(coretypes.Event{
 			Type:      coretypes.EventRunCommandResult,
@@ -806,17 +858,35 @@ func (runtime *Runtime) runCommand(ctx context.Context, sessionID, requestID, co
 	if err != nil {
 		errMsg = err.Error()
 	}
+	if stream != nil {
+		stream.Close()
+	}
+	var stopped *sshcmd.StoppedError
+	payload := coretypes.RunCommandResultPayload{
+		Stdout:    result.Stdout.Text,
+		Stderr:    result.Stderr.Text,
+		ExitCode:  result.ExitCode,
+		Truncated: truncated || result.Truncated(),
+		Error:     errMsg,
+		Stopped:   errors.As(err, &stopped) && stopped.Stopped,
+	}
+	// 상한을 넘은 스트림만 끝부분과 전체 길이를 덧붙인다(새 필드다 — 앞의 필드는 예전 그대로).
+	// MCP 는 이것으로 앞 16KiB + 끝 48KiB 를 보여 주고, 뺀 양을 정확히 적는다.
+	if result.Stdout.Truncated {
+		payload.StdoutTruncated = true
+		payload.StdoutTail = result.Stdout.Tail
+		payload.StdoutBytes = result.Stdout.Bytes
+	}
+	if result.Stderr.Truncated {
+		payload.StderrTruncated = true
+		payload.StderrTail = result.Stderr.Tail
+		payload.StderrBytes = result.Stderr.Bytes
+	}
 	runtime.emitEvent(coretypes.Event{
 		Type:      coretypes.EventRunCommandResult,
 		RequestID: requestID,
 		SessionID: sessionID,
-		Payload: coretypes.RunCommandResultPayload{
-			Stdout:    stdout,
-			Stderr:    stderr,
-			ExitCode:  exitCode,
-			Truncated: truncated,
-			Error:     errMsg,
-		},
+		Payload:   payload,
 	})
 	return nil
 }
@@ -1288,6 +1358,30 @@ func (runtime *Runtime) StopSSMPortForward(endpointID, requestID string) error {
 
 func (runtime *Runtime) ConnectSFTP(endpointID, requestID string, payload coretypes.SFTPConnectPayload) error {
 	return runtime.sftp.Connect(endpointID, requestID, payload)
+}
+
+// sessionClientSource 는 열린 세션의 SSH 연결을 내줄 수 있는 매니저다(SSH). 그 위에 SFTP 를 연다.
+type sessionClientSource interface {
+	SessionClient(sessionID string) (*ssh.Client, <-chan struct{}, error)
+}
+
+var _ sessionClientSource = (*sshsession.Manager)(nil)
+
+// errSFTPAttachUnsupported 는 SSH 연결이 없는 세션(mosh·AWS SSM 셸·로컬·tmux 창 등)에 SFTP 를 붙이려 했다는
+// 뜻이다. 부른 쪽은 SFTP 를 따로 연결한다.
+var errSFTPAttachUnsupported = errors.New("this session has no SSH connection to open SFTP on")
+
+// AttachSFTP 는 열린 SSH 세션의 연결 위에 SFTP 를 연다. 새로 로그인하지 않는다.
+func (runtime *Runtime) AttachSFTP(endpointID, requestID string, payload coretypes.SFTPAttachPayload) error {
+	source, ok := runtime.ssh.(sessionClientSource)
+	if !ok || payload.SessionID == "" || !runtime.ssh.HasSession(payload.SessionID) {
+		return errSFTPAttachUnsupported
+	}
+	client, closed, err := source.SessionClient(payload.SessionID)
+	if err != nil {
+		return err
+	}
+	return runtime.sftp.Attach(endpointID, requestID, client, closed)
 }
 
 func (runtime *Runtime) DisconnectSFTP(endpointID, requestID string) error {

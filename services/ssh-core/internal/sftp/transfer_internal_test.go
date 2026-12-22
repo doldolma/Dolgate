@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -938,13 +940,229 @@ func TestExclusivePublication(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := publishExclusive(localFilesystemAccessor{}, src, dst); err == nil || err.Error() != "destination_exists" {
-		t.Fatal(err)
+	err := publishExclusive(localFilesystemAccessor{}, src, dst)
+	var transferErr *transferError
+	if !errors.As(err, &transferErr) ||
+		transferErr.Code != transferErrorDestinationExists ||
+		transferErr.Operation != "target_link" ||
+		transferErr.Path != dst {
+		t.Fatalf("publishExclusive over an existing file = %#v", err)
 	}
 	if b, _ := os.ReadFile(dst); string(b) != dst {
 		t.Fatal("overwritten")
 	}
 	if err := publishExclusive(localFilesystemAccessor{}, src, dst+"2"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 링크를 쓸 수 없는 대상은 "지원 안 함" 으로 알린다 — 권한 문제로 보이면 에이전트가 엉뚱한 곳을 고친다.
+func TestPublishExclusiveReportsUnsupportedLinks(t *testing.T) {
+	err := publishExclusive(fakeFilesystemAccessor{}, "/dir/.a.dolgate-partial.job", "/dir/a")
+	var transferErr *transferError
+	if !errors.As(err, &transferErr) ||
+		transferErr.Code != transferErrorOperationUnsupported ||
+		transferErr.Operation != "target_link" ||
+		transferErr.Path != "/dir/a" {
+		t.Fatalf("publishExclusive without links = %#v", err)
+	}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&os.LinkError{Op: "link", Old: "/a/.x", New: "/a/x", Err: syscall.EPERM}, transferErrorOperationUnsupported},
+		{&sftppkg.StatusError{Code: 4}, transferErrorOperationUnsupported},
+		{&sftppkg.StatusError{Code: 8}, transferErrorOperationUnsupported},
+		{os.ErrPermission, transferErrorOperationUnsupported},
+		{sftppkg.ErrSSHFxConnectionLost, transferErrorConnectionLost},
+		{&os.LinkError{Op: "link", Old: "/a/.x", New: "/a/x", Err: syscall.ENOSPC}, transferErrorNoSpace},
+	} {
+		if got := linkFailureCode(tc.err, "/a/.x", "/a/x"); got != tc.want {
+			t.Errorf("linkFailureCode(%v) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}
+
+// 구조로 드러난 원인을 먼저 믿고, 문장은 경로를 뺀 뒤에만 본다.
+func TestClassifyTransferErrorPrefersStructureAndIgnoresWordsInPaths(t *testing.T) {
+	notADirectory := transferErrorNotADirectory
+	if runtime.GOOS == "windows" {
+		// 윈도우의 ENOTDIR 은 ERROR_PATH_NOT_FOUND 다 — 없는 경로로 읽는 것이 맞다.
+		notADirectory = transferErrorNotFound
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"errno over a path word", &os.PathError{Op: "write", Path: "/home/u/deepermind/x.bin", Err: syscall.ENOSPC}, transferErrorNoSpace},
+		{"text over a path word", errors.New("write /home/u/deepermind/x.bin: no space left on device"), transferErrorNoSpace},
+		{"folder named permission", errors.New("open /srv/permission denied/timeout/x: file exists"), transferErrorDestinationExists},
+		{"unknown text with path words", errors.New("open /srv/eperm/permission/x: boom"), transferErrorUnknown},
+		{"errno name only as a word", errors.New("rename failed: EROFS"), transferErrorReadOnly},
+		{"errno name in lower case is not an errno", errors.New("open /srv/x: eperm-like failure"), transferErrorUnknown},
+		{"read-only", &os.PathError{Op: "open", Path: "/ro/x", Err: syscall.EROFS}, transferErrorReadOnly},
+		{"exists", &os.PathError{Op: "open", Path: "/x", Err: syscall.EEXIST}, transferErrorDestinationExists},
+		{"is a directory", &os.PathError{Op: "open", Path: "/x", Err: syscall.EISDIR}, transferErrorIsADirectory},
+		{"not a directory", &os.PathError{Op: "open", Path: "/x/y", Err: syscall.ENOTDIR}, notADirectory},
+		{"missing", &os.PathError{Op: "open", Path: "/x", Err: syscall.ENOENT}, transferErrorNotFound},
+		{"denied", &os.PathError{Op: "open", Path: "/x", Err: syscall.EACCES}, transferErrorPermissionDenied},
+		{"generic SFTP failure", &sftppkg.StatusError{Code: 4}, transferErrorFailure},
+		{"SFTP already exists", &sftppkg.StatusError{Code: 11}, transferErrorDestinationExists},
+		{"SFTP write protect", &sftppkg.StatusError{Code: 12}, transferErrorReadOnly},
+		{"SFTP no space", &sftppkg.StatusError{Code: 14}, transferErrorNoSpace},
+		{"SFTP quota", &sftppkg.StatusError{Code: 15}, transferErrorNoSpace},
+		{"SFTP not a directory", &sftppkg.StatusError{Code: 19}, transferErrorNotADirectory},
+		{"SFTP is a directory", &sftppkg.StatusError{Code: 24}, transferErrorIsADirectory},
+		{"SFTP bad message", &sftppkg.StatusError{Code: 5}, transferErrorUnknown},
+		{"lost connection", fmt.Errorf("sftp: %w", sftppkg.ErrSSHFxConnectionLost), transferErrorConnectionLost},
+		{"no connection", fmt.Errorf("sftp: %w", sftppkg.ErrSSHFxNoConnection), transferErrorConnectionLost},
+		{"SFTP operation unsupported sentinel", sftppkg.ErrSSHFxOpUnsupported, transferErrorOperationUnsupported},
+		{"unsupported by the accessor", fmt.Errorf("link: %w", errors.ErrUnsupported), transferErrorOperationUnsupported},
+		{"SFTP no such path", &sftppkg.StatusError{Code: 10}, transferErrorNotFound},
+		{"errno timeout", &os.PathError{Op: "read", Path: "/x", Err: syscall.ETIMEDOUT}, transferErrorTimeout},
+		{"network timeout text", errors.New("read tcp 10.0.0.1:22: i/o timeout"), transferErrorTimeout},
+		{"deadline", fmt.Errorf("stat: %w", context.DeadlineExceeded), transferErrorTimeout},
+		{"timed out text", errors.New("operation timed out"), transferErrorTimeout},
+		// 일반 SFTP 화면은 connection_lost 인 업로드를 다시 붙여 이어 보낸다 — 끊긴 파이프·연결 재설정이 그렇게 읽혀야 한다.
+		{"broken pipe errno", &os.PathError{Op: "write", Path: "/x", Err: syscall.EPIPE}, transferErrorConnectionLost},
+		{"reset errno", &os.PathError{Op: "read", Path: "/x", Err: syscall.ECONNRESET}, transferErrorConnectionLost},
+		{"aborted errno", &os.PathError{Op: "read", Path: "/x", Err: syscall.ECONNABORTED}, transferErrorConnectionLost},
+		{"broken pipe text", errors.New("write tcp 10.0.0.1:22: write: broken pipe"), transferErrorConnectionLost},
+		{"quota errno", &os.PathError{Op: "write", Path: "/x", Err: syscall.EDQUOT}, transferErrorNoSpace},
+		{"internal endpoint error", errors.New("endpoint 1234 not found"), transferErrorUnknown},
+	} {
+		if got := classifyTransferError(tc.err); got != tc.want {
+			t.Errorf("%s: classifyTransferError(%v) = %q, want %q", tc.name, tc.err, got, tc.want)
+		}
+	}
+	// 아는 경로는 공백이 들어 있어도 통째로 뺀다.
+	spaced := errors.New(`sftp: "open /srv/my permission denied/x: no space left on device" (SSH_FX_FAILURE)`)
+	if got := classifyTransferErrorAt(spaced, "/srv/my permission denied/x"); got != transferErrorNoSpace {
+		t.Fatalf("classifyTransferErrorAt(spaced) = %q", got)
+	}
+}
+
+func TestRequireRegularFileNamesTheKind(t *testing.T) {
+	if err := requireRegularFile(fakeFileInfo{name: "a"}, "/a"); err != nil {
+		t.Fatalf("regular file rejected: %v", err)
+	}
+	var transferErr *transferError
+	err := requireRegularFile(fakeFileInfo{name: "dir", isDir: true}, "/dir")
+	if !errors.As(err, &transferErr) || transferErr.Code != transferErrorIsADirectory || transferErr.Operation != "source_stat" || transferErr.Path != "/dir" {
+		t.Fatalf("directory = %#v", err)
+	}
+	err = requireRegularFile(specialFileInfo{fakeFileInfo: fakeFileInfo{name: "pipe"}, mode: os.ModeNamedPipe | 0o600}, "/pipe")
+	if !errors.As(err, &transferErr) || transferErr.Code != transferErrorNotAFile || !strings.Contains(transferErr.Detail, "named pipe") {
+		t.Fatalf("named pipe = %#v", err)
+	}
+}
+
+type specialFileInfo struct {
+	fakeFileInfo
+	mode os.FileMode
+}
+
+func (info specialFileInfo) Mode() os.FileMode { return info.mode }
+
+func TestAnnotatedCloserNamesTheSide(t *testing.T) {
+	err := annotatedCloser{Closer: &failingCloser{err: sftppkg.ErrSSHFxConnectionLost}, operation: "source_close", path: "/remote/a"}.Close()
+	var transferErr *transferError
+	if !errors.As(err, &transferErr) || transferErr.Code != transferErrorConnectionLost || transferErr.Operation != "source_close" || transferErr.Path != "/remote/a" {
+		t.Fatalf("close error = %#v", err)
+	}
+	if err := (annotatedCloser{Closer: &failingCloser{}, operation: "target_close", path: "/a"}).Close(); err != nil {
+		t.Fatalf("clean close = %v", err)
+	}
+}
+
+type failingCloser struct{ err error }
+
+func (closer *failingCloser) Close() error { return closer.err }
+
+// 목록 대상이 파일이면 서버마다 다르게 답한다(OpenSSH 는 NO_SUCH_FILE, pkg/sftp 는 FAILURE). 한 번 더 보고 가른다.
+func TestClassifyListErrorSeparatesFilesFromMissingPaths(t *testing.T) {
+	file := func(string) (os.FileInfo, error) { return fakeFileInfo{name: "x"}, nil }
+	missing := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	directory := func(string) (os.FileInfo, error) { return fakeFileInfo{name: "x", isDir: true}, nil }
+	for _, tc := range []struct {
+		name string
+		stat func(string) (os.FileInfo, error)
+		err  error
+		want string
+	}{
+		{"file reported as missing", file, os.ErrNotExist, transferErrorNotADirectory},
+		{"file reported as failure", file, &sftppkg.StatusError{Code: 4}, transferErrorNotADirectory},
+		{"really missing", missing, os.ErrNotExist, transferErrorNotFound},
+		{"directory without permission", directory, os.ErrPermission, transferErrorPermissionDenied},
+		{"directory failure", directory, &sftppkg.StatusError{Code: 4}, transferErrorFailure},
+	} {
+		if got := classifyListError(tc.stat, "/srv/x", tc.err); got != tc.want {
+			t.Errorf("%s: classifyListError = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestResolveHomeSaysWhenItFellBack(t *testing.T) {
+	if home, ok := resolveHome(func(string) (string, error) { return "/volume1/homes/me", nil }); home != "/volume1/homes/me" || !ok {
+		t.Fatalf("resolved = %q %v", home, ok)
+	}
+	// 홈이 진짜 "/" 인 서버(chroot 된 NAS)는 알려 준 것이므로 resolved 다.
+	if home, ok := resolveHome(func(string) (string, error) { return "/", nil }); home != "/" || !ok {
+		t.Fatalf("chroot = %q %v", home, ok)
+	}
+	for _, realPath := range []func(string) (string, error){
+		func(string) (string, error) { return "", errors.New("realpath failed") },
+		func(string) (string, error) { return "", nil },
+	} {
+		if home, ok := resolveHome(realPath); home != "/" || ok {
+			t.Fatalf("fallback = %q %v", home, ok)
+		}
+	}
+}
+
+// 덮어쓰지 않는 전송은 원본이 없을 때 원인(없음·어느 단계·어느 경로)을 그대로 알린다.
+func TestExclusiveTransferReportsWhyTheSourceIsUnusable(t *testing.T) {
+	sourceDir := t.TempDir()
+	targetDir := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		path string
+		code string
+	}{
+		{"missing.txt", filepath.Join(sourceDir, "missing.txt"), transferErrorNotFound},
+		{"folder", sourceDir, transferErrorIsADirectory},
+	} {
+		events := make(chan protocol.Event, 16)
+		service := New(func(event protocol.Event) { events <- event })
+		if err := service.StartTransfer("job-"+tc.name, protocol.SFTPTransferStartPayload{
+			Source:             protocol.TransferEndpointPayload{Kind: "local", Path: sourceDir},
+			Target:             protocol.TransferEndpointPayload{Kind: "local", Path: targetDir},
+			Items:              []protocol.TransferItemPayload{{Name: tc.name, Path: tc.path}},
+			ConflictResolution: "exclusive",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var failed protocol.SFTPTransferProgressPayload
+		deadline := time.After(2 * time.Second)
+	wait:
+		for {
+			select {
+			case event := <-events:
+				if event.Type == protocol.EventSFTPTransferFailed {
+					failed = event.Payload.(protocol.SFTPTransferProgressPayload)
+					break wait
+				}
+			case <-deadline:
+				t.Fatalf("%s: no failure event", tc.name)
+			}
+		}
+		service.Shutdown()
+		if failed.ErrorCode != tc.code || failed.ErrorOperation != "source_stat" || failed.ErrorPath != tc.path || failed.ErrorItemName != tc.name {
+			t.Fatalf("%s: failure = %#v", tc.name, failed)
+		}
+		if failed.DetailMessage == "" || failed.DetailMessage == "regular file required" {
+			t.Fatalf("%s: detail = %q", tc.name, failed.DetailMessage)
+		}
 	}
 }

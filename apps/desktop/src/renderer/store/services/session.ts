@@ -174,11 +174,17 @@ export function createSessionServices(deps: SliceDeps) {
     replaceSessionId?: string,
     reconnectGroupId?: string,
     tmuxVersion?: string,
+    /**
+     * MCP 가 부탁한 연결이면 그 요청 번호. 연결 과정은 그대로지만 보던 화면을 바꾸지 않고 뒤에서 연다 — 사람의
+     * 입력이 필요할 때만 앞으로 꺼낸다(mcp-connections).
+     */
+    mcpRequestId?: string,
   ): string => {
     const sessionId = existingSessionId ?? createPendingSessionId();
     const existingTab = existingSessionId
       ? (get().tabs.find((tab) => tab.sessionId === existingSessionId) ?? null)
       : null;
+    const mcpRequest = mcpRequestId ?? existingTab?.mcpRequestId;
     const title =
       existingTab?.title ??
       buildSessionTitle(
@@ -186,14 +192,17 @@ export function createSessionServices(deps: SliceDeps) {
         { source: "host", hostId: host.id },
         get().tabs,
       );
-    const tab = createPendingSessionTab({
-      sessionId,
-      stableId: existingTab?.stableId,
-      source: "host",
-      hostId: host.id,
-      title,
-      progress,
-    });
+    const tab = {
+      ...createPendingSessionTab({
+        sessionId,
+        stableId: existingTab?.stableId,
+        source: "host",
+        hostId: host.id,
+        title,
+        progress,
+      }),
+      ...(mcpRequest ? { mcpRequestId: mcpRequest } : {}),
+    };
 
     set((state) => {
       const nextAttempts = [
@@ -219,10 +228,29 @@ export function createSessionServices(deps: SliceDeps) {
             item.sessionId === sessionId ? tab : item,
           ),
           pendingConnectionAttempts: nextAttempts,
-          // 복원 중인 pane 초기화는 사용자가 고른 pane이나 화면을 바꾸지 않는다.
-          ...(state.workspaces.some((workspace) => listWorkspaceSessionIds(workspace.layout).includes(sessionId))
+          // 복원 중인 pane 초기화는 사용자가 고른 pane이나 화면을 바꾸지 않는다. MCP 연결도 바꾸지 않는다 — 사람이
+          // 필요할 때만 앞으로 꺼낸다.
+          ...(mcpRequest ||
+          state.workspaces.some((workspace) => listWorkspaceSessionIds(workspace.layout).includes(sessionId))
             ? {}
             : activateSessionContextInState(state, sessionId)),
+        };
+      }
+
+      // MCP 연결: 탭은 끝에 붙이되 보던 화면은 그대로 둔다(뒤에서 연다).
+      if (mcpRequest) {
+        return {
+          tabs: [
+            ...state.tabs.filter((item) => item.sessionId !== sessionId),
+            tab,
+          ],
+          tabStrip: [
+            ...state.tabStrip.filter(
+              (item) => !(item.kind === "session" && item.sessionId === sessionId),
+            ),
+            { kind: "session" as const, sessionId },
+          ],
+          pendingConnectionAttempts: nextAttempts,
         };
       }
 
@@ -628,6 +656,8 @@ export function createSessionServices(deps: SliceDeps) {
             tmux: attempt.tmux,
             tmuxCommand: attempt.tmuxCommand,
             tmuxVersion: attempt.tmuxVersion,
+            // MCP 가 부탁한 연결이면 그 번호를 실어 보낸다 — 붙으면 메인이 MCP 에 넘기고 화면에서 가린다.
+            mcpRequestId: state.tabs.find((tab) => tab.sessionId === sessionId)?.mcpRequestId,
           });
       if ("credentialsNeeded" in connection) {
         // 붙기 전에 쓸 비밀번호가 없는 홉이 있다 — 요청 창을 그 홉으로 띄운다(점프면 베스천부터). 탭과 연결
@@ -1291,6 +1321,8 @@ export function createSessionServices(deps: SliceDeps) {
     tmuxVersion?: string,
     /** 이번 시도에서 요청 창에 넣은 점프 호스트의 값(점프 호스트 id → 값). */
     jumpSecrets?: Record<string, HostSecretInput>,
+    /** MCP 가 부탁한 연결이면 그 요청 번호(뒤에서 열고, 붙으면 MCP 가 가져간다). */
+    mcpRequestId?: string,
   ) => {
     const host = get().hosts.find((item) => item.id === hostId);
     if (!host) {
@@ -1338,6 +1370,7 @@ export function createSessionServices(deps: SliceDeps) {
       replaceStandaloneSessionId,
       reconnectGroupId,
       tmuxVersion,
+      mcpRequestId,
     );
 
     // tmux 를 원 세션 자리에서 여는 경우: 원 세션의 로컬 탭은 위에서 이미 control 세션

@@ -123,9 +123,7 @@ type controlHandle struct {
 	// sshsession 의 sessionHandle 과 같은 규칙이다 — 비밀번호로 붙은 연결에서만 채우고,
 	// stdin 으로만 흘리고(sshcmd.BuildSudoCommand), 한 번 거절당하면 이 연결에서는 다시
 	// 내밀지 않는다(틀린 sudo 시도는 pam_faillock 카운터를 올린다).
-	sudoMu       sync.Mutex
-	sudoPassword string
-	sudoDenied   bool
+	sudo sshcmd.SudoMemory
 
 	// 흐름 제어(PaneFlowControls)로 한 번이라도 멈춘 창의 다시 그리기 상태다(scheduleQuietRedraw).
 	flowMu  sync.Mutex
@@ -186,33 +184,6 @@ func (h *controlHandle) notePaneOutput(paneID string) {
 	if state.drawing {
 		state.dirty = true
 	}
-}
-
-// setSudoPassword 는 비밀번호로 붙은 연결에만 되물릴 값을 남긴다.
-func (h *controlHandle) setSudoPassword(authType, password string) {
-	if authType != "password" || password == "" {
-		return
-	}
-	h.sudoMu.Lock()
-	defer h.sudoMu.Unlock()
-	h.sudoPassword = password
-}
-
-// takeSudoPassword 는 지금 되물릴 수 있는 비밀번호를 준다. 없거나 이미 거절당했으면 빈 값이다.
-func (h *controlHandle) takeSudoPassword() string {
-	h.sudoMu.Lock()
-	defer h.sudoMu.Unlock()
-	if h.sudoDenied {
-		return ""
-	}
-	return h.sudoPassword
-}
-
-// denySudo 는 되물린 비밀번호가 통하지 않았다고 표시한다.
-func (h *controlHandle) denySudo() {
-	h.sudoMu.Lock()
-	defer h.sudoMu.Unlock()
-	h.sudoDenied = true
 }
 
 // integrationDone 는 이 pane 에 이미 주입했는지만 읽는다(표시하지 않는다). 설치를 뒤로
@@ -585,7 +556,7 @@ func (m *Manager) Connect(sessionID, requestID string, payload coretypes.Connect
 		version: ver,
 	}
 	// 도커 조회가 sudo 를 요구하는 호스트에서 되물릴 값. SSH 세션과 같은 조건으로만 남는다.
-	handle.setSudoPassword(payload.AuthType, payload.Password)
+	handle.sudo.SetLogin(payload.AuthType, payload.Password)
 	m.mu.Lock()
 	m.controls[sessionID] = handle
 	m.mu.Unlock()
@@ -1784,9 +1755,8 @@ func (m *Manager) RunCompletionCommand(
 		autocomplete.PoolTarget(
 			handle.getCompletionPool(),
 			handle.client,
-			// 비밀번호로 붙은 연결만 되물릴 값을 갖는다. 한 번 거절당한 뒤에는 빈 값이 온다.
-			handle.takeSudoPassword,
-			handle.denySudo,
+			// 비밀번호로 붙은 연결만 되물릴 값을 갖는다. 한 번 거절당한 뒤에는 내주지 않는다.
+			&handle.sudo,
 		),
 		command,
 		background,

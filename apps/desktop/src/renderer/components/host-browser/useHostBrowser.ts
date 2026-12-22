@@ -16,6 +16,7 @@ import {
   getGroupDeleteDialogVariant,
   getGroupLabel,
   getHostSearchText,
+  getUnusedSavedCredentialsAfterHostDeletion,
   isGroupWithinPath,
   normalizeGroupPath,
   rebaseGroupPath,
@@ -48,7 +49,6 @@ import {
   type BrowserVault,
 } from "./browserVaults";
 import type { AssetTeam } from "./AssetLocation";
-import { getUnusedSavedCredentialsAfterHostDeletion } from "../../lib/host-secret-cleanup";
 import {
   getKeyboardLayoutSearchQueries,
   matchesKeyboardLayoutQuery,

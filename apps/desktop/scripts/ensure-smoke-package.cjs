@@ -234,13 +234,13 @@ function resolveElectronForgeCommand() {
   throw new Error(`Unable to locate ${binaryName} in workspace node_modules/.bin`);
 }
 
-function runCommand(command, args) {
+function runCommand(command, args, extraEnv = {}) {
   const isWindowsShellCommand =
     process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
   const result = spawnSync(command, args, {
     cwd: desktopRoot,
     stdio: "inherit",
-  env: process.env,
+  env: { ...process.env, ...extraEnv },
     shell: isWindowsShellCommand,
   });
 
@@ -325,7 +325,9 @@ async function ensureSmokePackage({
   if (targetArch) {
     forgeArgs.push("--arch", targetArch);
   }
-  runCommand(resolveElectronForgeCommand(), forgeArgs);
+  // 스모크 패키지는 Playwright 가 --inspect·--remote-debugging-port 로 붙을 수 있게 만든다(forge.config.ts 의
+  // 퓨즈, main.ts 의 디버깅 스위치 거절). 배포 패키지는 이 값 없이 release:package:* 가 새로 만든다.
+  runCommand(resolveElectronForgeCommand(), forgeArgs, { DOLSSH_SMOKE_PACKAGE: "1" });
 
   await writeMarker(markerPath, {
     fingerprint,

@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { HostRecord, SecretMetadataRecord } from '@shared';
-import { getUnusedSavedCredentialsAfterHostDeletion } from './host-secret-cleanup';
+import {
+  canUseSavedCredential,
+  getUnusedSavedCredentialsAfterHostDeletion,
+  type HostDraft,
+  type HostRecord,
+  type SecretMetadataRecord,
+} from '@dolssh/shared-core';
 
 const keychainEntries: SecretMetadataRecord[] = [
   {
@@ -166,5 +171,45 @@ describe('getUnusedSavedCredentialsAfterHostDeletion', () => {
     expect(
       getUnusedSavedCredentialsAfterHostDeletion(sharedVncHosts, entries, ['vnc-1', 'vnc-2']),
     ).toEqual(['secret:vnc']);
+  });
+});
+
+// 호스트 폼의 '저장된 인증 정보' 목록과 MCP 의 save_host 가 같이 쓰는 규칙.
+describe('canUseSavedCredential', () => {
+  const entry = (extra: Partial<SecretMetadataRecord>): SecretMetadataRecord => ({
+    secretRef: 'secret:x',
+    label: 'x',
+    hasPassword: false,
+    hasPassphrase: false,
+    hasManagedPrivateKey: false,
+    hasCertificate: false,
+    linkedHostCount: 0,
+    updatedAt: '2025-01-01T00:00:00.000Z',
+    ...extra,
+  });
+  const ssh = (authType: string) =>
+    ({ kind: 'ssh', label: '', hostname: 'h', port: 22, username: 'u', authType }) as unknown as HostDraft;
+  const other = (kind: string) => ({ kind, label: '', hostname: 'h', port: 1 }) as unknown as HostDraft;
+
+  it('gives ssh what its authentication needs, never an rdp credential', () => {
+    expect(canUseSavedCredential(ssh('password'), entry({ hasPassword: true }))).toBe(true);
+    expect(canUseSavedCredential(ssh('password'), entry({ hasManagedPrivateKey: true }))).toBe(false);
+    expect(canUseSavedCredential(ssh('privateKey'), entry({ hasManagedPrivateKey: true }))).toBe(true);
+    expect(canUseSavedCredential(ssh('privateKey'), entry({ hasPassword: true }))).toBe(false);
+    expect(canUseSavedCredential(ssh('certificate'), entry({ hasManagedPrivateKey: true }))).toBe(false);
+    expect(
+      canUseSavedCredential(ssh('certificate'), entry({ hasManagedPrivateKey: true, hasCertificate: true })),
+    ).toBe(true);
+    expect(canUseSavedCredential(ssh('password'), entry({ kind: 'rdp', hasPassword: true }))).toBe(false);
+  });
+
+  it('gives rdp and vnc only a credential of their own kind with a password', () => {
+    for (const kind of ['rdp', 'vnc'] as const) {
+      expect(canUseSavedCredential(other(kind), entry({ kind, hasPassword: true }))).toBe(true);
+      expect(canUseSavedCredential(other(kind), entry({ kind }))).toBe(false);
+      expect(canUseSavedCredential(other(kind), entry({ hasPassword: true }))).toBe(false);
+    }
+    expect(canUseSavedCredential(other('rdp'), entry({ kind: 'vnc', hasPassword: true }))).toBe(false);
+    expect(canUseSavedCredential(other('serial'), entry({ hasPassword: true }))).toBe(false);
   });
 });

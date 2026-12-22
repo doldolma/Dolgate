@@ -1066,6 +1066,90 @@ function withJumpDepth(error: Error, jumpDepth: unknown): Error {
 }
 
 /**
+ * 코어가 오류에 실은 원인 코드. errorCode 는 SFTP 파일 작업(목록 등)의 원인(전송의 errorCode 와 같은 값: not_found,
+ * permission_denied …), failure 는 네트워크 원인(refused, timeout, reset …)이다. 없으면 undefined —
+ * MCP 가 경로가 섞인 문구를 뒤지지 않고 원인을 안다.
+ */
+export function coreErrorCodesOf(error: unknown): { errorCode?: string; failure?: string } {
+  const value = error as { coreErrorCode?: unknown; coreFailure?: unknown } | null;
+  return {
+    errorCode: typeof value?.coreErrorCode === "string" ? value.coreErrorCode : undefined,
+    failure: typeof value?.coreFailure === "string" ? value.coreFailure : undefined,
+  };
+}
+
+export function withCoreErrorCodes(error: Error, payload: Record<string, unknown>): Error {
+  if (typeof payload.errorCode === "string" && payload.errorCode) {
+    Object.assign(error, { coreErrorCode: payload.errorCode });
+  }
+  if (typeof payload.failure === "string" && payload.failure) {
+    Object.assign(error, { coreFailure: payload.failure });
+  }
+  return error;
+}
+
+/** MCP 전송이 실패했을 때 코어가 준 그대로의 원인(화면용 요약·번역 전). */
+export interface CoreTransferFailure {
+  /** 코어 코드 그대로다. 화면의 TransferJob.errorCode 는 아는 다섯 개만 남기지만 이것은 새 코드(no_space 등)도 갖는다. */
+  code?: string;
+  /** source_* 는 보내는 쪽, target_* 는 받는 쪽 단계다. */
+  operation?: string;
+  path?: string;
+  /** 원문(번역 전). */
+  message?: string;
+}
+
+function toCoreTransferFailure(payload: Record<string, unknown>): CoreTransferFailure {
+  const text = (value: unknown) => (typeof value === "string" && value ? value : undefined);
+  const first = Array.isArray(payload.failedItems)
+    ? (payload.failedItems[0] as Record<string, unknown> | undefined)
+    : undefined;
+  return {
+    code: text(payload.errorCode) ?? text(first?.errorCode),
+    operation: text(payload.errorOperation) ?? text(first?.errorOperation),
+    path: text(payload.errorPath) ?? text(first?.errorPath),
+    message: text(payload.detailMessage) ?? text(first?.errorMessage) ?? text(payload.message),
+  };
+}
+
+/**
+ * run_command(AI 조회 도구·MCP)의 결과. stdout/stderr 는 코어가 스트림마다 담는 앞부분(SSH 256KiB, 로컬 64KiB)이다.
+ *
+ * *Truncated·*Tail·*Bytes 는 새 코어가 **그 스트림이 상한을 넘었을 때만** 싣는다. *Tail 은 그 스트림의 마지막
+ * 부분(SSH 64KiB) — 가리기 전 원문이라 그대로 내보내면 안 된다. *Bytes 는 그 스트림의 실제 전체 바이트 수다. 옛
+ * 코어와 끝부분을 담지 않는 경로(로컬 셸)는 싣지 않는다 — 그때는 truncated 만 있다.
+ */
+/** MCP 가 부탁한 연결이 붙었다·끊겼다·실패했다(CoreManager.mcpSessionListeners). */
+export interface McpSessionEvent {
+  type: "connected" | "closed" | "error";
+  requestId: string;
+  sessionId: string;
+  message?: string;
+  /** 오류의 네트워크 원인 코드(코어가 errno 로 판정 — refused, timeout …). */
+  failure?: string;
+  /** 오류가 몇 번째 점프 호스트에서 났는지(1부터). 대상이면 없다. */
+  jumpDepth?: number;
+}
+
+export interface CoreRunCommandResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  /** 어느 한 스트림이라도 코어 상한에서 잘렸다(예전부터의 값). */
+  truncated: boolean;
+  stdoutTruncated?: boolean;
+  stdoutTail?: string;
+  stdoutBytes?: number;
+  stderrTruncated?: boolean;
+  stderrTail?: string;
+  stderrBytes?: number;
+}
+
+function isCoreByteCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
  * 로컬 터미널 접속 줄에는 그 컴퓨터의 호스트명을 싣는다 — 로컬 터미널은 어느 기기에서나 같은 호스트(local-terminal)라, 개인
  * 기록 동기화로 여러 기기의 줄이 합쳐지면 이것으로 가른다("Local Terminal (호스트명)").
  */
@@ -1119,6 +1203,11 @@ export class CoreManager {
    */
   private tailnetConfigProvider: (() => TailnetConfig[]) | null = null;
   private readonly sftpEndpoints = new Map<string, SftpEndpointSummary>();
+  /**
+   * 서버가 알려 준 SFTP 홈. 알려 주지 않은 끝점은 없다 — 화면은 그때도 "/" 에서 시작하지만(요약의 path),
+   * 그 "/" 를 홈이라고 말하지는 않는다(MCP 의 sftpHome). 홈이 진짜 "/" 인 서버와 구분해야 한다.
+   */
+  private readonly sftpHomes = new Map<string, string>();
   private readonly sftpEndpointOwnerById = new Map<string, number>();
   private readonly sftpLifecycleByEndpointId = new Map<
     string,
@@ -1180,6 +1269,8 @@ export class CoreManager {
   private hostPresent: ((hostId: string) => boolean) | null = null;
   /** 팀에서 빠져 닫은 호스트의 까닭 — 그 뒤 다이얼을 막을 때 같은 문구로 말한다. */
   private readonly goneHostNotices = new Map<string, string>();
+  /** 끝점(포트포워딩 규칙 등)이 지금 사람의 답을 기다리는 물음. 그 끝점의 다음 이벤트가 오면 지운다. */
+  private readonly endpointPrompts = new Map<string, "keyboard_interactive" | "host_key">();
   private readonly pendingResponses = new Map<
     string,
     PendingResponse<Record<string, unknown>>
@@ -1404,6 +1495,28 @@ export class CoreManager {
     this.onTerminalStream = handler;
   }
 
+  /**
+   * 그 끝점이 지금 사람의 답(OTP 등 키보드 인증, 호스트 키 확인)을 기다리는지. MCP 가 포트포워딩을 켜는 동안 에이전트에게
+   * 무엇을 기다리는지 알린다 — 물음 자체는 창이 띄운다.
+   */
+  endpointPrompt(endpointId: string): "keyboard_interactive" | "host_key" | undefined {
+    return this.endpointPrompts.get(endpointId);
+  }
+
+  private noteEndpointPrompt(event: CoreEvent<Record<string, unknown>>): void {
+    const endpointId = event.endpointId;
+    if (!endpointId) {
+      return;
+    }
+    if (event.type === "keyboardInteractiveChallenge") {
+      this.endpointPrompts.set(endpointId, "keyboard_interactive");
+    } else if (event.type === "hostKeyTrustChallenge") {
+      this.endpointPrompts.set(endpointId, "host_key");
+    } else {
+      this.endpointPrompts.delete(endpointId);
+    }
+  }
+
   setPortForwardEventHandler(
     handler:
       | ((event: PortForwardRuntimeEvent) => void | Promise<void>)
@@ -1576,29 +1689,78 @@ export class CoreManager {
     );
   }
 
-  private readonly trustRequests=new Map<string,{hostId?:string;id:string}>();
-  mcpTrustPending(hostId:string,endpointId?:string){
-    return [...this.trustRequests.values()].some(p=>endpointId?p.id===endpointId:p.hostId===hostId&&this.execSessions.has(p.id))
+  /**
+   * MCP 가 메인 창에 부탁해 연 연결. 연결 과정(탭·인증·호스트 키·tailnet)은 사람이 연 것과 똑같고, 붙으면 MCP 가
+   * 가져가 화면에서 가린다. 연결을 부탁할 때 이 요청 번호를 실어 두면(runWithMcpRequest) 그 사이 만들어진 세션이
+   * 어느 요청의 것인지 여기 남는다.
+   */
+  private readonly mcpRequestStorage = new AsyncLocalStorage<string>();
+  private readonly mcpRequestBySession = new Map<string, string>();
+  /** 화면에서 가린 세션(MCP 가 쓰는 연결). 탭 목록과 창 전달에서 빠진다. 녹화·연결 기록은 그대로다. */
+  private readonly hiddenSessions = new Set<string>();
+  /** MCP 가 부탁한 연결이 붙었다·끊겼다. MCP 가 듣는다. 붙음에는 그 연결을 가져갔는지 돌려준다. */
+  readonly mcpSessionListeners = new Set<(event: McpSessionEvent) => boolean | void>();
+  /** 세션 출력을 따로 받는 곳(MCP 가 mosh·SSM 셸 터미널에 친 명령의 결과를 읽는다). */
+  private readonly outputTaps = new Map<string, Set<(chunk: Uint8Array) => void>>();
+  runWithMcpRequest<T>(requestId: string | undefined, action: () => Promise<T>): Promise<T> {
+    return requestId ? this.mcpRequestStorage.run(requestId, action) : action();
   }
-  private readonly mcpPrompts = new Map<string, import("../common/external-mcp").McpPrompt>();
-  private readonly mcpEndpoints = new Set<string>();
-  trackMcpEndpoint(id: string, active: boolean) {
-    if (active) this.mcpEndpoints.add(id);
-    else {
-      this.mcpEndpoints.delete(id);
-      this.mcpPrompts.delete(id);
+  /** 이 세션을 화면에서 가린다(이미 붙은 MCP 연결). */
+  hideSession(sessionId: string): void {
+    if (this.tabs.has(sessionId)) this.hiddenSessions.add(sessionId);
+  }
+  isSessionHidden(sessionId: string): boolean {
+    return this.hiddenSessions.has(sessionId);
+  }
+  /** 세션의 출력을 받는다. 돌려준 함수로 그만 받는다. */
+  tapSessionOutput(sessionId: string, listener: (chunk: Uint8Array) => void): () => void {
+    let taps = this.outputTaps.get(sessionId);
+    if (!taps) {
+      taps = new Set();
+      this.outputTaps.set(sessionId, taps);
     }
+    taps.add(listener);
+    return () => {
+      const current = this.outputTaps.get(sessionId);
+      current?.delete(listener);
+      if (current && !current.size) this.outputTaps.delete(sessionId);
+    };
   }
-  mcpPrompt(hostId: string, endpointId?: string) {
-    if (endpointId) return this.mcpPrompts.get(endpointId);
-    for (const id of this.execSessions) {
-      if (this.tabs.get(id)?.hostId === hostId) return this.mcpPrompts.get(id);
+  /** 세션의 연결 위에서 연 SFTP 끝점(sftpAttach). 세션이 닫히면 코어가 함께 닫는다. */
+  private readonly attachedSftpEndpoints = new Set<string>();
+  /** 끝점의 일(물음 등)을 따로 받는 곳 — MCP 가 따로 연 SFTP 가 사람의 입력을 묻는지 본다. */
+  private readonly endpointWatchers = new Map<
+    string,
+    Set<(event: CoreEvent<Record<string, unknown>>) => void>
+  >();
+  /** 끝점의 일을 받는다. 돌려준 함수로 그만 받는다. */
+  watchEndpointEvents(
+    endpointId: string,
+    listener: (event: CoreEvent<Record<string, unknown>>) => void,
+  ): () => void {
+    let watchers = this.endpointWatchers.get(endpointId);
+    if (!watchers) {
+      watchers = new Set();
+      this.endpointWatchers.set(endpointId, watchers);
     }
+    watchers.add(listener);
+    return () => {
+      const current = this.endpointWatchers.get(endpointId);
+      current?.delete(listener);
+      if (current && !current.size) this.endpointWatchers.delete(endpointId);
+    };
   }
-  private readonly execSessions = new Set<string>();
-  hasExecSession(id: string) { return this.execSessions.has(id) && this.tabs.get(id)?.status === "connected"; }
+  /** 연결된 세션의 상태(MCP 가 그 연결을 계속 써도 되는지 본다). */
+  sessionStatus(sessionId: string): TerminalTab["status"] | undefined {
+    return this.tabs.get(sessionId)?.status;
+  }
+  private forgetMcpSession(sessionId: string): void {
+    this.mcpRequestBySession.delete(sessionId);
+    this.hiddenSessions.delete(sessionId);
+    this.outputTaps.delete(sessionId);
+  }
   listTabs(ownerWebContentsId?: number): TerminalTab[] {
-    const tabs = Array.from(this.tabs.values()).filter(tab => !this.execSessions.has(tab.sessionId));
+    const tabs = Array.from(this.tabs.values()).filter(tab => !this.hiddenSessions.has(tab.sessionId));
     if (ownerWebContentsId === undefined) {
       return tabs;
     }
@@ -1907,7 +2069,6 @@ export class CoreManager {
     await this.start();
     // 세션 ID는 Electron 쪽에서 먼저 발급해서 탭과 SSH 세션을 동일한 식별자로 묶는다.
     const sessionId = randomUUID();
-    if (payload.execOnly) this.execSessions.add(sessionId);
     this.assignCurrentSessionOwner(sessionId);
     const startupCommand = this.normalizeStartupCommand(payload.startupCommand);
     if (startupCommand) {
@@ -2016,7 +2177,7 @@ export class CoreManager {
     } finally {
       signal?.removeEventListener("abort", abort);
     }
-    if (!payload.execOnly) this.replayConnectedEventSoon(sessionId);
+    this.replayConnectedEventSoon(sessionId);
     return { sessionId };
   }
 
@@ -2025,11 +2186,18 @@ export class CoreManager {
       if (!this.tabs.has(sessionId)) {
         return;
       }
-      this.handleControlEvent({
-        type: "connected",
+      const event = {
+        type: "connected" as const,
         sessionId,
         payload: { status: "connected" },
-      });
+      };
+      // MCP 가 가져가 가린 세션이어도 다시 알림은 그 창에 한 번 보낸다 — 다 붙은 뒤에 세션 번호를 받는 탭(SSM 을
+      // 거치는 EC2 SSH 등)은 첫 알림을 놓친다. 붙은 것을 알아야 그 탭이 스스로 숨는다.
+      if (this.hiddenSessions.has(sessionId)) {
+        this.sendToSessionOwner(sessionId, ipcChannels.ssh.event, event);
+        return;
+      }
+      this.handleControlEvent(event);
     }, 25);
     timer.unref?.();
   }
@@ -2729,6 +2897,8 @@ export class CoreManager {
     this.assertHostStillPresent(payload.hostId);
     const sessionId = randomUUID();
     const ownerWebContentsId = this.sessionOwnerStorage.getStore();
+    // 소켓이 열린 뒤에는 부탁한 요청을 알 수 없다 — 지금 잡아 둔다.
+    const mcpRequest = this.mcpRequestStorage.getStore();
     const startupCommand = this.normalizeStartupCommand(payload.startupCommand);
     if (startupCommand) {
       this.pendingStartupCommandsBySessionId.set(sessionId, startupCommand);
@@ -2771,6 +2941,7 @@ export class CoreManager {
         clearTimeout(openTimeout);
 
         this.assignSessionOwner(sessionId, ownerWebContentsId);
+        this.tagMcpSession(sessionId, mcpRequest);
 
         this.sessionTransportById.set(sessionId, "aws-ssm-server-proxy");
         this.sessionLifecycleById.set(sessionId, {
@@ -3623,6 +3794,8 @@ export class CoreManager {
       const response = await this.requestResponse<{
         path: string;
         sudoStatus?: string;
+        /** 옛 코어는 보내지 않는다 — 그때는 예전처럼 path 를 홈으로 본다. */
+        homeResolved?: boolean;
       }>(
         {
           id: requestId,
@@ -3651,6 +3824,9 @@ export class CoreManager {
             : "unknown",
       };
       this.sftpEndpoints.set(endpointId, summary);
+      if (response.homeResolved !== false && typeof response.path === "string" && response.path) {
+        this.sftpHomes.set(endpointId, response.path);
+      }
       this.markSftpLifecycleConnected(summary);
       void this.cleanupSftpPartialRecordsForHost(payload.hostId, endpointId);
       return summary;
@@ -3698,6 +3874,65 @@ export class CoreManager {
     }
   }
 
+  /**
+   * 열린 SSH 세션의 연결 위에 SFTP 를 연다. 새로 로그인하지 않는다 — 접속할 때마다 OTP 를 묻는 호스트도 다시 묻지
+   * 않는다(MCP 파일 작업·터미널 끌어다 놓기). 그 세션이 닫히면 코어가 이 SFTP 도 닫는다. 새 연결이 아니라서 SFTP
+   * 연결 기록을 따로 남기지 않는다. SSH 연결이 없는 세션(mosh·SSM 셸 등)이면 실패한다 — 부른 쪽이 따로 연결한다.
+   */
+  async sftpAttach(input: {
+    sessionId: string;
+    endpointId: string;
+    title: string;
+  }): Promise<SftpEndpointSummary> {
+    const tab = this.tabs.get(input.sessionId);
+    if (!tab || tab.status !== "connected" || !tab.hostId) {
+      throw new Error(t("core.sftpAttachUnavailable"));
+    }
+    this.assignCurrentSftpEndpointOwner(input.endpointId);
+    await this.start();
+    const response = await this.requestResponse<{
+      path: string;
+      sudoStatus?: string;
+      homeResolved?: boolean;
+    }>(
+      {
+        id: randomUUID(),
+        type: "sftpAttach",
+        endpointId: input.endpointId,
+        payload: { sessionId: input.sessionId },
+      },
+      ["sftpConnected"],
+    );
+    const summary: SftpEndpointSummary = {
+      id: input.endpointId,
+      kind: "remote",
+      hostId: tab.hostId,
+      title: input.title,
+      path: String(response.path ?? "/"),
+      connectedAt: new Date().toISOString(),
+      sudoStatus:
+        typeof response.sudoStatus === "string"
+          ? normalizeSftpSudoStatus(response.sudoStatus)
+          : "unknown",
+    };
+    this.sftpEndpoints.set(input.endpointId, summary);
+    this.attachedSftpEndpoints.add(input.endpointId);
+    if (response.homeResolved !== false && typeof response.path === "string" && response.path) {
+      this.sftpHomes.set(input.endpointId, response.path);
+    }
+    return summary;
+  }
+
+  /** 서버가 알려 준 SFTP 홈. 알려 주지 않았으면(코어가 "/" 로 시작했으면) 없다. */
+  sftpHome(endpointId: string): string | undefined {
+    return this.sftpHomes.get(endpointId);
+  }
+
+  /** 이 SFTP 끝점이 붙어 있는지(연결에 성공했고 아직 닫지 않았다). */
+  isSftpEndpointOpen(endpointId: string): boolean {
+    return this.sftpEndpoints.has(endpointId);
+  }
+
   async sftpDisconnect(endpointId: string): Promise<void> {
     if (this.connectingEndpoints.get(endpointId)?.kind === "sftp") {
       await this.cancelConnectingEndpoint("sftp", endpointId);
@@ -3717,6 +3952,7 @@ export class CoreManager {
         ["sftpDisconnected"],
       );
       this.sftpEndpoints.delete(endpointId);
+      this.sftpHomes.delete(endpointId);
       this.finalizeSftpLifecycle(endpointId, "closed", this.closeNotices.get(endpointId) ?? null);
       this.sftpEndpointOwnerById.delete(endpointId);
     } catch (error) {
@@ -3933,8 +4169,20 @@ export class CoreManager {
   }
 
   private readonly privateTransfers = new Set<string>();
-  readPrivateTransfer(id: string) { return this.privateTransfers.has(id) ? this.transferJobs.get(id) : undefined; }
-  releasePrivateTransfer(id: string) { if (this.privateTransfers.delete(id)) this.transferJobs.delete(id); }
+  private readonly privateTransferFailures = new Map<string, CoreTransferFailure>();
+  readPrivateTransfer(id: string) {
+    return this.privateTransfers.has(id) ? this.transferJobs.get(id) : undefined;
+  }
+  /** MCP 전송이 실패한 원인. 화면용 요약(errorMessage)이 아니라 코어가 준 코드·단계·원문 그대로다. */
+  privateTransferFailure(id: string): CoreTransferFailure | undefined {
+    return this.privateTransfers.has(id) ? this.privateTransferFailures.get(id) : undefined;
+  }
+  releasePrivateTransfer(id: string) {
+    if (this.privateTransfers.delete(id)) {
+      this.transferJobs.delete(id);
+    }
+    this.privateTransferFailures.delete(id);
+  }
   async startSftpTransfer(input: TransferStartInput, exclusive = false, signal?: AbortSignal): Promise<TransferJob> {
     await this.start();
     signal?.throwIfAborted();
@@ -4318,8 +4566,19 @@ export class CoreManager {
   async runCommand(
     sessionId: string,
     command: string,
-    options?: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<{ stdout: string; stderr: string; exitCode: number; truncated: boolean }> {
+    // sudo 면 코어가 명령 전체를 root 로 돌린다(MCP). 비밀번호가 필요하면 그 세션이 비밀번호로 붙었을 때
+    // 그 비밀번호를 한 번 되물린다 — 원격의 명령줄에는 남지 않는다. sudoPassword 는 사용자가 방금 친 sudo
+    // 비밀번호다(접속 비밀번호 대신 넣고, 받아들여지면 그 연결 동안 기억한다).
+    // onOutput 을 주면 코어가 실행 중에도 출력을 조금씩 보낸다(MCP). 조각은 바이트 그대로다(글자가 조각 사이에서
+    // 갈릴 수 있다). skipped 는 그 조각 앞에서 코어가 너무 많아 보내지 않은 바이트 수다. 결과는 예전 그대로다.
+    options?: {
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      sudo?: boolean;
+      sudoPassword?: string;
+      onOutput?: (stream: 0 | 1, data: Buffer, skipped: number) => void;
+    },
+  ): Promise<CoreRunCommandResult> {
     await this.start();
     options?.signal?.throwIfAborted();
     const id = randomUUID();
@@ -4332,25 +4591,71 @@ export class CoreManager {
       exitCode?: number;
       truncated?: boolean;
       error?: string;
+      stdoutTruncated?: boolean;
+      stdoutTail?: string;
+      stdoutBytes?: number;
+      stderrTruncated?: boolean;
+      stderrTail?: string;
+      stderrBytes?: number;
+      stopped?: boolean;
     }>(
       {
         id,
         type: "runCommand",
         sessionId,
-        payload: { command, timeoutMs: commandTimeoutMs },
+        payload: {
+          command,
+          timeoutMs: commandTimeoutMs,
+          ...(options?.sudo ? { sudo: true } : {}),
+          ...(options?.sudo && options.sudoPassword ? { sudoPassword: options.sudoPassword } : {}),
+          ...(options?.onOutput ? { stream: true } : {}),
+        },
       },
-      ["runCommandResult"],
-      { timeoutMs: commandTimeoutMs + 5_000 },
+      options?.onOutput ? ["runCommandOutput", "runCommandResult"] : ["runCommandResult"],
+      {
+        timeoutMs: commandTimeoutMs + 5_000,
+        ...(options?.onOutput
+          ? {
+              // 출력 조각은 stream 이 있다. 결과에는 없다 — 결과가 와야 끝이다.
+              onProgress: (payload: Record<string, unknown>) => {
+                if (typeof payload.stream !== "string" || typeof payload.data !== "string") return;
+                options.onOutput?.(
+                  payload.stream === "stderr" ? 1 : 0,
+                  Buffer.from(payload.data, "base64"),
+                  typeof payload.skipped === "number" && payload.skipped > 0 ? payload.skipped : 0,
+                );
+              },
+              isTerminal: (payload: Record<string, unknown>) => typeof payload.stream !== "string",
+            }
+          : {}),
+      },
     ).finally(() => options?.signal?.removeEventListener("abort", cancel));
     if (typeof response.error === "string" && response.error.length > 0) {
-      throw new Error(response.error);
+      // sudo 가 명령을 시작하지 못했을 때는 sudo 가 남긴 말(stderr)이 원인이다 — 오류에 함께 싣는다. stopped 는 취소·시간
+      // 초과로 그만둔 명령이 원격에서 멈춘 것을 코어가 확인했다는 뜻이다.
+      throw Object.assign(new Error(response.error), {
+        stderr: typeof response.stderr === "string" ? response.stderr : "",
+        stopped: response.stopped === true,
+      });
     }
-    return {
+    const result: CoreRunCommandResult = {
       stdout: typeof response.stdout === "string" ? response.stdout : "",
       stderr: typeof response.stderr === "string" ? response.stderr : "",
       exitCode: typeof response.exitCode === "number" ? response.exitCode : -1,
       truncated: response.truncated === true,
     };
+    // 새 코어는 상한을 넘은 스트림에만 표시·끝부분·전체 길이를 싣는다. 모양이 맞는 값만 옮긴다.
+    if (response.stdoutTruncated === true) {
+      result.stdoutTruncated = true;
+      if (typeof response.stdoutTail === "string") result.stdoutTail = response.stdoutTail;
+      if (isCoreByteCount(response.stdoutBytes)) result.stdoutBytes = response.stdoutBytes;
+    }
+    if (response.stderrTruncated === true) {
+      result.stderrTruncated = true;
+      if (typeof response.stderrTail === "string") result.stderrTail = response.stderrTail;
+      if (isCoreByteCount(response.stderrBytes)) result.stderrBytes = response.stderrBytes;
+    }
+    return result;
   }
 
   getSessionTransport(sessionId: string): SessionTransport | undefined {
@@ -4501,6 +4806,8 @@ export class CoreManager {
    * 쪽은 없고, 코어가 다시 뜨면 세션도 새로 열린다.
    */
   flowStart(sessionId: string): void {
+    // 가린 세션(MCP 가 쓰는 연결)의 출력은 창에 가지 않는다 — 창의 답을 기다리게 하면 출력이 멈춘다.
+    if (this.hiddenSessions.has(sessionId)) return;
     this.sendFlowControl("flowStart", sessionId, {});
   }
 
@@ -4601,9 +4908,10 @@ export class CoreManager {
   // 윈도우를 닫으면(Cmd+W; 앱은 유지) 모든 터미널 세션을 끊어 재오픈 시 깨끗하게 시작한다.
   // 어중간하게 복원돼 tmux 윈도우 이름/세션 목록 같은 메타데이터만 비는 상태를 방지한다.
   // (포트포워딩·SFTP·컨테이너 등 비-터미널 리소스는 별도 맵이라 건드리지 않는다.)
+  // 가린 세션(MCP 가 쓰는 연결)은 창에 보이지 않으니 남긴다 — 앱을 끝내면 함께 닫힌다.
   disconnectAllSessions(): void {
     for (const sessionId of Array.from(this.tabs.keys())) {
-      this.disconnect(sessionId);
+      if (!this.hiddenSessions.has(sessionId)) this.disconnect(sessionId);
     }
   }
 
@@ -4742,7 +5050,8 @@ export class CoreManager {
 
   disconnectSessionsOwnedBy(ownerWebContentsId: number): void {
     for (const [sessionId, ownerId] of Array.from(this.sessionOwnerById)) {
-      if (ownerId === ownerWebContentsId) {
+      // 가린 세션(MCP 가 쓰는 연결)은 창의 것이 아니다 — 창을 닫아도 에이전트의 일은 이어진다.
+      if (ownerId === ownerWebContentsId && !this.hiddenSessions.has(sessionId)) {
         this.disconnect(sessionId);
       }
     }
@@ -4831,7 +5140,6 @@ export class CoreManager {
   }
 
   disconnect(sessionId: string): void {
-    if (this.execSessions.has(sessionId) && !this.writableCoreStdin()) return;
     this.desiredResizeBySession.delete(sessionId);
     this.sentResizeBySession.delete(sessionId);
     const tab = this.tabs.get(sessionId);
@@ -4846,7 +5154,6 @@ export class CoreManager {
     if (!this.process || tab.status !== "connected") {
       this.sessionTransportById.delete(sessionId);
       this.tmuxControlSessionIds.delete(sessionId);
-      this.execSessions.delete(sessionId);
       this.tabs.delete(sessionId);
       // 앱이 닫는 것이면(팀에서 빠짐 등) 그 까닭을 싣는다. 코어가 뒤에 보내는 닫힘에도 실어야 하므로 아직 지우지 않는다.
       const notice = this.closeNotices.get(sessionId);
@@ -5041,7 +5348,6 @@ export class CoreManager {
    * 서비스의 연결인지 고르는 분기가 생기지 않는다).
    */
   async respondHostKeyTrust(input: HostKeyTrustRespondInput): Promise<void> {
-    this.trustRequests.delete(input.challengeId);
     await this.start();
     this.sendControl({
       id: randomUUID(),
@@ -5172,8 +5478,7 @@ export class CoreManager {
     this.clearPendingStartupCommand(sessionId);
     this.sessionTransportById.delete(sessionId);
     this.tmuxControlSessionIds.delete(sessionId);
-    this.mcpPrompts.delete(sessionId);
-    this.execSessions.delete(sessionId);
+    this.forgetMcpSession(sessionId);
     this.tabs.delete(sessionId);
     this.desiredResizeBySession.delete(sessionId);
     this.sentResizeBySession.delete(sessionId);
@@ -5192,10 +5497,7 @@ export class CoreManager {
   }
 
   private handleControlEvent(event: CoreEvent<Record<string, unknown>>): void {
-    if (["connected", "closed", "error", "keyboardInteractiveResolved", "sftpConnected", "sftpDisconnected"].includes(event.type)) {
-      for(const [key,p] of this.trustRequests)if(p.id===(event.sessionId??event.endpointId))this.trustRequests.delete(key);
-      this.mcpPrompts.delete(event.sessionId ?? event.endpointId ?? "");
-    }
+    this.noteEndpointPrompt(event);
     this.resolvePendingResponse(event);
     this.openTailnetAuthUrlIfNeeded(event);
     this.broadcastTailnetStatus(event);
@@ -5209,6 +5511,9 @@ export class CoreManager {
         : undefined;
       const next = toTransferJobEvent(existing, event);
       this.transferJobs.set(next.job.id, next.job);
+      if (event.type === "sftpTransferFailed" && this.privateTransfers.has(next.job.id)) {
+        this.privateTransferFailures.set(next.job.id, toCoreTransferFailure(event.payload));
+      }
       if (
         event.jobId &&
         typeof event.payload.partialPath === "string" &&
@@ -5324,6 +5629,15 @@ export class CoreManager {
       ) {
         return;
       }
+      // 세션의 연결 위에서 연 SFTP 는 그 세션이 닫히면 코어가 함께 닫는다 — 따로 닫는 사람이 없으니 여기서 치운다.
+      if (
+        event.type === "sftpDisconnected" &&
+        this.attachedSftpEndpoints.delete(event.endpointId)
+      ) {
+        this.sftpEndpoints.delete(event.endpointId);
+        this.sftpHomes.delete(event.endpointId);
+        this.sftpEndpointOwnerById.delete(event.endpointId);
+      }
       this.broadcastTerminalEvent(
         event.type === "sftpDisconnected" || event.type === "sftpError"
           ? this.withCloseNotice(event, event.endpointId)
@@ -5363,7 +5677,6 @@ export class CoreManager {
           this.clearPendingStartupCommand(event.sessionId);
           this.sessionTransportById.delete(event.sessionId);
           this.tmuxControlSessionIds.delete(event.sessionId);
-          this.execSessions.delete(event.sessionId);
           this.tabs.delete(event.sessionId);
           this.desiredResizeBySession.delete(event.sessionId);
           this.sentResizeBySession.delete(event.sessionId);
@@ -5972,9 +6285,12 @@ export class CoreManager {
       clearTimeout(pending.timeout);
       this.pendingResponses.delete(event.requestId);
       pending.reject(
-        withJumpDepth(
-          new Error(String(event.payload.message ?? "SSH core error")),
-          event.payload.jumpDepth,
+        withCoreErrorCodes(
+          withJumpDepth(
+            new Error(String(event.payload.message ?? "SSH core error")),
+            event.payload.jumpDepth,
+          ),
+          event.payload,
         ),
       );
       return;
@@ -6052,10 +6368,14 @@ export class CoreManager {
     }
     this.pendingAwsAutocompleteResponses.clear();
     this.rejectAllPendingSessionReady("SSH core process stopped");
-    this.trustRequests.clear();this.mcpPrompts.clear();
-    this.execSessions.clear();
+    this.mcpRequestBySession.clear();
+    this.hiddenSessions.clear();
+    this.outputTaps.clear();
     this.tabs.clear();
     this.sftpEndpoints.clear();
+    this.attachedSftpEndpoints.clear();
+    this.endpointWatchers.clear();
+    this.sftpHomes.clear();
     this.sftpEndpointOwnerById.clear();
     this.sftpLifecycleByEndpointId.clear();
     this.containerEndpoints.clear();
@@ -6064,6 +6384,7 @@ export class CoreManager {
     this.containerLifecycleByScopeId.clear();
     this.containerNamesByEndpointId.clear();
     this.transferJobs.clear();
+    this.privateTransferFailures.clear();
     this.transferOwnerById.clear();
     this.portForwardDefinitions.clear();
     this.portForwardRuntimes.clear();
@@ -6166,23 +6487,75 @@ export class CoreManager {
   private broadcastTerminalEvent(
     event: CoreEvent<Record<string, unknown>>,
   ): void {
-    const privateId = event.sessionId && this.execSessions.has(event.sessionId)
-      ? event.sessionId : event.endpointId && this.mcpEndpoints.has(event.endpointId) ? event.endpointId : null;
-    if (privateId && event.type === "keyboardInteractiveChallenge") {
-      const payload = event.payload;
-      this.mcpPrompts.set(privateId, {
-        sessionId: event.sessionId, endpointId: event.endpointId,
-        challengeId: String(payload.challengeId),
-        instruction: String(payload.instruction ?? ""),
-        labels: Array.isArray(payload.prompts) ? payload.prompts.map(p => String(p.label ?? "")) : [],
-      });
+    // 가린 세션(MCP 가 쓰는 연결)의 일은 창에 보내지 않는다 — 녹화·기록·공유(onTerminalEvent)는 그대로 받는다.
+    if (event.sessionId && this.hiddenSessions.has(event.sessionId)) {
+      this.noteMcpSessionEvent(event);
       void this.onTerminalEvent?.(event);
       return;
     }
-    if (privateId && event.type === "hostKeyTrustChallenge") {
-      this.trustRequests.set(String(event.payload.challengeId),{id:privateId,hostId:this.tabs.get(privateId)?.hostId??undefined});
-      event = { ...event, payload: { ...event.payload, mcpHostId: this.tabs.get(privateId)?.hostId ?? this.connectingEndpoints.get(privateId)?.hostId } };
+    if (event.endpointId) {
+      for (const watcher of [...(this.endpointWatchers.get(event.endpointId) ?? [])]) {
+        try {
+          watcher(event);
+        } catch {
+          // 받는 쪽의 실패가 전달을 멈추지 않게 한다.
+        }
+      }
     }
+    this.deliverTerminalEvent(event);
+    // 창이 먼저 받는다 — MCP 연결이 붙었다는 것도 탭이 알아야 그 탭을 가린다.
+    this.noteMcpSessionEvent(event);
+  }
+
+  /**
+   * MCP 가 부탁한 연결이 붙었다·끊겼다·실패했다고 MCP 에 알린다. 붙은 연결은 MCP 가 가져갔을 때만 이 뒤로 화면에서
+   * 가린다(탭 목록·창 전달에서 뺀다). 끊긴 연결의 표시는 지운다.
+   */
+  private noteMcpSessionEvent(event: CoreEvent<Record<string, unknown>>): void {
+    const sessionId = event.sessionId;
+    if (!sessionId || (event.type !== "connected" && event.type !== "closed" && event.type !== "error")) {
+      return;
+    }
+    const requestId = this.mcpRequestBySession.get(sessionId);
+    if (!requestId) {
+      return;
+    }
+    const message = typeof event.payload?.message === "string" ? event.payload.message : undefined;
+    const failure = typeof event.payload?.failure === "string" && event.payload.failure ? event.payload.failure : undefined;
+    const jumpDepth = jumpDepthOfCoreError(event.payload);
+    let taken = false;
+    for (const listener of [...this.mcpSessionListeners]) {
+      try {
+        const note: McpSessionEvent = { type: event.type, requestId, sessionId, message };
+        if (failure) note.failure = failure;
+        if (jumpDepth) note.jumpDepth = jumpDepth;
+        if (listener(note) === true) taken = true;
+      } catch {
+        // MCP 쪽 실패가 연결 처리를 멈추지 않게 한다.
+      }
+    }
+    if (event.type !== "connected") {
+      this.forgetMcpSession(sessionId);
+      return;
+    }
+    if (this.hiddenSessions.has(sessionId)) {
+      return;
+    }
+    if (!taken) {
+      // 아무도 가져가지 않았다(부탁한 쪽이 그사이 그만뒀다·그 창이 다시 읽혔다). MCP 표시를 떼고 보통 탭처럼 닫는다 —
+      // 가리지 않으니 창이 닫힌 것을 본다(남은 탭이 붙은 채로 보이지 않는다).
+      this.forgetMcpSession(sessionId);
+      this.disconnect(sessionId);
+      return;
+    }
+    this.hiddenSessions.add(sessionId);
+    // 창이 출력을 받지 않으니 창의 답을 기다리는 흐름 제어도 끝낸다.
+    this.flowStop(sessionId);
+  }
+
+  private deliverTerminalEvent(
+    event: CoreEvent<Record<string, unknown>>,
+  ): void {
     if (
       event.endpointId &&
       this.sendToSftpEndpointOwner(
@@ -6287,7 +6660,11 @@ export class CoreManager {
       sessionId: metadata.sessionId,
       chunk: new Uint8Array(payload),
     };
-    if (!this.sendToSessionOwner(metadata.sessionId, ipcChannels.ssh.data, streamPayload)) {
+    // 가린 세션(MCP 가 쓰는 연결)의 출력은 창에 보내지 않는다. 녹화·공유(onTerminalStream)는 그대로 받는다.
+    if (
+      !this.hiddenSessions.has(metadata.sessionId) &&
+      !this.sendToSessionOwner(metadata.sessionId, ipcChannels.ssh.data, streamPayload)
+    ) {
       for (const window of this.windows) {
         if (!window.isDestroyed()) {
           window.webContents.send(ipcChannels.ssh.data, streamPayload);
@@ -6295,6 +6672,16 @@ export class CoreManager {
       }
     }
     void this.onTerminalStream?.(metadata.sessionId, new Uint8Array(payload));
+    const taps = this.outputTaps.get(metadata.sessionId);
+    if (taps) {
+      for (const tap of [...taps]) {
+        try {
+          tap(new Uint8Array(payload));
+        } catch {
+          // 받는 쪽의 실패가 출력 전달을 멈추지 않게 한다.
+        }
+      }
+    }
     // AI run_in_terminal 출력 캡처가 활성이면 청크를 쌓는다(상한까지).
     const capture = this.terminalCaptures.get(metadata.sessionId);
     if (capture) {
@@ -6310,6 +6697,12 @@ export class CoreManager {
 
   private assignCurrentSessionOwner(sessionId: string): void {
     this.assignSessionOwner(sessionId, this.sessionOwnerStorage.getStore());
+    this.tagMcpSession(sessionId, this.mcpRequestStorage.getStore());
+  }
+
+  /** MCP 가 부탁한 연결이면 그 요청 번호를 붙인다. 세션을 만드는 모든 길이 이것을 부른다. */
+  private tagMcpSession(sessionId: string, mcpRequest: string | undefined): void {
+    if (mcpRequest) this.mcpRequestBySession.set(sessionId, mcpRequest);
   }
 
   private assignCurrentSftpEndpointOwner(endpointId: string): void {

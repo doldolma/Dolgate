@@ -446,13 +446,22 @@ export function findPendingConnectionAttempt(
   );
 }
 
+/**
+ * 이 호스트로 붙는 중인 사람의 연결. MCP 가 부탁한 연결(뒤에서 열려 붙으면 숨는 탭)은 사람의 것이 아니라 찾지 않는다 —
+ * 찾으면 사람이 누른 연결이 그 탭으로 가고, 붙으면 그 탭이 숨어 버린다.
+ */
 export function findPendingConnectionAttemptByHost(
   state: AppState,
   hostId: string,
 ): PendingConnectionAttempt | null {
   return (
     state.pendingConnectionAttempts.find(
-      (attempt) => attempt.source === "host" && attempt.hostId === hostId,
+      (attempt) =>
+        attempt.source === "host" &&
+        attempt.hostId === hostId &&
+        !state.tabs.some(
+          (tab) => tab.sessionId === attempt.sessionId && tab.mcpRequestId,
+        ),
     ) ?? null
   );
 }
@@ -559,7 +568,11 @@ export function replaceSessionReferencesInState(
         id: nextSessionId,
         sessionId: nextSessionId,
       };
-      return transformTab ? transformTab(nextTab) : nextTab;
+      const replaced = transformTab ? transformTab(nextTab) : nextTab;
+      // MCP 가 부탁한 연결이면 다시 시도한 탭도 그 부탁이다 — 새로 만든 탭에 표시를 넘긴다(빠지면 탭을 닫은 것으로 읽힌다).
+      return tab.mcpRequestId && !replaced.mcpRequestId
+        ? { ...replaced, mcpRequestId: tab.mcpRequestId }
+        : replaced;
     }),
     tabStrip: state.tabStrip.map((item) =>
       item.kind === "session" && item.sessionId === previousSessionId

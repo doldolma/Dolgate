@@ -1,5 +1,7 @@
 import { AutoUnpackNativesPlugin } from '@electron-forge/plugin-auto-unpack-natives';
+import { FusesPlugin } from '@electron-forge/plugin-fuses';
 import { VitePlugin } from '@electron-forge/plugin-vite';
+import { FuseV1Options, FuseVersion } from '@electron/fuses';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,6 +90,26 @@ function resolveAppIcon(): string {
   return path.resolve(__dirname, 'build/icons/dolssh.png');
 }
 
+// 패키지 앱의 Electron 퓨즈. 기본값대로 두면 같은 사용자의 아무 프로그램이나 서명된 Dolgate 실행 파일로 자기
+// 코드를 돌릴 수 있다(ELECTRON_RUN_AS_NODE, NODE_OPTIONS, --inspect, 고친 app.asar). macOS 는 그것을 Dolgate 로
+// 보므로 키체인의 Dolgate 항목에 닿거나 MCP 브리지의 서명 확인을 통과할 수 있다. 앱 코드는 이 기능들을 쓰지
+// 않는다(Codex 는 자기 실행 파일로, Termius 도우미는 앱 모드로 띄운다). app.asar 무결성 확인은 macOS 만 켠다 —
+// Windows 는 실기기에서 확인한 뒤에 켜고, Linux 에는 그 기능이 없다. 개발 실행(electron-forge start)에는
+// 적용되지 않는다. Playwright 용 스모크 패키지(scripts/ensure-smoke-package.cjs 가 DOLSSH_SMOKE_PACKAGE=1 로
+// 만든다)는 Playwright 가 --inspect 로 메인에 붙으므로 그것만 켜 둔다 — 배포 스크립트는 언제나 새로 패키징한다.
+const smokePackage = process.env.DOLSSH_SMOKE_PACKAGE === '1';
+
+function resolveFuses() {
+  return new FusesPlugin({
+    version: FuseVersion.V1,
+    [FuseV1Options.RunAsNode]: false,
+    [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
+    [FuseV1Options.EnableNodeCliInspectArguments]: smokePackage,
+    [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: targetPlatform === 'darwin',
+    [FuseV1Options.OnlyLoadAppFromAsar]: true
+  });
+}
+
 const config = {
   packagerConfig: {
     asar: true,
@@ -119,6 +141,7 @@ const config = {
   makers: [],
   plugins: [
     new AutoUnpackNativesPlugin({}),
+    resolveFuses(),
     new VitePlugin({
       build: [
         {

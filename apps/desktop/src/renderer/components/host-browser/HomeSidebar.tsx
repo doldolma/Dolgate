@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { detectRendererPlatform } from "../../store/utils/settings";
+import { useMcpSummary } from "../mcp-state";
 import { normalizeGroupPath } from "@shared";
 import type { HomeSection } from "../../store/types";
 import { PERSONAL_VAULT_ID } from "../../store/utils";
@@ -18,6 +20,7 @@ import {
   ListFilter,
   MoreVertical,
   Plus,
+  Plug,
   Scissors,
   Settings,
   Star,
@@ -61,16 +64,21 @@ interface HomeSidebarProps {
 const ROW_HOVER =
   "hover:bg-[color-mix(in_srgb,var(--surface-elevated)_72%,transparent_28%)] hover:text-[var(--text)]";
 
+// MCP 는 macOS·Linux·Windows 에서 켜진다. OS 를 알 수 없으면 그 자리에 Snippets(설정 > 스니펫으로 간다)를 둔다.
+const RENDERER_PLATFORM = detectRendererPlatform();
 const SECTION_ITEMS: Array<{
   section: HomeSection;
   label: string;
   Icon: LucideIcon;
 }> = [
   { section: "portForwarding", label: "Port Forwarding", Icon: ArrowLeftRight },
-  { section: "snippets", label: "Snippets", Icon: Scissors },
+  RENDERER_PLATFORM !== "unknown"
+    ? { section: "mcp", label: "MCP", Icon: Plug }
+    : { section: "snippets", label: "Snippets", Icon: Scissors },
   { section: "logs", label: "Logs", Icon: List },
   { section: "settings", label: "Settings", Icon: Settings },
 ];
+const HAS_MCP_SECTION = SECTION_ITEMS.some((item) => item.section === "mcp");
 
 export function HomeSidebar({
   hb,
@@ -80,6 +88,9 @@ export function HomeSidebar({
   favoriteWorkspaceCount,
 }: HomeSidebarProps) {
   const { t: translate } = useTranslation();
+  // MCP 배지는 지금 붙어 있는 에이전트 수다(MCP 화면과 같은 요약을 본다). 꺼져 있으면 없다.
+  const mcpSummary = useMcpSummary(HAS_MCP_SECTION);
+  const mcpAgents = mcpSummary?.enabled ? (mcpSummary.agents ?? 0) : 0;
   const {
     hosts,
     groupTreeRows,
@@ -489,11 +500,22 @@ export function HomeSidebar({
         {SECTION_ITEMS.map((item) => {
           // 배지는 항목의 성질로 둔다 — 이 푸터는 스스로 임시라고 적혀 있어서, 나중에 재배치할 때
           // 포워딩 전용 분기가 아니라 항목과 함께 따라가야 한다.
+          //
+          // MCP 는 지금 붙어 있는 에이전트 수를 센다(포트 포워딩의 켜진 수와 같은 모양).
+          const mcp = item.section === "mcp";
           const badge =
-            item.section === "portForwarding" ? activePortForwardEntryCount : 0;
+            item.section === "portForwarding"
+              ? activePortForwardEntryCount
+              : mcp
+                ? mcpAgents
+                : 0;
           // 아이콘만 있는 버튼이라 숫자만 읽히면 뜻이 없다. 개수가 있을 때는 이름에 붙여 준다.
           const name =
-            badge > 0 ? `${item.label} (${badge} active)` : item.label;
+            mcp && badge > 0
+              ? translate("mcp.sidebar.agents", { count: badge })
+              : badge > 0
+                ? `${item.label} (${badge} active)`
+                : item.label;
           return (
             <Tooltip key={item.section} label={name} className="flex-1">
               <button
@@ -505,7 +527,9 @@ export function HomeSidebar({
                     ? "border-[var(--selection-border)] bg-[var(--selection-tint)] text-[var(--accent-strong)]"
                     : "border-transparent",
                 )}
-                onClick={() => onSelectSection?.(item.section)}
+                onClick={() => {
+                  onSelectSection?.(item.section);
+                }}
               >
                 <item.Icon
                   className="h-[1.25rem] w-[1.25rem]"

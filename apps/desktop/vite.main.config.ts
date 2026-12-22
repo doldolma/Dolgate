@@ -9,6 +9,10 @@ const externalMainDependencies = [
 ];
 
 export default mergeConfig(baseConfig, {
+  define: {
+    // Playwright 용 스모크 패키지(scripts/ensure-smoke-package.cjs)만 디버깅 스위치를 받는다(main.ts).
+    __DOLSSH_SMOKE_PACKAGE__: JSON.stringify(process.env.DOLSSH_SMOKE_PACKAGE === '1')
+  },
   build: {
     rollupOptions: {
       // AI provider/MCP packages have large server-side dependency graphs and

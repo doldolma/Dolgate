@@ -135,6 +135,7 @@ async function createHarness(serverOptions: FakeServerOptions = {}) {
     deleted_at: deletedAt,
   });
   return {
+    database,
     service,
     authService,
     storage,
@@ -286,6 +287,153 @@ describe("데스크톱 개인 볼트 동기화", () => {
     expect(h.localHost()).toBeNull();
     expect(h.posts).toHaveLength(postsBefore);
     expect(h.server.personal(CONTEXT.userId, "hosts", "h1")?.deleted_at).toBe(T2);
+  });
+
+  // 지운 호스트를 남은 호스트의 점프 호스트 목록에서 빼는 정리는 바뀐 시각을 찍어야 올라간다 — 전에는 안 찍어 지운 기기에만
+  // 남고, 다른 기기는 지운 베스천을 계속 가리켰다.
+  it("호스트를 지우며 고친 남은 호스트(점프 호스트 목록)도 서버에 올린다", async () => {
+    const h = await createHarness();
+    const target = { ...host("app", T1), id: "app", jumpHostIds: ["bastion"], jumpHostId: "bastion" } as unknown as HostRecord;
+    h.storage.updateState((state) => {
+      state.data.hosts = [{ ...host("bastion", T1), id: "bastion" } as unknown as HostRecord, target];
+    });
+    await h.service.bootstrap();
+
+    new h.database.HostRepository().removeMany(["bastion"]);
+    await h.service.bootstrap();
+    h.service.pause();
+
+    const uploaded = h.server.personal(CONTEXT.userId, "hosts", "app")!;
+    expect(uploaded.updated_at).not.toBe(T1);
+    const { decodeEncryptedPayload } = await import("./sync-service");
+    expect(decodeEncryptedPayload(uploaded.encrypted_payload, CONTEXT.vaultKeyBase64)).toMatchObject({
+      id: "app",
+      jumpHostIds: null,
+      jumpHostId: null,
+    });
+  });
+
+  // 폰은 Workspace 를 모르고 그룹을 지운다. 받은 쪽이 그 그룹에 남은 Workspace 를 위로 올리지 않으면, 지운 그룹이 Workspace
+  // 만 든 채로 다시 보였다. 지우지는 않는다(폰 사용자는 그게 있는 줄 몰랐다).
+  it("다른 기기가 지운 그룹에 남은 Workspace 는 남은 가장 가까운 위 그룹으로 옮겨 올린다", async () => {
+    const h = await createHarness();
+    const group = (id: string, path: string, parentPath: string | null) => ({
+      id,
+      name: path.split("/").pop()!,
+      path,
+      parentPath,
+      createdAt: T1,
+      updatedAt: T1,
+    });
+    const workspace = (id: string, groupName: string) => ({
+      version: 1 as const,
+      id,
+      name: id,
+      // Workspace 는 pane 이 둘 이상이다(하나면 읽을 때 버린다).
+      root: {
+        id: `${id}-split`,
+        kind: "split" as const,
+        axis: "horizontal" as const,
+        ratio: 0.5,
+        first: { id: `${id}-left`, kind: "leaf" as const, target: { kind: "local" as const, label: "local" } },
+        second: { id: `${id}-right`, kind: "leaf" as const, target: { kind: "local" as const, label: "local" } },
+      },
+      favorite: false,
+      groupName,
+      lastOpenedAt: null,
+      createdAt: T1,
+      updatedAt: T1,
+    });
+    h.storage.updateState((state) => {
+      state.data.groups = [group("g-prod", "prod", null), group("g-work", "prod/work", "prod"), group("g-lab", "lab", null)];
+      // lab 은 호스트가 남아 경로가 살아 있다.
+      state.data.hosts = [{ ...host("box", T1), groupName: "lab" } as unknown as HostRecord];
+      state.data.savedWorkspaces = [workspace("w-work", "prod/work"), workspace("w-lab", "lab"), workspace("w-prod", "prod")];
+    });
+    await h.service.bootstrap();
+
+    // 폰이 prod/work 를 지웠다(레코드 지움). lab 그룹 레코드도 지웠지만 이 기기에는 그 경로의 호스트가 남아 있다.
+    h.server.writePersonal(CONTEXT.userId, "groups", h.record(group("g-work", "prod/work", "prod"), T2));
+    h.server.writePersonal(CONTEXT.userId, "groups", h.record(group("g-lab", "lab", null), T2));
+    await h.service.bootstrap();
+    await h.service.bootstrap();
+    h.service.pause();
+
+    const workspaces = new Map(h.storage.getState().data.savedWorkspaces.map((entry) => [entry.id, entry]));
+    expect(workspaces.get("w-work")?.groupName).toBe("prod");
+    expect(workspaces.get("w-work")?.updatedAt).not.toBe(T1);
+    // 살아 있는 경로와 지우지 않은 그룹의 것은 그대로다.
+    expect(workspaces.get("w-lab")).toMatchObject({ groupName: "lab", updatedAt: T1 });
+    expect(workspaces.get("w-prod")).toMatchObject({ groupName: "prod", updatedAt: T1 });
+    expect(h.server.personal(CONTEXT.userId, "workspaces", "w-work")?.updated_at).not.toBe(T1);
+  });
+
+  // 폰의 '안의 것 남기기' 는 그룹을 지우고 하위 그룹을 한 단계 올린다(같은 id, 경로만 바뀜). 하위 그룹의 Workspace 는 이름
+  // 바꾸기를 따라가고, 지운 그룹 바로 아래의 것은 위로 올라간다 — 데스크톱에서 직접 지운 것과 같은 결과다.
+  it("폰이 안의 것을 남기고 지운 그룹은 하위 그룹 이름 바꾸기와 함께 받아도 데스크톱에서 지운 것과 같아진다", async () => {
+    const h = await createHarness();
+    const group = (id: string, path: string, parentPath: string | null, updatedAt = T1) => ({
+      id,
+      name: path.split("/").pop()!,
+      path,
+      parentPath,
+      createdAt: T1,
+      updatedAt,
+    });
+    const workspace = (id: string, groupName: string) => ({
+      version: 1 as const,
+      id,
+      name: id,
+      root: {
+        id: `${id}-split`,
+        kind: "split" as const,
+        axis: "horizontal" as const,
+        ratio: 0.5,
+        first: { id: `${id}-left`, kind: "leaf" as const, target: { kind: "local" as const, label: "local" } },
+        second: { id: `${id}-right`, kind: "leaf" as const, target: { kind: "local" as const, label: "local" } },
+      },
+      favorite: false,
+      groupName,
+      lastOpenedAt: null,
+      createdAt: T1,
+      updatedAt: T1,
+    });
+    h.storage.updateState((state) => {
+      state.data.groups = [group("g-work", "work", null), group("g-aws", "work/aws", "work")];
+      state.data.savedWorkspaces = [workspace("w-work", "work"), workspace("w-aws", "work/aws")];
+    });
+    await h.service.bootstrap();
+
+    h.server.writePersonal(CONTEXT.userId, "groups", h.record(group("g-work", "work", null), T2));
+    h.server.writePersonal(CONTEXT.userId, "groups", h.record(group("g-aws", "aws", null, T2)));
+    await h.service.bootstrap();
+    h.service.pause();
+
+    const workspaces = new Map(h.storage.getState().data.savedWorkspaces.map((entry) => [entry.id, entry]));
+    expect(workspaces.get("w-aws")?.groupName).toBe("aws");
+    expect(workspaces.get("w-work")?.groupName).toBeNull();
+  });
+
+  // 그룹 레코드가 사라진 경우만 옮긴다. 그룹이 아니던 경로(Workspace 만 든 경로)는 다른 그룹이 지워져도 그대로다.
+  it("사라진 그룹이 아닌 경로의 Workspace 는 옮기지 않는다", async () => {
+    await createHarness();
+    const { liftSavedWorkspacesFromRemovedGroups } = await import("./sync-service");
+    const group = (id: string, path: string) => ({ id, name: path, path, parentPath: null, createdAt: T1, updatedAt: T1 });
+    const workspace = (id: string, groupName: string) =>
+      ({ version: 1, id, name: id, root: null, favorite: false, groupName, createdAt: T1, updatedAt: T1 }) as never;
+
+    const lifted = liftSavedWorkspacesFromRemovedGroups(
+      [workspace("w-gone", "gone/inner"), workspace("w-loose", "loose")],
+      [group("g-gone", "gone"), group("g-keep", "keep")],
+      [group("g-keep", "keep")],
+      new Set(["keep"]),
+      T3,
+    );
+
+    expect(lifted.map((entry) => [entry.id, entry.groupName, entry.updatedAt])).toEqual([
+      ["w-gone", null, T3],
+      ["w-loose", "loose", T1],
+    ]);
   });
 
   it("다른 기기가 볼트를 새로 만들어 서버가 비면, 새로 연 뒤 로컬 레코드를 다시 올린다", async () => {

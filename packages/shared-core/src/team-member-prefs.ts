@@ -1,4 +1,5 @@
 import type { AuthType, HostRecord, KnownHostRecord, ManagedAwsProfilePayload } from "./models";
+import { isHostAuthType } from "./host-draft";
 
 /*
  * 팀 볼트에서 사람마다 다른 값 — 멤버 개인 칸의 모양과, 팀 레코드에서 그 값을 빼는 규칙.
@@ -25,7 +26,6 @@ export interface TeamHostCredentials {
   certificatePath?: string;
 }
 
-const AUTH_TYPES: readonly AuthType[] = ["password", "privateKey", "keyboardInteractive", "certificate", "agent"];
 const CREDENTIAL_TEXT_FIELDS = [
   "username",
   "password",
@@ -49,7 +49,7 @@ export function normalizeTeamHostCredentials(value: unknown): TeamHostCredential
       credentials[field] = text;
     }
   }
-  if (typeof value.authType === "string" && (AUTH_TYPES as readonly string[]).includes(value.authType)) {
+  if (typeof value.authType === "string" && isHostAuthType(value.authType)) {
     credentials.authType = value.authType as AuthType;
   }
   return Object.keys(credentials).length > 0 ? credentials : null;

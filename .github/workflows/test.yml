@@ -204,6 +204,15 @@ jobs:
         run: |
           test -f apps/desktop/release/resources/linux/x64/bin/ssh-core
           test -f apps/desktop/release/resources/linux/x64/bin/dolgate-dns-helper
+          test -x apps/desktop/release/resources/linux/x64/bin/dolgate-mcp
+
+      # MCP 클라이언트가 띄우는 개발용 브리지. npm run dev 의 predev 가 이걸로 만든다.
+      - name: Build the Linux dev MCP bridge
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: apps/desktop
+        run: |
+          node ./scripts/build-mcp.cjs
+          test -x .tmp/mcp/dolgate-mcp
 
   go-hygiene:
     name: go hygiene

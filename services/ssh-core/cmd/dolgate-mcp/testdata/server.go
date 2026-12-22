@@ -50,13 +50,27 @@ func serve(c net.Conn, cfg *ssh.ServerConfig, root string) {
 					active.Add(1)
 					defer active.Add(-1)
 					if strings.Contains(cmd.Cmd, "big") {
-						io.CopyN(sc, bytes.NewReader(bytes.Repeat([]byte("a"), 16<<20)), 16<<20)
+						// 16MiB of numbered lines and then a line of its own, so the
+						// end that comes back can be told from the start.
+						var out bytes.Buffer
+						for i := 0; out.Len() < 16<<20; i++ {
+							fmt.Fprintf(&out, "line %08d\n", i)
+						}
+						out.WriteString("the real last line\n")
+						io.Copy(sc, &out)
 					} else {
 						time.Sleep(500 * time.Millisecond)
 						fmt.Fprint(sc, cmd.Cmd)
 					}
 					sc.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
 					return
+				// MCP 는 사람이 여는 것과 같은 연결(터미널 셸)을 연다 — 셸은 받아 두고 명령은 exec 로 돈다.
+				case "pty-req", "env", "window-change":
+					r.Reply(true, nil)
+				case "shell":
+					r.Reply(true, nil)
+					fmt.Fprint(sc, "$ ")
+					go io.Copy(io.Discard, sc)
 				default:
 					panic(r.Type)
 				}

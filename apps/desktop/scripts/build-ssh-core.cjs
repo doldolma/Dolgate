@@ -5,6 +5,8 @@ const desktopPackage = require(path.resolve(__dirname, '..', 'package.json'));
 
 const DNS_HELPER_ENTRYPOINT = './cmd/hosts-helper';
 const DNS_HELPER_BINARY_NAME = 'dolgate-dns-helper';
+const MCP_BRIDGE_ENTRYPOINT = './cmd/dolgate-mcp';
+const MCP_BRIDGE_BINARY_NAME = 'dolgate-mcp';
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -25,8 +27,19 @@ function buildHostsHelperBinary(serviceDir, outputPath, goos, goarch) {
   buildGoCommand(serviceDir, outputPath, goos, goarch, DNS_HELPER_ENTRYPOINT);
 }
 
-function buildGoCommand(serviceDir, outputPath, goos, goarch, entrypoint) {
-  run('go', ['build', '-trimpath', '-o', outputPath, entrypoint], {
+// MCP 브리지(dolgate-mcp)의 릴리스 빌드. 릴리스 브리지는 함께 설치된 앱(<앱>/dolgate, deb·rpm 은
+// /opt/Dolgate/dolgate, Windows 는 <앱>\dolgate.exe)이 아닌 서버에는 붙지 않는다(services/ssh-core/cmd/dolgate-mcp 의
+// verifyServer). Linux·Windows 는 여기서 만든다 — macOS 브리지는 cgo(Security.framework)가 필요해
+// build-mcp.cjs --release 가 만든다.
+function buildMcpBridgeBinary(serviceDir, outputPath, goos, goarch) {
+  buildGoCommand(serviceDir, outputPath, goos, goarch, MCP_BRIDGE_ENTRYPOINT, [
+    '-ldflags',
+    '-s -w -X main.releaseBuild=true'
+  ]);
+}
+
+function buildGoCommand(serviceDir, outputPath, goos, goarch, entrypoint, extraArgs = []) {
+  run('go', ['build', '-trimpath', ...extraArgs, '-o', outputPath, entrypoint], {
     cwd: serviceDir,
     env: {
       ...process.env,
@@ -163,10 +176,13 @@ function buildDarwinUniversal(serviceDir, releaseRoot, targetRoot) {
 function buildLinux(serviceDir, targetRoot, goarch) {
   const outputPath = path.join(targetRoot, 'ssh-core');
   const hostsHelperOutputPath = path.join(targetRoot, DNS_HELPER_BINARY_NAME);
+  const mcpBridgeOutputPath = path.join(targetRoot, MCP_BRIDGE_BINARY_NAME);
   buildGoBinary(serviceDir, outputPath, 'linux', goarch);
   buildHostsHelperBinary(serviceDir, hostsHelperOutputPath, 'linux', goarch);
+  buildMcpBridgeBinary(serviceDir, mcpBridgeOutputPath, 'linux', goarch);
   ensureExecutable(outputPath);
   ensureExecutable(hostsHelperOutputPath);
+  ensureExecutable(mcpBridgeOutputPath);
 }
 
 function buildWindowsX64(serviceDir, targetRoot) {
@@ -186,6 +202,7 @@ function buildWindowsX64(serviceDir, targetRoot) {
     'amd64',
     './cmd/aws-conpty-wrapper'
   );
+  buildMcpBridgeBinary(serviceDir, path.join(targetRoot, `${MCP_BRIDGE_BINARY_NAME}.exe`), 'windows', 'amd64');
 }
 
 function main() {

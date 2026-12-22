@@ -1,6 +1,7 @@
 package autocomplete
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"strings"
@@ -15,6 +16,19 @@ import (
 
 var okMarkerPattern = regexp.MustCompile(`__DOLGATE_SUDO_OK_[0-9a-f]+__`)
 
+// login 은 접속 비밀번호를 기억한 연결이다(빈 값이면 되물릴 것이 없다).
+func login(password string) *sshcmd.SudoMemory {
+	memory := &sshcmd.SudoMemory{}
+	memory.SetLogin("password", password)
+	return memory
+}
+
+// refusedAfter 는 그 연결이 더는 비밀번호를 내주지 않는지(거절당해 잠겼는지)다.
+func refusedAfter(memory *sshcmd.SudoMemory) bool {
+	password, _ := memory.Take(context.Background())
+	return password == ""
+}
+
 func TestRunCompletionWithoutPasswordNeverTouchesRemote(t *testing.T) {
 	calls := 0
 	target := CompletionTarget{
@@ -23,7 +37,7 @@ func TestRunCompletionWithoutPasswordNeverTouchesRemote(t *testing.T) {
 			return sshcmd.CompletionOutput{}, nil
 		},
 		// 키·에이전트로 붙은 연결이거나 이미 거절당한 뒤 — 되물릴 값이 없다.
-		SudoPassword: func() string { return "" },
+		Sudo: &sshcmd.SudoMemory{},
 	}
 
 	_, err := RunCompletion(target, "docker ps -a", true, true)
@@ -48,7 +62,7 @@ func TestRunCompletionElevatesAndStripsMarker(t *testing.T) {
 			}
 			return sshcmd.CompletionOutput{Stdout: []byte(marker + "CONTAINER ID\n")}, nil
 		},
-		SudoPassword: func() string { return "hunter2" },
+		Sudo: login("hunter2"),
 	}
 
 	out, err := RunCompletion(target, "docker ps -a", true, true)
@@ -68,12 +82,11 @@ func TestRunCompletionElevatesAndStripsMarker(t *testing.T) {
 }
 
 func TestRunCompletionDeniesOnceWhenSudoRefuses(t *testing.T) {
-	denied := 0
+	memory := login("wrong")
 	target := CompletionTarget{
 		// 표식이 없다 = sudo 가 명령을 시작하지도 못했다.
-		Run:          func(string, bool) (sshcmd.CompletionOutput, error) { return sshcmd.CompletionOutput{}, nil },
-		SudoPassword: func() string { return "wrong" },
-		DenySudo:     func() { denied++ },
+		Run:  func(string, bool) (sshcmd.CompletionOutput, error) { return sshcmd.CompletionOutput{}, nil },
+		Sudo: memory,
 	}
 
 	_, err := RunCompletion(target, "docker ps -a", true, true)
@@ -81,19 +94,18 @@ func TestRunCompletionDeniesOnceWhenSudoRefuses(t *testing.T) {
 	if !errors.Is(err, sshcmd.ErrSudoRefused) {
 		t.Fatalf("거절로 판정해야 한다: %v", err)
 	}
-	if denied != 1 {
-		t.Fatalf("이 연결에서 다시 내밀지 않게 한 번 잠가야 한다: %d", denied)
+	if !refusedAfter(memory) {
+		t.Fatal("이 연결에서 다시 내밀지 않게 잠가야 한다")
 	}
 }
 
 func TestRunCompletionKeepsRoundTripFailureUndecided(t *testing.T) {
 	// 왕복 자체가 실패한 것은 "비밀번호가 틀렸다" 가 아니다 — 여기서 잠그면 멀쩡한 호스트가 막힌다.
-	denied := 0
+	memory := login("hunter2")
 	boom := errors.New("lane busy")
 	target := CompletionTarget{
-		Run:          func(string, bool) (sshcmd.CompletionOutput, error) { return sshcmd.CompletionOutput{}, boom },
-		SudoPassword: func() string { return "hunter2" },
-		DenySudo:     func() { denied++ },
+		Run:  func(string, bool) (sshcmd.CompletionOutput, error) { return sshcmd.CompletionOutput{}, boom },
+		Sudo: memory,
 	}
 
 	_, err := RunCompletion(target, "docker ps -a", true, true)
@@ -101,8 +113,8 @@ func TestRunCompletionKeepsRoundTripFailureUndecided(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("왕복 오류를 그대로 올려야 한다: %v", err)
 	}
-	if denied != 0 {
-		t.Fatalf("거절로 단정하면 안 된다: %d", denied)
+	if refusedAfter(memory) {
+		t.Fatal("거절로 단정하면 안 된다")
 	}
 }
 
@@ -116,7 +128,7 @@ func TestRunCompletionDropsUnstrippedOutputOnRoundTripFailure(t *testing.T) {
 			// sudo 가 표식을 찍고 명령도 일부 찍은 뒤 채널이 끊겼다.
 			return sshcmd.CompletionOutput{Stdout: []byte(marker + "a1\tweb\t")}, boom
 		},
-		SudoPassword: func() string { return "hunter2" },
+		Sudo: login("hunter2"),
 	}
 
 	out, err := RunCompletion(target, "docker ps -a", true, true)

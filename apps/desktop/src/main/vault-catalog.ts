@@ -33,7 +33,7 @@ import {
   type TeamMemberPrefsStore,
 } from "./team-member-prefs";
 import { t } from "./i18n";
-import { PERSONAL_VAULT_ID } from "./vault-root";
+import { PERSONAL_VAULT_ID, TeamVaultReadOnlyError } from "./vault-root";
 
 export { PERSONAL_VAULT_ID };
 
@@ -178,6 +178,11 @@ export interface VaultCatalog {
   writeHost<T extends HostRecord | null>(hostId: string, write: (hosts: HostRepository) => T): T;
   /** 이 볼트를 고칠 수 있는지. 개인은 늘 그렇고, 팀은 역할을 본다(읽기 전용이면 아니다). */
   canEditVault(vaultId: string): boolean;
+  /**
+   * 고칠 수 없는 볼트면 TeamVaultReadOnlyError 를 던진다. 지움 기록(동기화 대기열)은 권한을 보지 않고 쓰여서, 기록을
+   * 먼저 남기는 삭제는 그 앞에서 이것을 부른다 — 그러지 않으면 삭제는 거절되는데 기록만 남는다.
+   */
+  assertCanEditVault(vaultId: string): void;
   /**
    * 접속하며 신뢰한 RDP 서버 인증서 지문을 둔다(null 이면 해제). 레코드에 쓰되, 읽기 전용 팀 호스트는 내 칸에 둔다 —
    * 팀 레코드를 쓰지 못한다. 팀 레코드에 쓸 때는 내 칸에 남은 옛 지문을 지운다(얹을 때 내 것이 이기므로).
@@ -353,7 +358,7 @@ export function createVaultCatalog(
   };
   const findWorkspaceInTeam = (id: string) => findInTeam((scope) => scope.savedWorkspaces.getById(id));
 
-  return {
+  const catalog: VaultCatalog = {
     personal: personalScope,
     getScope: (vaultId) =>
       vaultId === PERSONAL_VAULT_ID
@@ -395,6 +400,12 @@ export function createVaultCatalog(
       return (record ? overlayTeamHost(team.scope, record) : record) as typeof record;
     },
     canEditVault: (vaultId) => vaultId === PERSONAL_VAULT_ID || canEditTeam(vaultId),
+    // canEditVault 로 정한다(권한을 가르는 곳은 하나다).
+    assertCanEditVault: (vaultId) => {
+      if (!catalog.canEditVault(vaultId)) {
+        throw new TeamVaultReadOnlyError(vaultId);
+      }
+    },
     setHostRdpCertificateFingerprint: (hostId, fingerprint) => {
       const team = findHostInTeam(hostId);
       if (!team) {
@@ -443,6 +454,10 @@ export function createVaultCatalog(
         if (owner) {
           removed.push({ host: owner.host, vaultId: scope.id });
         }
+      }
+      // 모든 볼트의 권한을 먼저 본다 — 한 볼트라도 고칠 수 없으면 아무것도 지우지 않는다.
+      for (const scope of idsByScope.keys()) {
+        catalog.assertCanEditVault(scope.id);
       }
       for (const [scope, scopeIds] of idsByScope) {
         scope.syncOutbox.upsertDeletions("hosts", scopeIds);
@@ -679,8 +694,10 @@ export function createVaultCatalog(
     },
     removeWorkspace: (id) => {
       const scope = findWorkspaceInTeam(id)?.scope ?? personalScope;
+      catalog.assertCanEditVault(scope.id);
       scope.syncOutbox.upsertDeletion("workspaces", id);
       scope.savedWorkspaces.remove(id);
     },
   };
+  return catalog;
 }

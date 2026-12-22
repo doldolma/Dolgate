@@ -12,7 +12,7 @@ vi.mock("electron", () => ({
   },
 }));
 
-import { registerSftpIpcHandlers } from "./sftp";
+import { connectSftpEndpoint, registerSftpIpcHandlers } from "./sftp";
 import { withVaults } from "../vault-catalog.test-support";
 import { HostGoneError } from "../host-gone-error";
 
@@ -553,5 +553,47 @@ describe("registerSftpIpcHandlers", () => {
         reasonCode: "tunnel-open-failed",
       }),
     );
+  });
+});
+
+describe("connectSftpEndpoint", () => {
+  // 그만두면 코어의 연결 시도도 끊는다 — MCP 가 따로 연 SFTP 는 OTP 를 물으면 바로 그만두는데, 코어가 답할 사람이 없는
+  // 물음을 몇 분이고 기다리면 그 작업이 파일 자리를 쥔 채 멈춘다.
+  it("tells the core to stop connecting when the caller gives up", async () => {
+    let fail!: (error: Error) => void;
+    const coreManager = {
+      sftpConnect: vi.fn(
+        () =>
+          new Promise((_resolve, reject) => {
+            fail = reject;
+          }),
+      ),
+      sftpDisconnect: vi.fn(async () => fail(new Error("cancelled"))),
+    };
+    const host = {
+      id: "w",
+      kind: "warpgate-ssh",
+      label: "nas",
+      warpgateSshHost: "nas",
+      warpgateSshPort: 2222,
+      warpgateUsername: "me",
+      warpgateTargetName: "nas",
+    };
+    const ctx = {
+      coreManager,
+      vaults: { getHost: () => host },
+      assertSftpCompatibleHost: () => undefined,
+      resolveTrustedHostKeys: () => ["key"],
+    } as never;
+    const controller = new AbortController();
+    const connecting = connectSftpEndpoint(
+      ctx,
+      { endpointId: "e1", hostId: "w" } as never,
+      { signal: controller.signal, onLogin: () => undefined, ephemeral: true },
+    );
+    await vi.waitFor(() => expect(coreManager.sftpConnect).toHaveBeenCalled());
+    controller.abort();
+    await expect(connecting).rejects.toThrow("cancelled");
+    expect(coreManager.sftpDisconnect).toHaveBeenCalledWith("e1");
   });
 });

@@ -227,6 +227,94 @@ func testTransfer(t *testing.T, mode string) {
 	}
 }
 
+// 실패는 원인 코드와 함께 온다 — 목록은 sftpError 의 errorCode, 덮어쓰지 않는 전송은 단계·경로까지.
+func TestServiceReportsStructuredSFTPFailures(t *testing.T) {
+	server, cleanup := newSFTPTestServer(t)
+	defer cleanup()
+
+	events := make(chan protocol.Event, 64)
+	service := coresftp.New(func(event protocol.Event) {
+		events <- event
+	})
+	defer service.Shutdown()
+
+	if err := service.Connect("endpoint-1", "req-connect", protocol.SFTPConnectPayload{
+		Host:                 "127.0.0.1",
+		Port:                 server.port(),
+		Username:             "tester",
+		AuthType:             "password",
+		Password:             "s3cret",
+		TrustedHostKeyBase64: server.hostKeyBase64,
+	}); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	connected := waitForEvent(t, events, protocol.EventSFTPConnected).Payload.(protocol.SFTPConnectedPayload)
+	if !connected.HomeResolved {
+		t.Fatalf("home not resolved: %#v", connected)
+	}
+	rootPath := connected.Path
+	if err := os.WriteFile(filepath.Join(server.rootDir, "file.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(server.rootDir, "folder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	remote := func(name string) string { return filepath.ToSlash(filepath.Join(rootPath, name)) }
+
+	for _, tc := range []struct{ path, code string }{
+		{remote("missing"), "not_found"},
+		{remote("file.txt"), "not_a_directory"},
+		// 서버가 SSH_FX_FAILURE 에 원인 문장("not a directory")만 싣는다. 다시 보는 Stat 도 실패하므로 문장
+		// 판정만 이것을 not_a_directory 로 가른다.
+		{remote("file.txt/sub"), "not_a_directory"},
+	} {
+		if err := service.List("endpoint-1", "req-list", protocol.SFTPListPayload{Path: tc.path}); err != nil {
+			t.Fatalf("list %s returned %v, want an sftpError event", tc.path, err)
+		}
+		failed := waitForEvent(t, events, protocol.EventSFTPError)
+		payload := failed.Payload.(protocol.ErrorPayload)
+		if failed.RequestID != "req-list" || failed.EndpointID != "endpoint-1" || payload.ErrorCode != tc.code || payload.Message == "" {
+			t.Fatalf("list %s failure = %#v %#v", tc.path, failed, payload)
+		}
+	}
+
+	localDir := t.TempDir()
+	transfer := func(jobID string, source, target protocol.TransferEndpointPayload, item protocol.TransferItemPayload) protocol.SFTPTransferProgressPayload {
+		t.Helper()
+		if err := service.StartTransfer(jobID, protocol.SFTPTransferStartPayload{
+			Source:             source,
+			Target:             target,
+			Items:              []protocol.TransferItemPayload{item},
+			ConflictResolution: "exclusive",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return waitForEvent(t, events, protocol.EventSFTPTransferFailed).Payload.(protocol.SFTPTransferProgressPayload)
+	}
+	remoteEndpoint := protocol.TransferEndpointPayload{Kind: "remote", EndpointID: "endpoint-1", Path: rootPath}
+	localEndpoint := protocol.TransferEndpointPayload{Kind: "local", Path: localDir}
+
+	missing := transfer("job-missing", remoteEndpoint, localEndpoint, protocol.TransferItemPayload{Name: "missing.txt", Path: remote("missing.txt")})
+	if missing.ErrorCode != "not_found" || missing.ErrorOperation != "source_stat" || missing.ErrorPath != remote("missing.txt") {
+		t.Fatalf("missing download = %#v", missing)
+	}
+	folder := transfer("job-folder", remoteEndpoint, localEndpoint, protocol.TransferItemPayload{Name: "folder", Path: remote("folder")})
+	if folder.ErrorCode != "is_a_directory" || folder.ErrorOperation != "source_stat" {
+		t.Fatalf("folder download = %#v", folder)
+	}
+	localFile := filepath.Join(localDir, "file.txt")
+	if err := os.WriteFile(localFile, []byte("local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exists := transfer("job-exists", localEndpoint, remoteEndpoint, protocol.TransferItemPayload{Name: "file.txt", Path: localFile})
+	if exists.ErrorCode != "destination_exists" || exists.ErrorOperation != "target_stat" {
+		t.Fatalf("upload over an existing file = %#v", exists)
+	}
+	if b, _ := os.ReadFile(filepath.Join(server.rootDir, "file.txt")); string(b) != "x" {
+		t.Fatalf("existing remote file changed: %q", b)
+	}
+}
+
 func TestServiceConnectsWithKeyboardInteractive(t *testing.T) {
 	server, cleanup := newKeyboardInteractiveSFTPTestServer(t)
 	defer cleanup()
@@ -590,5 +678,77 @@ func handleSFTPConnection(raw net.Conn, config *ssh.ServerConfig, rootDir string
 				}
 			}
 		}(channel, requests)
+	}
+}
+
+// 열린 SSH 연결 위에 SFTP 를 연다 — 다시 로그인하지 않는다. SFTP 를 닫아도 연결은 그대로 살아 있고(세션의 것이다),
+// 세션이 닫히면 SFTP 도 정리돼 끊겼다고 알린다.
+func TestServiceAttachesSFTPToAnOpenConnection(t *testing.T) {
+	server, cleanup := newSFTPTestServer(t)
+	defer cleanup()
+
+	client, err := ssh.Dial("tcp", server.addr, &ssh.ClientConfig{
+		User:            "tester",
+		Auth:            []ssh.AuthMethod{ssh.Password("s3cret")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	events := make(chan protocol.Event, 32)
+	service := coresftp.New(func(event protocol.Event) {
+		events <- event
+	})
+	defer service.Shutdown()
+
+	closed := make(chan struct{})
+	if err := service.Attach("endpoint-1", "req-attach", client, closed); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	connected := waitForEvent(t, events, protocol.EventSFTPConnected)
+	payload := connected.Payload.(protocol.SFTPConnectedPayload)
+	if !payload.HomeResolved || payload.Path == "" || payload.SudoStatus != "unavailable" {
+		t.Fatalf("connected payload = %#v", payload)
+	}
+	if err := os.WriteFile(filepath.Join(server.rootDir, "hello.txt"), []byte("hi"), 0o600); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+	if err := service.List("endpoint-1", "req-list", protocol.SFTPListPayload{Path: payload.Path}); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	listing := waitForEvent(t, events, protocol.EventSFTPListed).Payload.(protocol.SFTPListedPayload)
+	if len(listing.Entries) != 1 || listing.Entries[0].Name != "hello.txt" {
+		t.Fatalf("listing = %#v", listing.Entries)
+	}
+	if err := service.Attach("endpoint-1", "req-again", client, closed); err == nil {
+		t.Fatalf("attaching the same endpoint twice must fail")
+	}
+
+	// SFTP 를 닫아도 세션의 연결은 산다.
+	if err := service.Disconnect("endpoint-1", "req-disconnect"); err != nil {
+		t.Fatalf("disconnect: %v", err)
+	}
+	waitForEvent(t, events, protocol.EventSFTPDisconnected)
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("the session's connection was closed with the SFTP: %v", err)
+	}
+	_ = session.Close()
+
+	// 세션이 닫히면 그 위의 SFTP 도 정리된다.
+	if err := service.Attach("endpoint-2", "req-attach-2", client, closed); err != nil {
+		t.Fatalf("attach again: %v", err)
+	}
+	waitForEvent(t, events, protocol.EventSFTPConnected)
+	close(closed)
+	gone := waitForEvent(t, events, protocol.EventSFTPDisconnected)
+	if gone.EndpointID != "endpoint-2" {
+		t.Fatalf("disconnected endpoint = %q", gone.EndpointID)
+	}
+	if err := service.List("endpoint-2", "req-list-2", protocol.SFTPListPayload{Path: payload.Path}); err == nil {
+		t.Fatalf("the SFTP of a closed session must be gone")
 	}
 }

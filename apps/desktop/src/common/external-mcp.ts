@@ -1,34 +1,66 @@
-export type McpClient = "Claude Desktop" | "Claude Code" | "Codex / ChatGPT";
+export type McpClient =
+  | "Claude Desktop"
+  | "Claude Code"
+  | "Codex / ChatGPT"
+  | "Cursor"
+  | "GitHub Copilot"
+  | "Antigravity";
+/** 수동 등록 화면에서 고를 수 있는 설정 형식. Command 는 복사만 한다(파일로 받지 않는다). */
+export type McpConfigFormat = "JSON" | "TOML";
 export type McpAction =
   | { type: "locate"; client: McpClient; path?: string }
-  | { type: "read" }
+  /**
+   * clients: 클라이언트 등록 상태를 다시 읽는다(연결 설정 탭을 열 때·새로고침). 등록 상태를 읽으려면
+   * PATH 를 뒤지고 ~/.claude.json 같은 큰 파일을 파싱해야 해서, 없으면 마지막으로 읽은 것을 돌려준다.
+   */
+  | { type: "read"; clients?: boolean }
+  | { type: "reveal" }
   | { type: "enable"; enabled: boolean }
   | { type: "register" | "remove"; client: McpClient | "all" }
   | { type: "allow" | "block" | "forget"; key: string };
 export interface McpSettings {
   enabled: boolean;
   online?: number;
+  bridge?: { command: string; args: string[] };
+  /** 서비스 전체 문제. 아는 것은 코드(bridge_unavailable·socket_unavailable), 모르는 것은 원문이다. */
   issue?: string;
   clients: {
     name: McpClient;
     connected?: boolean;
     installed: boolean;
     state: "absent" | "registered" | "repair" | "conflict";
+    /** registered 인데 Dolgate 표시 없이 같은 항목이 들어 있다(직접 붙여 넣기·claude/codex mcp add). */
+    manual?: boolean;
+    /** 등록 실패 코드(permission_denied·invalid_config 등). */
     error?: string;
   }[];
-  agents: { key: string; allowed: boolean | null; seen: string }[];
+  agents: {
+    key: string;
+    allowed: boolean | null;
+    path?: string;
+    automatic?: boolean;
+    /** 다른 사용자도 실행 파일이나 그 폴더를 고칠 수 있다(Linux 식별이 알린다). 승인 창이 경고한다. */
+    writable?: boolean;
+    connected?: boolean;
+    seen: string;
+  }[];
 }
 
 export type McpControl =
-  | { type: "password"; id: string; challenge: string; value: string }
-  | { type: "stop" | "close" | "detail"; id: string }
+  | { type: "stop" | "close"; id: string }
+  /**
+   * id: 호스트(빈 값이면 전체). 출력은 그 호스트의 작업 것만 온다.
+   * output: 펼쳤는데 아직 받지 못한 큰 출력. 최근 것부터 — 메인은 한 번에 몇 개까지만 준다.
+   * have: 화면이 이미 가진 출력. 작은 출력은 묻지 않아도 오지만 여기 있는 것은 다시 보내지 않는다(끝난 명령의
+   * 출력은 바뀌지 않는다). 없으면(예전 화면) 작은 출력은 매번 온다.
+   */
+  | { type: "detail"; id: string; output?: string[]; have?: string[] }
   | { type: "closeAll" | "clearFinished" };
 export interface McpRow {
-  passwordRequest?: { challenge: string; label: string };
-  prompt?: McpPrompt;
   start: number;
   end?: number;
   id: string;
+  /** 어느 연결(호스트)의 작업인지. 앱의 저장 데이터를 다룬 작업은 빈 값이다. */
   host: string;
   label: string;
   program: string;
@@ -36,16 +68,133 @@ export interface McpRow {
   state: string;
   reason?: string;
   command?: string;
+  /** 실패 원문(에이전트가 받는 것과 같다). */
+  message?: string;
+  /** 화면용 번역 문구. 있으면 message 대신 보여 준다. */
+  displayMessage?: string;
+  remotePath?: string;
+  /** 무엇에 대한 작업인지(포트포워딩 규칙 이름 등). 앱의 저장 데이터를 다룬 작업에 있다. */
+  subject?: string;
+  stdout?: string;
+  stderr?: string;
+  exitCode?: number;
+  /** 화면에 남긴 출력 크기(바이트). 끝난 명령에만 있다. 작으면 처음부터 펼쳐 보여 준다. */
+  outputBytes?: number;
+  /** 출력의 일부만 남았다(원격에서 잘렸거나 작업당 상한 64KiB 를 넘었다). */
+  truncated?: boolean;
+  /** 예전 메인이 stdout·stderr·종료 코드를 한 글로 합쳐 보내던 것. 새 메인은 보내지 않는다. */
   output?: string;
   done: boolean;
   bytes?: number;
   total?: number;
   connected: boolean;
 }
-export interface McpPrompt {
-  challengeId: string;
-  sessionId?: string;
-  endpointId?: string;
-  instruction: string;
-  labels: string[];
+/**
+ * 메인이 메인 창에 부탁하는 MCP 연결. 사람이 호스트를 눌렀을 때와 같은 연결을 뒤에서 열고, 붙으면 그 탭을 가린다.
+ */
+export interface McpConnectionRequest {
+  requestId: string;
+  hostId: string;
+}
+/** 연결 화면이 사람을 기다리는 이유(연결 탭의 상태에서 읽는다). */
+export type McpConnectionWaiting =
+  | "credentials_required"
+  | "keyboard_interactive"
+  | "host_key"
+  | "tailnet_login"
+  | "aws_sso"
+  | "user_input";
+/** 메인 창이 알리는 연결 탭의 상태. */
+export interface McpConnectionState {
+  requestId: string;
+  waiting: McpConnectionWaiting | null;
+}
+/** 메인 창이 알리는 연결의 끝(붙은 것은 코어가 알린다). */
+export interface McpConnectionEnded {
+  requestId: string;
+  /** failed: 실패 화면이 그 탭에 남았다. cancelled: 사용자가 탭을 닫았다. */
+  outcome: "failed" | "cancelled";
+  message?: string;
+}
+
+/** 요청 창(다른 앱 위에 뜨는 작은 창)이 묻는 것. 한 번에 하나씩 묻는다. */
+export type McpRequestItem =
+  | {
+      kind: "approval";
+      id: string;
+      /** 프로그램 키. */
+      key: string;
+      path?: string;
+      writable?: boolean;
+    }
+  | {
+      kind: "sudo";
+      id: string;
+      /** 호스트 이름. */
+      host: string;
+      /** 에이전트(프로그램 키). */
+      program: string;
+      command: string;
+      /** sudo 가 남긴 말. */
+      message?: string;
+      /** 방금 넣은 비밀번호가 틀렸다. */
+      retry: boolean;
+    };
+export type McpRequestAnswer =
+  | { kind: "approval"; decision: "allow" | "block" | "later" }
+  | { kind: "sudo"; password: string };
+
+/** 사용자가 손을 대야 하는 작업(비밀번호·OTP·호스트 키·SSO). */
+export interface McpWaiting {
+  id: string;
+  host: string;
+  label: string;
+  reason: string;
+}
+/**
+ * 배지·제목 표시줄용 요약. 설정 전체(클라이언트 등록 상태)와 달리 파일을 읽지 않아 변경 알림마다
+ * 읽어도 된다. 끊기·끄기 확인에 쓰는 개수도 여기서 센다 — 창마다 보이는 줄이 달라도 같은 수가 나온다.
+ */
+export interface McpSummary {
+  enabled: boolean;
+  /** 사용자를 기다리지 않고 진행 중인 작업. */
+  running: number;
+  /** 사용자를 기다리는 작업. 먼저 온 것부터. */
+  waiting: McpWaiting[];
+  /** 승인을 기다리는 프로그램. */
+  pending: { key: string }[];
+  /** 지금 붙어 있는 에이전트(프로그램) 수 — 요청을 보낸 뒤부터 그 브리지가 살아 있는 동안. 꺼져 있으면 0. */
+  agents: number;
+  /** 연결이 열려 있는 MCP SSH 호스트. */
+  connections: string[];
+  /** 끝나지 않은 명령 수(호스트별). */
+  commands: Record<string, number>;
+}
+export interface McpSaveConfigResult {
+  canceled: boolean;
+  savedPath: string | null;
+}
+
+// Dolgate 가 넣은 TOML 항목을 알아보는 표시. 수동 등록용 설정에도 같이 넣어야 붙여 넣은 것을 Dolgate 가
+// 자기 것으로 알아보고 복구·해제할 수 있다.
+export const MCP_MANAGED_BEGIN = "# BEGIN Dolgate managed MCP";
+export const MCP_MANAGED_END = "# END Dolgate managed MCP";
+
+export function mcpTomlBlock(command: string, args: string[]) {
+  return [
+    MCP_MANAGED_BEGIN,
+    "[mcp_servers.dolgate]",
+    "command = " + JSON.stringify(command),
+    "args = " + JSON.stringify(args),
+    MCP_MANAGED_END,
+  ].join("\n");
+}
+
+export function mcpConfigText(
+  format: McpConfigFormat,
+  bridge: { command: string; args: string[] },
+) {
+  return format === "JSON"
+    ? JSON.stringify({ mcpServers: { dolgate: bridge } }, null, 2)
+    : mcpTomlBlock(bridge.command, bridge.args);
 }

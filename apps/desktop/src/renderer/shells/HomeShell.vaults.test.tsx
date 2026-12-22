@@ -45,6 +45,8 @@ vi.mock('../view-models/settings', () => ({
   useSettingsViewModel: () =>
     stub({
       keychainEntries: [{ secretRef: 'secret:mine', label: 'My key' }],
+      // 스니펫은 설정 안의 한 칸이다.
+      settingsSection: 'snippets',
       activityLogs: [],
       settings: {},
       removeKeychainSecrets,
@@ -1044,7 +1046,7 @@ describe('HomeShell vault sections', () => {
     document.querySelector<HTMLElement>(`[data-vault-section="${vaultId}"]`)!.parentElement!;
 
   it('creates a snippet in the team from its section and shows it there', async () => {
-    appStore.setState({ homeSection: 'snippets', snippets: [] });
+    appStore.setState({ homeSection: 'settings', settingsSection: 'snippets', snippets: [] });
     const record = { id: 'snip-new', label: 'App logs', command: 'journalctl -u app', keyword: null, createdAt: at, updatedAt: at };
     vi.mocked(desktopApi.snippets.create).mockImplementation(async () => {
       vi.mocked(desktopApi.teams.getVaultIndex).mockResolvedValue({ ...vaultIndex(), teamIdBySnippetId: { 'snip-new': TEAM } });

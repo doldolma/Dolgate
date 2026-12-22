@@ -2,7 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS } from '@shared';
+import { DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS, hostRecordToDraft, type HostDraft } from '@shared';
 import { resolveLocalHistoryScope } from './local-history-scope';
 
 type DatabaseModule = typeof import('./database');
@@ -141,12 +141,16 @@ describe('HostRepository', () => {
       jumpHostId: 'jump-1',
     });
 
-    // 첫 베스천 삭제 → 체인에서 제거되고 미러도 갱신.
+    // 첫 베스천 삭제 → 체인에서 제거되고 미러도 갱신. 바뀐 시각도 찍혀야 동기화가 다른 기기로 올린다(전에는 안 찍어
+    // 이 기기에만 남았다).
+    const before = hosts.getById('target')!.updatedAt;
+    await new Promise((resolve) => setTimeout(resolve, 5));
     hosts.remove('jump-1');
     expect(hosts.getById('target')).toMatchObject({
       jumpHostIds: ['jump-2'],
       jumpHostId: 'jump-2',
     });
+    expect(hosts.getById('target')!.updatedAt).not.toBe(before);
 
     // 마지막 점프까지 삭제 → 직접 연결(null).
     hosts.remove('jump-2');
@@ -1264,6 +1268,78 @@ describe('HostRepository', () => {
   });
 });
 
+// 호스트를 고치는 길(복제·그룹 이동·AWS 새로고침·MCP 의 부분 수정)은 모두 "레코드 → 수정용 입력 → 다시 저장" 이다. 그
+// 사이 어느 칸에서든 필드를 빠뜨리면 그 설정이 조용히 사라진다 — 예전에는 키보드 대화형·SSH Agent 인증이 다시 켜면 비밀번호로
+// 바뀌었고(읽기 정규화), 시작 명령·마이크·카메라·에이전트 포워딩이 복제·이동에서 지워졌다(수정용 변환). 종류마다 모든 필드를
+// 채운 호스트로 한 바퀴 돌려 아무것도 바뀌지 않는지 본다.
+describe('호스트 왕복(저장 → 수정용 입력 → 다시 저장 → 다시 읽기)', () => {
+  const startupCommand = { type: 'command', command: 'cd /srv && ls' } as const;
+  const drafts: Record<string, HostDraft> = {
+    ssh: {
+      kind: 'ssh', label: 'web', groupName: 'prod/web', tags: ['a', 'b'], terminalThemeId: null,
+      hostname: 'web.internal', port: 2222, username: 'deploy', authType: 'agent', secretRef: null,
+      jumpHostIds: ['bastion'], tailnetId: 'tn-1', startupCommand, useMosh: true, agentForwarding: true,
+      env: [{ key: 'LANG', value: 'C.UTF-8' }],
+    },
+    sshKeyboard: {
+      kind: 'ssh', label: 'otp', tags: [], terminalThemeId: null,
+      hostname: 'otp.internal', port: 22, username: 'me', authType: 'keyboardInteractive', secretRef: null,
+    },
+    awsEc2: {
+      kind: 'aws-ec2', label: 'ec2', tags: [], terminalThemeId: null,
+      awsProfileId: 'p1', awsProfileName: 'prod', awsRegion: 'ap-northeast-2', awsInstanceId: 'i-0abc',
+      awsAvailabilityZone: 'ap-northeast-2a', awsInstanceName: 'api', awsPlatform: 'Linux/UNIX', awsPrivateIp: '10.0.0.5',
+      awsState: 'running', awsSshUsername: 'ec2-user', awsSshPort: 22, awsSshMetadataStatus: 'ready', awsSshMetadataError: null,
+      awsSsmServerProxyEnabled: true, agentForwarding: true, startupCommand,
+    },
+    awsEcs: {
+      kind: 'aws-ecs', label: 'ecs', tags: [], terminalThemeId: null,
+      awsProfileId: 'p1', awsProfileName: 'prod', awsRegion: 'ap-northeast-2',
+      awsEcsClusterArn: 'arn:aws:ecs:ap-northeast-2:1:cluster/main', awsEcsClusterName: 'main',
+    },
+    warpgate: {
+      kind: 'warpgate-ssh', label: 'wg', tags: [], terminalThemeId: null,
+      warpgateBaseUrl: 'https://wg.example', warpgateSshHost: 'wg.example', warpgateSshPort: 2222,
+      warpgateTargetId: 't1', warpgateTargetName: 'db', warpgateUsername: 'me', startupCommand,
+    },
+    serial: {
+      kind: 'serial', label: 'console', tags: [], terminalThemeId: null,
+      transport: 'raw-tcp', host: '10.0.0.9', port: 7000, devicePath: null, baudRate: 115200, dataBits: 7,
+      parity: 'even', stopBits: 2, flowControl: 'rts-cts', transmitLineEnding: 'crlf', localEcho: true, localLineEditing: true,
+    },
+    rdp: {
+      kind: 'rdp', label: 'win', tags: [], terminalThemeId: null, hostname: 'win.internal', port: 3390, secretRef: null,
+      drives: [{ path: '/Users/me/share', readOnly: true }], adminSession: true,
+      monitors: [{ id: 1, label: 'main', width: 1920, height: 1080 }], useAllMonitors: false, audioEnabled: false,
+      microphoneEnabled: true, cameraEnabled: true, clipboardEnabled: false, colorDepth: 16, tailnetId: 'tn-1',
+      awsSsm: { profileId: 'p1', profileName: 'prod', region: 'ap-northeast-2', instanceId: 'i-0win' },
+    },
+    vnc: {
+      kind: 'vnc', label: 'mac', tags: [], terminalThemeId: null, hostname: 'mac.internal', port: 5901, secretRef: null,
+      shared: false, viewOnly: true, tailnetId: 'tn-1', sshTunnelHostId: 'bastion', imageQuality: 'fast',
+    },
+  } as Record<string, HostDraft>;
+
+  it.each(Object.keys(drafts))('%s 은(는) 한 바퀴 돌아도 그대로다', async (name) => {
+    const { HostRepository } = await loadRepositories();
+    const hosts = new HostRepository();
+    const created = hosts.create('host-1', drafts[name]);
+    hosts.update('host-1', hostRecordToDraft(created));
+    vi.resetModules();
+    const stateStorageModule = await import('./state-storage');
+    stateStorageModule.resetDesktopStateStorageForTests();
+    const databaseModule = await import('./database');
+    const reloaded = new databaseModule.HostRepository().getById('host-1');
+    const { updatedAt: _before, ...expected } = created as unknown as Record<string, unknown>;
+    const { updatedAt: _after, ...actual } = (reloaded ?? {}) as Record<string, unknown>;
+    // 환경 변수가 없는 SSH 호스트는 만들 때 null, 다시 읽으면 빈 목록이다 — 같은 뜻이라 맞춰 본다.
+    if (expected.env === null && Array.isArray(actual.env) && actual.env.length === 0) {
+      actual.env = null;
+    }
+    expect(actual).toEqual(expected);
+  });
+});
+
 describe('GroupRepository.remove', () => {
   it('reparents descendant groups and hosts while preserving existing target paths', async () => {
     const { HostRepository, GroupRepository } = await loadRepositories();
@@ -1368,6 +1444,42 @@ describe('GroupRepository.remove', () => {
     expect(result.hosts.map((host) => [host.id, host.groupName])).toEqual([['host-root', 'root']]);
     expect(result.removedGroupIds).toEqual(['group-branch', 'group-branch-leaf']);
     expect(result.removedHostIds).toEqual(['host-branch', 'host-leaf']);
+  });
+
+  // 그룹째 지운 호스트도 호스트 삭제와 같은 규칙으로 지운다 — 전에는 목록에서만 걸러 내 남은 호스트가 지운 베스천을 계속
+  // 점프 호스트로 가리켰고, 이 기기에서 골라 둔 RDP 설정도 남았다.
+  it('takes hosts deleted with their group out of other hosts\' jump chains and drops their device settings', async () => {
+    const { HostRepository, GroupRepository } = await loadRepositories();
+    const stateStorage = (await import('./state-storage')).getDesktopStateStorage();
+    const hosts = new HostRepository();
+    const groups = new GroupRepository();
+    const draft = (label: string, groupName: string | null, extra: Record<string, unknown> = {}) => ({
+      kind: 'ssh' as const,
+      label,
+      hostname: `${label}.example.com`,
+      port: 22,
+      username: 'ubuntu',
+      authType: 'password' as const,
+      groupName,
+      ...extra,
+    });
+
+    groups.create('group-bastions', 'bastions');
+    hosts.create('bastion', draft('bastion', 'bastions'));
+    hosts.create('win', { kind: 'rdp', label: 'win', hostname: '10.0.0.5', port: 3389, groupName: 'bastions' });
+    hosts.create('app', draft('app', null, { jumpHostIds: ['bastion'] }));
+    stateStorage.updateState((state) => {
+      state.settings.rdpMonitorsByHostId = { win: [{ id: 0, label: 'Main', width: 1920, height: 1080 }] };
+    });
+    const before = hosts.getById('app')!.updatedAt;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const result = groups.remove('bastions', 'delete-subtree');
+
+    expect(result.removedHostIds.sort()).toEqual(['bastion', 'win']);
+    expect(hosts.getById('app')).toMatchObject({ jumpHostIds: null, jumpHostId: null });
+    expect(hosts.getById('app')!.updatedAt).not.toBe(before);
+    expect(stateStorage.getState().settings.rdpMonitorsByHostId).not.toHaveProperty('win');
   });
 
   it('supports deleting an implicit group path that only exists on hosts', async () => {

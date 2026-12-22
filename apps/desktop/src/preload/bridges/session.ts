@@ -194,6 +194,8 @@ export function buildSftpBridge(
   return {
     connect: (input: DesktopSftpConnectInput) =>
       ipcRenderer.invoke(ipcChannels.sftp.connect, input),
+    attach: (input: { sessionId: string; endpointId: string }) =>
+      ipcRenderer.invoke(ipcChannels.sftp.attach, input),
     disconnect: (endpointId: string) =>
       ipcRenderer.invoke(ipcChannels.sftp.disconnect, endpointId),
     list: (input) => ipcRenderer.invoke(ipcChannels.sftp.list, input),

@@ -168,6 +168,17 @@ import {
 const tmuxRebindPruneTimers = new Map<string, ReturnType<typeof setTimeout>>();
 import { createContainersServices } from "../services/containers";
 import { createSessionServices } from "../services/session";
+import { reportMcpConnectionEnded } from "../../services/desktop/external-mcp";
+import {
+  answerMcpUsername,
+  forgetMcpConnection,
+  removeMcpTab,
+  watchMcpConnection,
+} from "../services/mcp-connections";
+
+/** MCP 연결 탭은 보이지 않는 채 열려 크기를 잴 수 없다. 넉넉한 기본 크기다. */
+const MCP_TERMINAL_COLS = 160;
+const MCP_TERMINAL_ROWS = 40;
 import { createSftpServices } from "../services/sftp";
 import { createTrustAuthServices } from "../services/trust-auth";
 import {
@@ -1238,6 +1249,84 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
             : tab,
         ),
       }));
+    },
+    openMcpConnection: async (request) => {
+      // 메인은 아는데 이 창의 목록에 아직 없을 수 있다(막 동기화된 호스트) — 한 번 다시 읽고 본다.
+      if (!get().hosts.some((item) => item.id === request.hostId)) {
+        await get().refreshHostCatalog().catch(() => undefined);
+      }
+      const host = get().hosts.find((item) => item.id === request.hostId);
+      if (!host) {
+        reportMcpConnectionEnded({
+          requestId: request.requestId,
+          outcome: "failed",
+          message: t("sessionStore.mcpHostMissing"),
+        });
+        return;
+      }
+      // 이미 같은 부탁으로 열린 탭이 있으면 그대로 둔다(같은 부탁이 두 번 온 경우).
+      if (get().tabs.some((tab) => tab.mcpRequestId === request.requestId)) {
+        return;
+      }
+      watchMcpConnection(request.requestId);
+      // 사용자 이름이 비었으면 사람 연결처럼 먼저 묻는다. 묻는 동안은 사람을 기다린다(mcp-connections 가 알린다).
+      if (
+        promptForMissingUsername(set, get, {
+          hostId: request.hostId,
+          source: "ssh",
+          cols: MCP_TERMINAL_COLS,
+          rows: MCP_TERMINAL_ROWS,
+          mcpRequestId: request.requestId,
+        })
+      ) {
+        return;
+      }
+      // 보이지 않는 탭이라 크기를 잴 수 없다 — 넉넉한 기본 크기로 연다.
+      await startSessionConnectionFlow(
+        set,
+        get,
+        request.hostId,
+        MCP_TERMINAL_COLS,
+        MCP_TERMINAL_ROWS,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        request.requestId,
+      );
+      // 탭이 생기지 않았다(지원하지 않는 호스트 등) — 기다리게 두지 않는다.
+      if (!get().tabs.some((tab) => tab.mcpRequestId === request.requestId)) {
+        forgetMcpConnection(request.requestId);
+        reportMcpConnectionEnded({
+          requestId: request.requestId,
+          outcome: "failed",
+          message: t("sessionSvc.connectFailed"),
+        });
+      }
+    },
+    cancelMcpConnection: async (requestId) => {
+      // 사용자 이름을 묻던 중이면 그 물음을 거둔다.
+      if (get().pendingMissingUsernamePrompt?.mcpRequestId === requestId) {
+        forgetMcpConnection(requestId);
+        set({ pendingMissingUsernamePrompt: null });
+        return;
+      }
+      const tab = get().tabs.find((item) => item.mcpRequestId === requestId);
+      if (!tab) {
+        forgetMcpConnection(requestId);
+        return;
+      }
+      // 메인이 그만뒀다 — 사람이 닫은 것이 아니니 붙었을 때처럼 치우고(보던 화면을 지키고 닫은 탭 기록에도 넣지
+      // 않는다) 세션만 끊는다.
+      set((state) => removeMcpTab(state, requestId));
+      if (!isPendingSessionId(tab.sessionId)) {
+        await api.ssh.disconnect(tab.sessionId).catch(() => undefined);
+      }
     },
     cancelSessionReconnect: (sessionId) => {
       // 사용자가 자동 재연결을 취소 → 백오프 중단 + 수동 재연결 가능한 error 상태로.
@@ -2745,6 +2834,8 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         return;
       }
 
+      // MCP 가 부탁한 연결이면 물음이 닫혀도 그만둔 것이 아니다 — 이어서 뒤에서 연다.
+      if (pending.mcpRequestId) answerMcpUsername(pending.mcpRequestId);
       set((state) => ({
         pendingMissingUsernamePrompt: null,
         hosts: sortHosts([
@@ -2752,6 +2843,14 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
           nextHost,
         ]),
       }));
+
+      if (pending.mcpRequestId) {
+        await get().openMcpConnection({
+          requestId: pending.mcpRequestId,
+          hostId: pending.hostId,
+        });
+        return;
+      }
 
       if (pending.source === "ssh") {
         await get().connectHost(

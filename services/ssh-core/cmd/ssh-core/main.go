@@ -59,7 +59,7 @@ type coreRuntime interface {
 	StopAutocomplete(sessionID string)
 	RunCompletionQuery(sessionID, requestID, command string, background, elevate bool) error
 	CollectHostMetrics(sessionID, requestID string, processLimit int, system bool) error
-	StartCommand(sessionID, requestID, command string, timeoutMs int)
+	StartCommand(sessionID, requestID string, payload protocol.RunCommandPayload)
 	CancelCommand(sessionID, requestID string)
 	InstallShellIntegration(sessionID string) error
 	ReinjectShellIntegration(sessionID string, shell string) error
@@ -91,6 +91,7 @@ type coreRuntime interface {
 	StartSSMPortForward(endpointID, requestID string, payload protocol.SSMPortForwardStartPayload) error
 	StopSSMPortForward(endpointID, requestID string) error
 	ConnectSFTP(endpointID, requestID string, payload protocol.SFTPConnectPayload) error
+	AttachSFTP(endpointID, requestID string, payload protocol.SFTPAttachPayload) error
 	DisconnectSFTP(endpointID, requestID string) error
 	ListSFTP(endpointID, requestID string, payload protocol.SFTPListPayload) error
 	MkdirSFTP(endpointID, requestID string, payload protocol.SFTPMkdirPayload) error
@@ -497,7 +498,7 @@ func dispatch(core coreRuntime, writer *eventWriter, request protocol.Request) e
 		// event (correlated by requestID), so it is NOT wrapped in emitAsyncError —
 		// a failed AI command must never surface a session-fatal error that would
 		// tear down the terminal.
-		core.StartCommand(request.SessionID, request.ID, payload.Command, payload.TimeoutMs)
+		core.StartCommand(request.SessionID, request.ID, payload)
 		return nil
 	case protocol.CommandCancelRunCommand:
 		core.CancelCommand(request.SessionID, request.ID)
@@ -621,6 +622,15 @@ func dispatch(core coreRuntime, writer *eventWriter, request protocol.Request) e
 		}
 		go emitAsyncError(writer, request.ID, "", request.EndpointID, protocol.EventSFTPError, func() error {
 			return core.ConnectSFTP(request.EndpointID, request.ID, payload)
+		})()
+		return nil
+	case protocol.CommandSFTPAttach:
+		var payload protocol.SFTPAttachPayload
+		if err := json.Unmarshal(request.Payload, &payload); err != nil {
+			return err
+		}
+		go emitAsyncError(writer, request.ID, "", request.EndpointID, protocol.EventSFTPError, func() error {
+			return core.AttachSFTP(request.EndpointID, request.ID, payload)
 		})()
 		return nil
 	case protocol.CommandSFTPDisconnect:
@@ -785,6 +795,7 @@ func isSFTPCommand(frame protocol.Frame) bool {
 	case protocol.CommandKeyboardInteractiveRespond:
 		return request.EndpointID != ""
 	case protocol.CommandSFTPConnect,
+		protocol.CommandSFTPAttach,
 		protocol.CommandSFTPDisconnect,
 		protocol.CommandSFTPList,
 		protocol.CommandSFTPMkdir,

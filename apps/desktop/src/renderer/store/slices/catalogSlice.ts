@@ -819,11 +819,14 @@ export function createCatalogSlice(deps: SliceDeps): CatalogSlice {
     // 여러 개는 한 번에 지운다. 하나씩 지우면 지울 때마다 메인 왕복·목록 새로 읽기·다시 그리기가 한 바퀴씩 돈다.
     removeHosts: async (hostIds) => {
       await api.hosts.remove(hostIds);
+      // 메인은 지우면서 남은 호스트도 고친다(지운 호스트를 점프 호스트 목록에서 뺀다). 여기서 지운 것만 빼면 고치기 전 것이
+      // 남아, 그 호스트를 열어 저장하면 지운 점프 호스트가 다시 들어간다 — 메인의 목록을 다시 읽는다.
+      const nextHosts = await api.hosts.list();
       const removed = new Set(hostIds);
       const currentDrawer = get().hostDrawer;
       const pendingPrompt = get().pendingMissingUsernamePrompt;
       set({
-        hosts: get().hosts.filter((host) => !removed.has(host.id)),
+        hosts: sortHosts(nextHosts),
         pendingMissingUsernamePrompt:
           pendingPrompt && removed.has(pendingPrompt.hostId) ? null : pendingPrompt,
         hostDrawer:

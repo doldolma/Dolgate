@@ -344,6 +344,33 @@ describe("useMobileAppStore group mutations", () => {
     ]);
   });
 
+  // 그룹째 지운 호스트도 호스트 삭제와 같은 규칙으로 지운다 — 그룹 밖 호스트가 그 안의 베스천을 점프 호스트로 쓰고 있으면
+  // 그 목록에서 빼고, 고친 호스트를 지움과 함께 올린다.
+  it("takes hosts deleted with their group out of other hosts' jump chains and pushes those hosts", async () => {
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(),
+        groups: [group("work")],
+        hosts: [host("bastion", "work"), { ...host("app", "personal"), jumpHostIds: ["bastion"], jumpHostId: "bastion" }],
+      });
+    });
+    const pushed = capturePushes();
+
+    await act(async () => {
+      await useMobileAppStore.getState().removeGroup("work", "delete-subtree");
+    });
+    await flush();
+
+    const hosts = pushed().flatMap((payload) => payload.hosts);
+    expect(hosts.find((record) => record.id === "bastion")?.deleted_at).toBeTruthy();
+    const app = hosts.find((record) => record.id === "app");
+    expect(app?.deleted_at ?? null).toBeNull();
+    expect(decryptRecord<SshHostRecord>(app!.encrypted_payload)).toMatchObject({
+      jumpHostIds: null,
+      jumpHostId: null,
+    });
+  });
+
   // 하위 항목 유지 = 한 단계 끌어올리기. 호스트는 하나도 지워지지 않는다.
   it("keeps every host when reparenting descendants", async () => {
     await act(async () => {

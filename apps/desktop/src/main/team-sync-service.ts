@@ -63,6 +63,7 @@ import {
   collectRenamedGroupPaths,
   decodeEncryptedPayload,
   encodeEncryptedPayload,
+  liftSavedWorkspacesFromRemovedGroups,
   rebaseSavedWorkspaceGroups,
   secretMetadataFromSyncedSecret,
   SyncVaultDecodeError,
@@ -897,6 +898,8 @@ function patchTeamRecords(
   outside: VaultRecordIdSets,
 ): number {
   const previousGroups = materializeImplicitHostGroups(data.groups, data.hosts);
+  // 받기 전의 그룹 레코드(호스트만으로 있던 경로를 채운 것 말고) — 사라진 그룹을 가른다.
+  const previousGroupRecords = data.groups;
   const fields = new Map<string, Map<string, { updatedAt: string }>>();
   for (const field of VAULT_FIELDS) {
     const records = data[field] as unknown as ReadonlyArray<{ id?: string; secretRef?: string | null; updatedAt: string }>;
@@ -987,16 +990,20 @@ function patchTeamRecords(
   for (const field of VAULT_FIELDS) {
     (data as unknown as Record<string, unknown>)[field] = [...(fields.get(field)?.values() ?? [])];
   }
-  // 그룹 이름 변경을 따라 워크스페이스 경로를 옮긴다(개인과 같은 규칙).
+  // 그룹 이름 변경을 따라 워크스페이스 경로를 옮기고, 사라진 그룹에 남은 것은 위로 올린다(개인과 같은 규칙).
   const renamed = collectRenamedGroupPaths(previousGroups, data.groups);
+  const survivingGroupPaths = new Set(collectGroupPaths(data.groups, data.hosts));
+  const workspaceTime = nowIso();
   if (renamed.length > 0) {
-    data.savedWorkspaces = rebaseSavedWorkspaceGroups(
-      data.savedWorkspaces,
-      renamed,
-      new Set(collectGroupPaths(data.groups, data.hosts)),
-      nowIso(),
-    );
+    data.savedWorkspaces = rebaseSavedWorkspaceGroups(data.savedWorkspaces, renamed, survivingGroupPaths, workspaceTime);
   }
+  data.savedWorkspaces = liftSavedWorkspacesFromRemovedGroups(
+    data.savedWorkspaces,
+    previousGroupRecords,
+    data.groups,
+    survivingGroupPaths,
+    workspaceTime,
+  );
   return applied;
 }
 

@@ -1,5 +1,3 @@
-import { randomUUID } from "node:crypto";
-import { redactSecrets } from "./redact";
 import type { CoreManager } from "../core-manager";
 import type { ActivityLogRepository, HostRepository } from "../database";
 import type { AiToolExecutorHelpers } from "../ai-service";
@@ -19,7 +17,7 @@ const EXEC_CAPTURE_TRANSPORTS = new Set<string>([
 // AiService 에 주입할 host 실행 헬퍼. 두 실행 경로를 제공한다:
 //  - runInTerminal: 사용자의 활성 터미널(PTY)에 명령 입력(사용자가 실행/출력을 직접 봄).
 //  - execCapture: 별도 exec 채널로 읽기전용 조회 → 출력 캡처(AI가 분석·요약).
-// 보조 채널 작업은 출력 없이 시작과 종료만 기록한다.
+// AI 도구 사용 내역은 AI 패널의 작업 내역에만 남기고 전역 Logs 페이지에는 기록하지 않는다.
 export function buildAiToolHelpers(deps: {
   coreManager: CoreManager;
   hosts: HostRepository;
@@ -51,27 +49,7 @@ export function buildAiToolHelpers(deps: {
       return transport !== "local-shell" || process.platform !== "win32";
     },
     execCapture: async (sessionId, command) => {
-      const operationId = randomUUID();
-      const hostId = connectedTab(sessionId)?.hostId;
-      const start = Date.now();
-      const log = (status: string, exitCode?: number) => {
-        try {
-          deps.activityLogs.append("info", "audit", "Session AI inspect_command " + status, {
-            hostId, operationId, actor: "session-ai", status, exitCode, durationMs: Date.now() - start,
-            operationPhase: status === "started" ? "start" : "end",
-            command: redactSecrets(command).slice(0, 160),
-          });
-        } catch { /* Logging must not change the outcome of a remote command. */ }
-      };
-      log("started");
-      try {
-        const result = await coreManager.runCommand(sessionId, command);
-        log(result.exitCode === 0 ? "succeeded" : "failed", result.exitCode);
-        return result;
-      } catch (error) {
-        log("failed");
-        throw error;
-      }
+      return coreManager.runCommand(sessionId, command);
     },
   };
 }

@@ -8,6 +8,9 @@ export function normalizeHomeSectionInput(
   homeSection: HomeSection;
   settingsSection?: SettingsSection;
 } {
+  if (section === "snippets") {
+    return { homeSection: "settings", settingsSection: "snippets" };
+  }
   if (section === "workspaces") {
     return { homeSection: "hosts" };
   }

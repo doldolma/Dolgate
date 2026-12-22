@@ -154,6 +154,17 @@ async function connectAwsServerProxySessionWithAuthRetry(
   }
 }
 
+/** MCP 가 부탁한 연결이면 그 요청 번호를 그 사이 만든 세션에 단다(코어 관리자가 그 기능을 가졌을 때). */
+function runWithMcpRequest<T>(
+  ctx: MainIpcContext,
+  requestId: string | undefined,
+  action: () => Promise<T>,
+): Promise<T> {
+  return requestId && typeof ctx.coreManager.runWithMcpRequest === "function"
+    ? ctx.coreManager.runWithMcpRequest(requestId, action)
+    : action();
+}
+
 export function registerSshIpcHandlers(ctx: MainIpcContext): void {
   // hostId → SSH-over-SSM 폴백 기억. register 클로저 안에 두어 앱 수명과 함께 산다.
   // reason 은 그때 SSH 가 왜 실패했는지다 — 기억으로 SSH 를 건너뛰는 접속에서도 화면에 그
@@ -193,7 +204,12 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(
     ipcChannels.ssh.connect,
     async (event, input: DesktopConnectInput) =>
-      runWithIpcSessionOwner(ctx, event, async () => {
+      runWithIpcSessionOwner(ctx, event, () =>
+        // MCP 가 부탁한 연결이면 그 요청 번호를 새 세션에 단다 — 붙으면 MCP 가 가져가 화면에서 가린다.
+        runWithMcpRequest(
+          ctx,
+          typeof input.mcpRequestId === "string" && input.mcpRequestId ? input.mcpRequestId : undefined,
+          async () => {
       const host = ctx.vaults.getHost(input.hostId);
       if (!host) {
         throw new Error("Host not found");
@@ -489,7 +505,9 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
       }
 
       return { ...connection, sessionProtocol: useMosh ? 'mosh' : 'ssh' };
-      }),
+          },
+        ),
+      ),
   );
 
   ipcMain.handle(

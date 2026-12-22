@@ -106,10 +106,17 @@ function assertTransferEndpointAccess(
   }
 }
 
-export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSftpConnectInput, options?: { ephemeral?: boolean; signal: AbortSignal; onLogin: (active: boolean) => void }) {
+export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSftpConnectInput, options?: { confirmKey?: (identity: string, port: number) => Promise<string>; ephemeral?: boolean; signal: AbortSignal; onLogin: (active: boolean) => void }) {
       const connect = (payload: Parameters<typeof ctx.coreManager.sftpConnect>[0]) => {
-        options?.signal.throwIfAborted();
-        return ctx.coreManager.sftpConnect(payload);
+        const signal = options?.signal;
+        signal?.throwIfAborted();
+        const connecting = ctx.coreManager.sftpConnect(payload);
+        if (!signal) return connecting;
+        // 그만두면 코어의 연결 시도도 끊는다 — 남겨 두면 코어가 답할 사람이 없는 물음(OTP 등)을 몇 분이고 기다린다.
+        const stop = () =>
+          void ctx.coreManager.sftpDisconnect(payload.endpointId).catch(() => undefined);
+        signal.addEventListener("abort", stop, { once: true });
+        return connecting.finally(() => signal.removeEventListener("abort", stop));
       };
       const host = ctx.vaults.getHost(input.hostId);
       ctx.assertSftpCompatibleHost(host);
@@ -133,7 +140,7 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
         );
         let trustedHostKeysBase64: string[];
         try {
-          trustedHostKeysBase64 = ctx.requireTrustedHostKeys({
+          const keyTarget = {
             id: hydratedHost.id,
             hostname: buildAwsSsmKnownHostIdentity({
               profileName,
@@ -141,7 +148,15 @@ export async function connectSftpEndpoint(ctx: MainIpcContext, input: DesktopSft
               instanceId: hydratedHost.awsInstanceId,
             }),
             port: sshPort,
-          });
+          };
+          trustedHostKeysBase64 = options?.confirmKey
+            ? ctx.resolveTrustedHostKeys(keyTarget)
+            : ctx.requireTrustedHostKeys(keyTarget);
+          if (!trustedHostKeysBase64.length && options?.confirmKey) {
+            trustedHostKeysBase64.push(await options.confirmKey(keyTarget.hostname, sshPort));
+            options.signal.throwIfAborted();
+            ensureHostPresent();
+          }
         } catch (error) {
           throw ctx.emitSftpConnectionFailureProgress({
             endpointId,
@@ -434,6 +449,26 @@ export function registerSftpIpcHandlers(ctx: MainIpcContext): void {
     async (event, input: DesktopSftpConnectInput) => runWithSftpEndpointOwner(ctx, event, input.endpointId, async () => {
       return connectSftpEndpoint(ctx, input);
     }),
+  );
+
+  // 열린 터미널 세션의 SSH 연결 위에 SFTP 를 연다(터미널 끌어다 놓기). 다시 로그인하지 않는다 — 접속할 때마다
+  // OTP 를 묻는 호스트도 되는 이유다. 화면에서 가린 세션(MCP 가 쓰는 연결)에는 붙이지 않는다.
+  ipcMain.handle(
+    ipcChannels.sftp.attach,
+    async (event, input: { sessionId?: unknown; endpointId?: unknown }) => {
+      const sessionId = typeof input?.sessionId === "string" ? input.sessionId : "";
+      const endpointId = typeof input?.endpointId === "string" ? input.endpointId : "";
+      if (!sessionId || !endpointId || ctx.coreManager.isSessionHidden(sessionId)) {
+        throw new Error(t("core.sftpAttachUnavailable"));
+      }
+      return runWithSftpEndpointOwner(ctx, event, endpointId, () =>
+        ctx.coreManager.sftpAttach({
+          sessionId,
+          endpointId,
+          title: ctx.vaults.getHost(ctx.coreManager.listTabs().find((tab) => tab.sessionId === sessionId)?.hostId ?? "")?.label ?? sessionId,
+        }),
+      );
+    },
   );
 
   ipcMain.handle(

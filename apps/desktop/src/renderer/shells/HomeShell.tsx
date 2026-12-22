@@ -48,6 +48,8 @@ import { getJumpHostCandidates } from "../components/HostForm";
 import { LogsPanel } from "../components/LogsPanel";
 import { OpenSshImportDialog } from "../components/OpenSshImportDialog";
 import { PortForwardingPanel } from "../components/PortForwardingPanel";
+import { ExternalMcpCard } from "../components/ExternalMcpCard";
+import { McpExperimentalBadge } from "../components/McpBadge";
 import { SnippetsPanel } from "../components/SnippetsPanel";
 import type { SecretEditDialogRequest } from "../components/SecretEditDialog";
 import { SettingsPanel } from "../components/SettingsPanel";
@@ -451,8 +453,8 @@ export function HomeShell({
   const sectionTitle =
     homeViewModel.homeSection === "portForwarding"
       ? "Port Forwarding"
-      : homeViewModel.homeSection === "snippets"
-        ? "Snippets"
+      : homeViewModel.homeSection === "mcp"
+        ? "MCP"
         : homeViewModel.homeSection === "logs"
           ? "Logs"
           : "Settings";
@@ -1228,6 +1230,10 @@ export function HomeShell({
               <h2 className="text-[1rem] font-bold text-[var(--text)]">
                 {sectionTitle}
               </h2>
+              {homeViewModel.homeSection === "mcp" ? (
+                // Windows·Linux 는 실험적으로 먼저 낸다.
+                <McpExperimentalBadge />
+              ) : null}
             </div>
             <main className="min-h-0 flex-1 overflow-auto px-[1.1rem] pb-[1.3rem] pt-[1.1rem]">
               {homeViewModel.homeSection === "portForwarding" ? (
@@ -1268,14 +1274,9 @@ export function HomeShell({
                 />
               ) : null}
 
-              {homeViewModel.homeSection === "snippets" ? (
-                <SnippetsPanel
-                  snippets={homeViewModel.snippets}
-                  hosts={homeViewModel.hosts}
-                  vaultIndex={homeViewModel.vaultIndex}
-                  onSave={homeViewModel.saveSnippet}
-                  onRemove={homeViewModel.removeSnippet}
-                />
+              {homeViewModel.homeSection === "mcp" ? (
+                // 홈이 숨어 있는 동안에는 변경 알림을 받지 않는다(전송 중에는 0.35초마다 온다).
+                <ExternalMcpCard active={active} />
               ) : null}
 
               {homeViewModel.homeSection === "logs" ? (
@@ -1291,6 +1292,15 @@ export function HomeShell({
 
               {homeViewModel.homeSection === "settings" ? (
                 <SettingsPanel
+                  snippetsPanel={
+                    <SnippetsPanel
+                      snippets={homeViewModel.snippets}
+                      hosts={homeViewModel.hosts}
+                      vaultIndex={homeViewModel.vaultIndex}
+                      onSave={homeViewModel.saveSnippet}
+                      onRemove={homeViewModel.removeSnippet}
+                    />
+                  }
                   activeSection={settingsViewModel.settingsSection}
                   hosts={settingsViewModel.hosts}
                   settings={settingsViewModel.settings}

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createAwsSftpCoordinator } from "./aws-sftp-coordinator";
 import { withVaults } from "../../vault-catalog.test-support";
+import { Fault } from "../../external-mcp/operations";
 
 function createAwsHost(overrides: Record<string, unknown> = {}) {
   return {
@@ -153,6 +154,30 @@ describe("AWS SFTP coordinator", () => {
     );
   });
 
+  // AWS 정보를 새로 읽어 호스트를 고칠 때 화면에서 정한 설정이 지워지면 안 된다. 예전에는 입력을 만들 때 필드를 나열하다
+  // 시작 명령과 에이전트 포워딩을 빠뜨려, 새로 읽을 때마다 그 두 설정이 사라졌다.
+  it("keeps the startup command and agent forwarding while refreshing SSH metadata", async () => {
+    const startupCommand = { type: "command", command: "cd /srv" };
+    const { deps, coordinator, host } = createCoordinator(
+      {},
+      {
+        awsSshUsername: null,
+        awsSshMetadataStatus: "idle",
+        startupCommand,
+        agentForwarding: true,
+      },
+    );
+
+    await coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true });
+
+    for (const [, draft] of (deps.hosts.update as ReturnType<typeof vi.fn>).mock.calls)
+      expect(draft).toMatchObject({ startupCommand, agentForwarding: true });
+    expect(deps.hosts.update).toHaveBeenCalledWith(
+      "host-1",
+      expect.objectContaining({ awsSshMetadataStatus: "ready" }),
+    );
+  });
+
   it("prunes stale preflight cache entries before consuming", () => {
     const { coordinator, host } = createCoordinator();
     const now = 1_800_000;
@@ -206,5 +231,39 @@ describe("AWS SFTP coordinator", () => {
 
     expect(deps.awsService.getProfileStatus).not.toHaveBeenCalled();
     expect(deps.awsService.describeEc2Instance).not.toHaveBeenCalled();
+  });
+
+  // MCP 가 정한 이유(호스트 키 거절 등)는 일반 Error 로 감싸지 않는다 — 감싸면 에이전트는 execution_failed 만 받는다.
+  it("passes an MCP fault through while still reporting the failed stage", () => {
+    const progress = vi.fn();
+    const { coordinator, host } = createCoordinator({
+      emitSftpConnectionProgress: progress,
+    });
+    const fault = new Fault("host_key_rejected");
+
+    expect(
+      coordinator.emitConnectionFailureProgress({
+        endpointId: "endpoint-1",
+        host,
+        stage: "probing-host-key",
+        error: fault,
+        reasonCode: "host-key-missing",
+      }),
+    ).toBe(fault);
+    expect(progress).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        endpointId: "endpoint-1",
+        stage: "probing-host-key",
+        reasonCode: "host-key-missing",
+      }),
+    );
+    const plain = coordinator.emitConnectionFailureProgress({
+      endpointId: "endpoint-1",
+      host,
+      stage: "connecting-sftp",
+      error: new Error("ssh: subsystem request failed"),
+    });
+    expect(plain).not.toBeInstanceOf(Fault);
+    expect(plain.message).toMatch(/^\[.+\] ssh: subsystem request failed$/);
   });
 });

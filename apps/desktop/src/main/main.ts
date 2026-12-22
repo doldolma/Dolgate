@@ -80,7 +80,8 @@ import { NotificationService } from './notification-service';
 import { registerNotificationsIpcHandlers } from './ipc/notifications';
 import { WarpgateService } from './warpgate-service';
 import { XshellImportService } from './xshell-import-service';
-import { shouldRequestSingleInstanceLock } from './app-runtime-policy';
+import { refusedDebugSwitch, shouldRequestSingleInstanceLock } from './app-runtime-policy';
+import { termiusHelperArgs } from './termius-helper-args';
 import { installRendererRecovery } from './renderer-recovery';
 import { logMessage, type ActivityLogMessage } from './activity-log-message';
 import { createActivityLogObserver, createActivityLogsChangedNotifier } from './activity-log-observer';
@@ -94,6 +95,19 @@ const WINDOWS_APP_USER_MODEL_ID = 'com.doldolma.dolgate';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const TERMIUS_HELPER_FLAG = '--dolssh-termius-helper';
+
+// 배포한 앱은 디버깅 스위치(--remote-debugging-port 등)로 띄우면 아무것도 하지 않고 끝낸다 — 같은 사용자의
+// 아무 프로그램이나 그것으로 붙어 Dolgate 를 부릴 수 있다(app-runtime-policy.ts).
+const refusedSwitch = refusedDebugSwitch({
+  isPackaged: app.isPackaged,
+  smokePackage: __DOLSSH_SMOKE_PACKAGE__,
+  hasSwitch: (name) => app.commandLine.hasSwitch(name)
+});
+if (refusedSwitch) {
+  process.stderr.write(`Dolgate does not start with --${refusedSwitch}.\n`);
+  app.exit(1);
+  process.exit(1);
+}
 
 const userDataOverride = process.env.DOLSSH_USER_DATA_DIR?.trim();
 if (userDataOverride) {
@@ -278,6 +292,8 @@ function resolveTermiusHelperAssetPath(filename: string): string {
 }
 
 async function runTermiusHelperProcess(argv: string[]): Promise<void> {
+  // 결과 파일과 앱에 든 탐색 페이지만 받는다(termius-helper-args.ts).
+  const helperArgv = termiusHelperArgs(argv, resolveTermiusHelperAssetPath('termius-probe.html'));
   const helperScript = resolveTermiusHelperAssetPath('termius-helper.cjs');
   const helperModule = require(helperScript) as {
     runTermiusHelper?: (helperArgv?: string[]) => Promise<void>;
@@ -287,7 +303,7 @@ async function runTermiusHelperProcess(argv: string[]): Promise<void> {
     throw new Error(`Termius helper entrypoint was not found: ${helperScript}`);
   }
 
-  await helperModule.runTermiusHelper(argv);
+  await helperModule.runTermiusHelper(helperArgv);
 }
 
 // main 프로세스에서 공유하는 런타임 인스턴스들이다.
@@ -1028,6 +1044,9 @@ if (termiusHelperArgIndex >= 0) {
   });
 
   app.whenReady().then(async () => {
+    // 단일 실행 잠금을 못 얻은 두 번째 실행은 곧 끝난다(위의 app.quit). 아무것도 시작하지 않는다 — 켜 둔 앱의 것(MCP
+    // 소켓 등)을 건드리면 그 앱이 망가진다.
+    if (!hasSingleInstanceLock) return;
     initMainI18n(settingsRepository.get().language, app.getLocale());
     // OS 키체인(보안 저장소)을 못 쓰면 저장된 시크릿 복호화가 전부 실패해 호스트/로그인이
     // 빈 상태로 뜬다(대표: 우분투 자동 로그인 → 키링 잠김 → basic_text 폴백). 조용히 빈
@@ -1104,7 +1123,7 @@ if (termiusHelperArgIndex >= 0) {
       personalHistoryService,
     );
     registerNotificationsIpcHandlers(notificationService);
-    registerExternalMcp(mcpContext);
+    registerExternalMcp(mcpContext, { openWindow: () => createWindow() });
     await awsService.initializeManagedProfiles();
     await reconcileAwsHostProfileReferences();
     const openNewWindow = () => {

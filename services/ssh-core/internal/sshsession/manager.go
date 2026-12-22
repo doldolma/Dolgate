@@ -73,37 +73,7 @@ type sessionHandle struct {
 	// 채우고, 명령줄이 아니라 stdin 으로만 흘리고(sshcmd.BuildSudoCommand), 한 번 틀리면
 	// denied 를 세워 이 세션에서는 다시 시도하지 않는다. 틀린 sudo 시도는 pam_faillock 카운터를
 	// 올려 계정을 잠글 수 있어서, 주기적으로 재시도하는 것이 실제 피해가 된다.
-	sudoMu       sync.Mutex
-	sudoPassword string
-	sudoDenied   bool
-}
-
-// setSudoPassword 는 비밀번호로 붙은 세션에만 되물릴 값을 남긴다.
-func (h *sessionHandle) setSudoPassword(authType, password string) {
-	if authType != "password" || password == "" {
-		return
-	}
-	h.sudoMu.Lock()
-	defer h.sudoMu.Unlock()
-	h.sudoPassword = password
-}
-
-// takeSudoPassword 는 지금 되물릴 수 있는 비밀번호를 준다. 없거나 이미 한 번 거절당했으면
-// 빈 값이다 — 호출자는 원격을 건드리지 않고 끝낸다.
-func (h *sessionHandle) takeSudoPassword() string {
-	h.sudoMu.Lock()
-	defer h.sudoMu.Unlock()
-	if h.sudoDenied {
-		return ""
-	}
-	return h.sudoPassword
-}
-
-// denySudo 는 되물린 비밀번호가 통하지 않았다고 표시한다. 이 세션에서는 다시 시도하지 않는다.
-func (h *sessionHandle) denySudo() {
-	h.sudoMu.Lock()
-	defer h.sudoMu.Unlock()
-	h.sudoDenied = true
+	sudo sshcmd.SudoMemory
 }
 
 // writeStdin writes p to the session's stdin as one indivisible unit. Every
@@ -394,7 +364,7 @@ func (m *Manager) Connect(sessionID, requestID string, payload protocol.ConnectP
 		reinjectGate: autocomplete.NewPromptSettleGate(0, 0),
 	}
 	// 도커 소켓이 막혔을 때 `sudo -S` 로 한 번 되물릴 값(위 sudo 필드 주석 참고).
-	handle.setSudoPassword(payload.AuthType, payload.Password)
+	handle.sudo.SetLogin(payload.AuthType, payload.Password)
 
 	// 세션 등록 이후에야 write/resize가 정상적으로 동작할 수 있다.
 	m.mu.Lock()
@@ -462,6 +432,19 @@ func (m *Manager) RespondKeyboardInteractive(sessionID string, payload protocol.
 		return fmt.Errorf("%w (session %s)", err, sessionID)
 	}
 	return nil
+}
+
+// SessionClient 는 열린 세션이 쓰는 SSH 연결과, 그 세션이 닫히면 닫히는 채널이다. 같은 연결 위에 다른 채널
+// (SFTP)을 열 때 쓴다 — 새로 로그인하지 않는다.
+func (m *Manager) SessionClient(sessionID string) (*ssh.Client, <-chan struct{}, error) {
+	session, err := m.getSession(sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if session.client == nil {
+		return nil, nil, fmt.Errorf("session %s has no SSH connection", sessionID)
+	}
+	return session.client, session.closed, nil
 }
 
 func (m *Manager) HasSession(sessionID string) bool {
@@ -600,9 +583,8 @@ func (m *Manager) RunCompletionCommand(
 		autocomplete.PoolTarget(
 			session.getCompletionPool(),
 			session.client,
-			// 비밀번호로 붙은 연결만 되물릴 값을 갖는다. 한 번 거절당한 뒤에는 빈 값이 온다.
-			session.takeSudoPassword,
-			session.denySudo,
+			// 비밀번호로 붙은 연결만 되물릴 값을 갖는다. 한 번 거절당한 뒤에는 내주지 않는다.
+			&session.sudo,
 		),
 		command,
 		background,
@@ -614,10 +596,13 @@ func (m *Manager) RunCompletionCommand(
 // IPC pipe. The Node run_command tool trims further for the model context.
 const runHostCommandMaxBytes = 1 << 18 // 256 KiB
 
-const (
-	runHostCommandDefaultTimeout = 15 * time.Second
-	runHostCommandMaxTimeout     = 120 * time.Second
-)
+// runHostCommandTailBytes 는 상한을 넘은 스트림에서 따로 남기는 끝부분의 크기다. 오류·요약은 대개 끝에
+// 있다. MCP 는 이 중 원문 끝 48KiB 만 가려서 보여 준다 — 앞 16KiB 는 끝부분이 시작하는 자리에 걸친 비밀값
+// 조각이 가려지지 않은 채 보이지 않게 하는 여유로, 가리기로 글이 줄어도 원문 기준으로 잰다
+// (apps/desktop/src/main/external-mcp/backend.ts CUT_MARGIN).
+const runHostCommandTailBytes = 64 << 10 // 64 KiB
+
+const runHostCommandDefaultTimeout = 15 * time.Second
 
 // RunHostCommand runs an arbitrary command on a separate exec channel (not the
 // interactive PTY) and returns stdout, stderr and the remote exit code. Used by
@@ -628,27 +613,67 @@ func (m *Manager) RunHostCommand(sessionID, command string, timeoutMs int) (stri
 	return m.RunHostCommandContext(context.Background(), sessionID, command, timeoutMs)
 }
 func (m *Manager) RunHostCommandContext(ctx context.Context, sessionID, command string, timeoutMs int) (string, string, int, bool, error) {
-	session, err := m.getSession(sessionID)
+	result, err := m.RunHostCommandResult(ctx, sessionID, command, timeoutMs)
+	return result.Stdout.Text, result.Stderr.Text, result.ExitCode, result.Truncated(), err
+}
+
+// RunHostCommandResult 는 RunHostCommandContext 와 같은 명령을 돌리되, 상한(runHostCommandMaxBytes)을
+// 넘은 스트림의 끝부분(runHostCommandTailBytes)과 실제 전체 바이트 수까지 돌려준다. 앞부분·종료
+// 코드·오류는 RunHostCommandContext 와 똑같다 — 다른 기능이 쓰는 값은 바뀌지 않는다.
+func (m *Manager) RunHostCommandResult(ctx context.Context, sessionID, command string, timeoutMs int) (sshcmd.HostCommandResult, error) {
+	session, timeout, err := m.hostCommandSession(sessionID, timeoutMs)
 	if err != nil {
-		return "", "", -1, false, err
-	}
-	timeout := time.Duration(timeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = runHostCommandDefaultTimeout
-	}
-	maximum := runHostCommandMaxTimeout
-	if session.session == nil {
-		maximum = 30 * time.Minute
-	}
-	if timeout > maximum {
-		timeout = maximum
+		return sshcmd.HostCommandResult{ExitCode: -1}, err
 	}
 	// 로그인 셸로 감싸 대화형 세션과 같은 PATH/환경을 로드한다(그냥 exec 하면 docker 등이
 	// PATH 에 없어 "command not found" 가 나기 쉽다 — Synology 등에서 흔함).
 	wrapped := "sh -lc " + sshcmd.QuotePosix(command)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	stdout, stderr, runErr := sshcmd.Capture(ctx, session.client, wrapped, runHostCommandMaxBytes)
+	stdout, stderr, runErr := sshcmd.Capture(ctx, session.client, wrapped, runHostCommandMaxBytes, runHostCommandTailBytes)
+	return hostCommandResult(stdout, stderr, runErr)
+}
+
+// RunHostCommandAsRoot 는 RunHostCommandResult 와 같은 명령을 root 로 돌린다(MCP run_command 의 sudo).
+// 비밀번호가 필요하면 이 세션에 기억한 비밀번호(비밀번호로 붙었으면 그 비밀번호)를 한 번 되물린다
+// (sshcmd.CaptureAsRoot). typed 는 사용자가 방금 친 sudo 비밀번호다 — 있으면 그것을 넣고, sudo 가 받아들이면
+// 이 세션이 살아 있는 동안 기억한다. 틀렸으면 아무것도 바꾸지 않는다.
+// sudo 가 명령을 시작하지 못했으면 오류가 sshcmd.ErrSudoPasswordUnavailable 이나 sshcmd.ErrSudoRefused 이고,
+// stderr 에 sudo 가 남긴 말이 있다.
+func (m *Manager) RunHostCommandAsRoot(ctx context.Context, sessionID, command string, timeoutMs int, typed string) (sshcmd.HostCommandResult, error) {
+	session, timeout, err := m.hostCommandSession(sessionID, timeoutMs)
+	if err != nil {
+		return sshcmd.HostCommandResult{ExitCode: -1}, err
+	}
+	take := session.sudo.Take
+	if typed != "" {
+		// 사람이 방금 친 비밀번호 — sudo 가 받아들이면 이 세션이 기억한다. 틀리면 기억한 것은 그대로 둔다.
+		take = func(context.Context) (string, *sshcmd.SudoAttempt) {
+			return typed, session.sudo.Typed(typed)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stdout, stderr, runErr := sshcmd.CaptureAsRoot(ctx, session.client, command, take, runHostCommandMaxBytes, runHostCommandTailBytes)
+	return hostCommandResult(stdout, stderr, runErr)
+}
+
+// hostCommandSession 은 보조 채널로 명령을 돌릴 세션과 그 명령의 제한 시간이다. 시간은 부른 쪽이 정한 그대로
+// 쓴다 — AI 도우미와 MCP 는 각자 제 시간을 넘긴다. 주지 않았을 때만 기본값이다.
+func (m *Manager) hostCommandSession(sessionID string, timeoutMs int) (*sessionHandle, time.Duration, error) {
+	session, err := m.getSession(sessionID)
+	if err != nil {
+		return nil, 0, err
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = runHostCommandDefaultTimeout
+	}
+	return session, timeout, nil
+}
+
+// hostCommandResult 는 담은 출력과 실행 오류를 run_command 결과로 바꾼다.
+func hostCommandResult(stdout, stderr sshcmd.CapturedOutput, runErr error) (sshcmd.HostCommandResult, error) {
 	exitCode := 0
 	var execErr error
 	if runErr != nil {
@@ -663,16 +688,11 @@ func (m *Manager) RunHostCommandContext(ctx context.Context, sessionID, command 
 			execErr = runErr
 		}
 	}
-	outStr, outTrunc := capRunCommandOutput(stdout)
-	errStr, errTrunc := capRunCommandOutput(stderr)
-	return outStr, errStr, exitCode, outTrunc || errTrunc, execErr
-}
-
-func capRunCommandOutput(b []byte) (string, bool) {
-	if len(b) <= runHostCommandMaxBytes {
-		return string(b), false
-	}
-	return string(b[:runHostCommandMaxBytes]), true
+	return sshcmd.HostCommandResult{
+		Stdout:   stdout.Stream(),
+		Stderr:   stderr.Stream(),
+		ExitCode: exitCode,
+	}, execErr
 }
 
 func (h *sessionHandle) getCompletionPool() *sshcmd.WorkerPool {

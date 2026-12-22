@@ -38,6 +38,7 @@ import {
   workspaceContainsSession,
 } from "./appShellUtils";
 import { t } from "../i18n";
+import { useMcpConnections } from "../controllers/useMcpConnections";
 
 interface AppShellProps {
   /**
@@ -90,6 +91,8 @@ export function AppShell({
   // 새 탭은 앱 단위 동작이고, 터미널 안에서 ⌘T 를 쓰는 프로그램은 드물다.
   //
   // capture 단계로 거는 이유(윈도우에서 통째로 죽던 원인)는 installNewTabShortcut 주석에 있다.
+  // MCP 가 부탁한 연결을 이 창에서 연다(사람이 연 것과 같은 연결, 뒤에서 연다).
+  useMcpConnections();
   useEffect(() => {
     return installNewTabShortcut(() =>
       setNewTabOpenSignal((current) => current + 1),

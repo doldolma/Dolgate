@@ -1,6 +1,7 @@
 import { type ComponentProps, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Info } from '../ui/icons';
 import {
+  checkPortForwardDraft,
   isAwsEc2HostRecord,
   isAwsEcsHostRecord,
   isDnsOverrideEligiblePortForwardRule,
@@ -12,13 +13,13 @@ import {
   isAwsSsmPortForwardRuleRecord,
   isContainerPortForwardDraft,
   isContainerPortForwardRuleRecord,
-  isLoopbackBindAddress,
   isSshHostRecord,
   isSshPortForwardDraft,
   isSshPortForwardRuleRecord,
   isStaticDnsOverrideDraft,
   isStaticDnsOverrideRecord,
-  isWarpgateSshHostRecord
+  isWarpgateSshHostRecord,
+  tidyPortForwardDraft
 } from '@shared';
 import type {
   AwsEcsTaskTunnelContainerSummary,
@@ -1999,133 +2000,17 @@ export function PortForwardingPanel({
       return;
     }
 
-    if (!draft.label.trim()) {
-      setError(translate('portForward.error.nameRequired'));
-      return;
-    }
-    if (!draft.hostId) {
-      setError(translate('portForward.error.hostRequired'));
-      return;
-    }
-
-    if (isEcsTaskPortForwardDraft(draft)) {
-      if (draft.bindPort < 0) {
-        setError(translate('portForward.error.localPortInvalid'));
-        return;
-      }
-      if (!draft.serviceName.trim()) {
-        setError(translate('portForward.error.serviceRequired'));
-        return;
-      }
-      if (!draft.containerName.trim()) {
-        setError(translate('portForward.error.containerRequired'));
-        return;
-      }
-      if (!draft.targetPort || draft.targetPort <= 0) {
-        setError(translate('portForward.error.targetPortRequired'));
-        return;
-      }
-
-      setIsSubmitting(true);
-      setError(null);
-      try {
-        await onSave(editingRuleId, {
-          ...draft,
-          bindAddress: '127.0.0.1',
-          serviceName: draft.serviceName.trim(),
-          containerName: draft.containerName.trim(),
-        });
-        await closeModal();
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : translate('portForward.error.ruleSaveFailed'));
-      } finally {
-        setIsSubmitting(false);
-      }
-      return;
-    }
-
-    if (isContainerPortForwardDraft(draft)) {
-      if (draft.bindPort < 0) {
-        setError(translate('portForward.error.localPortInvalid'));
-        return;
-      }
-      if (!draft.containerId) {
-        setError(translate('portForward.error.containerRequired'));
-        return;
-      }
-      if (!draft.networkName) {
-        setError(translate('portForward.error.containerNetworkRequired'));
-        return;
-      }
-      if (!draft.targetPort || draft.targetPort <= 0) {
-        setError(translate('portForward.error.targetPortRequired'));
-        return;
-      }
-      setIsSubmitting(true);
-      setError(null);
-      try {
-        await onSave(editingRuleId, {
-          ...draft,
-          bindAddress: '127.0.0.1'
-        });
-        await closeModal();
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : translate('portForward.error.ruleSaveFailed'));
-      } finally {
-        setIsSubmitting(false);
-      }
-      return;
-    }
-
-    if (draft.bindPort <= 0) {
-      setError(translate('portForward.error.localPortInvalid'));
-      return;
-    }
-
-    if (isAwsSsmPortForwardDraft(draft)) {
-      if (!isLoopbackBindAddress(draft.bindAddress)) {
-        setError(translate('portForward.error.ssmLoopbackRequired'));
-        return;
-      }
-      if (!draft.targetPort || draft.targetPort <= 0) {
-        setError(translate('portForward.error.targetPortInvalid'));
-        return;
-      }
-      if (draft.targetKind === 'remote-host' && !draft.remoteHost?.trim()) {
-        setError(translate('portForward.error.remoteHostRequired'));
-        return;
-      }
-
-      setIsSubmitting(true);
-      setError(null);
-      try {
-        await onSave(editingRuleId, {
-          ...draft,
-          bindAddress: draft.bindAddress.trim() || '127.0.0.1',
-          remoteHost: draft.targetKind === 'remote-host' ? draft.remoteHost?.trim() ?? null : null
-        });
-        await closeModal();
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : translate('portForward.error.ruleSaveFailed'));
-      } finally {
-        setIsSubmitting(false);
-      }
-      return;
-    }
-
-    if (draft.mode !== 'dynamic' && (!draft.targetHost?.trim() || !draft.targetPort || draft.targetPort <= 0)) {
-      setError(translate('portForward.error.targetHostPortInvalid'));
+    // 검사와 저장 전 다듬기는 MCP 와 같은 것을 쓴다(@dolssh/shared-core 의 port-forward-draft).
+    const problem = checkPortForwardDraft(draft);
+    if (problem) {
+      setError(translate(`portForward.error.${problem}`));
       return;
     }
 
     setIsSubmitting(true);
     setError(null);
     try {
-      await onSave(editingRuleId, {
-        ...draft,
-        targetHost: draft.mode === 'dynamic' ? null : draft.targetHost?.trim() ?? null,
-        targetPort: draft.mode === 'dynamic' ? null : draft.targetPort ?? null
-      });
+      await onSave(editingRuleId, tidyPortForwardDraft(draft));
       await closeModal();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : translate('portForward.error.ruleSaveFailed'));

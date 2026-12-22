@@ -31,7 +31,6 @@ import { KeychainPanel } from './KeychainPanel';
 import { KnownHostsPanel } from './KnownHostsPanel';
 import { TailnetSettingsPanel } from './TailnetSettingsPanel';
 import { AwsProfilesPanel } from './AwsProfilesPanel';
-import { ExternalMcpCard } from './ExternalMcpCard';
 import { AiSettingsPanel } from './AiSettingsPanel';
 import { TeamsPanel } from './teams/TeamsPanel';
 import { VaultResetTeamsNote } from './VaultResetTeamsNote';
@@ -64,6 +63,8 @@ const COMMAND_NOTIFICATION_THRESHOLD_MAX_SECONDS = 86400;
 
 interface SettingsPanelProps {
   activeSection: SettingsSection;
+  /** 스니펫 화면. 홈의 독립 메뉴였다가 설정 안으로 들어왔다 — 스토어를 읽는 조각이라 셸이 넣어 준다. */
+  snippetsPanel?: ReactNode;
   settings: AppSettings;
   hosts: HostRecord[];
   knownHosts: KnownHostRecord[];
@@ -176,6 +177,7 @@ const settingsSections: Array<{ id: SettingsSection; title: string }> = [
   { id: 'aws-profiles', title: 'AWS Profiles' },
   { id: 'tailnet', title: 'Tailscale' },
   { id: 'ai', title: 'AI' },
+  { id: 'snippets', title: 'Snippets' },
   { id: 'account', title: 'Account' }
 ];
 
@@ -282,6 +284,7 @@ function renderAppearanceThemePreview(theme: AppTheme) {
 
 export function SettingsPanel({
   activeSection,
+  snippetsPanel,
   settings,
   hosts,
   knownHosts,
@@ -1766,9 +1769,9 @@ export function SettingsPanel({
       {activeSection === 'ai' ? (
         <div className="grid gap-4">
           <AiSettingsPanel settings={settings.ai} onUpdateSettings={onUpdateSettings} />
-          <ExternalMcpCard />
         </div>
       ) : null}
+      {activeSection === 'snippets' ? snippetsPanel : null}
 
       {activeSection === 'teams' && teamsAvailable ? (
         <TeamsPanel currentUserId={currentUserId} currentUserEmail={currentUserEmail} />

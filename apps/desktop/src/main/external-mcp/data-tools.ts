@@ -1,0 +1,980 @@
+// MCP 가 앱의 저장 데이터(포트포워딩 규칙, 호스트·그룹, 저장된 자격증명, 스니펫)를 다루는 도구. 화면이 쓰는 함수를 그대로
+// 써서 같은 검사·같은 감사 기록·같은 동기화를 탄다. 호스트에 붙는 명령·파일 도구(backend.ts)와 달리 연결이 없다.
+
+import { setTimeout as wait } from "node:timers/promises";
+import {
+  canUseSavedCredential,
+  checkPortForwardDraft,
+  getParentGroupPath,
+  getUnusedSavedCredentialsAfterHostDeletion,
+  hostRecordToDraft,
+  isHostDraftValid,
+  normalizeGroupPath,
+  tidyPortForwardDraft,
+  type GroupRemoveMode,
+  type HostDraft,
+  type HostKind,
+  type HostRecord,
+  type HostSecretInput,
+  type PortForwardDraft,
+  type SecretMetadataRecord,
+  type SnippetRecord,
+  type PortForwardDraftProblem,
+  type PortForwardRuleRecord,
+  type PortForwardRuntimeRecord,
+} from "@shared";
+import type { MainIpcContext } from "../ipc/context";
+import { portForwardActions } from "../ipc/port-forwards-dns";
+import { hostGroupActions } from "../ipc/hosts-groups";
+import { removeSavedCredentials } from "../ipc/known-hosts-logs-keychain";
+import { snippetActions } from "../ipc/snippets";
+import type { VaultScope } from "../vault-catalog";
+import { normalizeHostRecord } from "../state-storage";
+import { redactSecrets } from "../ai/redact";
+import { PERSONAL_VAULT_ID } from "../vault-root";
+import { hash, Fault, isDataTool, type Args, type Job, type Target } from "./operations";
+
+/** 창에 맡기는 일(사람이 그 창에서 누른 것처럼). ipc/external-mcp.ts 가 준다. */
+export interface DataWindows {
+  /** 이 포트포워딩 규칙을 켜 달라(비밀번호 등은 그 창이 묻는다). 맡길 창이 없으면 false. */
+  startPortForward?(ruleId: string): boolean;
+}
+
+/** 사람이 창에서 답하기를 기다리는 시간(비밀번호 입력 등). 연결 도구와 같다. */
+const ANSWER_MS = 300000;
+
+/** 포트포워딩 입력의 문제(에이전트가 읽는다). */
+const forwardProblems: Record<PortForwardDraftProblem, string> = {
+  nameRequired: "rule.label is required.",
+  hostRequired: "rule.hostId is required (a hostId from list_hosts).",
+  localPortInvalid:
+    "rule.bindPort must be a port from 1 to 65535 (0 picks a free port for ecs-task and container rules).",
+  serviceRequired: "rule.serviceName is required for ecs-task rules.",
+  containerRequired:
+    "rule.containerName (ecs-task) or rule.containerId (container) is required.",
+  containerNetworkRequired: "rule.networkName is required for container rules.",
+  targetPortRequired: "rule.targetPort is required.",
+  targetPortInvalid: "rule.targetPort must be a port from 1 to 65535.",
+  ssmLoopbackRequired:
+    "aws-ssm rules must bind to a loopback address such as 127.0.0.1.",
+  remoteHostRequired:
+    "rule.remoteHost is required when rule.targetKind is remote-host.",
+  targetHostPortInvalid:
+    "local and remote ssh rules need rule.targetHost and rule.targetPort (1-65535).",
+};
+
+const hostKinds: readonly HostKind[] = [
+  "ssh",
+  "aws-ec2",
+  "aws-ecs",
+  "warpgate-ssh",
+  "serial",
+  "rdp",
+  "vnc",
+];
+/** 새 호스트에 주지 않은 칸의 값 — 호스트 폼이 처음 보여 주는 값과 같다. */
+const newHostDefaults: Partial<Record<HostKind, Record<string, unknown>>> = {
+  ssh: { port: 22, username: "", authType: "password" },
+  rdp: { port: 3389 },
+  vnc: { port: 5900 },
+  serial: {
+    transport: "local",
+    baudRate: 115200,
+    dataBits: 8,
+    parity: "none",
+    stopBits: 1,
+    flowControl: "none",
+    transmitLineEnding: "none",
+    localEcho: false,
+    localLineEditing: false,
+  },
+};
+/** 자격증명이 있는 종류. RDP·VNC 는 계정도 자격증명에 딸린다. */
+const credentialKinds = new Set<HostKind>(["ssh", "rdp", "vnc"]);
+/** 저장소가 정하는 값 — 에이전트가 주어도 받지 않는다. */
+const storedOnlyKeys = [
+  "id",
+  "createdAt",
+  "updatedAt",
+  "favorite",
+  "detectedOs",
+  "secretRef",
+  "privateKeyPath",
+  "certificatePath",
+];
+
+/**
+ * 입력에서 비밀값을 떼어 비밀 저장소에 넣을 모양으로 바꾼다. SSH 는 password·passphrase·privateKey(PEM)·certificate,
+ * RDP·VNC 는 계정(username·domain)과 password 다 — SSH 의 username 은 호스트 레코드의 칸이라 떼지 않는다.
+ */
+function takeSecrets(input: Record<string, unknown>, kind: HostKind) {
+  const text = (key: string) => {
+    const value = input[key];
+    delete input[key];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== "string") invalid(`host.${key} must be a string.`);
+    return value;
+  };
+  const secrets: HostSecretInput = {};
+  const password = text("password");
+  if (kind === "ssh") {
+    const passphrase = text("passphrase");
+    const privateKey = text("privateKey");
+    const certificate = text("certificate");
+    if (password !== undefined) secrets.password = password;
+    if (passphrase !== undefined) secrets.passphrase = passphrase;
+    if (privateKey !== undefined) secrets.privateKeyPem = privateKey;
+    if (certificate !== undefined) secrets.certificateText = certificate;
+  } else if (kind === "rdp" || kind === "vnc") {
+    const username = text("username");
+    const domain = text("domain");
+    if (password !== undefined) secrets.password = password;
+    if (username !== undefined) secrets.username = username;
+    if (domain !== undefined) secrets.domain = domain;
+  }
+  return secrets;
+}
+
+const transports = ["ssh", "aws-ssm", "ecs-task", "container"] as const;
+const modes = ["local", "remote", "dynamic"] as const;
+const targetKinds = ["instance-port", "remote-host"] as const;
+const runtimes = ["docker", "podman"] as const;
+
+function invalid(message: string): never {
+  throw new Fault("invalid_arguments", { message });
+}
+function oneOf<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  name: string,
+  fallback: T,
+): T {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === "string" && (allowed as readonly string[]).includes(value))
+    return value as T;
+  return invalid(`${name} must be one of ${allowed.join(", ")}.`);
+}
+
+/**
+ * 저장할 규칙 입력: 지금 규칙(새로 만들면 없다)에 준 필드를 덮는다. 전송 방식마다 그 방식의 필드만 옮긴다 — 방식을
+ * 바꿨을 때 앞 방식의 필드가 남지 않게. 검사는 화면과 같은 checkPortForwardDraft 가 한다.
+ */
+export function forwardDraft(
+  current: PortForwardRuleRecord | null | undefined,
+  input: Record<string, unknown>,
+): PortForwardDraft {
+  const merged: Record<string, unknown> = { ...(current ?? {}), ...input };
+  const text = (key: string) =>
+    typeof merged[key] === "string" ? (merged[key] as string) : "";
+  const number = (key: string) =>
+    typeof merged[key] === "number" ? (merged[key] as number) : Number.NaN;
+  const optionalNumber = (key: string) =>
+    typeof merged[key] === "number" ? (merged[key] as number) : null;
+  const base = {
+    label: text("label"),
+    hostId: text("hostId"),
+    bindPort: number("bindPort"),
+  };
+  const transport = oneOf(merged.transport, transports, "rule.transport", "ssh");
+  if (transport === "ecs-task")
+    return {
+      ...base,
+      transport,
+      bindAddress: "127.0.0.1",
+      serviceName: text("serviceName"),
+      containerName: text("containerName"),
+      targetPort: number("targetPort"),
+    };
+  if (transport === "container")
+    return {
+      ...base,
+      transport,
+      bindAddress: "127.0.0.1",
+      containerId: text("containerId"),
+      containerName: text("containerName"),
+      containerRuntime: oneOf(
+        merged.containerRuntime,
+        runtimes,
+        "rule.containerRuntime",
+        "docker",
+      ),
+      networkName: text("networkName"),
+      targetPort: number("targetPort"),
+    };
+  const bindAddress = text("bindAddress") || "127.0.0.1";
+  if (transport === "aws-ssm")
+    return {
+      ...base,
+      transport,
+      bindAddress,
+      targetKind: oneOf(
+        merged.targetKind,
+        targetKinds,
+        "rule.targetKind",
+        "instance-port",
+      ),
+      targetPort: number("targetPort"),
+      remoteHost: text("remoteHost") || null,
+    };
+  return {
+    ...base,
+    transport,
+    bindAddress,
+    mode: oneOf(merged.mode, modes, "rule.mode", "local"),
+    targetHost: text("targetHost") || null,
+    targetPort: optionalNumber("targetPort"),
+  };
+}
+
+/**
+ * 에이전트에게 보이는 저장된 자격증명: 무엇이 저장됐는지(true/false)와 몇 호스트가 쓰는지. 비밀값은 없다. kind 가 없는
+ * 옛 항목은 SSH 용이다.
+ */
+function credentialView(entry: SecretMetadataRecord, vaultId: string) {
+  return {
+    credentialId: entry.secretRef,
+    vaultId,
+    label: entry.label,
+    kind: entry.kind ?? "ssh",
+    ...(entry.username ? { username: entry.username } : {}),
+    ...(entry.domain ? { domain: entry.domain } : {}),
+    password: entry.hasPassword,
+    privateKey: entry.hasManagedPrivateKey,
+    passphrase: entry.hasPassphrase,
+    certificate: entry.hasCertificate,
+    linkedHosts: entry.linkedHostCount,
+    updatedAt: entry.updatedAt,
+  };
+}
+
+/** 지우기 전의 호스트 전부와 저장된 자격증명 — 지운 뒤 안 쓰게 되는 자격증명을 가르는 데 쓴다. */
+interface CredentialSnapshot {
+  hosts: HostRecord[];
+  entries: SecretMetadataRecord[];
+}
+
+/** 에이전트에게 보이는 규칙: 저장할 때와 같은 필드에 ruleId·vaultId 를 붙인 것. */
+function forwardView(rule: PortForwardRuleRecord, vaultId: string) {
+  const { id, createdAt: _created, updatedAt, ...fields } = rule;
+  return { ruleId: id, vaultId, ...fields, updatedAt };
+}
+
+function runtimeView(runtime: PortForwardRuntimeRecord | undefined) {
+  if (!runtime) return { status: "stopped" };
+  return {
+    status: runtime.status,
+    bindAddress: runtime.bindAddress,
+    bindPort: runtime.bindPort,
+    ...(runtime.message
+      ? { message: redactSecrets(runtime.message).slice(0, 512) }
+      : {}),
+    ...(runtime.startedAt ? { startedAt: runtime.startedAt } : {}),
+  };
+}
+
+export class DataTools {
+  private forwards?: ReturnType<typeof portForwardActions>;
+  private hostsAndGroups?: ReturnType<typeof hostGroupActions>;
+  private snippetSaving?: ReturnType<typeof snippetActions>;
+  /** 창이 켜지 못했다고 알린 포트포워딩(규칙 → 그 이유). 기다리던 작업이 가져간다. */
+  private readonly forwardFailures = new Map<string, string>();
+  constructor(
+    private readonly ctx: MainIpcContext,
+    private readonly windows: DataWindows | undefined,
+    /** 이 계정·사용자의 도장(작업이 다른 계정의 것과 섞이지 않게). */
+    private readonly owner: () => string,
+  ) {}
+
+  private get forward() {
+    return (this.forwards ??= portForwardActions(this.ctx));
+  }
+  private get saving() {
+    return (this.hostsAndGroups ??= hostGroupActions(this.ctx));
+  }
+  private get snippets() {
+    return (this.snippetSaving ??= snippetActions(this.ctx));
+  }
+  /** 그 id 의 스니펫(어느 볼트든). 없으면 null. */
+  private snippetOf(id: string) {
+    return this.ctx.vaults.scopeOfSnippet(id).snippets.getById(id);
+  }
+  /** 새로 만들 곳으로 고른 볼트(없으면 개인). 이 기기에 없는 볼트면 거절한다. */
+  private vaultFor(vaultId: string | undefined) {
+    const id = vaultId ?? PERSONAL_VAULT_ID;
+    if (!this.ctx.vaults.getScope(id))
+      throw new Fault("not_found", {
+        message: "No vault has this vaultId on this computer.",
+        nextStep: "Use personal, or a team's vaultId from list_hosts.",
+      });
+    return id;
+  }
+
+  /** 데이터 작업의 대상(볼트와 활동 기록에 보일 이름). 데이터 작업이 아니면 undefined. */
+  target(name: string, a: Args): Target | undefined {
+    if (!isDataTool(name)) return undefined;
+    const at = (vaultId: string, label: string, subject?: string): Target => ({
+      vaultId,
+      label,
+      subject,
+      data: true,
+      stamp: hash(this.owner(), vaultId),
+    });
+    const vaults = this.ctx.vaults;
+    if (name === "port_forward") {
+      const rule = a.ruleId ? vaults.getPortForward(a.ruleId) : null;
+      if (a.ruleId && !rule) throw this.missing("rule");
+      const hostId =
+        rule?.hostId ?? (typeof a.rule?.hostId === "string" ? a.rule.hostId : "");
+      const host = hostId ? vaults.getHost(hostId) : null;
+      if (!host) throw new Fault("host_unavailable");
+      const label =
+        typeof a.rule?.label === "string" ? a.rule.label : (rule?.label ?? "");
+      return at(
+        rule ? vaults.scopeOfPortForward(rule.id).id : vaults.scopeOfHost(host.id).id,
+        host.label,
+        label,
+      );
+    }
+    if (name === "save_host") {
+      const host = a.hostId ? vaults.getHost(a.hostId) : null;
+      if (a.hostId && !host) throw this.missingHost();
+      const label = typeof a.host?.label === "string" ? a.host.label : "";
+      return host
+        ? at(vaults.scopeOfHost(host.id).id, label || host.label)
+        : at(this.vaultFor(a.vaultId), label || String(a.host?.hostname ?? ""));
+    }
+    if (name === "delete_host") {
+      const hosts = this.hostsOf(a.hostIds ?? []);
+      const vaultIds = new Set(hosts.map((host) => vaults.scopeOfHost(host.id).id));
+      // 여러 볼트의 호스트를 함께 지우면 개인 볼트의 작업으로 둔다(결과는 지운 사람만 본다).
+      return at(
+        vaultIds.size === 1 ? [...vaultIds][0] : PERSONAL_VAULT_ID,
+        hosts.length > 1 ? `${hosts[0].label} +${hosts.length - 1}` : hosts[0].label,
+      );
+    }
+    if (name === "save_group")
+      return at(this.vaultFor(a.vaultId), a.newPath ?? "", a.path);
+    if (name === "delete_group")
+      return at(this.vaultFor(a.vaultId), normalizeGroupPath(a.path) ?? a.path ?? "");
+    if (name === "snippet") {
+      const snippet = a.snippetId ? this.snippetOf(a.snippetId) : null;
+      if (a.snippetId && !snippet) throw this.missingSnippet();
+      const label = typeof a.snippet?.label === "string" ? a.snippet.label : "";
+      return snippet
+        ? at(this.ctx.vaults.scopeOfSnippet(snippet.id).id, label || snippet.label)
+        : at(this.vaultFor(a.vaultId), label);
+    }
+    throw new Fault("tool_unavailable");
+  }
+
+  /** 그 볼트를 이 계정이 아직 볼 수 있는지(팀에서 빠졌거나 팀 기능을 껐으면 아니다). */
+  vaultOpen(vaultId: string | undefined) {
+    return !!this.ctx.vaults.getScope(vaultId ?? PERSONAL_VAULT_ID);
+  }
+
+  /** 볼트로 가리킨 요청 영수증(요청 기록)을 아직 볼 수 있는지. */
+  hasVaultTarget(target: string) {
+    return this.ctx.vaults
+      .listScopes()
+      .some((scope) => hash("vault", scope.id) === target);
+  }
+
+  /** 바로 답하는 읽기. 데이터 읽기가 아니면 undefined. */
+  read(name: string, a: Args, account: string) {
+    if (name === "list_port_forwards") return this.listForwards(a, account);
+    if (name === "get_host") {
+      const host = this.ctx.vaults.getHost(a.hostId);
+      if (!host) throw this.missingHost();
+      return this.hostView(host);
+    }
+    if (name === "list_credentials") return this.listCredentials(a, account);
+    if (name === "list_groups") return this.listGroups(a);
+    if (name === "list_snippets") return this.listSnippets(a, account);
+    return undefined;
+  }
+
+  async run(j: Job): Promise<Record<string, unknown>> {
+    j.state = "running";
+    try {
+      if (j.name === "port_forward") return await this.portForward(j);
+      if (j.name === "save_host") return await this.saveHost(j);
+      if (j.name === "delete_host") return await this.deleteHosts(j);
+      if (j.name === "save_group") return await this.saveGroup(j);
+      if (j.name === "delete_group") return await this.deleteGroup(j);
+      if (j.name === "snippet") return await this.snippet(j);
+      throw new Fault("tool_unavailable");
+    } catch (error) {
+      throw this.failure(error);
+    }
+  }
+
+  /** 창이 부탁받은 포트포워딩을 켜지 못했다고 알렸다. */
+  portForwardFailed(ruleId: string, message: string) {
+    this.forwardFailures.set(ruleId, message);
+  }
+
+  private missing(what: "rule") {
+    return new Fault("not_found", {
+      message: `No port forward ${what} has this id.`,
+      nextStep: "Call list_port_forwards for current ruleIds.",
+    });
+  }
+  private missingSnippet() {
+    return new Fault("not_found", {
+      message: "No snippet has this snippetId.",
+      nextStep: "Call list_snippets for current snippetIds.",
+    });
+  }
+  private snippetView(snippet: SnippetRecord) {
+    return {
+      snippetId: snippet.id,
+      vaultId: this.ctx.vaults.scopeOfSnippet(snippet.id).id,
+      label: snippet.label,
+      command: snippet.command,
+      keyword: snippet.keyword ?? null,
+      updatedAt: snippet.updatedAt,
+    };
+  }
+  private listSnippets(a: Args, account: string) {
+    const search = a.search?.toLowerCase();
+    const rows = this.ctx.vaults
+      .listSnippets()
+      .map((snippet) => this.snippetView(snippet))
+      .filter(
+        (row) =>
+          (!a.vaultId || row.vaultId === a.vaultId) &&
+          (!search ||
+            [row.label, row.command, row.keyword].some((v) =>
+              v?.toLowerCase().includes(search),
+            )),
+      );
+    return page(rows, a, (r) => r.label + "\0" + r.snippetId, account);
+  }
+  /** 스니펫 저장(준 필드만 바꾼다)·삭제. 화면과 같은 함수를 쓰고, 열린 창이 바로 다시 읽게 한다. */
+  private async snippet(j: Job) {
+    const a = j.args;
+    if (a.action === "delete") {
+      const id = a.snippetId!;
+      if (!this.snippetOf(id)) throw this.missingSnippet();
+      await this.snippets.remove(id);
+      this.ctx.emitWorkspaceChanged();
+      return { snippetId: id, deleted: true };
+    }
+    const current = a.snippetId ? this.snippetOf(a.snippetId) : null;
+    if (a.snippetId && !current) throw this.missingSnippet();
+    const merged: Record<string, unknown> = {
+      label: current?.label ?? "",
+      command: current?.command ?? "",
+      keyword: current?.keyword ?? null,
+      ...(a.snippet ?? {}),
+    };
+    const text = (key: string, required: boolean) => {
+      const value = merged[key];
+      if (value === null || value === undefined) {
+        if (required) invalid(`snippet.${key} is required.`);
+        return null;
+      }
+      if (typeof value !== "string" || (required && !value.trim()))
+        invalid(`snippet.${key} must be ${required ? "a non-empty" : "a"} string.`);
+      return value;
+    };
+    const draft = {
+      label: text("label", true)!.trim(),
+      command: text("command", true)!,
+      keyword: text("keyword", false)?.trim() || null,
+    };
+    const record = current
+      ? await this.snippets.update(current.id, draft)
+      : await this.snippets.create(draft, this.vaultFor(a.vaultId));
+    this.ctx.emitWorkspaceChanged();
+    return this.snippetView(record);
+  }
+  private missingHost() {
+    return new Fault("host_unavailable", {
+      nextStep: "Call list_hosts for current hostIds.",
+    });
+  }
+
+  /** 볼트 이름(개인, 팀은 그 이름). */
+  private vaultView(vaultId: string) {
+    if (vaultId === PERSONAL_VAULT_ID) return { kind: "personal" };
+    const team = this.ctx.teams?.list().find((entry) => entry.id === vaultId);
+    return { kind: "team", name: team?.name };
+  }
+
+  /**
+   * 에이전트에게 보이는 호스트: save_host 가 받는 모양 그대로(수정용 변환)의 설정과, 걸린 저장된 자격증명(credentialId)과
+   * 그것에 무엇이 저장됐는지. 비밀값은 보이지 않는다.
+   */
+  private hostView(host: HostRecord) {
+    const scope = this.ctx.vaults.scopeOfHost(host.id);
+    const fields = hostRecordToDraft(host) as unknown as Record<string, unknown>;
+    for (const key of storedOnlyKeys) delete fields[key];
+    const secretRef = "secretRef" in host ? host.secretRef : null;
+    const meta = secretRef ? scope.secretMetadata.getBySecretRef(secretRef) : null;
+    return {
+      hostId: host.id,
+      vaultId: scope.id,
+      vault: this.vaultView(scope.id),
+      host: fields,
+      ...(credentialKinds.has(host.kind)
+        ? {
+            credentials: {
+              credentialId: meta?.secretRef ?? null,
+              password: meta?.hasPassword === true,
+              privateKey: meta?.hasManagedPrivateKey === true,
+              passphrase: meta?.hasPassphrase === true,
+              certificate: meta?.hasCertificate === true,
+              ...(meta?.username ? { username: meta.username } : {}),
+              ...(meta?.domain ? { domain: meta.domain } : {}),
+            },
+          }
+        : {}),
+    };
+  }
+
+  /**
+   * 호스트를 만들거나 준 필드만 고친다 — 지금 레코드를 수정용 입력으로 바꾼 것(화면의 복제·그룹 이동과 같은 변환)에 준
+   * 필드를 덮어 화면과 같은 저장 함수로 저장한다. 검사는 호스트 폼과 같고, 다시 읽을 때 버려지지 않는 모양인지도 본다.
+   */
+  private async saveHost(j: Job) {
+    const a = j.args;
+    const input: Record<string, unknown> = { ...(a.host ?? {}) };
+    const current = a.hostId ? this.ctx.vaults.getHost(a.hostId) : null;
+    if (a.hostId && !current) throw this.missingHost();
+    if (current && input.kind !== undefined && input.kind !== current.kind)
+      invalid("host.kind cannot change. Create a new host for another kind.");
+    const kind = (current?.kind ?? input.kind) as HostKind;
+    if (!hostKinds.includes(kind))
+      invalid(`host.kind must be one of ${hostKinds.join(", ")}.`);
+    // 저장된 자격증명을 고르거나(credentialId) 새 값을 주거나 — 폼에서도 둘 중 하나다.
+    const credentialId = input.credentialId;
+    delete input.credentialId;
+    if (credentialId !== undefined && (typeof credentialId !== "string" || !credentialId.trim()))
+      invalid("host.credentialId must be a credentialId from list_credentials.");
+    const secrets = takeSecrets(input, kind);
+    if (credentialId !== undefined && Object.keys(secrets).length > 0)
+      invalid(
+        "Give host.credentialId or new credential values (password, privateKey, passphrase, certificate, and for rdp and vnc username and domain), not both.",
+      );
+    for (const key of storedOnlyKeys) delete input[key];
+    const base = current
+      ? (hostRecordToDraft(current) as unknown as Record<string, unknown>)
+      : {
+          label: "",
+          groupName: null,
+          tags: [],
+          terminalThemeId: null,
+          ...newHostDefaults[kind],
+        };
+    const draft = { ...base, ...input, kind } as unknown as HostDraft;
+    if (typeof draft.label !== "string") invalid("host.label must be a string.");
+    if (!isHostDraftValid(draft))
+      invalid(
+        "host is missing what its kind needs (for example a hostname and a port from 1 to 65535). Compare with get_host of a similar host.",
+      );
+    // 다시 읽을 때 종류마다 꼭 있어야 하는 칸이 없거나 모양이 틀리면 저장소가 그 호스트를 버린다 — 저장하기 전에 같은
+    // 규칙으로 본다.
+    const at = new Date().toISOString();
+    if (!normalizeHostRecord({ ...draft, id: "check", createdAt: at, updatedAt: at }))
+      invalid(
+        "host has fields of the wrong kind or misses fields its kind needs. Compare with get_host of a similar host.",
+      );
+    const scope = current
+      ? this.ctx.vaults.scopeOfHost(current.id)
+      : this.ctx.vaults.getScope(this.vaultFor(a.vaultId));
+    let saved: SecretMetadataRecord | null | undefined;
+    if (typeof credentialId === "string") {
+      saved = this.chosenCredential(draft, credentialId, scope);
+      (draft as { secretRef?: string | null }).secretRef = credentialId;
+    } else {
+      const secretRef = current && "secretRef" in current ? current.secretRef : null;
+      saved = secretRef ? scope?.secretMetadata.getBySecretRef(secretRef) : null;
+    }
+    // 키·인증서 인증은 그 내용이 있어야 한다(호스트 폼과 같다).
+    if (draft.kind === "ssh" && (draft.authType === "privateKey" || draft.authType === "certificate")) {
+      if (!secrets.privateKeyPem && !saved?.hasManagedPrivateKey)
+        invalid("host.privateKey (the PEM text) is needed for privateKey and certificate authentication.");
+      if (draft.authType === "certificate" && !secrets.certificateText && !saved?.hasCertificate)
+        invalid("host.certificate is needed for certificate authentication.");
+    }
+    // RDP·VNC 의 새 비밀번호만 받았으면 계정은 지금 자격증명의 것을 그대로 쓴다(빠뜨리면 계정 없는 자격증명이 된다).
+    if ((kind === "rdp" || kind === "vnc") && secrets.password !== undefined) {
+      secrets.username ??= saved?.username ?? undefined;
+      secrets.domain ??= saved?.domain ?? undefined;
+    }
+    const given = Object.keys(secrets).length > 0;
+    const record = current
+      ? await this.saving.updateHost(current.id, draft, given ? secrets : undefined)
+      : await this.saving.createHost(draft, secrets, this.vaultFor(a.vaultId));
+    return this.hostView(record);
+  }
+
+  /** save_host 에 고른 저장된 자격증명: 그 호스트의 볼트에 있고, 호스트 폼이 고르게 하는 것이어야 한다. */
+  private chosenCredential(draft: HostDraft, credentialId: string, scope: VaultScope | null | undefined) {
+    if (!credentialKinds.has(draft.kind))
+      invalid("host.credentialId is only for ssh, rdp and vnc hosts.");
+    // 폼도 SSH agent 인증에는 저장된 자격증명을 고르게 하지 않는다.
+    if (draft.kind === "ssh" && draft.authType === "agent")
+      invalid(
+        "authType agent uses the SSH agent on the Dolgate computer, not a saved credential. Omit host.credentialId.",
+      );
+    const entry = scope?.secretMetadata.getBySecretRef(credentialId);
+    if (!entry)
+      throw new Fault("not_found", {
+        message: "No saved credential in this host's vault has this credentialId.",
+        nextStep: "Call list_credentials with the host's vaultId.",
+      });
+    if (!canUseSavedCredential(draft, entry))
+      invalid(
+        draft.kind === "ssh"
+          ? `This saved credential does not fit authType ${draft.authType}: password needs a saved password, privateKey a saved private key, certificate a saved private key and certificate. rdp and vnc credentials are not for ssh.`
+          : `A ${draft.kind} host takes a ${draft.kind} credential with a saved password.`,
+      );
+    return entry;
+  }
+
+  /** 저장된 자격증명(볼트마다). 비밀값은 없고, 무엇이 저장됐는지와 몇 호스트가 쓰는지만 보인다. */
+  private listCredentials(a: Args, account: string) {
+    const scopes = a.vaultId
+      ? [this.ctx.vaults.getScope(this.vaultFor(a.vaultId))!]
+      : this.ctx.vaults.listScopes();
+    const search = a.search?.toLowerCase();
+    const rows = scopes
+      .flatMap((scope) => scope.secretMetadata.list().map((entry) => credentialView(entry, scope.id)))
+      .filter(
+        (row) =>
+          !search ||
+          [row.label, row.username, row.domain].some((v) => v?.toLowerCase().includes(search)),
+      );
+    return page(rows, a, (r) => r.label + "\0" + r.credentialId, account);
+  }
+
+  /** 지울 호스트들(같은 id 는 한 번). 하나라도 없으면 아무것도 지우지 않고 거절한다. */
+  private hostsOf(ids: readonly string[]) {
+    const unique = [...new Set(ids)];
+    const hosts = unique.map((id) => this.ctx.vaults.getHost(id));
+    const missing = unique.filter((_, i) => !hosts[i]);
+    if (missing.length)
+      throw new Fault("host_unavailable", {
+        message: `No host has these hostIds: ${missing.slice(0, 20).join(", ")}. Nothing was deleted.`,
+        nextStep: "Call list_hosts for current hostIds.",
+      });
+    return hosts as HostRecord[];
+  }
+
+  private credentialSnapshot(): CredentialSnapshot {
+    return {
+      hosts: this.ctx.vaults.listHosts(),
+      entries: this.ctx.vaults.listScopes().flatMap((scope) => scope.secretMetadata.list()),
+    };
+  }
+
+  /**
+   * 지운 호스트가 쓰던 저장된 자격증명 중 이제 쓰는 호스트가 없는 것을 지운다 — 호스트 삭제 창의 '함께 삭제'와 같은 규칙·
+   * 같은 함수다. 화면은 그때 묻고, MCP 는 묻지 않고 지운다. 못 지워도 호스트는 이미 지웠으니 작업은 실패로 돌리지 않는다.
+   */
+  private async removeUnusedCredentials(before: CredentialSnapshot, hostIds: string[]) {
+    const unused = getUnusedSavedCredentialsAfterHostDeletion(before.hosts, before.entries, hostIds);
+    if (!unused.length) return { deleted: 0 };
+    try {
+      await removeSavedCredentials(this.ctx, unused);
+      return { deleted: unused.length };
+    } catch (error) {
+      return {
+        failed: true,
+        message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 512),
+        nextStep:
+          "The hosts were deleted, but Dolgate could not delete the saved credentials they no longer use. Tell the user.",
+      };
+    } finally {
+      // 열린 창이 자격증명 목록도 다시 읽게 한다.
+      this.ctx.emitWorkspaceChanged();
+    }
+  }
+
+  /** 호스트를 지운다 — 화면의 삭제와 같은 함수다(감사 기록·동기화·점프 호스트 목록에서 빼기까지). */
+  private async deleteHosts(j: Job) {
+    const hosts = this.hostsOf(j.args.hostIds ?? []);
+    const before = this.credentialSnapshot();
+    const removed = this.saving.removeHosts(hosts.map((host) => host.id));
+    return {
+      deleted: removed.map(({ host, vaultId }) => ({ hostId: host.id, label: host.label, vaultId })),
+      credentials: await this.removeUnusedCredentials(
+        before,
+        removed.map(({ host }) => host.id),
+      ),
+    };
+  }
+
+  /**
+   * 그룹을 지운다 — 화면과 같은 함수다. 기본은 안의 호스트·하위 그룹을 한 단계 위로 올리고(reparent-descendants),
+   * delete-subtree 면 함께 지우며 그 호스트들이 쓰던 자격증명도 delete_host 와 같이 정리한다.
+   */
+  private async deleteGroup(j: Job) {
+    const a = j.args;
+    const vaultId = this.vaultFor(a.vaultId);
+    const path = normalizeGroupPath(a.path);
+    if (!path) invalid("path must be a group path such as prod/web.");
+    const mode = (a.mode ?? "reparent-descendants") as GroupRemoveMode;
+    const before = this.credentialSnapshot();
+    let result: ReturnType<ReturnType<typeof hostGroupActions>["removeGroup"]>;
+    try {
+      result = this.saving.removeGroup(path, mode, vaultId);
+    } catch (error) {
+      if (error instanceof Error && error.message === "Group not found")
+        throw new Fault("not_found", {
+          message: "No group has this path in this vault.",
+          nextStep: "Call list_groups for current paths.",
+        });
+      throw error;
+    }
+    return {
+      vaultId,
+      path,
+      mode,
+      deletedGroups: result.removedGroupIds.length,
+      deletedHosts: result.removedHostIds.length,
+      deletedSavedWorkspaces: result.removedWorkspaceIds.length,
+      credentials: result.removedHostIds.length
+        ? await this.removeUnusedCredentials(before, result.removedHostIds)
+        : { deleted: 0 },
+    };
+  }
+
+  /** 볼트마다의 그룹: 만든 그룹과, 호스트가 쓰는 경로(그 위 경로까지). 그룹마다 바로 아래 호스트 수. */
+  private listGroups(a: Args) {
+    const scopes = a.vaultId
+      ? [this.vaultFor(a.vaultId)]
+      : this.ctx.vaults.listScopes().map((scope) => scope.id);
+    const search = a.search?.toLowerCase();
+    const groups: { vaultId: string; path: string; hosts: number }[] = [];
+    for (const vaultId of scopes) {
+      const counts = new Map<string, number>();
+      const add = (path: string | null) => {
+        for (let at = path; at; at = getParentGroupPath(at))
+          if (!counts.has(at)) counts.set(at, 0);
+      };
+      for (const group of this.saving.groupVault(vaultId).groups.list()) add(group.path);
+      for (const host of this.ctx.vaults.listHosts()) {
+        const path = normalizeGroupPath(host.groupName);
+        if (!path || this.ctx.vaults.scopeOfHost(host.id).id !== vaultId) continue;
+        add(path);
+        counts.set(path, (counts.get(path) ?? 0) + 1);
+      }
+      for (const [path, hosts] of counts)
+        if (!search || path.toLowerCase().includes(search))
+          groups.push({ vaultId, path, hosts });
+    }
+    groups.sort((x, y) => x.vaultId.localeCompare(y.vaultId) || x.path.localeCompare(y.path));
+    return { groups };
+  }
+
+  /**
+   * 그룹 만들기(newPath 만 — 없는 위 그룹부터 차례로), 또는 옮기기·이름 바꾸기(path → newPath). 화면과 같은 함수라 그 안의
+   * 호스트와 하위 그룹도 따라간다.
+   */
+  private async saveGroup(j: Job) {
+    const a = j.args;
+    const vaultId = this.vaultFor(a.vaultId);
+    const target = normalizeGroupPath(a.newPath);
+    if (!target) invalid("newPath must be a group path such as prod/web.");
+    const existing = () =>
+      new Set(this.saving.groupVault(vaultId).groups.list().map((group) => group.path));
+    // 없는 위 그룹을 차례로 만든다(화면에서 한 단계씩 만드는 것과 같다).
+    const ensure = async (path: string | null) => {
+      if (!path) return;
+      const have = existing();
+      const parts = path.split("/");
+      for (let i = 0; i < parts.length; i++) {
+        const at = parts.slice(0, i + 1).join("/");
+        if (!have.has(at))
+          await this.saving.createGroup(parts[i], i ? parts.slice(0, i).join("/") : null, vaultId);
+      }
+    };
+    if (!a.path) {
+      await ensure(target);
+      return { vaultId, path: target };
+    }
+    const from = normalizeGroupPath(a.path);
+    if (!from) invalid("path must be a group path such as prod/web.");
+    let path = from;
+    const parent = getParentGroupPath(target);
+    if (getParentGroupPath(from) !== parent) {
+      await ensure(parent);
+      path = (await this.saving.moveGroup(path, parent, vaultId)).nextPath;
+    }
+    const name = target.split("/").pop()!;
+    if (path.split("/").pop() !== name)
+      path = (await this.saving.renameGroup(path, name, vaultId)).nextPath;
+    return { vaultId, path };
+  }
+
+  /** 저장·시작 함수가 던진 것을 에이전트가 읽을 실패로 바꾼다(원문은 가려서 싣는다). */
+  private failure(error: unknown) {
+    if (error instanceof Fault) return error;
+    const message = redactSecrets(
+      error instanceof Error ? error.message : String(error),
+    ).slice(0, 512);
+    if ((error as { name?: unknown } | null)?.name === "TeamVaultReadOnlyError")
+      return new Fault("permission_denied", {
+        message,
+        nextStep:
+          "The user can only view this team vault, so Dolgate did not change it. Tell the user.",
+      });
+    return new Fault("execution_failed", {
+      message,
+      nextStep: "Read message for the cause and tell the user if it needs them.",
+    });
+  }
+
+  private listForwards(a: Args, account: string) {
+    const { rules, runtimes } = this.ctx.listPortForwardSnapshot();
+    const search = a.search?.toLowerCase();
+    const rows = rules
+      .filter(
+        (rule) =>
+          (!a.hostId || rule.hostId === a.hostId) &&
+          (!search ||
+            [rule.label, this.ctx.vaults.getHost(rule.hostId)?.label].some((v) =>
+              v?.toLowerCase().includes(search),
+            )),
+      )
+      .map((rule) => ({
+        ...forwardView(rule, this.ctx.vaults.scopeOfPortForward(rule.id).id),
+        hostLabel: this.ctx.vaults.getHost(rule.hostId)?.label,
+        runtime: runtimeView(runtimes.find((r) => r.ruleId === rule.id)),
+      }));
+    return page(rows, a, (r) => r.label + "\0" + r.ruleId, account);
+  }
+
+  private runtime(ruleId: string) {
+    return this.ctx.coreManager
+      .listPortForwardRuntimes()
+      .find((runtime) => runtime.ruleId === ruleId);
+  }
+
+  private async portForward(j: Job) {
+    const a = j.args;
+    if (a.action === "save") {
+      const current = a.ruleId ? this.ctx.vaults.getPortForward(a.ruleId) : null;
+      if (a.ruleId && !current) throw this.missing("rule");
+      const draft = forwardDraft(current, a.rule ?? {});
+      const problem = checkPortForwardDraft(draft);
+      if (problem) invalid(forwardProblems[problem]);
+      const tidy = tidyPortForwardDraft(draft);
+      const record = current
+        ? await this.forward.update(current.id, tidy)
+        : await this.forward.create(tidy);
+      // 열린 창이 바로 다시 읽게 한다(저장 함수는 부른 창에만 결과를 돌려준다).
+      this.ctx.emitWorkspaceChanged();
+      return {
+        rule: forwardView(record, this.ctx.vaults.scopeOfPortForward(record.id).id),
+      };
+    }
+    const ruleId = a.ruleId!;
+    if (!this.ctx.vaults.getPortForward(ruleId)) throw this.missing("rule");
+    if (a.action === "delete") {
+      await this.forward.remove(ruleId);
+      this.ctx.emitWorkspaceChanged();
+      return { ruleId, deleted: true };
+    }
+    if (a.action === "stop") {
+      await this.forward.stop(ruleId);
+      return { ruleId, runtime: runtimeView(this.runtime(ruleId)) };
+    }
+    return this.startForward(j, ruleId);
+  }
+
+  /**
+   * 포트포워딩을 켠다 — 사람이 시작을 누른 것과 같은 함수다. OTP·호스트 키 같은 물음은 그 창이 띄우고, 그동안 에이전트에게는
+   * 사용자를 기다린다고 알린다. 저장한 비밀번호가 없으면 창에 맡겨 그 창이 묻게 하고 켜질 때까지 기다린다.
+   */
+  private async startForward(j: Job, ruleId: string) {
+    const signal = j.controller.signal;
+    if (this.runtime(ruleId)?.status === "running")
+      return { ruleId, runtime: runtimeView(this.runtime(ruleId)) };
+    let asked = false;
+    const watch = setInterval(() => {
+      j.waitingFor =
+        this.ctx.coreManager.endpointPrompt?.(ruleId) ??
+        (asked ? "credentials_required" : undefined);
+    }, 200);
+    // 그만두면 켜던 것도 끈다.
+    const stop = () => void this.forward.stop(ruleId).catch(() => undefined);
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      this.forwardFailures.delete(ruleId);
+      const starting = this.forward.start(ruleId);
+      // 그만둬서 기다리지 않게 된 시작의 실패는 여기서 끝낸다(아무도 받지 않는 거부가 되지 않게).
+      starting.catch(() => undefined);
+      const started = await Promise.race([
+        starting,
+        new Promise<never>((_, reject) =>
+          signal.addEventListener("abort", () => reject(new Fault("cancelled")), {
+            once: true,
+          }),
+        ),
+      ]);
+      if (!("credentialsNeeded" in started))
+        return { ruleId, runtime: runtimeView(started) };
+      if (!this.windows?.startPortForward?.(ruleId))
+        throw new Fault("credentials_required", {
+          nextStep:
+            "Dolgate has no saved password for this host or one of its jump hosts, and no Dolgate window is open to ask for it. Ask the user to open Dolgate and start this port forward there once, then retry.",
+        });
+      asked = true;
+      j.waitingFor = "credentials_required";
+      const deadline = j.start + ANSWER_MS;
+      for (;;) {
+        await wait(200);
+        signal.throwIfAborted();
+        const runtime = this.runtime(ruleId);
+        if (runtime?.status === "running") return { ruleId, runtime: runtimeView(runtime) };
+        if (runtime?.status === "error")
+          throw new Fault("execution_failed", {
+            message: runtime.message ? redactSecrets(runtime.message).slice(0, 512) : undefined,
+            nextStep: "Read message for the cause and tell the user if it needs them.",
+          });
+        const failed = this.forwardFailures.get(ruleId);
+        if (failed !== undefined) {
+          this.forwardFailures.delete(ruleId);
+          throw new Fault("execution_failed", {
+            message: redactSecrets(failed).slice(0, 512),
+            nextStep: "Read message for the cause and tell the user if it needs them.",
+          });
+        }
+        if (Date.now() > deadline)
+          throw new Fault("authentication_timeout", {
+            nextStep:
+              "Nobody entered the password for this port forward in Dolgate within 5 minutes. Ask the user to be at the Dolgate window, then retry with a new requestId.",
+          });
+      }
+    } catch (error) {
+      if (signal.aborted) throw new Fault("cancelled");
+      throw error;
+    } finally {
+      clearInterval(watch);
+      signal.removeEventListener("abort", stop);
+      j.waitingFor = undefined;
+    }
+  }
+}
+
+/** 목록을 이름 순으로 나눠 준다(커서는 같은 조건의 다음 쪽). backend.ts 의 page 와 같은 규칙. */
+function page<T>(rows: T[], a: Args, key: (r: T) => string, scope: string) {
+  const filter = hash(scope, "data", a.hostId, a.vaultId, a.search);
+  rows.sort((x, y) => (key(x) < key(y) ? -1 : key(x) > key(y) ? 1 : 0));
+  const index = a.cursor
+    ? rows.findIndex((r) => hash(filter, key(r)) === a.cursor) + 1
+    : 0;
+  if (a.cursor && !index) throw new Fault("invalid_cursor");
+  const items = rows.slice(index, index + (a.limit ?? 100));
+  return {
+    items,
+    nextCursor:
+      index + items.length < rows.length
+        ? hash(filter, key(items[items.length - 1]))
+        : null,
+  };
+}

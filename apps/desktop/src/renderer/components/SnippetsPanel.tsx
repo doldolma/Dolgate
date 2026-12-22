@@ -1,4 +1,7 @@
-// 홈의 스니펫 화면. 목록·검색만 여기서 하고, 추가·편집 폼은 SnippetEditDialog 가 쥔다.
+// 설정의 스니펫 화면. 목록·검색만 여기서 하고, 추가·편집 폼은 SnippetEditDialog 가 쥔다.
+//
+// 홈의 독립 메뉴였다가 설정 안으로 들어왔다. 여백과 스크롤은 설정 화면(홈 셸의 본문)이 준다 — 여기서 또
+// 주면 다른 설정 칸보다 안쪽으로 밀려 보이고 스크롤 막대가 둘이 된다.
 //
 // 폼을 여기서 인라인으로 그리던 것을 대화상자로 옮겼다. 세션 패널에서도 같은 폼을 열어야 하는데,
 // 인라인으로 두면 그쪽에 복제본이 생기고 두 벌은 곧 갈린다(변수 배지·검증 문구·placeholder).
@@ -113,8 +116,8 @@ export function SnippetsPanel({
   };
 
   return (
-    <section className="flex min-h-0 flex-1 flex-col gap-[1.1rem] overflow-auto px-[1.6rem] py-[1.3rem]">
-      {/* 상단 브레드크럼(← Hosts · Snippets)에 이미 제목이 있어 Snippets 헤더는 생략.
+    <section className="flex flex-col gap-[1.1rem]">
+      {/* 위에 설정 탭(Snippets)이 있어 Snippets 헤더는 생략.
           저장된 스니펫이 있을 때만 검색 + New Snippet 행을 상단에 둔다. 비어있을 땐
           아래 중앙 정렬 빈 상태 카드에 CTA를 둬 상단에 버튼만 덩그러니 뜨지 않게 한다.
           팀이 있으면 New Snippet 대신 묶음 머리의 + 로 만든다. */}

@@ -115,10 +115,14 @@ export type WorkspaceTabId =
 export type HomeSection =
   | "hosts"
   | "portForwarding"
+  | "mcp"
+  // 스니펫은 설정 안으로 옮겼다. 이 값으로 고르면(명령 팔레트·맥 밖의 사이드바) 설정 > 스니펫으로 간다
+  // (normalizeHomeSectionInput) — 홈 섹션으로 남는 일은 없다.
   | "snippets"
   | "logs"
   | "settings";
 export type SettingsSection =
+  | "snippets"
   | "general"
   | "sftp"
   | "security"
@@ -645,6 +649,8 @@ export interface PendingAwsSftpConfigRetry {
 export interface PendingMissingUsernamePrompt {
   hostId: string;
   source: "ssh" | "sftp" | "containers" | "containerShell" | "portForward";
+  /** MCP 가 부탁한 연결이면 그 요청 번호 — 이름을 넣으면 뒤에서 그 연결을 연다. */
+  mcpRequestId?: string;
   cols?: number;
   rows?: number;
   secrets?: HostSecretInput;
@@ -1101,6 +1107,13 @@ interface AppStateParts {
   ) => Promise<void>;
   stopSessionShare: (sessionId: string) => Promise<void>;
   disconnectTab: (sessionId: string) => Promise<void>;
+  /**
+   * MCP 가 부탁한 연결을 연다. 사람이 호스트를 눌렀을 때와 같은 연결 과정을 타되, 보던 화면은 그대로 두고 뒤에서
+   * 연다. 사람의 입력이 필요하면 앞으로 꺼내고, 붙으면 가린다(mcp-connections).
+   */
+  openMcpConnection: (request: { requestId: string; hostId: string }) => Promise<void>;
+  /** MCP 가 부탁한 연결을 그만둔다(아직 붙지 않았으면 그 탭을 닫는다). */
+  cancelMcpConnection: (requestId: string) => Promise<void>;
   cancelSessionReconnect: (sessionId: string) => void;
   closeWorkspace: (workspaceId: string) => Promise<void>;
   createSavedWorkspace: (
@@ -1563,6 +1576,8 @@ interface AppStateParts {
   uploadLocalFilesToHost: (
     input: {
       hostId: string;
+      /** 파일을 끌어다 놓은 터미널 세션 — 그 연결 위에서 SFTP 를 연다. */
+      sessionId?: string;
       targetPath: string | null;
       localPaths: string[];
     },
@@ -1672,6 +1687,8 @@ export type SessionSlice = Pick<
   | "setSessionShareInputEnabled"
   | "stopSessionShare"
   | "disconnectTab"
+  | "openMcpConnection"
+  | "cancelMcpConnection"
   | "cancelSessionReconnect"
   | "closeWorkspace"
   | "createSavedWorkspace"

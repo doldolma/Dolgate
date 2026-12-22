@@ -221,7 +221,7 @@ func (c *Conn) RunCompletion(command string) (string, bool, error) {
 	// 모바일의 이 경로는 자동완성 전용이라 종료 코드를 쓰지 않는다 — gomobile 바인딩이 굳어
 	// 있으니 여기서 예전 모양으로 줄인다(Kotlin·Swift 쪽을 건드리지 않는다).
 	out, err := autocomplete.RunCompletion(
-		autocomplete.PoolTarget(pool, c.client, nil, nil),
+		autocomplete.PoolTarget(pool, c.client, nil),
 		command,
 		false,
 		false,

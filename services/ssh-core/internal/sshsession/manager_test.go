@@ -10,9 +10,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ import (
 
 	"dolssh/services/ssh-core/internal/autocomplete"
 	"dolssh/services/ssh-core/internal/protocol"
+	"dolssh/services/ssh-core/internal/sshcmd"
 	"dolssh/services/ssh-core/internal/sshconn"
 	"dolssh/services/ssh-core/internal/sshsession"
 )
@@ -45,6 +48,8 @@ type sshTestServer struct {
 	// returning custom stdout/stderr/exit status. Returning handled=false falls
 	// through to the default behaviour (echo shellPath, exit 0).
 	execResponder func(command string) (stdout, stderr string, status uint32, handled bool)
+	// execInputResponder 는 execResponder 와 같되 명령의 입력(stdin)을 끝까지 읽은 뒤 답한다.
+	execInputResponder func(command string, stdin []byte) (stdout, stderr string, status uint32, handled bool)
 
 	// keyboardInteractive 가 설정되면 서버가 그 방식을 제시한다. OTP 서버(비밀번호 → 인증 코드로
 	// 여러 라운드를 주는 것)를 흉내내는 데 쓴다.
@@ -709,6 +714,17 @@ func handleConnection(raw net.Conn, config *ssh.ServerConfig, server *sshTestSer
 						return
 					}
 					_ = req.Reply(true, nil)
+					if server.execInputResponder != nil {
+						var execPayload struct{ Command string }
+						_ = ssh.Unmarshal(req.Payload, &execPayload)
+						stdin, _ := io.ReadAll(ch)
+						if stdout, stderr, status, handled := server.execInputResponder(execPayload.Command, stdin); handled {
+							_, _ = ch.Write([]byte(stdout))
+							_, _ = ch.Stderr().Write([]byte(stderr))
+							_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+							return
+						}
+					}
 					if server.execResponder != nil {
 						var execPayload struct{ Command string }
 						_ = ssh.Unmarshal(req.Payload, &execPayload)
@@ -933,6 +949,91 @@ func TestExecOnlyChannels(t *testing.T) {
 	}
 }
 
+// 상한(256KiB)을 넘은 스트림은 앞부분과 함께 끝부분(64KiB)과 실제 전체 길이가 온다 — MCP 가 진짜 마지막
+// 줄을 보여 줄 수 있게. 다른 기능이 쓰는 앞부분·종료 코드·truncated 는 예전 그대로다.
+func TestRunHostCommandResultKeepsTheEndOfLongOutput(t *testing.T) {
+	server, _, cleanup := newSSHTestServer(t)
+	defer cleanup()
+	server.shellPath = "/bin/sh"
+	var builder strings.Builder
+	last := ""
+	for line := 0; builder.Len() < 16<<20; line++ {
+		last = fmt.Sprintf("line %08d\n", line)
+		builder.WriteString(last)
+	}
+	builder.WriteString("the real last line\n")
+	stdout := builder.String()
+	stderrOver := strings.Repeat("e", 256<<10) + "stderr end\n"
+	stderrExact := strings.Repeat("e", 256<<10)
+	server.execResponder = func(command string) (string, string, uint32, bool) {
+		switch {
+		case strings.Contains(command, "both-cut"):
+			return stdout, stderrOver, 3, true
+		case strings.Contains(command, "stdout-cut"):
+			return stdout, stderrExact, 0, true
+		case strings.Contains(command, "stderr-cut"):
+			return "short stdout\n", stderrOver, 2, true
+		}
+		return "", "", 0, false
+	}
+	manager := sshsession.NewManager(func(protocol.Event) {}, func(protocol.StreamFrame, []byte) {})
+	if err := manager.Connect("exec", "id", protocol.ConnectPayload{ExecOnly: true, Host: "127.0.0.1", Port: server.port(), Username: "tester", AuthType: "password", Password: "s3cret", TrustedHostKeyBase64: server.hostKeyBase64}); err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Disconnect("exec")
+
+	cut := func(name, stream string, got sshcmd.HostCommandStream) {
+		t.Helper()
+		if !got.Truncated || got.Text != stream[:256<<10] || got.Tail != stream[len(stream)-64<<10:] || got.Bytes != int64(len(stream)) {
+			t.Fatalf("%s: truncated=%v text=%d tail=%d bytes=%d (want %d)", name, got.Truncated, len(got.Text), len(got.Tail), got.Bytes, len(stream))
+		}
+	}
+	both, err := manager.RunHostCommandResult(context.Background(), "exec", "both-cut", 30000)
+	if err != nil || both.ExitCode != 3 || !both.Truncated() {
+		t.Fatalf("both-cut: exit=%d truncated=%v err=%v", both.ExitCode, both.Truncated(), err)
+	}
+	cut("stdout", stdout, both.Stdout)
+	cut("stderr", stderrOver, both.Stderr)
+	if !strings.HasSuffix(both.Stdout.Tail, last+"the real last line\n") || !strings.HasSuffix(both.Stderr.Tail, "stderr end\n") {
+		t.Fatalf("끝부분이 진짜 끝이 아니다: %q / %q", both.Stdout.Tail[len(both.Stdout.Tail)-40:], both.Stderr.Tail[len(both.Stderr.Tail)-20:])
+	}
+
+	// 상한에 딱 맞은 stderr 는 다 받은 것이다 — 다른 스트림이 잘렸어도 끝부분·길이를 싣지 않는다.
+	one, err := manager.RunHostCommandResult(context.Background(), "exec", "stdout-cut", 30000)
+	if err != nil || one.ExitCode != 0 || !one.Truncated() {
+		t.Fatalf("stdout-cut: exit=%d truncated=%v err=%v", one.ExitCode, one.Truncated(), err)
+	}
+	cut("stdout", stdout, one.Stdout)
+	if one.Stderr != (sshcmd.HostCommandStream{Text: stderrExact}) {
+		t.Fatalf("stderr: truncated=%v text=%d tail=%d bytes=%d", one.Stderr.Truncated, len(one.Stderr.Text), len(one.Stderr.Tail), one.Stderr.Bytes)
+	}
+
+	// stderr 만 잘려도 마찬가지다 — 다 받은 stdout 은 끝부분·길이 없이 그대로다.
+	errOnly, err := manager.RunHostCommandResult(context.Background(), "exec", "stderr-cut", 30000)
+	if err != nil || errOnly.ExitCode != 2 || !errOnly.Truncated() {
+		t.Fatalf("stderr-cut: exit=%d truncated=%v err=%v", errOnly.ExitCode, errOnly.Truncated(), err)
+	}
+	cut("stderr", stderrOver, errOnly.Stderr)
+	if errOnly.Stdout != (sshcmd.HostCommandStream{Text: "short stdout\n"}) {
+		t.Fatalf("stdout: %+v", errOnly.Stdout)
+	}
+
+	// 예전 API 는 같은 앞부분과 합친 truncated 를 그대로 준다 — 어느 스트림이 잘렸든.
+	out, errOut, code, truncated, err := manager.RunHostCommand("exec", "stdout-cut", 30000)
+	if err != nil || code != 0 || !truncated || out != stdout[:256<<10] || errOut != stderrExact {
+		t.Fatalf("RunHostCommand: out=%d err=%d code=%d truncated=%v %v", len(out), len(errOut), code, truncated, err)
+	}
+	out, errOut, code, truncated, err = manager.RunHostCommand("exec", "stderr-cut", 30000)
+	if err != nil || code != 2 || !truncated || out != "short stdout\n" || errOut != stderrOver[:256<<10] {
+		t.Fatalf("RunHostCommand(stderr-cut): out=%d err=%d code=%d truncated=%v %v", len(out), len(errOut), code, truncated, err)
+	}
+
+	// 없는 세션은 종료 코드 없이 오류다.
+	if missing, err := manager.RunHostCommandResult(context.Background(), "missing", "ls", 1000); err == nil || missing.ExitCode != -1 {
+		t.Fatalf("missing session: %+v %v", missing, err)
+	}
+}
+
 func TestExecOnlyLongCommand(t *testing.T) {
 	if os.Getenv("DOLGATE_LONG_SSH_TEST") != "1" {
 		t.Skip("opt-in wall clock integration")
@@ -963,5 +1064,171 @@ func TestExecOnlyLongCommand(t *testing.T) {
 	out, _, code, _, err := m.RunHostCommand("long", "long", 150000)
 	if err != nil || code != 0 || out != "finished" {
 		t.Fatal(err, code, out)
+	}
+}
+
+// MCP 의 sudo: 비밀번호로 붙은 세션은 그 비밀번호를 sudo 에 한 번 되물린다. 거절되면 그 세션에서는 다시
+// 내밀지 않는다 — 다음 요청은 원격에 비밀번호를 보내지 않고 바로 실패한다(pam_faillock 이 계정을 잠근다).
+func TestRunHostCommandAsRootReplaysTheLoginPasswordOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		accepted string
+	}{
+		{name: "accepted", accepted: "s3cret"},
+		{name: "rejected", accepted: "another"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, cleanup := newSSHTestServer(t)
+			defer cleanup()
+			server.shellPath = "/bin/sh"
+			marker := regexp.MustCompile(`__DOLGATE_SUDO_OK_[0-9a-f]{24}__`)
+			// 바깥 로그인 셸은 sudo 를 부르기 전에 이 표식을 찍는다.
+			reached := regexp.MustCompile(`__DOLGATE_SUDO_RUN_[0-9a-f]{24}__`)
+			var mu sync.Mutex
+			var inputs []string
+			server.execInputResponder = func(command string, stdin []byte) (string, string, uint32, bool) {
+				mark := marker.FindString(command)
+				if mark == "" {
+					return "", "", 0, false
+				}
+				ran := reached.FindString(command)
+				mu.Lock()
+				inputs = append(inputs, string(stdin))
+				mu.Unlock()
+				switch {
+				case strings.Contains(command, "sudo -n --"):
+					return ran, "sudo: a password is required\n", 1, true
+				case string(stdin) == tc.accepted+"\n":
+					return ran + mark + "uid=0\n", "", 0, true
+				}
+				return ran, "Sorry, try again.\n", 1, true
+			}
+
+			events := make(chan protocol.Event, 16)
+			manager := sshsession.NewManager(func(event protocol.Event) {
+				select {
+				case events <- event:
+				default:
+				}
+			}, func(_ protocol.StreamFrame, _ []byte) {})
+			if err := manager.Connect("session-root", "req-root", protocol.ConnectPayload{
+				Host:                 "127.0.0.1",
+				Port:                 server.port(),
+				Username:             "tester",
+				AuthType:             "password",
+				Password:             "s3cret",
+				TrustedHostKeyBase64: server.hostKeyBase64,
+				Cols:                 80,
+				Rows:                 24,
+			}); err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+			waitForEvent(t, events, protocol.EventConnected)
+
+			run := func(typed string) (sshcmd.HostCommandResult, error) {
+				return manager.RunHostCommandAsRoot(context.Background(), "session-root", "id -u", 5000, typed)
+			}
+			sent := func() string {
+				mu.Lock()
+				defer mu.Unlock()
+				return strings.Join(inputs, "|")
+			}
+			first, err := run("")
+			second, secondErr := run("")
+			got := strings.Split(sent(), "|")
+			if tc.accepted == "s3cret" {
+				if err != nil || first.Stdout.Text != "uid=0\n" || first.ExitCode != 0 || secondErr != nil || second.Stdout.Text != "uid=0\n" {
+					t.Fatalf("first=%+v err=%v second=%+v err=%v", first, err, second, secondErr)
+				}
+				if want := []string{"", "s3cret\n", "", "s3cret\n"}; strings.Join(got, "|") != strings.Join(want, "|") {
+					t.Fatalf("inputs = %q, want %q", got, want)
+				}
+				return
+			}
+			if !errors.Is(err, sshcmd.ErrSudoRefused) || !strings.Contains(first.Stderr.Text, "Sorry") {
+				t.Fatalf("first = %+v err = %v, want ErrSudoRefused with what sudo said", first, err)
+			}
+			if !errors.Is(secondErr, sshcmd.ErrSudoPasswordUnavailable) {
+				t.Fatalf("second err = %v, want ErrSudoPasswordUnavailable", secondErr)
+			}
+			// 두 번째 요청은 sudo -n 만 해 보고 비밀번호는 보내지 않았다.
+			if want := []string{"", "s3cret\n", ""}; strings.Join(got, "|") != strings.Join(want, "|") {
+				t.Fatalf("inputs = %q, want %q", got, want)
+			}
+
+			// 사용자가 친 비밀번호: 틀리면 기억하지 않고, 맞으면 이 연결 동안 기억해 다음부터 묻지 않는다.
+			if _, err := run("typo"); !errors.Is(err, sshcmd.ErrSudoRefused) {
+				t.Fatalf("typed typo err = %v, want ErrSudoRefused", err)
+			}
+			if _, err := run(""); !errors.Is(err, sshcmd.ErrSudoPasswordUnavailable) {
+				t.Fatalf("after a typo err = %v, want ErrSudoPasswordUnavailable", err)
+			}
+			if typed, err := run("another"); err != nil || typed.Stdout.Text != "uid=0\n" {
+				t.Fatalf("typed = %+v err = %v", typed, err)
+			}
+			if later, err := run(""); err != nil || later.Stdout.Text != "uid=0\n" {
+				t.Fatalf("later = %+v err = %v, want the remembered password", later, err)
+			}
+			want := "|s3cret\n||" + "|typo\n|" + "|" + "|another\n" + "|" + "|another\n"
+			if got := sent(); got != want {
+				t.Fatalf("inputs = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// 열린 세션은 자기 SSH 연결을 내준다(그 위에 SFTP 를 연다). 세션이 닫히면 함께 준 채널이 닫힌다. 없는 세션은
+// 연결을 내주지 않는다.
+func TestSessionClientHandsOutTheOpenConnectionUntilItCloses(t *testing.T) {
+	server, _, cleanup := newSSHTestServer(t)
+	defer cleanup()
+	server.shellPath = "/bin/sh"
+
+	events := make(chan protocol.Event, 16)
+	manager := sshsession.NewManager(func(event protocol.Event) {
+		select {
+		case events <- event:
+		default:
+		}
+	}, func(_ protocol.StreamFrame, _ []byte) {})
+	if _, _, err := manager.SessionClient("missing"); err == nil {
+		t.Fatalf("a missing session must not hand out a connection")
+	}
+	if err := manager.Connect("session-client", "req-client", protocol.ConnectPayload{
+		Host:                 "127.0.0.1",
+		Port:                 server.port(),
+		Username:             "tester",
+		AuthType:             "password",
+		Password:             "s3cret",
+		TrustedHostKeyBase64: server.hostKeyBase64,
+		Cols:                 80,
+		Rows:                 24,
+	}); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	waitForEvent(t, events, protocol.EventConnected)
+
+	client, closed, err := manager.SessionClient("session-client")
+	if err != nil || client == nil || closed == nil {
+		t.Fatalf("client=%v closed=%v err=%v", client, closed, err)
+	}
+	extra, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("open a channel on the session's connection: %v", err)
+	}
+	_ = extra.Close()
+	select {
+	case <-closed:
+		t.Fatalf("closed before the session closed")
+	default:
+	}
+
+	if err := manager.Disconnect("session-client"); err != nil {
+		t.Fatalf("disconnect: %v", err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the channel did not close with the session")
 	}
 }

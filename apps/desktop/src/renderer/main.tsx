@@ -8,6 +8,7 @@ import './styles/fonts';
 import { App } from './App';
 import { SessionReplayWindow } from './components/SessionReplayWindow';
 import { SessionShareChatWindow } from './components/SessionShareChatWindow';
+import { McpRequestWindow } from './components/McpRequestWindow';
 import { RdpMonitorWindow } from './components/rdp/RdpMonitorWindow';
 import { RendererCrashScreen } from './components/RendererCrashScreen';
 // 배럴(`./ui`)이 아니라 파일을 직접 가리킨다. 이 바운더리는 "무엇이 깨져도 창은 뜬다" 를 맡는데,
@@ -41,6 +42,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
         recordingId={rendererWindowMode.recordingId}
         teamId={rendererWindowMode.teamId}
       />
+    ) : rendererWindowMode.kind === 'mcp-request' ? (
+      <McpRequestWindow />
     ) : rendererWindowMode.kind === 'rdp-monitor' ? (
       <RdpMonitorWindow
         sessionId={rendererWindowMode.sessionId}

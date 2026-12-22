@@ -83,4 +83,56 @@ describe("team vault sync", () => {
     expect(open<{ label: string }>(row.encrypted_payload, harness.teamKey).label).toBe("local");
     expect(harness.catalog().getHost("team-h")).toMatchObject({ label: "local" });
   });
+
+  // 개인과 같은 규칙 — 받은 지움으로 사라진 그룹에 남은 Workspace 는 남은 가장 가까운 위 그룹으로 옮겨 올린다(지우지 않는다).
+  it("moves a team workspace out of a group another device deleted, up to the nearest group left", async () => {
+    const harness = await createSyncedTeam(tempDir, []);
+    const group = (id: string, path: string, parentPath: string | null) => ({
+      id,
+      name: path.split("/").pop()!,
+      path,
+      parentPath,
+      createdAt: T1,
+      updatedAt: T1,
+    });
+    harness.server.putRecord(TEAM_ID, "groups", "g-ops", group("g-ops", "ops", null), harness.teamKey, T1, "user-2");
+    harness.server.putRecord(TEAM_ID, "groups", "g-db", group("g-db", "ops/db", "ops"), harness.teamKey, T1, "user-2");
+    harness.server.putRecord(
+      TEAM_ID,
+      "workspaces",
+      "w-db",
+      {
+        version: 1,
+        id: "w-db",
+        name: "db panes",
+        root: {
+          id: "split",
+          kind: "split",
+          axis: "horizontal",
+          ratio: 0.5,
+          first: { id: "left", kind: "leaf", target: { kind: "local", label: "local" } },
+          second: { id: "right", kind: "leaf", target: { kind: "local", label: "local" } },
+        },
+        favorite: false,
+        groupName: "ops/db",
+        createdAt: T1,
+        updatedAt: T1,
+      },
+      harness.teamKey,
+      T1,
+      "user-2",
+    );
+    await harness.tickLoops();
+    expect(harness.storage.getTeamState(TEAM_ID)!.data.savedWorkspaces.map((entry) => entry.groupName)).toEqual([
+      "ops/db",
+    ]);
+
+    harness.server.deleteRecord(TEAM_ID, "groups", "g-db", T2, "user-2");
+    await harness.tickLoops();
+    await harness.tickLoops();
+
+    expect(harness.storage.getTeamState(TEAM_ID)!.data.savedWorkspaces[0]).toMatchObject({ id: "w-db", groupName: "ops" });
+    const row = harness.server.teams.get(TEAM_ID)!.records.get("workspaces")!.get("w-db")!;
+    expect(open<{ groupName: string }>(row.encrypted_payload, harness.teamKey).groupName).toBe("ops");
+  });
 });

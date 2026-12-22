@@ -1,6 +1,7 @@
 package autocomplete
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -24,20 +25,19 @@ type CompletionTarget struct {
 	// Fallback 은 워커 채널 자체를 못 열었을 때 쓰는 경로(exec 채널 하나를 그냥 연다).
 	// nil 이면 폴백 없이 그 오류를 그대로 돌려준다.
 	Fallback func(command string, timeout time.Duration) ([]byte, error)
-	// SudoPassword 는 지금 되물릴 수 있는 비밀번호를 준다. nil 이거나 빈 값을 주면 이 연결은
-	// 승격을 지원하지 않는다(키·에이전트로 붙었거나 이미 한 번 거절당했다).
-	SudoPassword func() string
-	// DenySudo 는 되물린 비밀번호가 거절됐을 때 불린다. 이 연결에서 다시 내밀지 않게 한다 —
-	// 틀린 sudo 시도를 반복하면 pam_faillock 이 계정을 잠근다.
-	DenySudo func()
+	// Sudo 는 이 연결에서 되물릴 수 있는 비밀번호다(연결의 기억 — MCP 의 sudo 와 같이 쓴다). nil 이거나 내줄 것이
+	// 없으면 이 연결은 승격을 지원하지 않는다(키·에이전트로 붙었거나 이미 한 번 거절당했다). 결과를 알려 주면 틀린
+	// 비밀번호를 다시 내밀지 않는다 — 틀린 sudo 시도를 반복하면 pam_faillock 이 계정을 잠근다.
+	Sudo interface {
+		Take(ctx context.Context) (string, *sshcmd.SudoAttempt)
+	}
 }
 
 // PoolTarget 은 보조 채널 풀과 client 를 가진 연결(SSH 세션 · tmux control 연결)의 재료를 만든다.
 func PoolTarget(
 	pool *sshcmd.WorkerPool,
 	client *ssh.Client,
-	sudoPassword func() string,
-	denySudo func(),
+	sudo *sshcmd.SudoMemory,
 ) CompletionTarget {
 	return CompletionTarget{
 		Run: func(command string, background bool) (sshcmd.CompletionOutput, error) {
@@ -51,8 +51,7 @@ func PoolTarget(
 			stdout, _, err := sshcmd.RunWithTimeout(client, command, timeout)
 			return stdout, err
 		},
-		SudoPassword: sudoPassword,
-		DenySudo:     denySudo,
+		Sudo: sudo,
 	}
 }
 
@@ -78,20 +77,25 @@ func RunCompletion(
 	startedAt := time.Now()
 
 	if elevate {
-		// 되물릴 비밀번호가 없거나 이미 한 번 거절당했으면 **원격을 건드리지 않는다.**
-		password := ""
-		if target.SudoPassword != nil {
-			password = target.SudoPassword()
+		// 되물릴 비밀번호가 없거나 이미 한 번 거절당했으면 **원격을 건드리지 않는다.** 다른 명령이 맞는지 모르는
+		// 비밀번호를 내미는 중이면 그 결과를 이 예산 안에서 기다린다.
+		password, attempt := "", (*sshcmd.SudoAttempt)(nil)
+		if target.Sudo != nil {
+			waitCtx, cancel := context.WithTimeout(context.Background(), budget)
+			password, attempt = target.Sudo.Take(waitCtx)
+			cancel()
 		}
 		if password == "" {
 			return unknown, sshcmd.ErrSudoPasswordUnavailable
 		}
 		invocation, buildErr := sshcmd.BuildSudoCommand(command, password)
 		if buildErr != nil {
+			attempt.Done(sshcmd.SudoUnknown)
 			return unknown, buildErr
 		}
 		out, runErr := target.Run(invocation.Script, background)
 		if runErr != nil {
+			attempt.Done(sshcmd.SudoUnknown)
 			// 왕복 자체가 실패했다(차례를 못 얻었거나 시간이 초과됐다) — sudo 가 통했는지는
 			// 알 수 없다. 여기서 거절로 단정하면 멀쩡한 호스트를 영영 막는다.
 			//
@@ -107,11 +111,10 @@ func RunCompletion(
 			//
 			// **출력이 비었다는 것만으로는 판정하지 않는다.** 컨테이너가 하나도 없는 호스트의
 			// `docker ps -a` 도 정상적으로 아무것도 찍지 않는다.
-			if target.DenySudo != nil {
-				target.DenySudo()
-			}
+			attempt.Done(sshcmd.SudoRefused)
 			return unknown, sshcmd.ErrSudoRefused
 		}
+		attempt.Done(sshcmd.SudoAccepted)
 		out.Stdout = stripped
 		return out, nil
 	}

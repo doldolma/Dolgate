@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import type { GroupRecord, GroupRemoveMode, HostRecord } from './models';
+import { removeHostsFrom } from './host-removal';
 import {
   collectGroupPaths,
   getGroupLabel,
@@ -328,13 +329,13 @@ export function removeGroupFrom(
   }
 
   if (mode === 'delete-subtree') {
+    const removedHostIds = affectedHosts.map((record) => record.id);
     return {
       groups: groups.filter((record) => !isGroupWithinPath(record.path, normalizedTargetPath)),
-      hosts: hosts.filter(
-        (record) => !isGroupWithinPath(normalizeGroupPath(record.groupName), normalizedTargetPath)
-      ),
+      // 안의 호스트는 호스트 삭제와 같은 규칙으로 지운다 — 남은 호스트의 점프 호스트 목록에서도 빠진다.
+      hosts: removeHostsFrom(hosts, removedHostIds, options.timestamp),
       removedGroupIds: [...unique.removedGroupIds, ...affectedGroups.map((record) => record.id)],
-      removedHostIds: affectedHosts.map((record) => record.id)
+      removedHostIds
     };
   }
 

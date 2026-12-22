@@ -877,6 +877,44 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     }
   }, 60_000);
 
+  it("delivers distinct MCP start and finish records to B without command output or local paths", async () => {
+    const { DesktopBackend } = await import("./external-mcp/backend");
+    const { Operations } = await import("./external-mcp/operations");
+    const backend = new DesktopBackend({
+      vaults: deviceA1.catalog,
+      settings: { get: () => ({ serverUrl: baseUrl }) },
+      activityLogs: {
+        append(level: string, category: string, message: string, metadata: Record<string, unknown>) {
+          const now = new Date().toISOString();
+          deviceA1.history.mirror({
+            id: randomBytes(16).toString("hex"), level, category, message, metadata,
+            createdAt: now, updatedAt: now,
+          } as ActivityLogRecord);
+        },
+      },
+    } as unknown as import("./ipc/context").MainIpcContext);
+    const execute = vi.spyOn(backend, "run").mockResolvedValue({ stdout: "private-output", exitCode: 0 });
+    const ops = new Operations(path.join(deviceA1.history.stateDirectoryPath!, "mcp-test.json"), backend);
+    const caller = { account: "A", program: "codex", owner: "bridge", valid: () => true };
+    const command = { hostId: "team-host", requestId: "cmd", command: "pwd" } as import("./external-mcp/operations").Args;
+    const first = await ops.call(caller, "run_command", command);
+    expect(first.state).toBe("succeeded");
+    await ops.call(caller, "run_command", command);
+    expect(execute).toHaveBeenCalledOnce();
+    const transfer = await ops.call(caller, "upload_file", {
+      hostId: "team-host", requestId: "file", localPath: "/private/local-source", remotePath: "/tmp/target",
+    } as import("./external-mcp/operations").Args);
+    await deviceA1.history.flush();
+    const rows = await deviceB.history.listActivity(teamId, { limit: 10 });
+    for (const id of [first.operationId, transfer.operationId]) {
+      const records = rows.map(row => row.activity?.record.metadata as Record<string, unknown>)
+        .filter(meta => meta?.operationId === id);
+      expect(records.map(meta => meta.operationPhase).sort()).toEqual(["end", "start"]);
+      expect(JSON.stringify(records)).not.toMatch(/private-output|local-source/);
+      expect(records.every(meta => meta.actor === "codex" && meta.vaultId === teamId)).toBe(true);
+    }
+  }, 60_000);
+
   // 팀 호스트 세션은 접속 기록과 녹화가 팀에 남는다 — 서버는 잠긴 것만 보고, B 는 받아 열어 본다.
   const recordingIds = [
     "5e1f0c3a-1b2c-4d5e-8f60-000000000001",
