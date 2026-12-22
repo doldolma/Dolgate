@@ -25,6 +25,9 @@ vi.mock("../services/desktop/external-mcp", () => ({
   saveMcpConfig: api.save,
   subscribeMcp: api.subscribe,
   answerMcpPrompt: vi.fn(),
+  readMcpHostRules: async () => [],
+  setMcpHostRule: vi.fn(),
+  answerMcpConfirm: vi.fn(),
 }));
 // 렌더러가 보는 OS. 따로 정하지 않으면 macOS 다(jsdom 은 시험을 돌린 OS 를 따라가 CI 에서 달라진다).
 const platform = vi.hoisted(() => ({ value: "darwin" }));
@@ -48,9 +51,9 @@ function state(overrides: Partial<McpSettings> = {}): McpSettings {
   };
 }
 
-// 접근 권한 카드(제목의 부모).
+// 에이전트 허용 카드(제목이 든 카드).
 const accessCard = async () =>
-  (await screen.findByRole("heading", { name: "접근 권한" })).parentElement!;
+  (await screen.findByRole("heading", { name: "에이전트 허용" })).closest("section")!;
 // 접힌 줄(<details>)을 연다.
 const openRow = (element: HTMLElement) =>
   act(() => {
@@ -71,7 +74,7 @@ afterEach(() => {
 });
 
 describe("에이전트 탭", () => {
-  it("승인 대기를 맨 위에 두고 서명과 실행 파일을 허용 버튼 옆에 펼쳐 보인다", async () => {
+  it("허용 대기를 맨 위에 두고 서명과 실행 파일을 허용 버튼 옆에 펼쳐 보인다", async () => {
     api.settings.mockResolvedValue(
       state({
         agents: [
@@ -91,14 +94,14 @@ describe("에이전트 탭", () => {
         ],
       }),
     );
-    showMcpView({ tab: "agents" });
+    showMcpView({ tab: "setup" });
     render(<ExternalMcpCard />);
     const rows = within(await accessCard()).getAllByText(
-      /^(승인 대기|자동 허용)$/,
+      /^(허용 대기|자동 허용)$/,
     );
     expect(rows.map((row) => row.textContent)).toEqual([
-      "승인 대기",
-      "승인 대기",
+      "허용 대기",
+      "허용 대기",
       "자동 허용",
     ]);
     // 확인되지 않은 위치는 이름 옆에 적고, 내부 이름(disclaimer)을 이름으로 쓰지 않는다. 서명 칸에도
@@ -107,7 +110,7 @@ describe("에이전트 탭", () => {
     expect(screen.queryByText("disclaimer", { exact: true })).toBeNull();
     expect(screen.getAllByText("Q6L2SF6YDW/disclaimer")).toHaveLength(2);
     expect(screen.queryByText(/unrecognized-path/)).toBeNull();
-    // 승인 대기는 접힌 자세히 보기 없이 바로 보인다.
+    // 허용 대기는 접힌 자세히 보기 없이 바로 보인다.
     for (const text of [
       "Example/app",
       "/opt/example/app",
@@ -116,9 +119,9 @@ describe("에이전트 탭", () => {
       expect(screen.getByText(text)).toBeVisible();
       expect(screen.getByText(text).closest("details")).toBeNull();
     }
-    // MCP 서버 카드가 승인 대기를 알린다.
+    // 에이전트 연결 탭이 허용 대기를 배지로 알린다.
     expect(
-      screen.getByRole("button", { name: "승인 대기 2" }),
+      screen.getByRole("tab", { name: /에이전트 연결\s*허용 대기 2/ }),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getAllByRole("button", { name: "허용" })[0]);
@@ -158,7 +161,7 @@ describe("에이전트 탭", () => {
         connected: true,
       },
     ]);
-    showMcpView({ tab: "agents" });
+    showMcpView({ tab: "setup" });
     render(<ExternalMcpCard />);
     const access = await accessCard();
     const codex = within(access).getByText("Codex");
@@ -181,7 +184,7 @@ describe("Linux 에이전트 탭", () => {
   it("서명을 확인할 수 없어 프로그램마다 한 번 승인한다고 알리고, 서명 칸 없이 실행 파일을 보인다", async () => {
     platform.value = "linux";
     api.settings.mockResolvedValue(state({ agents: [claude] }));
-    showMcpView({ tab: "agents" });
+    showMcpView({ tab: "setup" });
     render(<ExternalMcpCard />);
     expect(
       await screen.findByText(
@@ -225,7 +228,7 @@ describe("Linux 에이전트 탭", () => {
         ],
       }),
     );
-    showMcpView({ tab: "agents" });
+    showMcpView({ tab: "setup" });
     render(<ExternalMcpCard />);
     expect(
       await screen.findByText(
@@ -256,7 +259,7 @@ describe("Linux 에이전트 탭", () => {
     api.settings.mockResolvedValue(
       state({ agents: [{ key: "Example/app", allowed: null, seen }] }),
     );
-    showMcpView({ tab: "agents" });
+    showMcpView({ tab: "setup" });
     render(<ExternalMcpCard />);
     await accessCard();
     expect(screen.queryByText(/Linux에서는/)).toBeNull();
@@ -347,6 +350,7 @@ describe("연결 설정 탭", () => {
       return () => listeners.delete(fn);
     });
     api.settings.mockResolvedValue(state());
+    showMcpView({ tab: "setup" });
     render(<ExternalMcpCard />);
     await waitFor(() =>
       expect(api.settings).toHaveBeenCalledWith({
@@ -511,3 +515,62 @@ describe("연결 설정 탭", () => {
     expect(screen.getByText("등록 후 새 대화를 시작하세요.")).toBeVisible();
   });
 });
+
+describe("탭", () => {
+  it("에이전트 연결 탭에 등록과 에이전트 허용을 나란히 두고, 탭을 눌러 호스트 권한·활동으로 바꾼다", async () => {
+    api.settings.mockResolvedValue(state());
+    showMcpView({ tab: "setup" });
+    render(<ExternalMcpCard vaults={[{ id: "personal", name: "개인", groups: [], hosts: [] }]} />);
+    expect(await screen.findByRole("heading", { name: "에이전트 연결" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "에이전트 허용" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "에이전트 연결" })).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.click(screen.getByRole("tab", { name: "호스트 권한" }));
+    expect(await screen.findByRole("heading", { name: "호스트 권한" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "에이전트 허용" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("tab", { name: "활동" }));
+    expect(await screen.findByRole("heading", { name: "활동" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "호스트 권한" })).toBeNull();
+  });
+
+  it("에이전트 연결·에이전트 허용 제목 옆의 ⓘ 가 무엇을 하는 칸인지 알려 준다", async () => {
+    api.settings.mockResolvedValue(state());
+    showMcpView({ tab: "setup" });
+    render(<ExternalMcpCard vaults={[{ id: "personal", name: "개인", groups: [], hosts: [] }]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "에이전트 연결 설명" }));
+    const setup = screen.getByRole("tooltip");
+    expect(setup).toHaveTextContent("설정 파일에 Dolgate MCP를 등록합니다");
+    expect(setup).toHaveTextContent("새 대화를 시작하면");
+    expect(setup).toHaveTextContent("아래 직접 설정을 복사해 넣습니다");
+    fireEvent.click(screen.getByRole("button", { name: "에이전트 연결 설명" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "에이전트 허용 설명" }));
+    const access = screen.getByRole("tooltip");
+    expect(access).toHaveTextContent("연결한 에이전트와 허용 상태");
+    expect(access).toHaveTextContent("처음 연결한 에이전트는 허용해야 씁니다");
+    expect(access).toHaveTextContent("호스트 권한 안에서만 씁니다");
+  });
+
+  it("연결 확인을 기다리는 것은 호스트 권한 탭에 배지로 알린다", async () => {
+    api.settings.mockResolvedValue(state());
+    api.summary.mockResolvedValue({
+      enabled: true,
+      running: 0,
+      waiting: [],
+      pending: [],
+      agents: 0,
+      connections: [],
+      commands: {},
+      confirming: [
+        { id: "c1", hostId: "h", host: "prod", program: "claude", since: seen },
+      ],
+    });
+    showMcpView({ tab: "setup" });
+    render(<ExternalMcpCard />);
+    expect(
+      await screen.findByRole("tab", { name: /호스트 권한\s*확인 대기 1/ }),
+    ).toBeInTheDocument();
+  });
+});
+

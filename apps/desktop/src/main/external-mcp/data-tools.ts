@@ -6,6 +6,7 @@ import {
   canUseSavedCredential,
   checkPortForwardDraft,
   getParentGroupPath,
+  isGroupWithinPath,
   getUnusedSavedCredentialsAfterHostDeletion,
   hostRecordToDraft,
   isHostDraftValid,
@@ -33,11 +34,27 @@ import { normalizeHostRecord } from "../state-storage";
 import { redactSecrets } from "../ai/redact";
 import { PERSONAL_VAULT_ID } from "../vault-root";
 import { hash, Fault, isDataTool, type Args, type Job, type Target } from "./operations";
+import { hostsInVault, mcpHostAccessOf } from "../mcp-host-rules";
+import {
+  connectionDenied,
+  hostBlocked,
+  hostRestricted,
+  refuseChange,
+  type ConnectConfirmAnswer,
+  type ConnectConfirmRequest,
+} from "./host-access";
+import { changesOf, listChange, textOf, type FieldView } from "./changes";
+import type { McpChange } from "../../common/external-mcp";
 
 /** 창에 맡기는 일(사람이 그 창에서 누른 것처럼). ipc/external-mcp.ts 가 준다. */
 export interface DataWindows {
   /** 이 포트포워딩 규칙을 켜 달라(비밀번호 등은 그 창이 묻는다). 맡길 창이 없으면 false. */
   startPortForward?(ruleId: string): boolean;
+  /**
+   * 매번 확인 호스트에 연결해도 되는지 사람에게 묻는다(다른 앱 위에 뜨는 작은 창과 MCP 화면의 호스트 권한). signal 이
+   * 끊기면 묻기를 거둔다.
+   */
+  confirmConnection?(request: ConnectConfirmRequest, signal: AbortSignal): Promise<ConnectConfirmAnswer>;
 }
 
 /** 사람이 창에서 답하기를 기다리는 시간(비밀번호 입력 등). 연결 도구와 같다. */
@@ -247,6 +264,23 @@ function credentialView(entry: SecretMetadataRecord, vaultId: string) {
   };
 }
 
+const SNIPPET_KEYS = ["label", "command", "keyword"] as const;
+function snippetFields(snippet: Pick<SnippetRecord, "label" | "command" | "keyword">) {
+  return { label: snippet.label, command: snippet.command, keyword: snippet.keyword ?? null };
+}
+/** 규칙의 저장 칸(id·시각을 뺀 것) — 무엇이 바뀌었는지 견줄 때 쓴다. */
+function forwardFields(rule: PortForwardRuleRecord): Record<string, unknown> {
+  const { id: _id, createdAt: _created, updatedAt: _updated, ...fields } = rule;
+  return fields;
+}
+/** 비밀값 입력의 이름(로그에는 바꿨다는 것만 적는다). */
+const secretFields: Partial<Record<keyof HostSecretInput, string>> = {
+  password: "password",
+  passphrase: "passphrase",
+  privateKeyPem: "privateKey",
+  certificateText: "certificate",
+};
+
 /** 지우기 전의 호스트 전부와 저장된 자격증명 — 지운 뒤 안 쓰게 되는 자격증명을 가르는 데 쓴다. */
 interface CredentialSnapshot {
   hosts: HostRecord[];
@@ -367,6 +401,63 @@ export class DataTools {
     throw new Fault("tool_unavailable");
   }
 
+  /**
+   * 새 데이터 작업을 받을지(MCP 호스트 권한). 막은 호스트·그룹은 에이전트에게 없는 것처럼 거절하고, 매번 확인이나 막음이
+   * 걸린 호스트·그룹(위 그룹에서 물려받은 것 포함)은 고치거나 옮기거나 지우지 못하게 한다 — 그룹을 옮기거나 지워 확인을
+   * 피하지 못하게. 그런 호스트·그룹이 들어 있는 그룹도 지우지 못한다.
+   */
+  admit(name: string, a: Args) {
+    const vaults = this.ctx.vaults;
+    const rules = this.ctx.mcpHostRules?.list();
+    // 규칙이 없으면 아무것도 막지 않는다(볼트를 읽지 않는다).
+    if (!rules?.length) return;
+    const access = mcpHostAccessOf(vaults, rules);
+    if (name === "port_forward") {
+      const rule = a.ruleId ? vaults.getPortForward(a.ruleId) : null;
+      const hostIds = [rule?.hostId, typeof a.rule?.hostId === "string" ? a.rule.hostId : undefined];
+      for (const hostId of hostIds)
+        if (hostId && access.host(hostId).access === "block") throw hostBlocked();
+      return;
+    }
+    if (name === "save_host") {
+      const current = a.hostId ? vaults.getHost(a.hostId) : null;
+      if (current) refuseChange(access.host(current.id).access);
+      // 막은 그룹에는 넣지 않는다(에이전트에게 보이지 않는 그룹이다). 더 엄한 그룹으로 옮기는 것은 막지 않는다.
+      const groupName =
+        a.host && Object.hasOwn(a.host, "groupName") ? a.host.groupName : current?.groupName;
+      const vaultId = current ? vaults.scopeOfHost(current.id).id : (a.vaultId ?? PERSONAL_VAULT_ID);
+      if (typeof groupName === "string" && access.group(vaultId, groupName).access === "block")
+        throw hostBlocked();
+      return;
+    }
+    if (name === "delete_host") {
+      for (const id of new Set(a.hostIds ?? []))
+        if (vaults.getHost(id)) refuseChange(access.host(id).access);
+      return;
+    }
+    if (name === "save_group") {
+      const vaultId = a.vaultId ?? PERSONAL_VAULT_ID;
+      if (a.path && normalizeGroupPath(a.path)) refuseChange(access.group(vaultId, a.path).access);
+      const target = normalizeGroupPath(a.newPath);
+      if (target && access.group(vaultId, target).access === "block") throw hostBlocked();
+      return;
+    }
+    if (name === "delete_group") {
+      const vaultId = a.vaultId ?? PERSONAL_VAULT_ID;
+      const path = normalizeGroupPath(a.path);
+      const scope = vaults.getScope(vaultId);
+      if (!path || !scope) return; // 잘못된 경로·볼트는 작업이 알린다.
+      refuseChange(access.group(vaultId, path).access);
+      const inside = (groupPath: string | null | undefined) =>
+        isGroupWithinPath(normalizeGroupPath(groupPath), path);
+      for (const host of hostsInVault(vaults, vaultId))
+        if (inside(host.groupName) && access.host(host.id).access !== "allow") throw hostRestricted();
+      for (const group of scope.groups.list())
+        if (inside(group.path) && access.group(vaultId, group.path).access !== "allow")
+          throw hostRestricted();
+    }
+  }
+
   /** 그 볼트를 이 계정이 아직 볼 수 있는지(팀에서 빠졌거나 팀 기능을 껐으면 아니다). */
   vaultOpen(vaultId: string | undefined) {
     return !!this.ctx.vaults.getScope(vaultId ?? PERSONAL_VAULT_ID);
@@ -385,7 +476,9 @@ export class DataTools {
     if (name === "get_host") {
       const host = this.ctx.vaults.getHost(a.hostId);
       if (!host) throw this.missingHost();
-      return this.hostView(host);
+      const access = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(host.id).access;
+      if (access === "block") throw hostBlocked();
+      return { ...this.hostView(host), ...(access === "ask" ? { access } : {}) };
     }
     if (name === "list_credentials") return this.listCredentials(a, account);
     if (name === "list_groups") return this.listGroups(a);
@@ -455,9 +548,12 @@ export class DataTools {
     const a = j.args;
     if (a.action === "delete") {
       const id = a.snippetId!;
-      if (!this.snippetOf(id)) throw this.missingSnippet();
+      const removed = this.snippetOf(id);
+      if (!removed) throw this.missingSnippet();
       await this.snippets.remove(id);
       this.ctx.emitWorkspaceChanged();
+      j.change = "delete";
+      j.changes = changesOf(snippetFields(removed), null, { keys: SNIPPET_KEYS });
       return { snippetId: id, deleted: true };
     }
     const current = a.snippetId ? this.snippetOf(a.snippetId) : null;
@@ -487,6 +583,8 @@ export class DataTools {
       ? await this.snippets.update(current.id, draft)
       : await this.snippets.create(draft, this.vaultFor(a.vaultId));
     this.ctx.emitWorkspaceChanged();
+    j.change = current ? "update" : "create";
+    j.changes = changesOf(current ? snippetFields(current) : null, draft, { keys: SNIPPET_KEYS });
     return this.snippetView(record);
   }
   private missingHost() {
@@ -604,10 +702,51 @@ export class DataTools {
       secrets.domain ??= saved?.domain ?? undefined;
     }
     const given = Object.keys(secrets).length > 0;
+    const currentRef = current && "secretRef" in current ? current.secretRef : null;
+    const currentCredential = currentRef ? scope?.secretMetadata.getBySecretRef(currentRef) : null;
     const record = current
       ? await this.saving.updateHost(current.id, draft, given ? secrets : undefined)
       : await this.saving.createHost(draft, secrets, this.vaultFor(a.vaultId));
+    // 무엇을 바꿨는지: 에이전트가 준 칸 중 달라진 것, 고른 자격증명, 새로 준 비밀값(값은 적지 않는다).
+    const keys = current ? Object.keys(input) : ["kind", ...Object.keys(input).filter((key) => key !== "kind")];
+    const changes: McpChange[] = changesOf(
+      current ? (base as Record<string, unknown>) : null,
+      draft as unknown as Record<string, unknown>,
+      { keys, views: this.hostViews() },
+    );
+    if (typeof credentialId === "string" && credentialId !== currentRef)
+      changes.push({
+        field: "credential",
+        ...(currentCredential ? { before: currentCredential.label } : {}),
+        after: saved?.label ?? credentialId,
+      });
+    if (kind === "rdp" || kind === "vnc")
+      changes.push(
+        ...changesOf(
+          current ? { username: currentCredential?.username ?? null, domain: currentCredential?.domain ?? null } : null,
+          {
+            username: secrets.username ?? currentCredential?.username ?? null,
+            domain: secrets.domain ?? currentCredential?.domain ?? null,
+          },
+        ),
+      );
+    for (const [key, field] of Object.entries(secretFields))
+      if (secrets[key as keyof HostSecretInput] !== undefined) changes.push({ field, secret: true });
+    j.change = current ? "update" : "create";
+    j.changes = changes;
     return this.hostView(record);
+  }
+
+  /** 호스트 칸을 보일 글로 — 점프 호스트는 이름, 환경 변수는 이름만(값은 비밀일 수 있다). */
+  private hostViews(): Record<string, FieldView> {
+    const label = (id: unknown) =>
+      typeof id === "string" ? (this.ctx.vaults.getHost(id)?.label ?? id) : null;
+    return {
+      jumpHostId: (value) => textOf(label(value)),
+      jumpHostIds: (value) => (Array.isArray(value) ? textOf(value.map(label)) : null),
+      env: (value) =>
+        Array.isArray(value) ? textOf(value.map((entry) => (entry as { key?: unknown } | null)?.key)) : null,
+    };
   }
 
   /** save_host 에 고른 저장된 자격증명: 그 호스트의 볼트에 있고, 호스트 폼이 고르게 하는 것이어야 한다. */
@@ -674,18 +813,27 @@ export class DataTools {
    * 지운 호스트가 쓰던 저장된 자격증명 중 이제 쓰는 호스트가 없는 것을 지운다 — 호스트 삭제 창의 '함께 삭제'와 같은 규칙·
    * 같은 함수다. 화면은 그때 묻고, MCP 는 묻지 않고 지운다. 못 지워도 호스트는 이미 지웠으니 작업은 실패로 돌리지 않는다.
    */
-  private async removeUnusedCredentials(before: CredentialSnapshot, hostIds: string[]) {
+  private async removeUnusedCredentials(
+    before: CredentialSnapshot,
+    hostIds: string[],
+  ): Promise<{ view: Record<string, unknown>; labels: string[] }> {
     const unused = getUnusedSavedCredentialsAfterHostDeletion(before.hosts, before.entries, hostIds);
-    if (!unused.length) return { deleted: 0 };
+    if (!unused.length) return { view: { deleted: 0 }, labels: [] };
     try {
       await removeSavedCredentials(this.ctx, unused);
-      return { deleted: unused.length };
+      return {
+        view: { deleted: unused.length },
+        labels: unused.map((ref) => before.entries.find((entry) => entry.secretRef === ref)?.label ?? ref),
+      };
     } catch (error) {
       return {
-        failed: true,
-        message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 512),
-        nextStep:
-          "The hosts were deleted, but Dolgate could not delete the saved credentials they no longer use. Tell the user.",
+        view: {
+          failed: true,
+          message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 512),
+          nextStep:
+            "The hosts were deleted, but Dolgate could not delete the saved credentials they no longer use. Tell the user.",
+        },
+        labels: [],
       };
     } finally {
       // 열린 창이 자격증명 목록도 다시 읽게 한다.
@@ -698,12 +846,18 @@ export class DataTools {
     const hosts = this.hostsOf(j.args.hostIds ?? []);
     const before = this.credentialSnapshot();
     const removed = this.saving.removeHosts(hosts.map((host) => host.id));
+    const credentials = await this.removeUnusedCredentials(
+      before,
+      removed.map(({ host }) => host.id),
+    );
+    j.change = "delete";
+    j.changes = [
+      ...listChange("hosts", removed.map(({ host }) => host.label), "before"),
+      ...listChange("credentials", credentials.labels, "before"),
+    ];
     return {
       deleted: removed.map(({ host, vaultId }) => ({ hostId: host.id, label: host.label, vaultId })),
-      credentials: await this.removeUnusedCredentials(
-        before,
-        removed.map(({ host }) => host.id),
-      ),
+      credentials: credentials.view,
     };
   }
 
@@ -718,6 +872,9 @@ export class DataTools {
     if (!path) invalid("path must be a group path such as prod/web.");
     const mode = (a.mode ?? "reparent-descendants") as GroupRemoveMode;
     const before = this.credentialSnapshot();
+    const groupPaths = new Map(
+      this.saving.groupVault(vaultId).groups.list().map((group) => [group.id, group.path]),
+    );
     let result: ReturnType<ReturnType<typeof hostGroupActions>["removeGroup"]>;
     try {
       result = this.saving.removeGroup(path, mode, vaultId);
@@ -729,6 +886,27 @@ export class DataTools {
         });
       throw error;
     }
+    const credentials = result.removedHostIds.length
+      ? await this.removeUnusedCredentials(before, result.removedHostIds)
+      : { view: { deleted: 0 }, labels: [] };
+    const hostLabels = new Map(before.hosts.map((host) => [host.id, host.label]));
+    j.change = "delete";
+    j.changes = [
+      { field: "path", before: path },
+      ...listChange(
+        "groups",
+        result.removedGroupIds
+          .map((id) => groupPaths.get(id))
+          .filter((at): at is string => !!at && at !== path),
+        "before",
+      ),
+      ...listChange(
+        "hosts",
+        result.removedHostIds.map((id) => hostLabels.get(id) ?? id),
+        "before",
+      ),
+      ...listChange("credentials", credentials.labels, "before"),
+    ];
     return {
       vaultId,
       path,
@@ -736,9 +914,7 @@ export class DataTools {
       deletedGroups: result.removedGroupIds.length,
       deletedHosts: result.removedHostIds.length,
       deletedSavedWorkspaces: result.removedWorkspaceIds.length,
-      credentials: result.removedHostIds.length
-        ? await this.removeUnusedCredentials(before, result.removedHostIds)
-        : { deleted: 0 },
+      credentials: credentials.view,
     };
   }
 
@@ -748,23 +924,32 @@ export class DataTools {
       ? [this.vaultFor(a.vaultId)]
       : this.ctx.vaults.listScopes().map((scope) => scope.id);
     const search = a.search?.toLowerCase();
-    const groups: { vaultId: string; path: string; hosts: number }[] = [];
+    const groups: { vaultId: string; path: string; hosts: number; access?: "ask" }[] = [];
+    // 막은 그룹과 호스트는 에이전트에게 없는 것처럼 뺀다 — 막은 그룹 안이라도 따로 허용한 것이 있으면 그 경로는 보인다.
+    const access = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list());
     for (const vaultId of scopes) {
       const counts = new Map<string, number>();
       const add = (path: string | null) => {
         for (let at = path; at; at = getParentGroupPath(at))
           if (!counts.has(at)) counts.set(at, 0);
       };
-      for (const group of this.saving.groupVault(vaultId).groups.list()) add(group.path);
+      for (const group of this.saving.groupVault(vaultId).groups.list())
+        if (access.group(vaultId, group.path).access !== "block") add(group.path);
       for (const host of this.ctx.vaults.listHosts()) {
         const path = normalizeGroupPath(host.groupName);
         if (!path || this.ctx.vaults.scopeOfHost(host.id).id !== vaultId) continue;
+        if (access.host(host.id).access === "block") continue;
         add(path);
         counts.set(path, (counts.get(path) ?? 0) + 1);
       }
       for (const [path, hosts] of counts)
         if (!search || path.toLowerCase().includes(search))
-          groups.push({ vaultId, path, hosts });
+          groups.push({
+            vaultId,
+            path,
+            hosts,
+            ...(access.group(vaultId, path).access === "ask" ? { access: "ask" as const } : {}),
+          });
     }
     groups.sort((x, y) => x.vaultId.localeCompare(y.vaultId) || x.path.localeCompare(y.path));
     return { groups };
@@ -781,6 +966,8 @@ export class DataTools {
     if (!target) invalid("newPath must be a group path such as prod/web.");
     const existing = () =>
       new Set(this.saving.groupVault(vaultId).groups.list().map((group) => group.path));
+    // 새로 만든 그룹(로그와 활동에 보인다).
+    const created: string[] = [];
     // 없는 위 그룹을 차례로 만든다(화면에서 한 단계씩 만드는 것과 같다).
     const ensure = async (path: string | null) => {
       if (!path) return;
@@ -788,12 +975,18 @@ export class DataTools {
       const parts = path.split("/");
       for (let i = 0; i < parts.length; i++) {
         const at = parts.slice(0, i + 1).join("/");
-        if (!have.has(at))
+        if (!have.has(at)) {
           await this.saving.createGroup(parts[i], i ? parts.slice(0, i).join("/") : null, vaultId);
+          created.push(at);
+        }
       }
     };
     if (!a.path) {
       await ensure(target);
+      if (created.length) {
+        j.change = "create";
+        j.changes = listChange("groups", created, "after");
+      }
       return { vaultId, path: target };
     }
     const from = normalizeGroupPath(a.path);
@@ -807,6 +1000,13 @@ export class DataTools {
     const name = target.split("/").pop()!;
     if (path.split("/").pop() !== name)
       path = (await this.saving.renameGroup(path, name, vaultId)).nextPath;
+    if (path !== from || created.length) {
+      j.change = "update";
+      j.changes = [
+        ...(path !== from ? [{ field: "path", before: from, after: path }] : []),
+        ...listChange("groups", created, "after"),
+      ];
+    }
     return { vaultId, path };
   }
 
@@ -831,9 +1031,13 @@ export class DataTools {
   private listForwards(a: Args, account: string) {
     const { rules, runtimes } = this.ctx.listPortForwardSnapshot();
     const search = a.search?.toLowerCase();
+    // 막은 호스트의 포트포워딩은 에이전트에게 없는 것처럼 뺀다.
+    const access = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list());
+    if (a.hostId && access.host(a.hostId).access === "block") throw hostBlocked();
     const rows = rules
       .filter(
         (rule) =>
+          access.host(rule.hostId).access !== "block" &&
           (!a.hostId || rule.hostId === a.hostId) &&
           (!search ||
             [rule.label, this.ctx.vaults.getHost(rule.hostId)?.label].some((v) =>
@@ -846,6 +1050,14 @@ export class DataTools {
         runtime: runtimeView(runtimes.find((r) => r.ruleId === rule.id)),
       }));
     return page(rows, a, (r) => r.label + "\0" + r.ruleId, account);
+  }
+
+  /** 규칙 칸을 보일 글로 — 호스트는 이름. */
+  private forwardViews(): Record<string, FieldView> {
+    return {
+      hostId: (value) =>
+        typeof value === "string" ? textOf(this.ctx.vaults.getHost(value)?.label ?? value) : null,
+    };
   }
 
   private runtime(ruleId: string) {
@@ -868,6 +1080,19 @@ export class DataTools {
         : await this.forward.create(tidy);
       // 열린 창이 바로 다시 읽게 한다(저장 함수는 부른 창에만 결과를 돌려준다).
       this.ctx.emitWorkspaceChanged();
+      const fields = tidy as unknown as Record<string, unknown>;
+      const was = current ? forwardFields(current) : null;
+      j.change = current ? "update" : "create";
+      j.changes = changesOf(was, fields, {
+        // 전송 방식을 바꿨으면 앞 방식에만 있던 칸이 없어진 것도 보인다.
+        keys: [
+          ...new Set([
+            ...Object.keys(fields),
+            ...(was && was.transport !== fields.transport ? Object.keys(was) : []),
+          ]),
+        ],
+        views: this.forwardViews(),
+      });
       return {
         rule: forwardView(record, this.ctx.vaults.scopeOfPortForward(record.id).id),
       };
@@ -875,8 +1100,11 @@ export class DataTools {
     const ruleId = a.ruleId!;
     if (!this.ctx.vaults.getPortForward(ruleId)) throw this.missing("rule");
     if (a.action === "delete") {
+      const removed = this.ctx.vaults.getPortForward(ruleId)!;
       await this.forward.remove(ruleId);
       this.ctx.emitWorkspaceChanged();
+      j.change = "delete";
+      j.changes = changesOf(forwardFields(removed), null, { views: this.forwardViews() });
       return { ruleId, deleted: true };
     }
     if (a.action === "stop") {
@@ -894,6 +1122,27 @@ export class DataTools {
     const signal = j.controller.signal;
     if (this.runtime(ruleId)?.status === "running")
       return { ruleId, runtime: runtimeView(this.runtime(ruleId)) };
+    // 매번 확인 호스트 — 켜기 전에 사람에게 묻는다(포트포워딩도 그 호스트에 연결한다).
+    const hostId = this.ctx.vaults.getPortForward(ruleId)?.hostId;
+    if (hostId && mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(hostId).access === "ask") {
+      if (!this.windows?.confirmConnection) throw new Fault("tool_unavailable");
+      j.waitingFor = "connect_confirm";
+      let answer: ConnectConfirmAnswer;
+      try {
+        answer = await this.windows.confirmConnection(
+          {
+            hostId,
+            host: this.ctx.vaults.getHost(hostId)?.label ?? "",
+            program: j.caller.program,
+          },
+          signal,
+        );
+      } finally {
+        j.waitingFor = undefined;
+      }
+      if (signal.aborted) throw new Fault("cancelled");
+      if (answer !== "allow") throw connectionDenied(answer);
+    }
     let asked = false;
     const watch = setInterval(() => {
       j.waitingFor =

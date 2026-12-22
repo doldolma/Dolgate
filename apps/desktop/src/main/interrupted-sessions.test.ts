@@ -126,4 +126,41 @@ describe("closeInterruptedSessions", () => {
     expect(upsertMany).not.toHaveBeenCalled();
     expect(recover).not.toHaveBeenCalled();
   });
+
+  it("closes MCP job rows an earlier run left open as unknown, without making up an end time", () => {
+    const mcp = (id: string, createdAt: string, extra: Record<string, unknown> = {}) => ({
+      ...row(id, "mcp-operation", createdAt, {
+        operationId: id,
+        tool: "run_command",
+        agent: "claude",
+        hostId: "host-1",
+        label: "prod-web",
+        status: "running",
+        state: "running",
+        command: "uptime",
+        startedAt: Date.parse(createdAt),
+        ...extra,
+      }),
+      category: "mcp",
+      messageKey: "mcp.log.operation",
+      messageParams: { agent: "Claude Code", tool: "run_command", target: "prod-web", state: "running" },
+    }) as ActivityLogRecord;
+    const { result, written } = sweep([
+      mcp("open", BEFORE),
+      mcp("ended", BEFORE, { status: "closed", state: "succeeded", endedAt: STARTED - 1000 }),
+      mcp("this-run", AFTER),
+    ]);
+    expect(result.closed).toBe(1);
+    expect([...written.keys()]).toEqual(["open"]);
+    expect(written.get("open")).toMatchObject({
+      level: "warn",
+      category: "mcp",
+      kind: "mcp-operation",
+      messageKey: "mcp.log.operationReason",
+      message: "Claude Code · 명령 · prod-web · 결과 미확인 · 앱이 꺼져 끊김",
+      createdAt: BEFORE,
+      metadata: { status: "error", state: "unknown", reason: "interrupted", command: "uptime" },
+    });
+    expect(written.get("open")!.metadata).not.toHaveProperty("endedAt");
+  });
 });

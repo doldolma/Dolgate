@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import {
   __getReconnectStateForTest,
   __resetReconnectOrchestratorForTest,
@@ -15,10 +15,10 @@ import {
 } from "./reconnect-orchestrator";
 
 interface HandlerMock {
-  renderScheduled: ReturnType<typeof vi.fn>;
-  perform: ReturnType<typeof vi.fn>;
-  renderGaveUp: ReturnType<typeof vi.fn>;
-  isStillPresent: ReturnType<typeof vi.fn>;
+  renderScheduled: Mock;
+  perform: Mock;
+  renderGaveUp: Mock;
+  isStillPresent: Mock;
 }
 
 function makeHandler(): HandlerMock {

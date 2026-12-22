@@ -4566,9 +4566,8 @@
       "aboutAuth": "Dolgate handles connections and authentication",
       "on": "On",
       "off": "Off",
-      "summary": "Connected apps {{apps}} · Allowed programs {{allowed}} · Running {{running}}",
+      "summary": "Connected apps {{apps}} · Allowed agents {{allowed}} · Running {{running}}",
       "offHint": "Agents can't use your Dolgate hosts",
-      "pending": "Pending approval {{count}}",
       "turnOff": "Turn off",
       "turnOn": "Turn on"
     },
@@ -4645,7 +4644,12 @@
       "journal_unavailable": "Operation journal unavailable",
       "sudo_password_required": "No sudo password",
       "sudo_refused": "sudo refused",
-      "shell_unavailable": "No shell for this account"
+      "shell_unavailable": "No shell for this account",
+      "connect_confirm": "Waiting for connection approval",
+      "connection_denied": "Connection denied",
+      "host_blocked": "Blocked host",
+      "host_restricted": "Restricted by host permissions",
+      "interrupted": "App closed before it finished"
     },
     "activity": {
       "clearFinished": "Clear finished",
@@ -4690,14 +4694,18 @@
       "block": "Block",
       "forget": "Forget",
       "state": {
-        "pending": "Pending",
+        "pending": "Waiting to allow",
         "blocked": "Blocked",
         "automatic": "Auto-approved",
         "allowed": "Allowed"
       },
-      "title": "Access",
-      "footer": "Allowed programs run commands and transfer files on your saved hosts without asking.",
-      "hosts": "In use"
+      "title": "Agent access",
+      "footer": "Allowed agents run commands and transfer files as your host permissions allow.",
+      "hosts": "In use",
+      "about": "About agent access",
+      "aboutList": "Shows the agents that connected to Dolgate MCP and whether they are allowed",
+      "aboutAllow": "An agent must be allowed when it first connects. On macOS and Windows, Claude, Codex and others with a verified signature are allowed automatically",
+      "aboutLimit": "Blocked agents cannot use Dolgate, and allowed agents work only within host permissions"
     },
     "setup": {
       "refresh": "Refresh",
@@ -4738,7 +4746,11 @@
       "reveal": "Reveal bridge",
       "title": "Agents",
       "restartShort": "Start a new chat after registering.",
-      "manualToggle": "Manual setup (JSON · TOML · command line)"
+      "manualToggle": "Manual setup (JSON · TOML · command line)",
+      "about": "About agents",
+      "aboutRegister": "Registers Dolgate MCP in the settings of AI agents such as Claude and Codex",
+      "aboutNewChat": "After registering, start a new chat in that agent to use Dolgate",
+      "aboutManual": "For agents not listed, copy the manual setup below"
     },
     "approval": {
       "title": "External agent access request",
@@ -4762,7 +4774,98 @@
       "submit": "OK"
     },
     "log": {
-      "connectAttempt": "{{agent}} connection attempt · {{host}}"
+      "connectAttempt": "{{agent}} connection attempt · {{host}}",
+      "operation": "{{agent}} · $t(mcp.operation.{{tool}}) · {{target}} · $t(mcp.status.{{state}})",
+      "operationReason": "{{agent}} · $t(mcp.operation.{{tool}}) · {{target}} · $t(mcp.status.{{state}}) · $t(mcp.reason.{{reason}})"
+    },
+    "tabs": {
+      "setup": "Agent connections",
+      "hosts": "Host permissions",
+      "activity": "Activity",
+      "waitingAllow": "{{count}} to allow",
+      "waitingConfirm": "{{count}} to confirm"
+    },
+    "hosts": {
+      "about": "Hosts follow their group. This also applies on your other devices.",
+      "access": {
+        "allow": "Allow",
+        "ask": "Ask each time",
+        "block": "Block"
+      },
+      "inherited": "From group",
+      "default": "Default",
+      "follow": "Follow group",
+      "reset": "Reset",
+      "search": "Search hosts or groups",
+      "empty": "No hosts yet.",
+      "noMatch": "No matching hosts.",
+      "confirmMessage": "{{agent}} wants to connect",
+      "confirmHint": "This host is set to ask each time an agent connects. Once allowed, the agent keeps using that connection until it closes.",
+      "allow": "Allow",
+      "deny": "Deny",
+      "changeFailed": "Couldn't change the host permission. Try again."
+    },
+    "connect": {
+      "title": "Connect to {{host}}?",
+      "message": "{{agent}} wants to connect to {{host}}.",
+      "scope": "This host is set to ask each time. Once allowed, the agent keeps using this connection until it closes.",
+      "allow": "Allow",
+      "deny": "Deny"
+    },
+    "change": {
+      "kind": {
+        "create": "Created",
+        "update": "Changed",
+        "delete": "Deleted"
+      },
+      "secretSet": "Set",
+      "secretChanged": "Changed",
+      "none": "None",
+      "field": {
+        "kind": "Kind",
+        "label": "Label",
+        "hostname": "Hostname",
+        "host": "Hostname",
+        "port": "Port",
+        "username": "Username",
+        "authType": "Auth Type",
+        "groupName": "Group",
+        "tags": "Tags",
+        "jumpHostId": "Jump host",
+        "jumpHostIds": "Jump hosts",
+        "env": "Environment Variables",
+        "agentForwarding": "SSH Agent Forwarding",
+        "startupCommand": "Startup command",
+        "terminalThemeId": "Terminal Theme",
+        "credential": "Saved Credentials",
+        "password": "Password",
+        "passphrase": "Passphrase",
+        "privateKey": "Private key",
+        "certificate": "SSH certificate",
+        "domain": "Domain",
+        "command": "Command",
+        "keyword": "Keyword",
+        "path": "Path",
+        "groups": "Groups",
+        "hosts": "Hosts",
+        "credentials": "Saved Credentials",
+        "hostId": "Host",
+        "transport": "Transport",
+        "mode": "Mode",
+        "bindAddress": "Bind address",
+        "bindPort": "Local port",
+        "targetHost": "Target host",
+        "targetPort": "Target port",
+        "targetKind": "Target kind",
+        "remoteHost": "Remote host",
+        "serviceName": "Service",
+        "containerName": "Container",
+        "containerId": "Container ID",
+        "containerRuntime": "Container runtime",
+        "networkName": "Network",
+        "devicePath": "Device Path",
+        "baudRate": "Baud Rate"
+      }
     }
   }
 }

@@ -12,10 +12,17 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ipcChannels } from "../../common/ipc-channels";
 import {
+  isMcpHostAccess,
+  materializeImplicitHostGroups,
+  normalizeGroupPath,
+} from "@shared";
+import {
   mcpConfigText,
+  type McpConnectConfirm,
   type McpConnectionEnded,
   type McpConnectionRequest,
   type McpConnectionState,
+  type McpHostRuleInput,
   type McpRequestAnswer,
   type McpSaveConfigResult,
 } from "../../common/external-mcp";
@@ -24,6 +31,11 @@ import type { MainIpcContext } from "./context";
 import { DesktopBackend, type McpWindows } from "../external-mcp/backend";
 import { McpRequestWindow } from "../external-mcp/request-window";
 import { createMcpService } from "../external-mcp/service";
+import {
+  CONFIRM_MS,
+  type ConnectConfirmAnswer,
+} from "../external-mcp/host-access";
+import { hostsInVault, onMcpHostRulesChanged } from "../mcp-host-rules";
 import { ensureExtension, writeFileAtomically } from "./save-file";
 
 /**
@@ -108,6 +120,11 @@ export function registerExternalMcp(
     deliveredTo.set(request.requestId, contents);
     watch(contents);
   };
+  // 매번 확인 — 답을 기다리는 연결. 작은 요청 창과 MCP 화면(호스트 권한)이 같은 것을 보여 주고, 먼저 온 답이 이긴다.
+  const confirming = new Map<
+    string,
+    { item: McpConnectConfirm; settle: (answer: ConnectConfirmAnswer) => void }
+  >();
   const mcpWindows: McpWindows = {
     openConnection(request) {
       undelivered.set(request.requestId, request);
@@ -139,6 +156,47 @@ export function registerExternalMcp(
       w.webContents.send(ipcChannels.settings.mcpStartPortForward, ruleId);
       raise(w);
       return true;
+    },
+    confirmConnection(request, signal) {
+      return new Promise<ConnectConfirmAnswer>((resolve) => {
+        if (signal.aborted || quitting) {
+          resolve("deny");
+          return;
+        }
+        const id = randomUUID();
+        let timer: NodeJS.Timeout | undefined;
+        const settle = (answer: ConnectConfirmAnswer) => {
+          if (!confirming.has(id)) return;
+          confirming.delete(id);
+          clearTimeout(timer);
+          signal.removeEventListener("abort", stop);
+          requests.withdraw(id);
+          refresh();
+          resolve(answer);
+        };
+        // 이 연결을 기다리던 작업이 모두 그만뒀다 — 묻기를 거둔다.
+        const stop = () => settle("deny");
+        confirming.set(id, {
+          item: {
+            id,
+            hostId: request.hostId,
+            host: request.host,
+            program: request.program,
+            since: new Date().toISOString(),
+          },
+          settle,
+        });
+        signal.addEventListener("abort", stop, { once: true });
+        timer = setTimeout(() => settle("timeout"), CONFIRM_MS);
+        // 작은 창을 닫으면(답 없음) MCP 화면에서 답할 수 있게 그대로 둔다 — 5분이 지나면 거부로 끝난다.
+        void requests
+          .ask({ kind: "connect", id, host: request.host, program: request.program })
+          .then((answer) => {
+            if (answer?.kind === "connect")
+              settle(answer.decision === "allow" ? "allow" : "deny");
+          });
+        refresh();
+      });
     },
     async askSudo(request, signal) {
       const answer = await requests.ask(
@@ -238,6 +296,8 @@ export function registerExternalMcp(
       if (!w.isDestroyed()) w.webContents.send(ipcChannels.settings.mcpChanged);
   }
   externalMcp?.listeners.add(refresh);
+  // 호스트 권한이 바뀌면(이 기기·다른 기기) 화면이 다시 읽는다.
+  if (externalMcp) onMcpHostRulesChanged(refresh);
   const trusted = (event: IpcMainInvokeEvent | IpcMainEvent) =>
     event.senderFrame === event.sender.mainFrame &&
     !!BrowserWindow.fromWebContents(event.sender);
@@ -245,9 +305,73 @@ export function registerExternalMcp(
   ipcMain.handle(ipcChannels.settings.mcpJobs, (event, action) =>
     trusted(event) ? (externalMcp?.jobs(action) ?? []) : [],
   );
-  ipcMain.handle(ipcChannels.settings.mcpSummary, (event) =>
-    trusted(event) ? (externalMcp?.summary() ?? null) : null,
+  ipcMain.handle(ipcChannels.settings.mcpSummary, (event) => {
+    if (!trusted(event)) return null;
+    const summary = externalMcp?.summary() ?? null;
+    return summary
+      ? { ...summary, confirming: [...confirming.values()].map((entry) => entry.item) }
+      : null;
+  });
+  // MCP 화면: 매번 확인에 답한다(작은 창과 같은 것 — 먼저 온 답이 이긴다).
+  ipcMain.handle(
+    ipcChannels.settings.mcpConfirmAnswer,
+    (event, id: unknown, decision: unknown) => {
+      if (!trusted(event) || typeof id !== "string") return;
+      if (decision !== "allow" && decision !== "deny") return;
+      confirming.get(id)?.settle(decision);
+    },
   );
+  // MCP 화면: 호스트 권한 규칙.
+  ipcMain.handle(ipcChannels.settings.mcpHostRules, (event) =>
+    trusted(event) ? (mcpContext.mcpHostRules?.list() ?? []) : [],
+  );
+  ipcMain.handle(
+    ipcChannels.settings.mcpSetHostRule,
+    (event, input: McpHostRuleInput) => {
+      if (!trusted(event)) return [];
+      const access =
+        input?.access === null
+          ? null
+          : isMcpHostAccess(input?.access)
+            ? input.access
+            : undefined;
+      const rules = mcpContext.mcpHostRules;
+      if (!rules || access === undefined) return rules?.list() ?? [];
+      if (input.target === "host" && typeof input.hostId === "string") {
+        if (mcpContext.vaults.getHost(input.hostId))
+          rules.set("host", input.hostId, access);
+      } else if (
+        input.target === "group" &&
+        typeof input.vaultId === "string" &&
+        typeof input.path === "string"
+      ) {
+        const groupId = groupRuleId(input.vaultId, input.path);
+        if (groupId) rules.set("group", groupId, access);
+      }
+      mcpContext.queueSync();
+      return rules.list();
+    },
+  );
+  /**
+   * 그룹 규칙을 묶을 그룹 id. 기록 없이 호스트 경로로만 있는 그룹이면 고칠 수 있는 볼트에서는 기록으로 만들어 둔다 — 그래야
+   * id 가 굳는다(동기화도 올리기 전에 같은 것을 한다). 고칠 수 없는 팀 볼트면 기기마다 같게 정해지는 id 를 그대로 쓴다.
+   */
+  function groupRuleId(vaultId: string, rawPath: string) {
+    const scope = mcpContext.vaults.getScope(vaultId);
+    const path = normalizeGroupPath(rawPath);
+    if (!scope || !path) return null;
+    const records = scope.groups.list();
+    const existing = records.find((group) => group.path === path);
+    if (existing) return existing.id;
+    const materialized = materializeImplicitHostGroups(
+      records,
+      hostsInVault(mcpContext.vaults, vaultId),
+    );
+    const implicit = materialized.find((group) => group.path === path);
+    if (!implicit) return null;
+    if (mcpContext.vaults.canEditVault(vaultId)) scope.groups.replaceAll(materialized);
+    return implicit.id;
+  }
 
   // 메인 창: 막 뜬 창이 아직 받지 못한 연결 부탁을 가져간다.
   ipcMain.handle(ipcChannels.settings.mcpPendingConnections, (event) => {
@@ -316,7 +440,8 @@ export function registerExternalMcp(
         answer === null ||
         (answer?.kind === "approval" &&
           ["allow", "block", "later"].includes(answer.decision)) ||
-        (answer?.kind === "sudo" && typeof answer.password === "string");
+        (answer?.kind === "sudo" && typeof answer.password === "string") ||
+        (answer?.kind === "connect" && ["allow", "deny"].includes(answer.decision));
       if (valid) requests.answer(id, answer);
     },
   );

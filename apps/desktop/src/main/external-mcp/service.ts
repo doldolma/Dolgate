@@ -18,6 +18,7 @@ import type { AuthState } from "@shared";
 import type {
   McpAction,
   McpControl,
+  McpOperationLogMetadata,
   McpRow,
   McpSettings,
   McpSummary,
@@ -192,7 +193,15 @@ const BRIDGE_CHECK_MS = 3000;
 // 기록이 허용·차단한 것만으로 가득 차 승인을 물을 기록을 만들지 못했을 때(approval_required).
 const AGENTS_FULL =
   "Dolgate keeps no more than 100 apps and has no room to ask about this one. Ask the user to forget apps they no longer use in Dolgate's MCP menu > Agents, then try again.";
-type Guard = { enabled: boolean; agents: McpSettings["agents"] };
+type Guard = {
+  enabled: boolean;
+  agents: McpSettings["agents"];
+  /**
+   * 계정마다 활동의 "종료 기록 정리" 를 누른 때(ms). 그 전에 끝난 지난 기록(로그)은 활동에 보이지 않는다(로그에는
+   * 남는다). 기록이 계정마다 따로라 이것도 계정마다다.
+   */
+  cleared?: Record<string, number>;
+};
 function isUnlocked(auth: AuthState) {
   return (
     auth.status === "local-only" ||
@@ -477,6 +486,15 @@ export function createMcpService(
         guard = {
           enabled: saved.enabled === true,
           agents: migrateAgents(saved.agents),
+          ...(saved.cleared && typeof saved.cleared === "object" && !Array.isArray(saved.cleared)
+            ? {
+                cleared: Object.fromEntries(
+                  Object.entries(saved.cleared as Record<string, unknown>).filter(
+                    (entry): entry is [string, number] => typeof entry[1] === "number",
+                  ),
+                ),
+              }
+            : {}),
         };
     } catch {
       /* fail closed */
@@ -604,6 +622,16 @@ export function createMcpService(
       return false;
     }
   }
+  // 지난 기록(로그)도 같은 기준으로 보인다 — 로그는 이미 계정별이라 볼트만 본다.
+  function pastShown(entry: McpOperationLogMetadata) {
+    try {
+      if (!backend) return false;
+      if (!entry.hostId) return backend.vaultOpen(entry.vaultId);
+      return backend.describe(entry.hostId).vaultId === entry.vaultId;
+    } catch {
+      return false;
+    }
+  }
   const sweep = () => {
     remember();
     ops?.sweep();
@@ -689,6 +717,11 @@ export function createMcpService(
       )
         j.closed = true;
     }
+    // 지난 기록(로그)도 활동에서 치운다 — 로그 화면에는 남는다.
+    if (action?.type === "clearFinished") {
+      guard.cleared = { ...guard.cleared, [account()]: Date.now() };
+      save();
+    }
     // 명령을 멈춘 뒤에 닫는다.
     if (action?.type === "closeAll")
       for (const key of [...backend.links.keys()]) backend.close(key);
@@ -715,13 +748,16 @@ export function createMcpService(
           message: typeof r?.message === "string" ? r.message : undefined,
           done: !!j.end,
           connected: false,
+          change: j.change,
+          changes: j.changes,
         });
         continue;
       }
       const waiting = j.end ? undefined : backend.waiting(j);
       // 끝난 명령의 출력. 화면에 아직 없는 작은 것과 화면이 펼친 것만 보낸다 — 매번 전부 보내면 전송 중
       // (0.35초마다 갱신) 수 MB 가 오간다.
-      const clip = ssh && j.end && r ? clipOf(j) : undefined;
+      // 호스트 권한으로 받지 않은 명령은 실행하지 않았다 — 출력 칸을 두지 않는다.
+      const clip = ssh && j.end && r && !j.refused ? clipOf(j) : undefined;
       const output =
         clip &&
         shows(j) &&
@@ -756,6 +792,49 @@ export function createMcpService(
         connected: !!backend.links.get(j.stamp)?.id,
       });
     }
+    // 앱을 다시 켜기 전의 기록 — 로그(분류 mcp)에 남은 작업. 이번 실행의 작업은 위에서 보였다. 출력은 남아 있지 않다.
+    // 목록은 오래된 것부터라 지난 기록을 앞에 둔다. 모두 합쳐 최근 HISTORY_LIMIT 개까지.
+    const live = new Set([...history.keys(), ...dropped]);
+    const clearedAt = guard.cleared?.[account()];
+    const past = (backend.pastOperations?.() ?? [])
+      .filter(
+        (entry) =>
+          !live.has(entry.operationId) &&
+          !(clearedAt && (entry.endedAt ?? entry.startedAt) <= clearedAt) &&
+          pastShown(entry),
+      )
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .slice(0, Math.max(0, HISTORY_LIMIT - rows.length))
+      .reverse()
+      .map((entry): McpRow => {
+        // 끝을 적기 전에 앱이 꺼졌다 — 결과를 모른다.
+        const open = entry.status === "running" || (!entry.status && entry.endedAt === undefined);
+        return {
+          start: entry.startedAt,
+          end: entry.endedAt ?? entry.startedAt,
+          id: entry.operationId,
+          host: entry.host ?? "",
+          label: entry.label,
+          name: entry.tool,
+          subject: entry.subject,
+          state: open ? "unknown" : entry.state,
+          reason: open ? "interrupted" : entry.reason,
+          program: entry.agent,
+          message: entry.message,
+          displayMessage: entry.displayMessage,
+          command: entry.command,
+          exitCode: entry.exitCode,
+          remotePath: entry.remotePath,
+          bytes: entry.bytes,
+          total: entry.total,
+          done: true,
+          connected: !!entry.host && !!backend.links.get(entry.host)?.id,
+          change: entry.change,
+          changes: entry.changes,
+          past: true,
+        };
+      });
+    rows.unshift(...past);
     return rows;
   }
   function summary(): McpSummary {
@@ -993,6 +1072,9 @@ export function createMcpService(
   let clientRows:
     | Omit<McpSettings["clients"][number], "connected">[]
     | undefined;
+  // 화면에 보일 설정 파일 자리 — 홈 폴더는 ~ 로 줄인다.
+  const shownPath = (file: string) =>
+    file.startsWith(home + path.sep) ? "~" + file.slice(home.length) : file;
   function readClients(action: McpAction) {
     return platformClients().map((name) => {
       if (action.type === "locate" && action.client === name && action.path)
@@ -1022,8 +1104,9 @@ export function createMcpService(
               installed: found,
               state: "registered" as const,
               manual: true,
+              configPath: shownPath(file),
             }
-          : { name, installed: found, state };
+          : { name, installed: found, state, configPath: shownPath(file) };
       } catch (e) {
         return {
           name,

@@ -49,6 +49,41 @@ it("reserves before dispatch, keeps output out of the journal, never replays aft
   ).rejects.toThrow("owner_unverified");
   expect(backend.run).toHaveBeenCalledOnce();
 });
+it("logs each job when it is taken and again when it ends, even when refused", async () => {
+  const { ops, backend } = setup();
+  const seen: Array<[string, string, boolean]> = [];
+  Object.assign(backend, {
+    record: vi.fn((j: Job) => seen.push([j.operationId, j.state, !!j.end])),
+  });
+  const { operationId } = await ops.call(caller, "run_command", args);
+  await vi.waitFor(() => expect(seen).toHaveLength(2));
+  expect(seen).toEqual([
+    [operationId, "queued", false],
+    [operationId, "succeeded", true],
+  ]);
+  // 받지 않은 요청도 실패로 끝난 것을 남긴다.
+  Object.assign(backend, {
+    admit: () => {
+      throw new Fault("host_blocked");
+    },
+  });
+  const refused = await ops.call(caller, "run_command", { ...args, requestId: "2" });
+  await vi.waitFor(() => expect(seen).toHaveLength(4));
+  expect(seen.slice(2)).toEqual([
+    [refused.operationId, "queued", false],
+    [refused.operationId, "failed", true],
+  ]);
+  // 로그를 못 써도 작업은 한다.
+  Object.assign(backend, {
+    admit: undefined,
+    record: () => {
+      throw new Error("disk full");
+    },
+  });
+  expect(await ops.call(caller, "run_command", { ...args, requestId: "3" })).toMatchObject({
+    stdout: "private result",
+  });
+});
 it("rejects foreign reads, retries and cancellation even with known ids", async () => {
   const { ops } = setup();
   const { operationId } = await ops.call(caller, "run_command", args);
@@ -358,4 +393,39 @@ it("ends a timed-out command as failed only when it is known to have stopped", a
   expect(
     await ops.call(caller, "run_command", { ...args, requestId: "2" }),
   ).toMatchObject({ state: "unknown", reason: "timeout" });
+});
+it("keeps a request that host permissions refuse as a failed job without running it, and answers the same retry the same way", async () => {
+  const { ops, backend } = setup();
+  const admit = vi.fn((_name: string, a: Args) => {
+    if (a.hostId === "h")
+      throw new Fault("host_blocked", { message: "blocked", nextStep: "ask the user" });
+  });
+  const refusing = new Operations(path.join(roots[roots.length - 1]!, "journal2"), {
+    ...backend,
+    admit,
+  });
+  const answer = await refusing.call(caller, "run_command", args);
+  expect(answer).toMatchObject({
+    state: "failed",
+    reason: "host_blocked",
+    message: "blocked",
+    nextStep: "ask the user",
+  });
+  expect(backend.run).not.toHaveBeenCalled();
+  // 활동에 보이게 작업 표에 남는다.
+  expect([...refusing.jobs.values()]).toEqual([
+    expect.objectContaining({ state: "failed", reason: "host_blocked" }),
+  ]);
+  expect(await refusing.call(caller, "run_command", args)).toMatchObject({
+    operationId: answer.operationId,
+    reason: "host_blocked",
+  });
+  expect(admit).toHaveBeenCalledOnce();
+  // 권한과 상관없는 오류는 그대로 던진다.
+  admit.mockImplementation(() => {
+    throw new Error("boom");
+  });
+  await expect(
+    refusing.call(caller, "run_command", { ...args, requestId: "2" }),
+  ).rejects.toThrow("boom");
 });

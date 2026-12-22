@@ -10,10 +10,10 @@
 // 메인이 함께 보내고(처음부터 펼침), 큰 것은 사용자가 펼칠 때 받는다. 출력은 보고 있는 호스트의 것만 오간다.
 // 펼침 상태는 작업 id 로 들고 있어 갱신이 와도 접히지 않는다.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import type { McpControl, McpRow } from "../../common/external-mcp";
+import type { McpChange, McpControl, McpRow } from "../../common/external-mcp";
 import { getFormatLocale } from "../i18n";
 import { cn } from "../lib/cn";
 import { formatFileSize } from "../lib/file-size";
@@ -288,8 +288,23 @@ export function McpTabs({ active = true }: { active?: boolean }) {
     const size = row.total ?? row.bytes;
     return (
       [row.subject ?? row.remotePath, operation(row)].filter(Boolean).join(" ") +
+      // 저장은 새로 만든 것인지 고친 것인지 붙인다(지우기는 작업 이름이 이미 말한다).
+      (row.change && row.change !== "delete"
+        ? " · " + translate("mcp.change.kind." + row.change)
+        : "") +
       (size ? " · " + formatFileSize(size) : "")
     );
+  };
+  // 바꾼 칸 하나의 값: 만들면 넣은 값, 지우면 있던 값, 고치면 전 → 후. 비밀값은 값 없이 넣음·바꿈만.
+  const changeText = (row: McpRow, change: McpChange) => {
+    if (change.secret)
+      return translate(
+        row.change === "create" ? "mcp.change.secretSet" : "mcp.change.secretChanged",
+      );
+    const none = translate("mcp.change.none");
+    if (row.change === "create") return change.after ?? none;
+    if (row.change === "delete") return change.before ?? none;
+    return (change.before ?? none) + " → " + (change.after ?? none);
   };
 
   // 상태·호스트·에이전트·작업·시간과 이유·종료 코드·걸린 시간, 진행 중이면 중지. 한 줄로 접은 작업을 펼쳤을 때는
@@ -321,7 +336,8 @@ export function McpTabs({ active = true }: { active?: boolean }) {
           {translate("mcp.activity.exitCode", { code: row.exitCode })}
         </span>
       ) : null}
-      <span>{duration(row)}</span>
+      {/* 앱이 꺼져 끝을 모르는 지난 기록은 걸린 시간도 모른다. */}
+      {row.reason === "interrupted" ? null : <span>{duration(row)}</span>}
       {!row.done ? (
         <Button
           size="sm"
@@ -383,6 +399,22 @@ export function McpTabs({ active = true }: { active?: boolean }) {
           <p className="m-0 select-text break-all text-[0.82rem] text-[var(--text)]">
             {row.subject}
           </p>
+        ) : null}
+        {row.changes?.length ? (
+          <dl className="m-0 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[0.82rem]">
+            {row.changes.map((change, index) => (
+              <Fragment key={change.field + ":" + index}>
+                <dt className="text-[var(--text-soft)]">
+                  {translate("mcp.change.field." + change.field, {
+                    defaultValue: change.field,
+                  })}
+                </dt>
+                <dd className="m-0 select-text break-all text-[var(--text)]">
+                  {changeText(row, change)}
+                </dd>
+              </Fragment>
+            ))}
+          </dl>
         ) : null}
         {failure ? (
           <p className="m-0 select-text break-all text-[0.82rem] text-[var(--danger-text)]">

@@ -1,7 +1,8 @@
-// MCP 화면의 접근 권한 카드. Dolgate 에 접근한 적 있는 프로그램과 그 권한.
+// MCP 화면의 에이전트 허용 카드. Dolgate 에 접근한 적 있는 프로그램과 그 권한.
 //
-// 승인을 기다리는 프로그램은 맨 위에, 서명과 실행 경로와 주의를 펼친 채로 허용 버튼 옆에 둔다 — 무엇을
-// 허용하는지 보고 누르게. 나머지는 한 줄씩이고, 펼치면 서명·경로·사용 중인 호스트와 차단·기록 지우기가 나온다.
+// 허용을 기다리는 프로그램은 맨 위에, 서명과 실행 경로와 주의를 펼친 채로 허용 버튼 옆에 둔다 — 무엇을
+// 허용하는지 보고 누르게. 나머지는 한 줄씩(서명이나 실행 경로, 사용 중인 호스트를 이름 아래 한 줄로)이고, 펼치면
+// 서명·경로·사용 중인 호스트와 차단·기록 지우기가 나온다.
 // Linux 는 서명이 없어 실행 경로만 보이고, 프로그램마다 한 번 묻는다고 알린다.
 
 import { useEffect, useState } from "react";
@@ -9,7 +10,8 @@ import { useTranslation } from "react-i18next";
 import type { McpAction, McpRow, McpSettings } from "../../common/external-mcp";
 import { mcpJobApi, subscribeMcp } from "../services/desktop/external-mcp";
 import { detectRendererPlatform } from "../store/utils/settings";
-import { Button } from "../ui";
+import { describeMcpAgent } from "../../common/mcp-name";
+import { Button, InfoHint, InfoHintPoints } from "../ui";
 import { McpAgentCautions, McpAgentDetails } from "./McpAgentFacts";
 import { McpAgentName } from "./McpAgentName";
 import { McpBadge, type McpAgentState } from "./McpBadge";
@@ -72,29 +74,57 @@ export function McpAgentsTab({
       {label}
     </Button>
   );
-  // 서명·실행 경로·사용 중인 호스트. 승인 대기는 늘 보이고, 나머지는 펼쳤을 때만 보인다.
+  // 이 프로그램이 지금 쓰는 호스트.
+  const hostsOf = (agent: Agent) => [
+    ...new Set(
+      rows
+        .filter(
+          (row) => row.program === agent.key && (row.connected || !row.done),
+        )
+        .map((row) => row.label),
+    ),
+  ];
+  // 서명·실행 경로·사용 중인 호스트. 허용 대기는 늘 보이고, 나머지는 펼쳤을 때만 보인다.
   const details = (agent: Agent) => (
     <McpAgentDetails
       agentKey={agent.key}
       path={agent.path}
-      hosts={[
-        ...new Set(
-          rows
-            .filter(
-              (row) =>
-                row.program === agent.key && (row.connected || !row.done),
-            )
-            .map((row) => row.label),
-        ),
-      ]}
+      hosts={hostsOf(agent)}
     />
   );
+  // 접었을 때 이름 아래 한 줄 — 서명(없으면 실행 경로)과 사용 중인 호스트.
+  const facts = (agent: Agent) => {
+    const signer = describeMcpAgent(agent.key).signer;
+    const hosts = hostsOf(agent);
+    const parts = [
+      signer
+        ? `${translate("mcp.agents.signer")} ${signer}`
+        : (agent.path ?? ""),
+      hosts.length ? `${translate("mcp.agents.hosts")} ${hosts.join(", ")}` : "",
+    ].filter(Boolean);
+    return parts.length ? (
+      <span className="block truncate text-xs text-[var(--text-soft)]">
+        {parts.join(" · ")}
+      </span>
+    ) : null;
+  };
 
   return (
     <section className="grid gap-3 rounded-[12px] border border-[var(--border)] bg-[var(--surface-elevated)] p-[1.1rem]">
-      <h3 className="m-0 text-[0.95rem] font-semibold text-[var(--text)]">
-        {translate("mcp.agents.title")}
-      </h3>
+      <div className="flex items-center gap-1">
+        <h3 className="m-0 text-[0.95rem] font-semibold text-[var(--text)]">
+          {translate("mcp.agents.title")}
+        </h3>
+        <InfoHint label={translate("mcp.agents.about")}>
+          <InfoHintPoints
+            items={[
+              translate("mcp.agents.aboutList"),
+              translate("mcp.agents.aboutAllow"),
+              translate("mcp.agents.aboutLimit"),
+            ]}
+          />
+        </InfoHint>
+      </div>
       {detectRendererPlatform() === "linux" ? (
         <p className="m-0 text-xs text-[var(--text-soft)]">
           {translate("mcp.agents.linuxNotice")}
@@ -161,6 +191,7 @@ export function McpAgentsTab({
               <span className="min-w-0 flex-1 text-[var(--text)]">
                 <McpAgentName agentKey={agent.key} />
                 {connected}
+                {facts(agent)}
               </span>
               <span className="text-xs text-[var(--text-soft)]">
                 <span>{translate("mcp.agents.state." + state)}</span> ·{" "}

@@ -1,11 +1,11 @@
 import { EventEmitter } from "node:events";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ipcChannels } from "../common/ipc-channels";
 
 type FakeSession = {
-  fetch: ReturnType<typeof vi.fn>;
-  clearStorageData: ReturnType<typeof vi.fn>;
-  clearCache: ReturnType<typeof vi.fn>;
+  fetch: Mock;
+  clearStorageData: Mock;
+  clearCache: Mock;
 };
 
 const {
@@ -20,13 +20,13 @@ const {
   const sessionByPartition = new Map<string, FakeSession>();
 
   class FakeBrowserWindow extends EventEmitter {
-    readonly webContents: { send: ReturnType<typeof vi.fn>; session: FakeSession };
+    readonly webContents: { send: Mock; session: FakeSession };
     readonly options: Record<string, unknown>;
-    readonly loadURL: ReturnType<typeof vi.fn>;
-    readonly show: ReturnType<typeof vi.fn>;
-    readonly focus: ReturnType<typeof vi.fn>;
-    readonly close: ReturnType<typeof vi.fn>;
-    readonly isDestroyed: ReturnType<typeof vi.fn>;
+    readonly loadURL: Mock;
+    readonly show: Mock;
+    readonly focus: Mock;
+    readonly close: Mock;
+    readonly isDestroyed: Mock;
     destroyed = false;
 
     constructor(options: Record<string, unknown>) {
@@ -101,8 +101,8 @@ import { WarpgateService } from "./warpgate-service";
 function createRegisteredWindow() {
   const emitter = new EventEmitter() as EventEmitter & {
     destroyed: boolean;
-    webContents: { send: ReturnType<typeof vi.fn> };
-    isDestroyed: ReturnType<typeof vi.fn>;
+    webContents: { send: Mock };
+    isDestroyed: Mock;
   };
   emitter.destroyed = false;
   emitter.webContents = { send: vi.fn() };

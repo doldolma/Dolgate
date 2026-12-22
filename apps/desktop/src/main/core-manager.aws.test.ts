@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import type {
   ActivityLogRecord,
   CoreEvent,
@@ -72,10 +72,10 @@ function decodeSingleFrame(buffer: Buffer) {
 
 function createFakeChildProcess() {
   const stdout = new EventEmitter() as EventEmitter & {
-    setEncoding: ReturnType<typeof vi.fn>;
+    setEncoding: Mock;
   };
   const stderr = new EventEmitter() as EventEmitter & {
-    setEncoding: ReturnType<typeof vi.fn>;
+    setEncoding: Mock;
   };
   stdout.setEncoding = vi.fn();
   stderr.setEncoding = vi.fn();
@@ -85,12 +85,12 @@ function createFakeChildProcess() {
     stdin: {
       writable: boolean;
       destroyed: boolean;
-      write: ReturnType<typeof vi.fn>;
-      end: ReturnType<typeof vi.fn>;
+      write: Mock;
+      end: Mock;
     };
     stdout: typeof stdout;
     stderr: typeof stderr;
-    kill: ReturnType<typeof vi.fn>;
+    kill: Mock;
     exitCode: number | null;
     killed: boolean;
   };

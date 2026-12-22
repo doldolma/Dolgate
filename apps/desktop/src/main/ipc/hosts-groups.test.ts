@@ -231,9 +231,12 @@ describe("registerHostsGroupsIpcHandlers", () => {
         { host: db, vaultId: "team-1" },
       ]),
     };
+    ctx.mcpHostRules = { forget: vi.fn() };
     registerHostsGroupsIpcHandlers(ctx);
 
     await getRegisteredHandler(ipcChannels.hosts.remove)({ sender: "window" }, ["web", "db"]);
+    // 지운 호스트의 MCP 호스트 권한 규칙도 지운다(팀 호스트여도 내 개인 설정).
+    expect(ctx.mcpHostRules.forget).toHaveBeenCalledWith("host", ["web", "db"]);
 
     expect(ctx.vaults.removeHosts).toHaveBeenCalledWith(["web", "db"]);
     expect(ctx.activityLogs.append.mock.calls.map((call: unknown[]) => call[3])).toEqual([
@@ -626,10 +629,14 @@ describe("registerHostsGroupsIpcHandlers", () => {
       ...ctx.vaults,
       getScope: vi.fn((vaultId: string) => (vaultId === "team-1" ? { id: "team-1", groups: teamGroups, syncOutbox: teamOutbox } : null)),
     };
+    ctx.mcpHostRules = { forget: vi.fn() };
     registerHostsGroupsIpcHandlers(ctx);
 
     const renamed = await getRegisteredHandler(ipcChannels.groups.rename)({}, "prod", "prod2");
     const moved = await getRegisteredHandler(ipcChannels.groups.move)({}, "prod", "infra", "team-1");
+    // 합치며 뺀 그룹의 규칙도 지운다.
+    expect(ctx.mcpHostRules.forget).toHaveBeenCalledWith("group", ["g-b"]);
+    expect(ctx.mcpHostRules.forget).toHaveBeenCalledWith("group", ["t-b", "t-c"]);
 
     expect(ctx.syncOutbox.upsertDeletions).toHaveBeenCalledWith("groups", ["g-b"]);
     expect(teamOutbox.upsertDeletions).toHaveBeenCalledWith("groups", ["t-b", "t-c"]);
@@ -656,6 +663,7 @@ describe("registerHostsGroupsIpcHandlers", () => {
       removedWorkspaceIds: ["workspace-1"],
     });
 
+    ctx.mcpHostRules = { forget: vi.fn() };
     registerHostsGroupsIpcHandlers(ctx);
     const removeHandler = getRegisteredHandler(ipcChannels.groups.remove);
     const result = await removeHandler(
@@ -663,6 +671,8 @@ describe("registerHostsGroupsIpcHandlers", () => {
       "Servers",
       "delete-subtree",
     );
+    expect(ctx.mcpHostRules.forget).toHaveBeenCalledWith("group", ["group-1"]);
+    expect(ctx.mcpHostRules.forget).toHaveBeenCalledWith("host", ["host-1"]);
 
     expect(ctx.syncOutbox.upsertDeletion).toHaveBeenCalledWith(
       "workspaces",

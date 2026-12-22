@@ -41,6 +41,7 @@ import {
   keepPushableSyncRecords,
   mergeRemoteRecords,
   normalizeGroupPath,
+  normalizeMcpHostRuleRecord,
   normalizeSavedWorkspaceRecord,
   PERSONAL_VAULT,
   rebaseGroupPath,
@@ -71,6 +72,7 @@ import {
 import { encodeSecretForStorage, SecretStore } from './secret-store';
 import { AuthService, type AuthSyncContext } from './auth-service';
 import { getDesktopStateStorage, normalizePersonalHistorySettings } from './state-storage';
+import { forgetMcpHostRules, notifyMcpHostRulesChanged } from './mcp-host-rules';
 import { createDesktopServerInfoReader } from './server-info';
 import { isDeveloperModeOn } from './developer-mode';
 import {
@@ -295,6 +297,7 @@ function emptySyncPayload(): SyncPayloadV2 {
     awsProfiles: [],
     tailnets: [],
     historySettings: [],
+    mcpHostRules: [],
   };
 }
 
@@ -316,7 +319,8 @@ export function normalizeSyncPayload(
     preferences: Array.isArray(payload?.preferences) ? payload.preferences : [],
     awsProfiles:
       includeAwsProfiles && Array.isArray(payload?.awsProfiles) ? payload.awsProfiles : [],
-    historySettings: Array.isArray(payload?.historySettings) ? payload.historySettings : []
+    historySettings: Array.isArray(payload?.historySettings) ? payload.historySettings : [],
+    mcpHostRules: Array.isArray(payload?.mcpHostRules) ? payload.mcpHostRules : []
   };
 }
 
@@ -701,6 +705,13 @@ export class SyncService {
         state.settings.personalHistory = null;
       });
       this.onHistorySettingsChanged?.();
+    }
+    // MCP 호스트 권한도 계정의 것이다.
+    if (this.stateStorage.getState().settings.mcpHostRules.length > 0) {
+      this.stateStorage.updateState((state) => {
+        state.settings.mcpHostRules = [];
+      });
+      notifyMcpHostRulesChanged();
     }
     this.outbox.clearAll();
     this.stateStorage.updateSyncPosition(PERSONAL_VAULT, (position) => {
@@ -1124,6 +1135,10 @@ export class SyncService {
     let applied = 0;
     let duplicateGroupIds: string[] = [];
     let historySettingsChanged = false;
+    let hostRulesChanged = false;
+    // 다른 기기에서 지운 호스트·그룹 — 그 규칙도 지운다(지운 기기가 옛 버전이면 규칙의 지움이 따로 오지 않는다).
+    const deletedHostIds: string[] = [];
+    const deletedGroupIds: string[] = [];
     const revived = new Set(revivedDeletions.map((entry) => `${entry.kind}:${entry.recordId}:${entry.deletedAt}`));
     this.stateStorage.updateState((state) => {
       const byId = <T extends { id: string }>(records: readonly T[]) => new Map(records.map((record) => [record.id, record]));
@@ -1140,6 +1155,7 @@ export class SyncService {
       const tailnets = byId(state.data.tailnets);
       const awsProfiles = byId(state.data.awsProfiles);
       const secrets = new Map(state.data.secretMetadata.map((record) => [record.secretRef, record]));
+      const hostRules = byId(state.settings.mcpHostRules);
       const plain: Partial<Record<string, Map<string, { id: string; updatedAt: string }>>> = {
         groups,
         hosts,
@@ -1161,6 +1177,9 @@ export class SyncService {
         if (kind === 'historySettings') {
           return state.settings.personalHistory?.updatedAt ?? null;
         }
+        if (kind === 'mcpHostRules') {
+          return hostRules.get(id)?.updatedAt ?? null;
+        }
         return plain[kind]?.get(id)?.updatedAt ?? null;
       };
       let awsChanged = false;
@@ -1177,6 +1196,9 @@ export class SyncService {
             // 없는 필드를 읽는 코드가 렌더 중에 던져 목록이 통째로 빈다(1.8.10 이 RDP 호스트를 받고 그렇게 됐다). 로컬에서
             // 지우는 것이지 서버에서 지우는 것이 아니다 — 로컬에 없으니 올리지 않고, 업데이트하면 다시 받는다.
             const host = value as HostRecord | null;
+            if (value === null) {
+              deletedHostIds.push(id);
+            }
             if (host && isKnownHostKind(host.kind)) {
               hosts.set(id, host);
             } else {
@@ -1239,6 +1261,17 @@ export class SyncService {
             historySettingsChanged = true;
             break;
           }
+          case 'mcpHostRules': {
+            // MCP 호스트 권한 규칙. 모양이 틀린 것(다른 버전이 만든 모르는 단계 등)은 없는 것으로 둔다.
+            const rule = value === null ? null : normalizeMcpHostRuleRecord(value);
+            if (rule && rule.id === id) {
+              hostRules.set(id, rule);
+            } else {
+              hostRules.delete(id);
+            }
+            hostRulesChanged = true;
+            break;
+          }
           case 'secrets': {
             const secret = value as ManagedSecretPayload | null;
             if (secret) {
@@ -1258,6 +1291,9 @@ export class SyncService {
               break;
             }
             if (value === null) {
+              if (kind === 'groups') {
+                deletedGroupIds.push(id);
+              }
               records.delete(id);
             } else {
               records.set(id, value as { id: string; updatedAt: string });
@@ -1305,6 +1341,7 @@ export class SyncService {
       }
       state.data.awsProfiles = [...awsProfiles.values()];
       state.data.secretMetadata = [...secrets.values()];
+      state.settings.mcpHostRules = [...hostRules.values()];
       // 받은 것이 이겨 되살아난 레코드의 지움은 거둔다 — 남기면 다음 올리기가 방금 받은 것을 지운다.
       if (revived.size > 0) {
         state.data.syncOutbox = state.data.syncOutbox.filter(
@@ -1318,6 +1355,15 @@ export class SyncService {
     }
     if (historySettingsChanged) {
       this.onHistorySettingsChanged?.();
+    }
+    if (deletedHostIds.length > 0) {
+      forgetMcpHostRules(this.stateStorage, this.outbox, 'host', deletedHostIds);
+    }
+    if (deletedGroupIds.length > 0 || duplicateGroupIds.length > 0) {
+      forgetMcpHostRules(this.stateStorage, this.outbox, 'group', [...deletedGroupIds, ...duplicateGroupIds]);
+    }
+    if (hostRulesChanged) {
+      notifyMcpHostRulesChanged();
     }
     return applied > 0;
   }
@@ -1377,6 +1423,10 @@ export class SyncService {
     const historySettings = this.stateStorage.getState().settings.personalHistory;
     if (historySettings) {
       add('historySettings', historySettings.id, historySettings.updatedAt, historySettings);
+    }
+    // MCP 호스트 권한 — 직접 정한 규칙만 있다.
+    for (const rule of this.stateStorage.getState().settings.mcpHostRules) {
+      add('mcpHostRules', rule.id, rule.updatedAt, rule);
     }
     if (this.shouldSyncAwsProfiles(awsProfilesServerSupport)) {
       for (const record of this.awsProfiles.listPayloads()) add('awsProfiles', record.id, record.updatedAt, record);
@@ -1455,4 +1505,5 @@ type SyncRecordKind =
   | 'preferences'
   | 'awsProfiles'
   | 'tailnets'
-  | 'historySettings';
+  | 'historySettings'
+  | 'mcpHostRules';

@@ -39,7 +39,8 @@ import {
   recordSentAt,
 } from "@shared";
 import type { AuthSyncContext } from "./auth-service";
-import { normalizeTailnetPayloadForStorage } from "./database";
+import { normalizeTailnetPayloadForStorage, SyncOutboxRepository } from "./database";
+import { forgetMcpHostRules } from "./mcp-host-rules";
 import { isDeveloperModeOn } from "./developer-mode";
 import { t } from "./i18n";
 import { decodeSecretFromStorage, encodeSecretForStorage } from "./secret-store";
@@ -785,6 +786,13 @@ export class TeamSyncService implements TeamVaultSyncPorts {
     if (this.storage.pruneTeamMemberPrefs(vault.teamId)) {
       void this.pushDirty();
     }
+    // 지워진 팀 호스트·그룹에 정해 둔 내 MCP 호스트 권한도 지운다(개인 설정이라 개인 볼트의 지움으로 올라간다).
+    const gone = (kind: string) => [
+      ...taken.filter((entry) => entry.kind === kind && entry.value === null).map((entry) => entry.record.id),
+      ...merge.remove.filter((entry) => entry.kind === kind).map((entry) => entry.id),
+    ];
+    forgetMcpHostRules(this.storage, new SyncOutboxRepository(), "host", gone("hosts"));
+    forgetMcpHostRules(this.storage, new SyncOutboxRepository(), "group", [...gone("groups"), ...duplicateGroups.map((group) => group.id)]);
     return applied > 0 || merge.remove.length > 0;
   }
 

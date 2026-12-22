@@ -1,3 +1,5 @@
+import { McpHostRuleStore } from "./mcp-host-rules";
+import { getDesktopStateStorage } from "./state-storage";
 import type { AuthService } from "./auth-service";
 import type { AwsSsmTunnelService } from "./aws-ssm-tunnel-service";
 import type { AwsService } from "./aws-service";
@@ -156,7 +158,14 @@ export function registerIpcHandlers(
     },
   });
   // 팀 기록은 기록의 볼트를 여기서 만든 카탈로그로 찾는다.
-  const ctx = { ...baseCtx, teamHistory, teamRestore, personalHistory };
+  const ctx = {
+    ...baseCtx,
+    teamHistory,
+    teamRestore,
+    personalHistory,
+    // MCP 호스트 권한 — 개인 설정(개인 볼트로 동기화).
+    mcpHostRules: new McpHostRuleStore(getDesktopStateStorage(), syncOutbox),
+  };
   teamHistory?.setTeamResolver((metadata) => resolveLogTeamId(ctx.vaults, metadata));
   // 개인 기록 동기화는 팀 볼트 줄을 올리지 않는다 — 같은 카탈로그로 가른다.
   personalHistory?.setTeamResolver((metadata) => resolveLogTeamId(ctx.vaults, metadata));

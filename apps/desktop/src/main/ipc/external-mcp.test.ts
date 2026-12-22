@@ -461,6 +461,148 @@ describe.skipIf(win32)("sudo 비밀번호", () => {
   });
 });
 
+describe.skipIf(win32)("매번 확인", () => {
+  const ask = (signal = new AbortController().signal) =>
+    mcpWindows().confirmConnection!(
+      { hostId: "h1", host: "prod-db", program: "claude" },
+      signal,
+    );
+  const summary = () =>
+    f.handlers.get(ipcChannels.settings.mcpSummary)!(from(win(1))) as {
+      confirming: Array<{ id: string; host: string; hostId: string }>;
+    };
+
+  it("작은 요청 창과 MCP 화면에 같이 띄우고, MCP 화면에서 먼저 답하면 요청 창은 거둔다", async () => {
+    const answer = ask();
+    expect(f.asked[0].item).toMatchObject({ kind: "connect", host: "prod-db", program: "claude" });
+    expect(summary().confirming).toEqual([
+      expect.objectContaining({ hostId: "h1", host: "prod-db", program: "claude" }),
+    ]);
+    const id = summary().confirming[0].id;
+    // 보낸 창이 작업 창이 아니면 받지 않는다.
+    f.handlers.get(ipcChannels.settings.mcpConfirmAnswer)!({ sender: {}, senderFrame: {} }, id, "allow");
+    f.handlers.get(ipcChannels.settings.mcpConfirmAnswer)!(from(win(1)), id, "maybe");
+    expect(summary().confirming).toHaveLength(1);
+    f.handlers.get(ipcChannels.settings.mcpConfirmAnswer)!(from(win(1)), id, "allow");
+    expect(await answer).toBe("allow");
+    expect(f.withdrawn).toEqual([id]);
+    expect(summary().confirming).toEqual([]);
+  });
+
+  it("요청 창에서 거부하면 거부로 끝나고, 창을 닫으면 MCP 화면에서 답할 수 있게 남는다", async () => {
+    const denied = ask();
+    f.asked.splice(0, 1)[0].resolve({ kind: "connect", decision: "deny" });
+    expect(await denied).toBe("deny");
+    const kept = ask();
+    f.asked.splice(0, 1)[0].resolve(null);
+    await Promise.resolve();
+    expect(summary().confirming).toHaveLength(1);
+    f.handlers.get(ipcChannels.settings.mcpConfirmAnswer)!(
+      from(win(2)),
+      summary().confirming[0].id,
+      "deny",
+    );
+    expect(await kept).toBe("deny");
+  });
+
+  it("5분 안에 답이 없으면 timeout, 기다리던 작업이 그만두면 거둔다", async () => {
+    vi.useFakeTimers();
+    try {
+      const late = ask();
+      await vi.advanceTimersByTimeAsync(300000);
+      expect(await late).toBe("timeout");
+      expect(summary().confirming).toEqual([]);
+      const controller = new AbortController();
+      const stopped = ask(controller.signal);
+      controller.abort();
+      expect(await stopped).toBe("deny");
+      expect(f.asked).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("요청 창의 연결 답은 허용·거부만 받는다", () => {
+    void ask();
+    const requestWindow = new f.FakeWindow(9, "http://localhost:5173/?window=mcp-request");
+    f.owner = requestWindow.webContents;
+    const id = f.asked[0].item.id;
+    const answer = f.handlers.get(ipcChannels.settings.mcpRequestAnswer)!;
+    answer(from(requestWindow), id, { kind: "connect", decision: "later" });
+    expect(f.asked).toHaveLength(1);
+    answer(from(requestWindow), id, { kind: "connect", decision: "allow" });
+    expect(f.asked).toHaveLength(0);
+  });
+});
+
+describe.skipIf(win32)("호스트 권한 규칙", () => {
+  function withRules(options: { editable?: boolean } = {}) {
+    for (const quit of f.quitters.splice(0)) quit();
+    f.listeners.clear();
+    f.handlers.clear();
+    const set = vi.fn();
+    const replaceAll = vi.fn();
+    const hosts = [
+      { id: "h1", groupName: "lab/x" },
+      { id: "h2", groupName: "prod" },
+    ];
+    const context = {
+      queueSync: vi.fn(),
+      mcpHostRules: { list: () => [{ id: "host:h1" }], set },
+      vaults: {
+        getHost: (id: string) => hosts.find((h) => h.id === id) ?? null,
+        listHosts: () => hosts,
+        scopeOfHost: () => ({ id: "personal" }),
+        canEditVault: () => options.editable ?? true,
+        getScope: (id: string) =>
+          id === "personal"
+            ? {
+                id,
+                groups: {
+                  list: () => [{ id: "g-prod", name: "prod", path: "prod", parentPath: null }],
+                  replaceAll,
+                },
+              }
+            : null,
+      },
+    };
+    registerExternalMcp(context as unknown as Parameters<typeof registerExternalMcp>[0]);
+    const call = (input: unknown) =>
+      f.handlers.get(ipcChannels.settings.mcpSetHostRule)!(from(win(1)), input);
+    return { context, set, replaceAll, call };
+  }
+
+  it("호스트는 id 로, 그룹은 볼트와 경로로 받아 그 그룹의 id 에 묶는다", () => {
+    const { set, call, context } = withRules();
+    expect(call({ target: "host", hostId: "h1", access: "block" })).toEqual([{ id: "host:h1" }]);
+    expect(set).toHaveBeenCalledWith("host", "h1", "block");
+    call({ target: "group", vaultId: "personal", path: " prod ", access: "ask" });
+    expect(set).toHaveBeenCalledWith("group", "g-prod", "ask");
+    call({ target: "host", hostId: "h1", access: null });
+    expect(set).toHaveBeenCalledWith("host", "h1", null);
+    expect(context.queueSync).toHaveBeenCalledTimes(3);
+    // 모르는 단계·없는 호스트·없는 볼트는 아무것도 하지 않는다.
+    call({ target: "host", hostId: "h1", access: "sometimes" });
+    call({ target: "host", hostId: "gone", access: "block" });
+    call({ target: "group", vaultId: "team-x", path: "prod", access: "block" });
+    expect(set).toHaveBeenCalledTimes(3);
+  });
+
+  it("기록 없이 호스트 경로로만 있는 그룹은 고칠 수 있는 볼트면 기록으로 만들어 id 를 굳힌다", () => {
+    const editable = withRules();
+    editable.call({ target: "group", vaultId: "personal", path: "lab", access: "block" });
+    const id = editable.set.mock.calls[0][1] as string;
+    expect(id).toMatch(/^implicit-/);
+    expect(editable.replaceAll).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ id, path: "lab" })]),
+    );
+    const viewer = withRules({ editable: false });
+    viewer.call({ target: "group", vaultId: "personal", path: "lab", access: "block" });
+    expect(viewer.set).toHaveBeenCalledWith("group", id, "block");
+    expect(viewer.replaceAll).not.toHaveBeenCalled();
+  });
+});
+
 describe.skipIf(win32)("MCP 화면", () => {
   it("모든 창에 같은 작업 목록을 준다", () => {
     f.rows = [
@@ -527,7 +669,7 @@ describe.skipIf(win32)("MCP 를 켜는 OS", () => {
         );
       expect(
         f.handlers.get(ipcChannels.settings.mcpSummary)!(from(win(1))),
-      ).toEqual(created ? f.summary : null);
+      ).toEqual(created ? { ...f.summary, confirming: [] } : null);
     }
   });
 });

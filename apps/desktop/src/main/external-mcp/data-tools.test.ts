@@ -191,6 +191,57 @@ describe("포트포워딩 도구", () => {
     });
   });
 
+  it("무엇을 만들고 고치고 지웠는지 남긴다(호스트는 이름으로, 방식을 바꾸면 없어진 칸도)", async () => {
+    const { tools, job } = setup();
+    actions.update.mockImplementation(async (id, draft) => ({ ...rule, ...draft, id }));
+    const changed = job({ action: "save", ruleId: "r1", rule: { targetPort: 5433 } });
+    await tools.run(changed);
+    expect(changed.change).toBe("update");
+    expect(changed.changes).toEqual([{ field: "targetPort", before: "5432", after: "5433" }]);
+
+    const moved = job({ action: "save", ruleId: "r1", rule: { transport: "ecs-task", serviceName: "api", containerName: "app" } });
+    await tools.run(moved);
+    expect(moved.changes).toEqual(
+      expect.arrayContaining([
+        { field: "transport", before: "ssh", after: "ecs-task" },
+        { field: "serviceName", after: "api" },
+        { field: "targetHost", before: "db.internal" },
+        { field: "mode", before: "local" },
+      ]),
+    );
+
+    actions.create.mockImplementation(async (draft) => ({ ...draft, id: "r2", createdAt: "x", updatedAt: "x" }));
+    const created = job({
+      action: "save",
+      rule: { label: "api", hostId: "h1", bindPort: 18080, targetHost: "api.internal", targetPort: 8080 },
+    });
+    await tools.run(created);
+    expect(created.change).toBe("create");
+    expect(created.changes).toEqual(
+      expect.arrayContaining([
+        { field: "label", after: "api" },
+        { field: "hostId", after: "web" },
+        { field: "bindPort", after: "18080" },
+        { field: "targetHost", after: "api.internal" },
+      ]),
+    );
+
+    const removed = job({ action: "delete", ruleId: "r1" });
+    await tools.run(removed);
+    expect(removed.change).toBe("delete");
+    expect(removed.changes).toEqual(
+      expect.arrayContaining([
+        { field: "label", before: "db" },
+        { field: "hostId", before: "web" },
+        { field: "targetPort", before: "5432" },
+      ]),
+    );
+    // 켜기·끄기는 저장 데이터를 바꾸지 않는다.
+    const stopped = job({ action: "stop", ruleId: "r1" });
+    await tools.run(stopped);
+    expect(stopped.change).toBeUndefined();
+  });
+
   it("목록은 저장할 때와 같은 필드에 지금 상태를 붙인다", () => {
     const { tools, runtimes } = setup();
     runtimes.push({ ruleId: "r1", status: "error", message: "bind: address already in use", bindAddress: "127.0.0.1", bindPort: 15432 });
@@ -412,6 +463,52 @@ describe("호스트·그룹 도구", () => {
     });
   });
 
+  it("save_host 는 바꾼 칸을 전·후로 남기고, 비밀값은 바꿨다는 것만 남긴다", async () => {
+    const { tools, job } = hosts();
+    saving.updateHost.mockImplementation(async (id, draft) => ({ ...sshHost, ...draft, id }));
+    const port = job("save_host", { hostId: "h1", host: { port: 2222, label: "web", password: "hunter22" } });
+    await tools.run(port);
+    expect(port.change).toBe("update");
+    expect(port.changes).toEqual([
+      { field: "port", before: "22", after: "2222" },
+      { field: "password", secret: true },
+    ]);
+    expect(JSON.stringify(port.changes)).not.toContain("hunter22");
+
+    // 고른 저장된 자격증명은 이름으로, 환경 변수는 이름만(값은 비밀일 수 있다).
+    const key = job("save_host", {
+      hostId: "h1",
+      host: { authType: "privateKey", credentialId: "secret:3", env: [{ key: "TOKEN", value: "abc123" }] },
+    });
+    await tools.run(key);
+    expect(key.changes).toEqual([
+      { field: "authType", before: "password", after: "privateKey" },
+      { field: "env", after: "TOKEN" },
+      { field: "credential", before: "web password", after: "deploy key" },
+    ]);
+    expect(JSON.stringify(key.changes)).not.toContain("abc123");
+
+    saving.createHost.mockImplementation(async (draft) => ({ ...draft, id: "new", createdAt: "x", updatedAt: "x" }));
+    const created = job("save_host", { host: { label: "db", kind: "ssh", hostname: "db.internal", password: "pw" } });
+    await tools.run(created);
+    expect(created.change).toBe("create");
+    expect(created.changes).toEqual([
+      { field: "kind", after: "ssh" },
+      { field: "label", after: "db" },
+      { field: "hostname", after: "db.internal" },
+      { field: "password", secret: true },
+    ]);
+
+    // RDP 비밀번호만 바꾸면 계정은 그대로라 남지 않는다. 계정을 바꾸면 전·후로 남는다.
+    saving.updateHost.mockImplementation(async (id, draft) => ({ ...rdpHost, ...draft, id }));
+    const rdp = job("save_host", { hostId: "r1", host: { password: "new-pass" } });
+    await tools.run(rdp);
+    expect(rdp.changes).toEqual([{ field: "password", secret: true }]);
+    const account = job("save_host", { hostId: "r1", host: { username: "ops" } });
+    await tools.run(account);
+    expect(account.changes).toEqual([{ field: "username", before: "Administrator", after: "ops" }]);
+  });
+
   it("list_credentials 는 볼트마다 저장된 자격증명과, 무엇이 저장됐는지만 보인다", () => {
     const { tools } = hosts();
     const listed = tools.read("list_credentials", {} as Args, "s") as {
@@ -575,6 +672,57 @@ describe("호스트·그룹 도구", () => {
     });
   });
 
+  it("호스트·그룹을 지우면 무엇을 지웠는지(함께 지운 자격증명까지) 남긴다", async () => {
+    const { tools, job, records } = hosts();
+    credentialRemoval.mockResolvedValue(undefined);
+    const removed = job("delete_host", { hostIds: ["h1", "r1"] });
+    await tools.run(removed);
+    expect(removed.change).toBe("delete");
+    expect(removed.changes).toEqual([
+      { field: "hosts", before: "web, win" },
+      { field: "credentials", before: "win admin" },
+    ]);
+
+    saving.removeGroup.mockReturnValueOnce({ removedGroupIds: ["g"], removedHostIds: [], removedWorkspaceIds: [] });
+    const group = job("delete_group", { path: "prod/web" });
+    await tools.run(group);
+    expect(group.changes).toEqual([{ field: "path", before: "prod/web" }]);
+
+    records.push({ ...dbHost, id: "h4", label: "cache", secretRef: "secret:9" });
+    saving.removeGroup.mockImplementationOnce(() => {
+      records.splice(records.findIndex((h) => h.id === "h4"), 1);
+      return { removedGroupIds: ["g"], removedHostIds: ["h4"], removedWorkspaceIds: [] };
+    });
+    const subtree = job("delete_group", { path: "cache", mode: "delete-subtree" });
+    await tools.run(subtree);
+    expect(subtree.changes).toEqual([
+      { field: "path", before: "cache" },
+      { field: "hosts", before: "cache" },
+    ]);
+  });
+
+  it("그룹은 새로 만든 경로, 옮긴 전·후를 남기고 이미 있으면 남기지 않는다", async () => {
+    const { tools, job } = hosts({ groups: ["prod"] });
+    const created = job("save_group", { newPath: "prod/db/primary" });
+    await tools.run(created);
+    expect(created.change).toBe("create");
+    expect(created.changes).toEqual([{ field: "groups", after: "prod/db, prod/db/primary" }]);
+
+    const existing = job("save_group", { newPath: "prod" });
+    await tools.run(existing);
+    expect(existing.change).toBeUndefined();
+
+    saving.moveGroup.mockResolvedValue({ nextPath: "stage/web" });
+    saving.renameGroup.mockResolvedValue({ nextPath: "stage/api" });
+    const moved = job("save_group", { path: "prod/web", newPath: "stage/api" });
+    await tools.run(moved);
+    expect(moved.change).toBe("update");
+    expect(moved.changes).toEqual([
+      { field: "path", before: "prod/web", after: "stage/api" },
+      { field: "groups", after: "stage" },
+    ]);
+  });
+
   it("그룹은 호스트가 쓰는 경로까지 보이고, 없는 위 그룹부터 만들며, 옮기고 이름을 바꾼다", async () => {
     const { tools, job } = hosts({ groups: ["prod"] });
     expect(tools.read("list_groups", {} as Args, "s")).toEqual({
@@ -674,5 +822,32 @@ describe("스니펫 도구", () => {
     expect(() => tools.target("snippet", { action: "delete", snippetId: "gone" } as Args)).toThrow(
       expect.objectContaining({ message: "not_found" }),
     );
+  });
+
+  it("무엇을 만들고 고치고 지웠는지 남긴다", async () => {
+    const { tools, job } = snippets();
+    snippetSaving.update.mockImplementation(async (id, draft) => ({ ...deploy, ...draft, id }));
+    const changed = job({ action: "save", snippetId: "s1", snippet: { command: "make all" } });
+    await tools.run(changed);
+    expect(changed.change).toBe("update");
+    expect(changed.changes).toEqual([{ field: "command", before: "cd {{dir}} && make deploy", after: "make all" }]);
+
+    snippetSaving.create.mockImplementation(async (draft) => ({ ...draft, id: "s2", createdAt: "x", updatedAt: "x" }));
+    const created = job({ action: "save", snippet: { label: "uptime", command: "uptime" } });
+    await tools.run(created);
+    expect(created.change).toBe("create");
+    expect(created.changes).toEqual([
+      { field: "label", after: "uptime" },
+      { field: "command", after: "uptime" },
+    ]);
+
+    const removed = job({ action: "delete", snippetId: "s1" });
+    await tools.run(removed);
+    expect(removed.change).toBe("delete");
+    expect(removed.changes).toEqual([
+      { field: "label", before: "deploy" },
+      { field: "command", before: "cd {{dir}} && make deploy" },
+      { field: "keyword", before: "dep" },
+    ]);
   });
 });

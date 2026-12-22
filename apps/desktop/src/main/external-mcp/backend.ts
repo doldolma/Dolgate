@@ -21,6 +21,8 @@ import type { MainIpcContext, SftpCompatibleHostRecord } from "../ipc/context";
 import { connectSftpEndpoint } from "../ipc/sftp";
 import { redactSecrets } from "../ai/redact";
 import { logMessage } from "../activity-log-message";
+import { isOperationMetadata, operationLogRecord, operationStatus } from "./operation-log";
+import type { McpOperationLogMetadata } from "../../common/external-mcp";
 import {
   coreErrorCodesOf,
   jumpDepthOfCoreError,
@@ -39,6 +41,7 @@ import { getAwsSftpDiagnosticMessage } from "../../common/aws-diagnostics";
 import {
   hash,
   Fault,
+  isDataTool,
   type Args,
   type Job,
   type Backend,
@@ -46,6 +49,8 @@ import {
 } from "./operations";
 import { LiveOutput } from "./live-output";
 import { DataTools, type DataWindows } from "./data-tools";
+import { mcpHostAccessOf } from "../mcp-host-rules";
+import { connectionDenied, hostBlocked } from "./host-access";
 
 function supported(h: HostRecord | null): h is SftpCompatibleHostRecord {
   return (
@@ -176,6 +181,8 @@ const waitingSteps: Record<string, string> = {
     "Dolgate is waiting for the user in the Dolgate window to continue connecting to this host. Tell the user to check the Dolgate window. The request continues by itself; keep calling get_operation.",
   sudo_password:
     "sudo on this host needs a password Dolgate does not have, so Dolgate opened a small window asking the user for it. Tell the user to enter the sudo password there. The command runs once it is entered; keep calling get_operation.",
+  connect_confirm:
+    "The user set this host to ask before AI agents connect, so Dolgate is asking them in a small window and in its MCP screen. Tell the user to allow it there. The request continues by itself once allowed; keep calling get_operation.",
 };
 /** 셸 통합을 넣은 직후의 출력이 가라앉기를 기다린다(조용히 0.4초, 길어야 3초). */
 function settle(
@@ -768,6 +775,15 @@ export class DesktopBackend implements Backend {
   target(name: string, a: Args): Target | undefined {
     return this.data.target(name, a);
   }
+  /** 새 작업을 받을지(MCP 호스트 권한) — 막은 호스트의 명령·파일 작업은 만들기 전에 거절한다. */
+  admit(name: string, a: Args) {
+    if (isDataTool(name)) {
+      this.data.admit(name, a);
+      return;
+    }
+    if (a.hostId && mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(a.hostId).access === "block")
+      throw hostBlocked();
+  }
   vaultOpen(vaultId: string | undefined) {
     return this.data.vaultOpen(vaultId);
   }
@@ -777,6 +793,58 @@ export class DesktopBackend implements Backend {
     const result = this.data.read(name, a, account);
     if (!result) throw new Fault("tool_unavailable");
     return result;
+  }
+  /**
+   * MCP 작업 하나를 로그 한 줄로 남긴다(분류 mcp, 종류 mcp-operation). 시작할 때 쓰고 끝나면 같은 줄을 고친다 — MCP
+   * 화면의 활동이 다시 켠 뒤에도 이 로그로 기록을 보인다. 명령은 비밀값을 가리고, 출력은 넣지 않는다.
+   */
+  record(j: Job) {
+    const logs = this.ctx.activityLogs;
+    if (!logs?.upsertAppend) return;
+    const r = j.result;
+    const ssh = j.name === "run_command";
+    const text = (value: unknown) =>
+      typeof value === "string" && value ? redactSecrets(value).slice(0, 2048) : undefined;
+    const remotePath =
+      !ssh && !j.data ? text(j.args.remotePath || (r?.sftpHome as string | undefined)) : undefined;
+    const message = text(r?.message);
+    const displayMessage = text(r?.displayMessage);
+    const metadata: McpOperationLogMetadata = {
+      operationId: j.operationId,
+      tool: j.data && j.args.action ? `${j.name}_${j.args.action}` : j.name,
+      agent: j.caller.program,
+      ...(j.data ? {} : { host: j.stamp, hostId: j.args.hostId }),
+      label: j.label,
+      ...(j.vaultId ? { vaultId: j.vaultId } : {}),
+      ...(j.subject ? { subject: j.subject } : {}),
+      status: operationStatus(j.state, !!j.end),
+      state: j.state,
+      ...(j.reason ? { reason: j.reason } : {}),
+      ...(message ? { message } : {}),
+      ...(displayMessage ? { displayMessage } : {}),
+      ...(ssh ? { command: redactSecrets(shownCommand(j.args)) } : {}),
+      ...(ssh && typeof r?.exitCode === "number" ? { exitCode: r.exitCode } : {}),
+      ...(remotePath ? { remotePath } : {}),
+      ...(j.bytesCompleted !== undefined ? { bytes: j.bytesCompleted } : {}),
+      ...(j.bytesTotal !== undefined ? { total: j.bytesTotal } : {}),
+      startedAt: j.start,
+      ...(j.end ? { endedAt: j.end } : {}),
+      ...(j.change ? { change: j.change } : {}),
+      ...(j.changes?.length ? { changes: j.changes } : {}),
+    };
+    // 작업마다 두 번(받을 때·끝날 때) 쓴다 — 파일 전체를 다시 쓰지 않는 길로.
+    logs.upsertAppend(
+      operationLogRecord(metadata, describeMcpAgent(j.caller.program).name, new Date().toISOString()),
+    );
+  }
+  /** 로그에 남은 MCP 작업(이 계정의 것, 최근 것부터). MCP 화면의 활동이 앱을 다시 켠 뒤에도 보인다. */
+  pastOperations(limit = 1000): McpOperationLogMetadata[] {
+    const logs = this.ctx.activityLogs;
+    if (!logs?.listOfKind) return [];
+    const operations: McpOperationLogMetadata[] = [];
+    for (const record of logs.listOfKind("mcp-operation", limit))
+      if (isOperationMetadata(record.metadata)) operations.push(record.metadata);
+    return operations;
   }
   /** 창이 부탁받은 포트포워딩을 켜지 못했다. */
   portForwardFailed(ruleId: string, message: string) {
@@ -834,8 +902,11 @@ export class DesktopBackend implements Backend {
     const teams = new Map(
       (this.ctx.teams?.list() ?? []).map((team) => [team.id, team.name]),
     );
+    // 막은 호스트는 에이전트에게 없는 것처럼 뺀다. 매번 확인 호스트는 연결할 때 사용자에게 묻는다고 알린다.
+    const access = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list());
     const rows = this.ctx.vaults
       .listHosts()
+      .filter((h) => access.host(h.id).access !== "block")
       .map((h) => {
         const scope = this.ctx.vaults.scopeOfHost(h.id).id;
         const remote = supported(h);
@@ -894,6 +965,7 @@ export class DesktopBackend implements Backend {
             "get_host",
             "save_host",
           ],
+          ...(access.host(h.id).access === "ask" ? { access: "ask" } : {}),
           ...info,
         };
       })
@@ -1036,6 +1108,25 @@ export class DesktopBackend implements Backend {
     });
   }
   /**
+   * 매번 확인 — 이 호스트에 연결해도 되는지 사람에게 묻는다(작은 요청 창과 MCP 화면). 허용하면 이 연결이 끊길 때까지 다시
+   * 묻지 않는다. 거부했거나 5분 안에 답이 없으면 connection_denied, 이 연결을 기다리던 작업이 모두 그만두면 그만둔다.
+   */
+  private async confirm(link: Link, j: Job) {
+    const signal = link.controller.signal;
+    if (!this.windows?.confirmConnection) throw new Fault("tool_unavailable");
+    link.waiting = "connect_confirm";
+    try {
+      const answer = await this.windows.confirmConnection(
+        { hostId: link.hostId, host: link.label, program: j.caller.program },
+        signal,
+      );
+      if (signal.aborted) throw signal.reason ?? new Fault("cancelled");
+      if (answer !== "allow") throw connectionDenied(answer);
+    } finally {
+      if (link.waiting === "connect_confirm") link.waiting = undefined;
+    }
+  }
+  /**
    * 이 호스트의 연결을 잡는다(쓰는 작업 수를 센다). 없으면 메인 창에 부탁해 연다. 열린 연결이 MAX_LINKS 개면 가장
    * 오래 쓰지 않은 것을 닫고, 모두 일하는 중이면 하나가 쉴 때까지 기다린다.
    */
@@ -1096,14 +1187,32 @@ export class DesktopBackend implements Backend {
       },
       ready: Promise.resolve(""),
     };
+    // 매번 확인 호스트 — 연결하기 전에 사람에게 묻는다. 이 연결을 기다리는 작업 모두가 같은 물음을 기다린다.
+    const confirmed =
+      mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(h.id).access === "ask"
+        ? this.confirm(link, j)
+        : null;
     if (this.shellless.has(key)) {
       // 셸을 쓸 수 없는 계정이다 — 터미널을 열지 않고 파일만 따로 연결해서 옮긴다.
       link.commands = "none";
       link.files = "separate";
-      link.openedAt = Date.now();
+      if (!confirmed) {
+        link.openedAt = Date.now();
+        return link;
+      }
+      link.ready = confirmed.then(() => {
+        link.openedAt = Date.now();
+        return "";
+      });
+      link.ready.catch(() => {
+        if (this.links.get(key) === link && link.openedAt === undefined)
+          this.links.delete(key);
+      });
       return link;
     }
-    link.ready = this.requestConnection(link).then((sessionId) => {
+    link.ready = (confirmed ?? Promise.resolve())
+      .then(() => this.requestConnection(link))
+      .then((sessionId) => {
       if (this.links.get(key) !== link || !link.valid()) {
         this.ctx.coreManager.disconnect(sessionId);
         throw new Fault("access_denied");
@@ -1154,7 +1263,7 @@ export class DesktopBackend implements Backend {
     try {
       this.ctx.activityLogs.append(
         "info",
-        "session",
+        "mcp",
         logMessage("mcp.log.connectAttempt", {
           agent: describeMcpAgent(j.caller.program).name,
           host: link.label,

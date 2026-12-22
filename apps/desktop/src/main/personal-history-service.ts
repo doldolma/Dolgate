@@ -57,7 +57,8 @@ const FILE_VERSION = 1;
 
 /** 이 쓰임의 기록은 올리지 않는다 — 팀에 관한 줄이다(팀 기록에만 간다). */
 const TEAM_MESSAGE_PREFIXES = ["teams.", "teamReplay."];
-const LIFECYCLE_KINDS = new Set(["session-lifecycle", "sftp-lifecycle", "port-forward-lifecycle", "container-lifecycle"]);
+// mcp-operation: MCP 작업 한 줄(받을 때 running, 끝나면 closed·error) — 끝 줄도 따로 올라가야 결과가 보인다.
+const LIFECYCLE_KINDS = new Set(["session-lifecycle", "sftp-lifecycle", "port-forward-lifecycle", "container-lifecycle", "mcp-operation"]);
 const START_STATUSES = new Set(["connected", "running"]);
 const END_STATUSES = new Set(["closed", "error", "unsupported"]);
 

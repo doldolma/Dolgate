@@ -142,6 +142,8 @@ describe('LogsPanel — 사람·기간·CSV', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    // restoreAllMocks 는 vi.spyOn 만 되돌린다(vitest 4) — vi.fn 가짜의 호출 기록은 resetAllMocks 가 지운다.
+    vi.resetAllMocks();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });

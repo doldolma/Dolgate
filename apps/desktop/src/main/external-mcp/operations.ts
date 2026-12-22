@@ -87,6 +87,11 @@ export interface Job {
   data?: boolean;
   /** 무엇에 대한 작업인지(규칙 이름 등). 활동 기록에 보인다. */
   subject?: string;
+  /** 호스트 권한으로 받지 않은 요청 — 실행하지 않고 이 이유로 실패한다(활동에 거절로 남는다). */
+  refused?: Fault;
+  /** 데이터 작업이 무엇을 했는지(만듦·고침·지움)와 바꾼 칸 — 로그와 활동에 보인다. 에이전트의 응답에는 싣지 않는다. */
+  change?: "create" | "update" | "delete";
+  changes?: Array<{ field: string; before?: string | null; after?: string | null; secret?: boolean }>;
 }
 /** 작업의 대상. 호스트 작업은 describe(호스트), 데이터 작업은 Backend.target 이 정한다. */
 export interface Target {
@@ -116,6 +121,13 @@ export interface Backend {
   waitingStep?(reason: string, job: Job): string | undefined;
   run(job: Job): Promise<Record<string, unknown>>;
   hasTarget?(target: string): boolean;
+  /**
+   * 새 작업을 받을지(MCP 호스트 권한). 받지 않으면 Fault 를 던진다 — 그 작업은 실행하지 않고 그 이유로 실패한다.
+   * 이미 받은 작업과 열린 연결은 건드리지 않는다(권한을 바꿔도 하던 일은 끝까지 한다).
+   */
+  admit?(name: string, a: Args): void;
+  /** 작업을 로그에 남긴다 — 시작할 때와 끝날 때 불린다(같은 줄을 고친다). 실패해도 작업은 계속한다. */
+  record?(job: Job): void;
 }
 /** 호스트 하나에 하는 명령·파일 작업(요청 기록을 남긴다). */
 const fields: Record<string, string[]> = {
@@ -306,8 +318,17 @@ export class Operations {
       j.controller.abort();
     }
   }
+  /** 작업을 로그에 남긴다(실패해도 작업은 계속한다). */
+  private note(j: Job) {
+    try {
+      this.backend.record?.(j);
+    } catch {
+      // 로그를 못 써도 작업은 한다.
+    }
+  }
   private async execute(j: Job) {
     try {
+      if (j.refused) throw j.refused;
       if (!this.safe(j)) throw new Fault("access_denied");
       j.result = await this.backend.run(j);
       // 터미널에 친 명령(mosh·SSM 셸)은 셸이 끝을 알려 주지 않으면 종료 코드를 모른다.
@@ -363,6 +384,7 @@ export class Operations {
         }
       }
       j.waitingFor = undefined;
+      this.note(j);
       this.trim();
     }
   }
@@ -418,6 +440,15 @@ export class Operations {
     } else if (lookup) throw new Fault("not_found");
     else {
       if (this.broken) throw new Fault("journal_unavailable");
+      // 호스트 권한으로 받지 않는 요청도 작업으로 남긴다 — 실행하지 않고 실패해 활동에 거절로 보이고, 같은 요청 번호로
+      // 다시 물으면 같은 답을 준다.
+      let refused: Fault | undefined;
+      try {
+        this.backend.admit?.(name, a);
+      } catch (error) {
+        if (!(error instanceof Fault)) throw error;
+        refused = error;
+      }
       if (
         this.tickets.size >= 50000 ||
         [...this.jobs.values()].filter((x) => !x.end).length >= 128
@@ -434,6 +465,7 @@ export class Operations {
         state: "queued",
         controller: new AbortController(),
         ...this.about(name, a),
+        ...(refused ? { refused } : {}),
       };
       if (a.requestId) {
         this.tickets.set(key, {
@@ -455,6 +487,7 @@ export class Operations {
         }
       }
       this.jobs.set(operationId, j);
+      this.note(j);
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([
         this.execute(j),

@@ -738,6 +738,62 @@ it.each([
   },
 );
 
+it("logs a job as one MCP line that it rewrites when the job ends, hiding secrets and leaving output out", () => {
+  const upsertAppend = vi.fn();
+  const { backend, job } = backendFor(environment(), [sshHost], {
+    activityLogs: { append: vi.fn(), upsertAppend },
+  });
+  const j = job({ command: "mysql -p'hunter22' -e 'select 1'" });
+  backend.record(j);
+  const start = upsertAppend.mock.lastCall![0];
+  expect(start).toMatchObject({
+    id: "mcp-" + j.operationId,
+    category: "mcp",
+    kind: "mcp-operation",
+    level: "info",
+    metadata: {
+      operationId: j.operationId,
+      tool: "run_command",
+      agent: "claude",
+      host: j.stamp,
+      hostId: "h",
+      label: "nas",
+      vaultId: "personal",
+      status: "running",
+      state: "queued",
+      startedAt: j.start,
+    },
+  });
+  expect(start.metadata.command).toContain("mysql");
+  expect(JSON.stringify(start)).not.toContain("hunter22");
+
+  j.state = "failed";
+  j.reason = "nonzero_exit";
+  j.end = j.start + 1500;
+  j.result = { exitCode: 2, stdout: "private output", stderr: "private error" };
+  backend.record(j);
+  const end = upsertAppend.mock.lastCall![0];
+  expect(end).toMatchObject({
+    id: start.id,
+    level: "warn",
+    createdAt: start.createdAt,
+    metadata: { status: "error", state: "failed", reason: "nonzero_exit", exitCode: 2, endedAt: j.end },
+  });
+  expect(JSON.stringify(end)).not.toContain("private");
+});
+
+it("reads back only well-formed MCP lines from the log", () => {
+  const listOfKind = vi.fn(() => [
+    { id: "a", kind: "mcp-operation", metadata: { operationId: "op", tool: "run_command", agent: "claude", label: "nas", state: "succeeded", status: "closed", startedAt: 1 } },
+    { id: "b", kind: "mcp-operation", metadata: { operationId: "broken" } },
+  ]);
+  const { backend } = backendFor(environment(), [sshHost], {
+    activityLogs: { append: vi.fn(), listOfKind },
+  });
+  expect(backend.pastOperations().map((entry) => entry.operationId)).toEqual(["op"]);
+  expect(listOfKind).toHaveBeenCalledWith("mcp-operation", 1000);
+});
+
 it("does not claim to know whether a file exists when the link step lost the connection", async () => {
   const { call } = sftpBackend({
     home: "/home/me",

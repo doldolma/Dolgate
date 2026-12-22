@@ -1,9 +1,9 @@
-// 홈의 MCP 화면. 맨 위에 한 줄짜리 MCP 서버 카드(켜고 끄기)를 두고, 켜져 있으면 왼쪽에 활동, 오른쪽에 에이전트 연결과
-// 접근 권한을 둔다. 탭은 없다.
+// 홈의 MCP 화면. 맨 위에 한 줄짜리 MCP 서버 카드(켜고 끄기)를 두고, 켜져 있으면 그 아래를 탭 세 개로 나눈다 —
+// 에이전트 연결(앱 등록과 에이전트 허용, 처음 보이는 탭) · 호스트 권한 · 활동. 탭마다 화면 전체 폭을 쓴다(예전에는
+// 오른쪽 열이 고정돼 아래 카드가 잘렸다). 사용자를 기다리는 것(허용 대기·연결 확인 대기)은 그 탭에 배지로 보인다.
 //
 // 홈이 숨어도(터미널 탭을 보는 동안) 이 화면은 붙어 있다. 그동안은 변경 알림을 받지 않는다(active).
-// 활동의 호스트 거르기와 "어느 카드를 보여 줄지"는 mcp-state 가 들고 있어, 알림·제목 표시줄로 들어올 때 미리
-// 바꿔 둘 수 있다.
+// 활동의 호스트 거르기와 고른 탭은 mcp-state 가 들고 있어, 알림·제목 표시줄로 들어올 때 미리 바꿔 둘 수 있다.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -13,20 +13,35 @@ import {
   readMcpSummary,
   subscribeMcp,
 } from "../services/desktop/external-mcp";
+import { cn } from "../lib/cn";
 import { Button, Card, InfoHint, InfoHintPoints, StatusBadge } from "../ui";
 import { McpAgentsTab } from "./McpAgentsTab";
+import { McpBadge } from "./McpBadge";
+import { McpHostAccessTab, type McpHostVault } from "./McpHostAccessTab";
 import { McpSetupTab } from "./McpSetupTab";
 import { McpTabs } from "./McpTabs";
-import { showMcpView, useMcpSummary, useMcpView } from "./mcp-state";
+import {
+  showMcpView,
+  useMcpSummary,
+  useMcpView,
+  type McpTab,
+} from "./mcp-state";
 
-export function ExternalMcpCard({ active = true }: { active?: boolean }) {
+const NO_VAULTS: readonly McpHostVault[] = [];
+
+export function ExternalMcpCard({
+  active = true,
+  vaults = NO_VAULTS,
+}: {
+  active?: boolean;
+  /** 호스트 권한 탭에 보일 볼트(개인과 팀). */
+  vaults?: readonly McpHostVault[];
+}) {
   const { t: translate } = useTranslation();
   const { tab } = useMcpView();
   const summary = useMcpSummary(active);
   const [data, setData] = useState<McpSettings | null>(null);
   const [failed, setFailed] = useState<"read" | "change" | null>(null);
-  const setupCard = useRef<HTMLDivElement | null>(null);
-  const accessCard = useRef<HTMLDivElement | null>(null);
   // 읽기는 나중에 보낸 요청의 답만 쓴다. 화면을 떠나면 늘려 늦게 온 답을 버린다. 사용자 조작(허용·등록·경로
   // 선택 등)의 답은 그 뒤에 나간 읽기보다 앞선다 — 경로 선택은 대화상자를 기다리는 동안 나간 읽기가 먼저
   // 돌아오는데, 그 읽기는 조작 전 상태다. 조작끼리는 마지막 것만 쓴다.
@@ -61,17 +76,6 @@ export function ExternalMcpCard({ active = true }: { active?: boolean }) {
     };
   }, [active, send]);
 
-  // 알림·제목 표시줄이 승인 대기(agents)나 연결 설정(setup)을 가리키면 그 카드를 보여 준다. 한 번 보여 주면
-  // 활동으로 돌려 둔다 — 다음에 화면을 열 때 다시 그리로 끌려가지 않게.
-  const enabled = !!data?.enabled;
-  useEffect(() => {
-    if (!active || !enabled || tab === "activity") return;
-    (tab === "agents" ? accessCard : setupCard).current?.scrollIntoView?.({
-      block: "start",
-    });
-    showMcpView({ tab: "activity" });
-  }, [active, enabled, tab]);
-
   const toggle = async () => {
     if (!data) return;
     if (data.enabled) {
@@ -96,6 +100,23 @@ export function ExternalMcpCard({ active = true }: { active?: boolean }) {
   const pending = data.agents.filter((agent) => agent.allowed === null).length;
   const allowed = data.agents.filter((agent) => agent.allowed).length;
   const apps = data.clients.filter((client) => client.connected).length;
+  const confirming = summary?.confirming?.length ?? 0;
+  // 사용자를 기다리는 것은 그 탭에 배지로 — 허용 대기는 에이전트 연결, 연결 확인 대기는 호스트 권한.
+  const tabs: Array<{ id: McpTab; label: string; badge?: string }> = [
+    {
+      id: "setup",
+      label: "mcp.tabs.setup",
+      badge: pending ? translate("mcp.tabs.waitingAllow", { count: pending }) : undefined,
+    },
+    {
+      id: "hosts",
+      label: "mcp.tabs.hosts",
+      badge: confirming
+        ? translate("mcp.tabs.waitingConfirm", { count: confirming })
+        : undefined,
+    },
+    { id: "activity", label: "mcp.tabs.activity" },
+  ];
   return (
     <div className="grid gap-4 text-sm">
       <Card className="py-[0.45rem] pl-[0.9rem] pr-[0.55rem]">
@@ -125,20 +146,6 @@ export function ExternalMcpCard({ active = true }: { active?: boolean }) {
           </span>
         </div>
         <div className="flex shrink-0 flex-wrap gap-[0.55rem]">
-          {data.enabled && pending ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() =>
-                accessCard.current?.scrollIntoView?.({
-                  behavior: "smooth",
-                  block: "start",
-                })
-              }
-            >
-              {translate("mcp.server.pending", { count: pending })}
-            </Button>
-          ) : null}
           <Button
             size="sm"
             variant={data.enabled ? "secondary" : "primary"}
@@ -161,17 +168,41 @@ export function ExternalMcpCard({ active = true }: { active?: boolean }) {
         </p>
       ) : null}
       {data.enabled ? (
-        <div className="grid items-start gap-4 min-[1000px]:grid-cols-[minmax(0,1fr)_380px]">
-          <McpTabs active={active} />
-          <div className="grid gap-4 min-[1000px]:sticky min-[1000px]:top-0">
-            <div ref={setupCard}>
+        <>
+          <nav
+            role="tablist"
+            aria-label="MCP"
+            className="flex gap-1 border-b border-[var(--border)]"
+          >
+            {tabs.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === item.id}
+                onClick={() => showMcpView({ tab: item.id })}
+                className={cn(
+                  "-mb-px flex h-9 items-center gap-2 border-b-2 border-transparent px-3 text-[0.86rem] text-[var(--text-soft)] hover:text-[var(--text)]",
+                  tab === item.id &&
+                    "border-[var(--accent-strong)] font-semibold text-[var(--text)]",
+                )}
+              >
+                {translate(item.label)}
+                {item.badge ? <McpBadge tone="starting">{item.badge}</McpBadge> : null}
+              </button>
+            ))}
+          </nav>
+          {tab === "setup" ? (
+            <div className="grid items-start gap-4 min-[1000px]:grid-cols-2">
               <McpSetupTab data={data} onAction={send} />
-            </div>
-            <div ref={accessCard}>
               <McpAgentsTab data={data} active={active} onAction={send} />
             </div>
-          </div>
-        </div>
+          ) : tab === "hosts" ? (
+            <McpHostAccessTab vaults={vaults} active={active} />
+          ) : (
+            <McpTabs active={active} />
+          )}
+        </>
       ) : null}
     </div>
   );

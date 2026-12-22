@@ -249,6 +249,8 @@ export function buildActivityEntries(input: {
   replayStatuses: ReadonlyMap<string, TeamReplayStatus>;
 }): HostActivityEntry[] {
   const includes = (log: ActivityLogRecord) => {
+    // MCP 작업 줄(명령마다 한 줄)은 넣지 않는다 — 접속 기록이 밀려난다. 기록 화면과 MCP 활동에서 본다.
+    if (log.kind === 'mcp-operation') return false;
     const hostId = getLogHostId(log);
     return hostId !== null && input.includeHost(hostId);
   };

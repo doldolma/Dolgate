@@ -299,6 +299,7 @@ export function hostGroupActions(ctx: MainIpcContext) {
     // 같은 경로라 하나로 합치며 뺀 그룹은 지우기처럼 지움 기록을 남긴다.
     if (removedGroupIds.length > 0) {
       vault.syncOutbox.upsertDeletions("groups", removedGroupIds);
+      ctx.mcpHostRules?.forget("group", removedGroupIds);
     }
     ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.groupMoved'), {
       vaultId: vaultId ?? null,
@@ -321,6 +322,7 @@ export function hostGroupActions(ctx: MainIpcContext) {
     // 같은 경로라 하나로 합치며 뺀 그룹은 지우기처럼 지움 기록을 남긴다.
     if (removedGroupIds.length > 0) {
       vault.syncOutbox.upsertDeletions("groups", removedGroupIds);
+      ctx.mcpHostRules?.forget("group", removedGroupIds);
     }
     ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.groupRenamed'), {
       vaultId: vaultId ?? null,
@@ -336,6 +338,8 @@ export function hostGroupActions(ctx: MainIpcContext) {
   // 169개를 지우는 데 1분이 걸렸다. 기록은 호스트마다 남긴다. 고칠 수 없는 볼트가 섞이면 아무것도 지우지 않는다.
   const removeHosts = (ids: readonly unknown[], sender?: WebContents) => {
     const removed = ctx.vaults.removeHosts(ids.filter((id): id is string => typeof id === "string"));
+    // 지운 호스트의 MCP 호스트 권한 규칙도 지운다(개인 설정이라 팀 호스트여도 내 것).
+    ctx.mcpHostRules?.forget("host", removed.map(({ host }) => host.id));
     for (const { host, vaultId } of removed) {
       // 지운 뒤에는 볼트를 찾을 수 없다 — 기록에 실어 팀 기록이 가른다.
       ctx.activityLogs.append("warn", "audit", logMessage('hostsIpc.hostDeleted'), {
@@ -368,6 +372,8 @@ export function hostGroupActions(ctx: MainIpcContext) {
     for (const workspaceId of result.removedWorkspaceIds) {
       vault.syncOutbox.upsertDeletion("workspaces", workspaceId);
     }
+    ctx.mcpHostRules?.forget("group", result.removedGroupIds);
+    ctx.mcpHostRules?.forget("host", result.removedHostIds);
     ctx.activityLogs.append("warn", "audit", logMessage('hostsIpc.groupDeleted'), {
       vaultId: vaultId ?? null,
       path,

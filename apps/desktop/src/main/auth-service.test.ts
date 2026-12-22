@@ -167,6 +167,9 @@ async function createService(serverUrl = "https://ssh.doldolma.com") {
 
 afterEach(() => {
   vi.useRealTimers();
+  // restoreAllMocks 는 vi.spyOn 만 되돌린다(vitest 4) — vi.fn 가짜에 바꿔 둔 구현과 호출 기록은 resetAllMocks 가 지운다.
+  // 빠뜨리면 한 테스트가 바꾼 값(예: 안전한 저장소 없음)이 다음 테스트로 샌다.
+  vi.resetAllMocks();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   delete process.env.DOLSSH_USER_DATA_DIR;

@@ -43,7 +43,8 @@ import { PERSONAL_VAULT_ID } from "./vault-root";
 /** 이 쓰임의 기록은 올리지 않는다 — 내 기기·내 칸의 일이다. */
 const PERSONAL_MESSAGE_KEYS = new Set(["teams.myCredentialsSaved", "teams.myCredentialsCleared"]);
 
-const LIFECYCLE_KINDS = new Set(["session-lifecycle", "sftp-lifecycle", "port-forward-lifecycle", "container-lifecycle"]);
+// mcp-operation: MCP 작업 한 줄(받을 때 running, 끝나면 closed·error) — 끝 줄도 따로 올라가야 결과가 보인다.
+const LIFECYCLE_KINDS = new Set(["session-lifecycle", "sftp-lifecycle", "port-forward-lifecycle", "container-lifecycle", "mcp-operation"]);
 const START_STATUSES = new Set(["connected", "running"]);
 const END_STATUSES = new Set(["closed", "error", "unsupported"]);
 

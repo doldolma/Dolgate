@@ -472,6 +472,13 @@ func (n *tsnetNode) bringUp(ctx context.Context, client localClient) error {
 	return n.awaitBackendReady(ctx, client)
 }
 
+// ErrLoginRejected 는 컨트롤 플레인이 로그인을 거부했을 때다(잘못된 auth key 등).
+//
+// 기다리거나 다시 시도해서 풀리지 않고 사람이 설정을 고쳐야 한다. tailnetservice 의
+// ErrTailnetLoginRejected 가 이것이다 — 노드를 올리는 중에 알게 돼도, 연결 직전 검사에서 알게 돼도
+// 같은 오류로 올라가야 화면이 같은 안내를 한다.
+var ErrLoginRejected = errors.New("tailnet: the control plane rejected this login")
+
 // awaitBackendReady 는 백엔드가 상태를 보고하기 시작할 때까지만 기다린다.
 //
 // 이것이 없으면 첫 dial 이 "tsnet: backend in state NoState" 로 즉시 실패한다. Start 는
@@ -485,6 +492,11 @@ func (n *tsnetNode) bringUp(ctx context.Context, client localClient) error {
 // NoState 만 벗어나면 뒤는 tsnet 이 맡는다 — awaitRunning 이 NeedsLogin·Starting 을 지켜보며
 // 기다린다. 인증이 필요한 상태를 실패로 볼지는 호출자가 정할 일이고, 그 판단은 dial 경로에
 // 있다(설정 화면은 기다려야 하고, 호스트 연결은 즉시 안내해야 한다).
+//
+// 단, 로그인이 거부됐으면 기다리지 않고 끝낸다. 잘못된 auth key 로 처음 등록하면 백엔드는 NoState 에
+// 그대로 머물고 이유를 버스(health 의 login-state 경고)로만 알린다 — 그것을 보지 않으면 이 함수가
+// 예산이 다할 때까지 붙들고, 화면은 등록 단계에 ✗ 를 그린 채 "연결 중" 으로 멈춘다. 신호는 연결 직전
+// 검사(BlockedReason)·설정 화면이 이미 "거부" 로 확정해 쓰는 그것이다.
 func (n *tsnetNode) awaitBackendReady(ctx context.Context, client localClient) error {
 	for {
 		status, err := client.Status(ctx)
@@ -494,6 +506,10 @@ func (n *tsnetNode) awaitBackendReady(ctx context.Context, client localClient) e
 		if backendHasReported(status.BackendState) {
 			return nil
 		}
+		if reason := n.busLoginErrorValue(); reason != "" {
+			// 키가 틀렸다는 오류에는 컨트롤 플레인이 키를 실어 보낸다 — 상태로 나갈 때처럼 가린다.
+			return fmt.Errorf("%w: %s", ErrLoginRejected, redactAuthKey(reason, n.authKey()))
+		}
 
 		select {
 		case <-ctx.Done():
@@ -501,6 +517,14 @@ func (n *tsnetNode) awaitBackendReady(ctx context.Context, client localClient) e
 		case <-time.After(nodeStatusPollInterval):
 		}
 	}
+}
+
+// authKey 는 이 노드가 등록에 쓰는 auth key 다(밖으로 나갈 문장에서 가리는 데 쓴다). 없으면 빈 값.
+func (n *tsnetNode) authKey() string {
+	if n.server == nil {
+		return ""
+	}
+	return n.server.AuthKey
 }
 
 // backendHasReported 는 백엔드가 상태를 보고했는지다. ipn.NoState 는 "아직 아무것도"라는

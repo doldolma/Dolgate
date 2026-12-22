@@ -71,8 +71,8 @@ import {
   normalizeTeamRole,
   PERSONAL_HISTORY_SETTINGS_ID
 } from '@shared';
-import type { HostDetectedOs, SyncKind, TeamHostPrefsRecord, TeamRole, TeamWorkspacePrefsRecord } from '@shared';
-import { isHostAuthType, normalizeTeamHostPrefsRecord, normalizeTeamWorkspacePrefsRecord } from '@shared';
+import type { HostDetectedOs, McpHostRuleRecord, SyncKind, TeamHostPrefsRecord, TeamRole, TeamWorkspacePrefsRecord } from '@shared';
+import { isHostAuthType, normalizeMcpHostRules, normalizeTeamHostPrefsRecord, normalizeTeamWorkspacePrefsRecord } from '@shared';
 import { normalizeAppLanguage } from '../common/i18n/locale';
 import {
   resolveLocalHistoryScope,
@@ -256,6 +256,11 @@ export interface DesktopStateFile {
      * 받은 적도 없음 — 꺼짐으로 보고, 올리지 않는다(새 기기의 기본값이 계정 설정을 덮어쓰지 않게).
      */
     personalHistory: PersonalHistorySettingsRecord | null;
+    /**
+     * MCP 호스트 권한 — 직접 정한 규칙만(정하지 않은 호스트는 허용). 사람마다 다른 설정이라 호스트 레코드가 아니라 여기
+     * 두고 개인 볼트로 동기화한다(종류 mcpHostRules). 계정의 것이라 계정 데이터를 비울 때 같이 비운다.
+     */
+    mcpHostRules: McpHostRuleRecord[];
     updatedAt: string;
   };
   terminal: {
@@ -771,6 +776,7 @@ function createDefaultStateFile(): DesktopStateFile {
       rdpDrivesByHostId: {},
       developerMode: null,
       personalHistory: null,
+      mcpHostRules: [],
       updatedAt: timestamp
     },
     terminal: {
@@ -1627,6 +1633,7 @@ function normalizeStateFile(value: unknown): DesktopStateFile {
       rdpDrivesByHostId: normalizeStoredRdpDrivesByHost(settings.rdpDrivesByHostId),
       developerMode: typeof settings.developerMode === 'boolean' ? settings.developerMode : null,
       personalHistory: normalizePersonalHistorySettings(settings.personalHistory),
+      mcpHostRules: normalizeMcpHostRules(settings.mcpHostRules),
       updatedAt: typeof settings.updatedAt === 'string' ? settings.updatedAt : fallback.settings.updatedAt
     },
     terminal: {
@@ -1874,7 +1881,9 @@ function normalizeActivityLogRecord(value: unknown): ActivityLogRecord | null {
   const category =
     rawCategory === 'session' || rawCategory === 'ssh' || rawCategory === 'sftp'
       ? 'session'
-      : 'audit';
+      : rawCategory === 'mcp'
+        ? 'mcp'
+        : 'audit';
 
   const level = value.level === 'warn' || value.level === 'error' ? value.level : 'info';
   const kind =
@@ -1883,6 +1892,7 @@ function normalizeActivityLogRecord(value: unknown): ActivityLogRecord | null {
     value.kind === 'sftp-lifecycle' ||
     value.kind === 'container-lifecycle' ||
     value.kind === 'container-action' ||
+    value.kind === 'mcp-operation' ||
     value.kind === 'generic'
       ? value.kind
       : 'generic';
@@ -1992,6 +2002,42 @@ class DesktopStateStorage {
   listActivityLogs(): ActivityLogRecord[] {
     this.ensureLoaded();
     return deepClone(this.activityLogs);
+  }
+
+  /** 한 종류의 줄만 최근 것부터 limit 개까지(전체를 복사하지 않는다). */
+  listActivityLogsOfKind(kind: string, limit: number): ActivityLogRecord[] {
+    this.ensureLoaded();
+    const found: ActivityLogRecord[] = [];
+    for (const record of this.activityLogs) {
+      if (found.length >= limit) break;
+      if (record.kind === kind) found.push(record);
+    }
+    return deepClone(found);
+  }
+
+  /**
+   * 줄을 넣거나 고치되 파일 끝에 그 줄만 덧붙인다 — 전체를 다시 쓰지 않아 자주 고치는 줄(MCP 작업)에 쓴다. 읽을 때 같은 id 는
+   * 나중 줄을 쓰고, 다른 길이 파일을 다시 쓸 때 겹친 줄이 정리된다.
+   */
+  appendActivityLogVersion(record: ActivityLogRecord): ActivityLogRecord {
+    this.ensureLoaded();
+    if (!this.activityLogFilePath) {
+      return deepClone(record);
+    }
+    const currentIndex = this.activityLogs.findIndex((entry) => entry.id === record.id);
+    if (currentIndex >= 0) {
+      this.activityLogs[currentIndex] = { ...record };
+    } else {
+      this.activityLogs.unshift({ ...record });
+      this.activityLogs.sort(compareIsoDesc);
+    }
+    mkdirSync(path.dirname(this.activityLogFilePath), { recursive: true });
+    appendFileSync(this.activityLogFilePath, `${JSON.stringify(record)}\n`, 'utf8');
+    if (this.activityLogs.length > MAX_ACTIVITY_LOGS) {
+      this.activityLogs = this.activityLogs.slice(0, MAX_ACTIVITY_LOGS);
+      this.rewriteLogsFile();
+    }
+    return deepClone(record);
   }
 
   appendActivityLog(record: ActivityLogRecord): ActivityLogRecord {
@@ -2888,18 +2934,20 @@ class DesktopStateStorage {
       .map((line) => line.trim())
       .filter(Boolean);
 
-    const logs: ActivityLogRecord[] = [];
+    // 같은 id 가 여러 줄이면 나중 줄을 쓴다 — 고친 줄을 끝에 덧붙이는 길(appendActivityLogVersion)이 있다.
+    const byId = new Map<string, ActivityLogRecord>();
     for (const line of lines) {
       try {
         const parsed = normalizeActivityLogRecord(JSON.parse(line));
         if (parsed) {
-          logs.push(parsed);
+          byId.set(parsed.id, parsed);
         }
       } catch {
         continue;
       }
     }
 
+    const logs = [...byId.values()];
     logs.sort(compareIsoDesc);
     return logs.slice(0, MAX_ACTIVITY_LOGS);
   }

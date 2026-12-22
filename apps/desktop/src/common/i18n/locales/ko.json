@@ -4566,9 +4566,8 @@
       "aboutAuth": "접속과 인증은 Dolgate가 처리합니다",
       "on": "켜짐",
       "off": "꺼짐",
-      "summary": "연결된 앱 {{apps}} · 허용된 프로그램 {{allowed}} · 진행 중 {{running}}",
+      "summary": "연결된 앱 {{apps}} · 허용된 에이전트 {{allowed}} · 진행 중 {{running}}",
       "offHint": "에이전트가 Dolgate 호스트를 사용할 수 없습니다",
-      "pending": "승인 대기 {{count}}",
       "turnOff": "끄기",
       "turnOn": "켜기"
     },
@@ -4645,7 +4644,12 @@
       "journal_unavailable": "작업 기록을 쓸 수 없음",
       "sudo_password_required": "sudo 비밀번호 없음",
       "sudo_refused": "sudo 거부",
-      "shell_unavailable": "셸 없는 계정"
+      "shell_unavailable": "셸 없는 계정",
+      "connect_confirm": "연결 확인 대기",
+      "connection_denied": "연결 거부됨",
+      "host_blocked": "막은 호스트",
+      "host_restricted": "호스트 권한으로 막힘",
+      "interrupted": "앱이 꺼져 끊김"
     },
     "activity": {
       "clearFinished": "종료 기록 정리",
@@ -4690,14 +4694,18 @@
       "block": "차단",
       "forget": "기록 지우기",
       "state": {
-        "pending": "승인 대기",
+        "pending": "허용 대기",
         "blocked": "차단됨",
         "automatic": "자동 허용",
         "allowed": "허용됨"
       },
-      "title": "접근 권한",
-      "footer": "허용한 프로그램은 확인 없이 저장된 호스트에서 명령을 실행하고 파일을 주고받습니다.",
-      "hosts": "사용 중"
+      "title": "에이전트 허용",
+      "footer": "허용한 에이전트는 호스트 권한에 따라 명령을 실행하고 파일을 주고받습니다.",
+      "hosts": "사용 중",
+      "about": "에이전트 허용 설명",
+      "aboutList": "Dolgate MCP에 연결한 에이전트와 허용 상태를 보여 줍니다",
+      "aboutAllow": "처음 연결한 에이전트는 허용해야 씁니다. macOS·Windows에서 서명이 확인된 Claude·Codex 등은 자동으로 허용합니다",
+      "aboutLimit": "차단하면 Dolgate를 쓰지 못하고, 허용해도 호스트 권한 안에서만 씁니다"
     },
     "setup": {
       "refresh": "새로고침",
@@ -4738,7 +4746,11 @@
       "reveal": "브리지 위치 열기",
       "title": "에이전트 연결",
       "restartShort": "등록 후 새 대화를 시작하세요.",
-      "manualToggle": "직접 설정 (JSON · TOML · 명령줄)"
+      "manualToggle": "직접 설정 (JSON · TOML · 명령줄)",
+      "about": "에이전트 연결 설명",
+      "aboutRegister": "Claude·Codex 같은 AI 에이전트의 설정 파일에 Dolgate MCP를 등록합니다",
+      "aboutNewChat": "등록한 뒤 그 에이전트에서 새 대화를 시작하면 Dolgate를 쓸 수 있습니다",
+      "aboutManual": "목록에 없는 에이전트는 아래 직접 설정을 복사해 넣습니다"
     },
     "approval": {
       "title": "외부 에이전트 접근 요청",
@@ -4762,7 +4774,98 @@
       "submit": "확인"
     },
     "log": {
-      "connectAttempt": "{{agent}} 연결 시도 · {{host}}"
+      "connectAttempt": "{{agent}} 연결 시도 · {{host}}",
+      "operation": "{{agent}} · $t(mcp.operation.{{tool}}) · {{target}} · $t(mcp.status.{{state}})",
+      "operationReason": "{{agent}} · $t(mcp.operation.{{tool}}) · {{target}} · $t(mcp.status.{{state}}) · $t(mcp.reason.{{reason}})"
+    },
+    "tabs": {
+      "setup": "에이전트 연결",
+      "hosts": "호스트 권한",
+      "activity": "활동",
+      "waitingAllow": "허용 대기 {{count}}",
+      "waitingConfirm": "확인 대기 {{count}}"
+    },
+    "hosts": {
+      "about": "그룹에 정하면 아래 호스트가 따라갑니다. 내 다른 기기에도 같이 적용됩니다.",
+      "access": {
+        "allow": "허용",
+        "ask": "매번 확인",
+        "block": "막음"
+      },
+      "inherited": "위 그룹 따름",
+      "default": "기본값",
+      "follow": "따르기",
+      "reset": "기본값으로",
+      "search": "호스트나 그룹 검색",
+      "empty": "호스트가 없습니다.",
+      "noMatch": "맞는 호스트가 없습니다.",
+      "confirmMessage": "{{agent}}가 연결하려고 합니다",
+      "confirmHint": "매번 확인으로 정한 호스트라 연결할 때마다 허용이 필요합니다. 허용하면 연결이 끊길 때까지 그대로 씁니다.",
+      "allow": "허용",
+      "deny": "거부",
+      "changeFailed": "호스트 권한을 바꾸지 못했습니다. 다시 시도하세요."
+    },
+    "connect": {
+      "title": "{{host}}에 연결할까요?",
+      "message": "{{agent}}가 {{host}}에 연결하려고 합니다.",
+      "scope": "이 호스트는 매번 확인으로 정해져 있습니다. 허용하면 연결이 끊길 때까지 그대로 씁니다.",
+      "allow": "허용",
+      "deny": "거부"
+    },
+    "change": {
+      "kind": {
+        "create": "새로 만듦",
+        "update": "고침",
+        "delete": "지움"
+      },
+      "secretSet": "넣음",
+      "secretChanged": "바꿈",
+      "none": "없음",
+      "field": {
+        "kind": "종류",
+        "label": "이름",
+        "hostname": "호스트 이름",
+        "host": "호스트 이름",
+        "port": "포트",
+        "username": "사용자 이름",
+        "authType": "인증 방식",
+        "groupName": "그룹",
+        "tags": "태그",
+        "jumpHostId": "점프 호스트",
+        "jumpHostIds": "점프 호스트",
+        "env": "환경 변수",
+        "agentForwarding": "SSH 에이전트 포워딩",
+        "startupCommand": "시작 명령",
+        "terminalThemeId": "터미널 테마",
+        "credential": "저장된 인증 정보",
+        "password": "비밀번호",
+        "passphrase": "패스프레이즈",
+        "privateKey": "개인키",
+        "certificate": "SSH 인증서",
+        "domain": "도메인",
+        "command": "명령",
+        "keyword": "키워드",
+        "path": "경로",
+        "groups": "그룹",
+        "hosts": "호스트",
+        "credentials": "저장된 인증 정보",
+        "hostId": "호스트",
+        "transport": "전송 방식",
+        "mode": "모드",
+        "bindAddress": "Bind 주소",
+        "bindPort": "로컬 포트",
+        "targetHost": "대상 호스트",
+        "targetPort": "대상 포트",
+        "targetKind": "대상 종류",
+        "remoteHost": "원격 호스트",
+        "serviceName": "서비스",
+        "containerName": "컨테이너",
+        "containerId": "컨테이너 ID",
+        "containerRuntime": "컨테이너 런타임",
+        "networkName": "네트워크",
+        "devicePath": "장치 경로",
+        "baudRate": "통신 속도(baud)"
+      }
     }
   }
 }

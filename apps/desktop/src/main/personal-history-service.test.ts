@@ -258,6 +258,32 @@ describe("PersonalHistoryService — 올리기", () => {
     expect(bodies[0]!.device).toEqual({ id: "device-a", name: "device-a", platform: "darwin" });
   });
 
+  it("MCP 작업 줄은 받을 때와 끝날 때를 따로 올려, 먼저 나간 시작 줄 뒤에도 결과가 간다", async () => {
+    const server = new FakeHistoryServer();
+    const device = makeDevice(server, "device-a", { settings: { current: enabledSettings() } });
+    device.service.activate(device.directory);
+    await device.runTimers();
+
+    const started = line({
+      kind: "mcp-operation",
+      category: "mcp",
+      metadata: { operationId: "op", tool: "run_command", agent: "claude", hostId: "host-1", label: "box", status: "running", state: "queued", startedAt: 1 },
+    });
+    device.service.mirror(started);
+    await device.service.flushBeforeQuit(1000);
+    device.service.mirror({
+      ...started,
+      metadata: { ...(started.metadata as object), status: "closed", state: "succeeded", endedAt: 2 },
+      updatedAt: "2026-12-02T00:00:00.000Z",
+    });
+    await device.service.flushBeforeQuit(1000);
+
+    expect(server.bodies().map((body) => [body.phase, (body.record.metadata as { state: string }).state])).toEqual([
+      ["start", "queued"],
+      ["end", "succeeded"],
+    ]);
+  });
+
   it("꺼져 있거나 이 기기가 빠졌으면 올리지 않는다", async () => {
     const server = new FakeHistoryServer();
     const off = makeDevice(server, "device-a", { settings: { current: enabledSettings({ enabled: false }) } });

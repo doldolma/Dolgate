@@ -12,19 +12,19 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 const { browserWindowInstances } = vi.hoisted(() => ({
   browserWindowInstances: [] as Array<{
     loadedUrl: string | null;
     loadedFile: string | null;
     loadedFileQuery: Record<string, string> | null;
-    show: ReturnType<typeof vi.fn>;
-    focus: ReturnType<typeof vi.fn>;
-    close: ReturnType<typeof vi.fn>;
-    isDestroyed: ReturnType<typeof vi.fn>;
-    isMinimized: ReturnType<typeof vi.fn>;
-    restore: ReturnType<typeof vi.fn>;
+    show: Mock;
+    focus: Mock;
+    close: Mock;
+    isDestroyed: Mock;
+    isMinimized: Mock;
+    restore: Mock;
   }>,
 }));
 

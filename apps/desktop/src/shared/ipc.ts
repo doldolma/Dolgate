@@ -1449,7 +1449,7 @@ export interface PersonalHistoryState {
 }
 
 /** 팀 볼트 레코드의 종류 — 팀 동기화의 종류와 같다(앱 설정·개인 기록 설정은 팀에 없다). */
-export type TeamRecordKind = Exclude<SyncKind, "preferences" | "historySettings">;
+export type TeamRecordKind = Exclude<SyncKind, "preferences" | "historySettings" | "mcpHostRules">;
 
 /** 바뀐 것 묶음의 항목 하나 — 그 올리기가 고치거나 지운 레코드. */
 export interface TeamChangeItem {
@@ -2301,6 +2301,12 @@ export interface DesktopApi {
     onMcpRequestChanged?: (fn: () => void) => () => void;
     /** 요청 창: 내용에 맞는 높이를 알린다. */
     mcpRequestFit?: (height: number) => void;
+    /** MCP 호스트 권한 — 직접 정한 규칙(정하지 않은 호스트는 허용). */
+    mcpHostRules?: () => Promise<import('@shared').McpHostRuleRecord[]>;
+    /** 규칙을 정하거나(access) 지운다(null). 정한 뒤의 규칙 목록을 돌려준다. */
+    mcpSetHostRule?: (input: import('../common/external-mcp').McpHostRuleInput) => Promise<import('@shared').McpHostRuleRecord[]>;
+    /** 매번 확인에 MCP 화면에서 답한다. */
+    mcpConfirmAnswer?: (id: string, decision: 'allow' | 'deny') => Promise<void>;
     mcpJobs?: (action?: import('../common/external-mcp').McpControl) => Promise<import('../common/external-mcp').McpRow[]>;
     /** 배지·제목 표시줄용 요약. 설정 파일을 읽지 않아 변경 알림마다 불러도 된다. */
     mcpSummary?: () => Promise<import('../common/external-mcp').McpSummary | null>;

@@ -1028,6 +1028,11 @@ const stateStorage = {
   appendActivityLog: (
     record: Parameters<ReturnType<typeof getDesktopStateStorage>["appendActivityLog"]>[0]
   ) => getDesktopStateStorage().appendActivityLog(record),
+  appendActivityLogVersion: (
+    record: Parameters<ReturnType<typeof getDesktopStateStorage>["appendActivityLogVersion"]>[0]
+  ) => getDesktopStateStorage().appendActivityLogVersion(record),
+  listActivityLogsOfKind: (kind: string, limit: number) =>
+    getDesktopStateStorage().listActivityLogsOfKind(kind, limit),
   upsertActivityLog: (
     record: Parameters<ReturnType<typeof getDesktopStateStorage>["upsertActivityLog"]>[0]
   ) => getDesktopStateStorage().upsertActivityLog(record),
@@ -2835,6 +2840,16 @@ export class ActivityLogRepository {
 
   upsert(record: ActivityLogRecord): ActivityLogRecord {
     return this.notifyObserver(stateStorage.upsertActivityLog(record));
+  }
+
+  /** 줄을 넣거나 고치되 파일에는 그 줄만 덧붙인다(자주 고치는 줄용 — 파일 전체를 다시 쓰지 않는다). */
+  upsertAppend(record: ActivityLogRecord): ActivityLogRecord {
+    return this.notifyObserver(stateStorage.appendActivityLogVersion(record));
+  }
+
+  /** 한 종류의 줄만 최근 것부터 limit 개까지. */
+  listOfKind(kind: ActivityLogRecord['kind'] & string, limit: number): ActivityLogRecord[] {
+    return stateStorage.listActivityLogsOfKind(kind, limit);
   }
 
   /** 여러 줄을 한 번에 고쳐 쓴다(기록 파일은 한 번만 쓴다). */

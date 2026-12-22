@@ -261,12 +261,18 @@ func TestServiceReportsStructuredSFTPFailures(t *testing.T) {
 	}
 	remote := func(name string) string { return filepath.ToSlash(filepath.Join(rootPath, name)) }
 
+	// 파일 아래 경로. 리눅스·macOS 의 서버는 SSH_FX_FAILURE 에 원인 문장("not a directory")만 싣는다 — 다시
+	// 보는 Stat 도 실패하므로 문장 판정만 이것을 not_a_directory 로 가른다. 이 테스트 서버는 테스트를 돌리는
+	// 컴퓨터의 파일 시스템을 그대로 쓰는데, Windows 는 이 경우 "경로 없음"(ERROR_PATH_NOT_FOUND)으로 답해
+	// 서버가 SSH_FX_NO_SUCH_FILE 을 보낸다 — 그 답의 올바른 판정은 not_found 다.
+	underFile := "not_a_directory"
+	if runtime.GOOS == "windows" {
+		underFile = "not_found"
+	}
 	for _, tc := range []struct{ path, code string }{
 		{remote("missing"), "not_found"},
 		{remote("file.txt"), "not_a_directory"},
-		// 서버가 SSH_FX_FAILURE 에 원인 문장("not a directory")만 싣는다. 다시 보는 Stat 도 실패하므로 문장
-		// 판정만 이것을 not_a_directory 로 가른다.
-		{remote("file.txt/sub"), "not_a_directory"},
+		{remote("file.txt/sub"), underFile},
 	} {
 		if err := service.List("endpoint-1", "req-list", protocol.SFTPListPayload{Path: tc.path}); err != nil {
 			t.Fatalf("list %s returned %v, want an sftpError event", tc.path, err)

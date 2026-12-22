@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsconst"
+	"tailscale.com/tsnet"
 	"tailscale.com/types/empty"
 	"tailscale.com/types/key"
 )
@@ -206,6 +208,48 @@ func TestUpFailsIfTheBackendNeverReports(t *testing.T) {
 
 	if err := node.awaitBackendReady(ctx, client); err == nil {
 		t.Fatal("awaitBackendReady() error = nil, want a timeout")
+	}
+}
+
+// 실기기에서 잡은 것: 잘못된 auth key 로 연결하면 백엔드가 NoState 에 머문 채 로그인 실패만 버스로
+// 알려, 등록 단계는 ✗ 인데 연결은 "연결 중" 에서 멈췄다. 기다려도 풀리지 않으니 곧바로 거부로 끝낸다.
+func TestUpStopsWaitingWhenTheLoginIsRejected(t *testing.T) {
+	const key = "tskey-auth-kQ1w2e3r4t5CNTRL-a1b2c3d4e5f6g7h8i9j0"
+	node := &tsnetNode{server: &tsnet.Server{AuthKey: key}}
+	node.setBusLoginError("invalid key: API key " + key + " does not exist")
+	client := &fakeLocalClient{states: []string{"NoState"}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	err := node.awaitBackendReady(ctx, client)
+
+	if !errors.Is(err, ErrLoginRejected) {
+		t.Fatalf("awaitBackendReady() error = %v, want ErrLoginRejected", err)
+	}
+	if !strings.Contains(err.Error(), "invalid key") {
+		t.Errorf("error = %q, want the reason the control plane gave", err)
+	}
+	// 키는 화면·로그로 올라가므로 가린다.
+	if strings.Contains(err.Error(), key) {
+		t.Errorf("error = %q, carries the auth key", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Errorf("took %v, want it to stop at once", elapsed)
+	}
+}
+
+// 상태가 NoState 를 벗어났으면 여기서는 끝내지 않는다 — 거부 판정은 연결 직전 검사(BlockedReason)와
+// 설정 화면이 한다. 이 함수가 더 엄해지면 인증을 기다려야 하는 설정 화면이 링크를 못 낸다.
+func TestUpLeavesTheVerdictToTheGateOnceTheBackendReports(t *testing.T) {
+	node := &tsnetNode{}
+	node.setBusLoginError("invalid key: API key does not exist")
+	client := &fakeLocalClient{states: []string{"NeedsLogin"}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := node.awaitBackendReady(ctx, client); err != nil {
+		t.Fatalf("awaitBackendReady() error = %v, want nil", err)
 	}
 }
 

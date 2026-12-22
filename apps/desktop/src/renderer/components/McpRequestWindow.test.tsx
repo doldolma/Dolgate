@@ -123,3 +123,22 @@ it("asks for the sudo password with the command it will run and sends only what 
   fireEvent.click(screen.getByRole("button", { name: "취소" }));
   expect(m.answer).toHaveBeenLastCalledWith("s2", null);
 });
+
+it("asks whether an agent may connect to an ask-each-time host and answers allow or deny", async () => {
+  m.current = { kind: "connect", id: "c1", host: "prod-db", program: "2DC432GLL2/codex" };
+  render(<McpRequestWindow />);
+  expect(
+    await screen.findByRole("heading", { name: "prod-db에 연결할까요?" }),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Codex가 prod-db에 연결하려고 합니다.")).toBeInTheDocument();
+  expect(screen.getByText(/연결이 끊길 때까지/)).toBeInTheDocument();
+  // 다른 곳에서 치던 Enter 로 허용되지 않게 '허용' 에는 처음부터 초점을 두지 않는다.
+  expect(screen.getByRole("button", { name: "허용" })).not.toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "거부" }));
+  expect(m.answer).toHaveBeenCalledWith("c1", { kind: "connect", decision: "deny" });
+  fireEvent.click(screen.getByRole("button", { name: "허용" }));
+  expect(m.answer).toHaveBeenCalledWith("c1", { kind: "connect", decision: "allow" });
+  // Escape 는 답하지 않고 닫는다(MCP 화면에서 답할 수 있게 남는다).
+  fireEvent.keyDown(screen.getByRole("button", { name: "허용" }), { key: "Escape" });
+  expect(m.answer).toHaveBeenLastCalledWith("c1", null);
+});

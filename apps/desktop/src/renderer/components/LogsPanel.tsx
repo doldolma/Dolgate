@@ -1128,6 +1128,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                 <option value="all">All</option>
                 <option value="session">Session</option>
                 <option value="audit">Audit</option>
+                <option value="mcp">MCP</option>
               </SelectField>
             </label>
 

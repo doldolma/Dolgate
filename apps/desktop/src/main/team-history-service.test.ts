@@ -144,6 +144,24 @@ describe("TeamHistoryService mirroring", () => {
     await runTimers();
     expect(sentBodies().map(b=>b.record.id)).toEqual(["start","end"]);
   });
+  it("sends the start and the end of an MCP job on a team host as separate lines", async () => {
+    const { service, runTimers, sentBodies } = createHarness();
+    service.activate(tempScope());
+    const job = (status: string, state: string) => ({
+      ...auditRecord("mcp-op", { operationId: "op", hostId: "team-host", status, state }),
+      category: "mcp" as const,
+      kind: "mcp-operation" as const,
+    });
+    service.mirror(job("running", "queued"));
+    await runTimers();
+    service.mirror({ ...job("closed", "succeeded"), updatedAt: "2026-10-21T01:00:09.000Z" });
+    await runTimers();
+    expect(sentBodies().map((body) => [body.phase, (body.record.metadata as { state: string }).state])).toEqual([
+      ["start", "queued"],
+      ["end", "succeeded"],
+    ]);
+  });
+
   it("retains the original team for the end line while teams are hidden", async () => {
     let visible = true;
     const { service, runTimers, sentBodies } = createHarness({ open: () => visible });

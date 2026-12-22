@@ -144,6 +144,10 @@ export function buildSettingsBridge(
       ipcRenderer.invoke(ipcChannels.settings.mcpRequestCurrent),
     mcpRequestAnswer: (id, answer) =>
       ipcRenderer.invoke(ipcChannels.settings.mcpRequestAnswer, id, answer),
+    mcpHostRules: () => ipcRenderer.invoke(ipcChannels.settings.mcpHostRules),
+    mcpSetHostRule: (input) => ipcRenderer.invoke(ipcChannels.settings.mcpSetHostRule, input),
+    mcpConfirmAnswer: (id, decision) =>
+      ipcRenderer.invoke(ipcChannels.settings.mcpConfirmAnswer, id, decision),
     onMcpRequestChanged: (fn) => {
       const receive = () => fn();
       ipcRenderer.on(ipcChannels.settings.mcpRequestChanged, receive);

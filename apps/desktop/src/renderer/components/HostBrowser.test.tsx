@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import {
   buildVisibleGroups,
   collectGroupPaths,
@@ -302,11 +302,11 @@ interface RenderBrowserOptions {
   activityLogs?: ActivityLogRecord[];
   savedWorkspaces?: SavedWorkspaceRecord[];
   workspaceActivityLogs?: ActivityLogRecord[];
-  onOpenSavedWorkspace?: ReturnType<typeof vi.fn>;
-  onRenameSavedWorkspace?: ReturnType<typeof vi.fn>;
-  onDuplicateSavedWorkspace?: ReturnType<typeof vi.fn>;
-  onSetSavedWorkspaceFavorite?: ReturnType<typeof vi.fn>;
-  onRemoveSavedWorkspace?: ReturnType<typeof vi.fn>;
+  onOpenSavedWorkspace?: Mock;
+  onRenameSavedWorkspace?: Mock;
+  onDuplicateSavedWorkspace?: Mock;
+  onSetSavedWorkspaceFavorite?: Mock;
+  onRemoveSavedWorkspace?: Mock;
   canSelectHost?: (
     hostId: string,
     options?: { reason?: "click" | "menu" },
@@ -315,38 +315,38 @@ interface RenderBrowserOptions {
     proceed: () => void,
     options?: { reason?: "click" | "menu" },
   ) => void;
-  onClearHostSelection?: ReturnType<typeof vi.fn>;
-  onSelectHost?: ReturnType<typeof vi.fn>;
-  onDuplicateHosts?: ReturnType<typeof vi.fn>;
-  onRemoveGroup?: ReturnType<typeof vi.fn>;
-  onMoveGroup?: ReturnType<typeof vi.fn>;
-  onReorderGroup?: ReturnType<typeof vi.fn>;
-  onRenameGroup?: ReturnType<typeof vi.fn>;
-  onMoveHostToGroup?: ReturnType<typeof vi.fn>;
-  onMoveSavedWorkspaceToGroup?: ReturnType<typeof vi.fn>;
-  onRemoveHosts?: ReturnType<typeof vi.fn>;
-  onRemoveSecrets?: ReturnType<typeof vi.fn>;
-  onConnectHost?: ReturnType<typeof vi.fn>;
-  onOpenHostInNewWindow?: ReturnType<typeof vi.fn>;
-  onConnectHostTmux?: ReturnType<typeof vi.fn>;
-  onOpenHostContainers?: ReturnType<typeof vi.fn>;
-  onOpenSftp?: ReturnType<typeof vi.fn>;
-  onActivateSftp?: ReturnType<typeof vi.fn>;
-  onActivateContainers?: ReturnType<typeof vi.fn>;
-  onOpenSettingsSection?: ReturnType<typeof vi.fn>;
-  onQuickConnectSsh?: ReturnType<typeof vi.fn>;
-  onSelectSection?: ReturnType<typeof vi.fn>;
-  onNavigateGroup?: ReturnType<typeof vi.fn>;
-  onHostViewModeChange?: ReturnType<typeof vi.fn>;
-  onOpenLocalTerminal?: ReturnType<typeof vi.fn>;
-  onCreateHost?: ReturnType<typeof vi.fn>;
-  onOpenDolgateImport?: ReturnType<typeof vi.fn>;
-  onOpenAwsImport?: ReturnType<typeof vi.fn>;
-  onOpenOpenSshImport?: ReturnType<typeof vi.fn>;
-  onOpenXshellImport?: ReturnType<typeof vi.fn>;
-  onOpenTermiusImport?: ReturnType<typeof vi.fn>;
-  onOpenWarpgateImport?: ReturnType<typeof vi.fn>;
-  onExportAssets?: ReturnType<typeof vi.fn>;
+  onClearHostSelection?: Mock;
+  onSelectHost?: Mock;
+  onDuplicateHosts?: Mock;
+  onRemoveGroup?: Mock;
+  onMoveGroup?: Mock;
+  onReorderGroup?: Mock;
+  onRenameGroup?: Mock;
+  onMoveHostToGroup?: Mock;
+  onMoveSavedWorkspaceToGroup?: Mock;
+  onRemoveHosts?: Mock;
+  onRemoveSecrets?: Mock;
+  onConnectHost?: Mock;
+  onOpenHostInNewWindow?: Mock;
+  onConnectHostTmux?: Mock;
+  onOpenHostContainers?: Mock;
+  onOpenSftp?: Mock;
+  onActivateSftp?: Mock;
+  onActivateContainers?: Mock;
+  onOpenSettingsSection?: Mock;
+  onQuickConnectSsh?: Mock;
+  onSelectSection?: Mock;
+  onNavigateGroup?: Mock;
+  onHostViewModeChange?: Mock;
+  onOpenLocalTerminal?: Mock;
+  onCreateHost?: Mock;
+  onOpenDolgateImport?: Mock;
+  onOpenAwsImport?: Mock;
+  onOpenOpenSshImport?: Mock;
+  onOpenXshellImport?: Mock;
+  onOpenTermiusImport?: Mock;
+  onOpenWarpgateImport?: Mock;
+  onExportAssets?: Mock;
 }
 
 function renderBrowser({

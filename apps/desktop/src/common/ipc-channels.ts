@@ -291,6 +291,10 @@ export const ipcChannels = {
     mcpRequestAnswer: 'settings:mcp-request-answer',
     mcpRequestChanged: 'settings:mcp-request-changed',
     mcpRequestFit: 'settings:mcp-request-fit',
+    /** MCP 호스트 권한: 규칙 목록·정하기, 매번 확인에 MCP 화면에서 답하기. */
+    mcpHostRules: 'settings:mcp-host-rules',
+    mcpSetHostRule: 'settings:mcp-set-host-rule',
+    mcpConfirmAnswer: 'settings:mcp-confirm-answer',
     mcp: 'settings:external-mcp',
     get: 'settings:get',
     update: 'settings:update'

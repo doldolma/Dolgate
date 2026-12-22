@@ -3,6 +3,7 @@ package tailnetservice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 
@@ -19,6 +20,7 @@ type dialNode struct {
 	purges  int
 	logouts int
 	dialErr error
+	upErr   error
 	status  tailnet.Status
 	conns   []*fakeConn
 }
@@ -33,7 +35,7 @@ func (n *dialNode) Dial(context.Context, string, string) (net.Conn, error) {
 	return conn, nil
 }
 
-func (n *dialNode) Up(context.Context) error { n.ups += 1; return nil }
+func (n *dialNode) Up(context.Context) error { n.ups += 1; return n.upErr }
 func (n *dialNode) Status(context.Context) (tailnet.Status, error) {
 	if n.status.State == "" {
 		return tailnet.Status{State: tailnet.StateRunning, Online: true}, nil
@@ -287,6 +289,30 @@ func TestTailnetDialRefusesANodeThatStillNeedsAuth(t *testing.T) {
 		if leased := leaseCount(instance, "corp"); leased != 0 {
 			t.Errorf("state %s: leases = %d after a refused dial, want 0", testCase.state, leased)
 		}
+	}
+}
+
+// 노드를 올리는 중에 로그인이 거부되면(잘못된 auth key) 기다리지 않고 그 이유로 끝낸다 — 연결 직전
+// 검사에서 알게 된 것과 같은 오류여야 화면이 같은 안내를 한다.
+func TestTailnetDialStopsWhenTheLoginIsRejectedWhileComingUp(t *testing.T) {
+	node := &dialNode{upErr: fmt.Errorf("%w: invalid key: API key does not exist", tailnet.ErrLoginRejected)}
+	instance := newDialRuntime(t, node)
+
+	dial, _ := instance.tailnetDial(TailnetRoute{ID: "corp"})
+	_, err := dial(context.Background(), "tcp", "server:22")
+
+	if !errors.Is(err, ErrTailnetLoginRejected) {
+		t.Fatalf("dial() error = %v, want ErrTailnetLoginRejected", err)
+	}
+	if node.dials != 0 {
+		t.Errorf("dialled the target anyway")
+	}
+	if leased := leaseCount(instance, "corp"); leased != 0 {
+		t.Errorf("leases = %d after a refused dial, want 0", leased)
+	}
+	// 포워드처럼 미리 준비하는 경로도 같다.
+	if err := instance.prepareRoute(context.Background(), TailnetRoute{ID: "corp"}); !errors.Is(err, ErrTailnetLoginRejected) {
+		t.Errorf("prepareRoute() error = %v, want ErrTailnetLoginRejected", err)
 	}
 }
 

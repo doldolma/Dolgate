@@ -76,14 +76,15 @@ export function useMcpSummary(enabled = true): McpSummary | null {
   );
 }
 
-export type McpTab = "activity" | "agents" | "setup";
+/** MCP 화면의 탭: 에이전트 연결(등록과 에이전트 허용, 처음 보이는 탭) · 호스트 권한 · 활동. */
+export type McpTab = "setup" | "hosts" | "activity";
 export interface McpView {
   tab: McpTab;
   /** 활동에서 고른 호스트. 빈 값이면 전체 활동. */
   host: string;
 }
 
-let view: McpView = { tab: "activity", host: "" };
+let view: McpView = { tab: "setup", host: "" };
 const viewListeners = new Set<() => void>();
 
 export function showMcpView(next: Partial<McpView>) {

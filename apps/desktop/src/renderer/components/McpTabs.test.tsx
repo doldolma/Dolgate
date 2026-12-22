@@ -418,3 +418,78 @@ it("shows saved-data operations in the full list without a host chip", async () 
   expect(screen.getByText("db tunnel 포트포워딩 시작")).toBeInTheDocument();
   expect(screen.getByText("스니펫 저장")).toBeInTheDocument();
 });
+
+it("저장 데이터 작업은 새로 만들었는지 고쳤는지 보이고, 펼치면 바꾼 칸을 전·후로 보인다(비밀값은 값 없이)", async () => {
+  jobs.mockResolvedValue([
+    row({
+      id: "c",
+      host: "",
+      label: "deploy",
+      name: "snippet_save",
+      done: true,
+      state: "succeeded",
+      change: "update",
+      changes: [{ field: "command", before: "make deploy", after: "make all" }],
+    }),
+    row({
+      id: "d",
+      host: "",
+      label: "db",
+      name: "save_host",
+      done: true,
+      state: "succeeded",
+      change: "create",
+      changes: [
+        { field: "hostname", after: "db.internal" },
+        { field: "password", secret: true },
+      ],
+    }),
+    row({
+      id: "e",
+      host: "",
+      label: "old",
+      name: "snippet_delete",
+      done: true,
+      state: "succeeded",
+      change: "delete",
+      changes: [{ field: "command", before: "uptime" }],
+    }),
+  ]);
+  render(<McpTabs />);
+  expect(await screen.findByText("스니펫 저장 · 고침")).toBeInTheDocument();
+  expect(screen.getByText("호스트 저장 · 새로 만듦")).toBeInTheDocument();
+  // 지우기는 작업 이름이 이미 말한다.
+  expect(screen.getByText("스니펫 삭제")).toBeInTheDocument();
+
+  await expand(/스니펫 저장 · 고침/);
+  expect(screen.getByText("명령")).toBeInTheDocument();
+  expect(screen.getByText("make deploy → make all")).toBeInTheDocument();
+  await expand(/호스트 저장 · 새로 만듦/);
+  expect(screen.getByText("호스트 이름")).toBeInTheDocument();
+  expect(screen.getByText("db.internal")).toBeInTheDocument();
+  expect(screen.getByText("비밀번호")).toBeInTheDocument();
+  expect(screen.getByText("넣음")).toBeInTheDocument();
+  await expand(/스니펫 삭제/);
+  expect(screen.getByText("uptime")).toBeInTheDocument();
+});
+
+it("앱이 꺼져 끝을 모르는 지난 기록은 이유를 보이고 걸린 시간은 적지 않는다", async () => {
+  jobs.mockResolvedValue([
+    row({
+      id: "p",
+      command: "uptime",
+      done: true,
+      state: "unknown",
+      reason: "interrupted",
+      start: Date.now() - 60_000,
+      end: Date.now() - 60_000,
+      past: true,
+    }),
+  ]);
+  render(<McpTabs />);
+  await expand(/\$ uptime/);
+  expect(screen.getByText("앱이 꺼져 끊김")).toBeInTheDocument();
+  expect(screen.queryByText(/초$/)).toBeNull();
+  // 지난 기록에는 출력이 없다 — 출력 단추를 두지 않는다.
+  expect(screen.queryByRole("button", { name: /출력/ })).toBeNull();
+});

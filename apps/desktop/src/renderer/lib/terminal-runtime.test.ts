@@ -729,8 +729,9 @@ describe('terminal-runtime', () => {
       onContextLoss: vi.fn(() => contextLossDisposable),
       clearTextureAtlas: vi.fn()
     };
+    // new 로 만드는 가짜라 화살표 함수가 아니라 function 이어야 한다(vitest 4 는 생성자로 부른다).
     const loadWebglAddonModule = vi.fn().mockResolvedValue({
-      WebglAddon: vi.fn(() => webglAddon)
+      WebglAddon: vi.fn(function () { return webglAddon; })
     });
 
     const runtime = createTerminalRuntime({
@@ -836,7 +837,7 @@ describe('terminal-runtime', () => {
         })) as never,
         createUnicode11Addon: (() => ({ activate: vi.fn(), dispose: vi.fn() })) as never,
         loadWebglAddonModule: vi.fn().mockResolvedValue({
-          WebglAddon: vi.fn(() => webglAddon)
+          WebglAddon: vi.fn(function () { return webglAddon; })
         }),
         logger,
         openExternal: vi.fn()
@@ -885,7 +886,7 @@ describe('terminal-runtime', () => {
         })) as never,
         createUnicode11Addon: (() => ({ activate: vi.fn(), dispose: vi.fn() })) as never,
         loadWebglAddonModule: vi.fn().mockResolvedValue({
-          WebglAddon: vi.fn(() => webglAddon)
+          WebglAddon: vi.fn(function () { return webglAddon; })
         }),
         readDevicePixelRatio: () => devicePixelRatio,
         openExternal: vi.fn()
@@ -932,7 +933,7 @@ describe('terminal-runtime', () => {
         })) as never,
         createUnicode11Addon: (() => ({ activate: vi.fn(), dispose: vi.fn() })) as never,
         loadWebglAddonModule: vi.fn().mockResolvedValue({
-          WebglAddon: vi.fn(() => webglAddon)
+          WebglAddon: vi.fn(function () { return webglAddon; })
         }),
         readDevicePixelRatio: () => devicePixelRatio,
         openExternal: vi.fn()

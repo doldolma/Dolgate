@@ -86,7 +86,8 @@ export type SyncKind =
   | 'snippets'
   | 'workspaces'
   | 'tailnets'
-  | 'historySettings';
+  | 'historySettings'
+  | 'mcpHostRules';
 
 // 서버는 payload를 해석하지 않고 암호문 그대로 저장한다.
 export interface SyncRecord {
@@ -117,6 +118,11 @@ export interface SyncPayloadV2 {
    * 폰은 다루지 않으므로 선택 칸이다(부분 push 에서 빈 것과 같다).
    */
   historySettings?: SyncRecord[];
+  /**
+   * MCP 호스트 권한(규칙 하나가 레코드 하나: McpHostRuleRecord). 데스크톱만 다룬다 — 폰과 옛 데스크톱은 이 종류를 읽지도
+   * 올리지도 않는다(historySettings 와 같은 방식). 서버는 종류를 따로 가리지 않는다.
+   */
+  mcpHostRules?: SyncRecord[];
 }
 
 export interface ServerInfoResponse {

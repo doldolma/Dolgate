@@ -8,6 +8,7 @@ import type {
 import type { ActivityLogRepository } from "./database";
 import { t } from "./i18n";
 import type { SessionReplayService } from "./session-replay-service";
+import { isOperationMetadata, operationLogRecord } from "./external-mcp/operation-log";
 
 /** 수명 줄마다 끝나지 않은 상태. 앱이 꺼지면 줄이 이대로 남는다. */
 const OPEN_STATUSES: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -20,7 +21,7 @@ const OPEN_STATUSES: Readonly<Record<string, ReadonlySet<string>>> = {
 type Metadata = Record<string, unknown>;
 
 /**
- * 앱이 꺼져(강제 종료·멈춤·전원) 끝을 적지 못한 연결 줄(접속·포워딩·SFTP·컨테이너)을 닫는다. 계정의 기록이 열릴 때
+ * 앱이 꺼져(강제 종료·멈춤·전원) 끝을 적지 못한 연결 줄(접속·포워딩·SFTP·컨테이너)과 MCP 작업 줄을 닫는다. 계정의 기록이 열릴 때
  * 부른다 — 그 계정의 팀 기록도 연 뒤에. 보통 쓰기 길로 쓰므로 팀 호스트의 줄이면 팀 기록에도 끝이 간다.
  *
  * - 이 실행보다 먼저 시작한 줄만 닫는다. 계정 없이 쓰다 로그인하면 지금 살아 있는 세션 줄도 계정 쪽으로 옮겨 온다.
@@ -38,6 +39,28 @@ export function closeInterruptedSessions(options: {
   const updates: ActivityLogRecord[] = [];
   let recoveredRecordings = 0;
   for (const record of options.logs.list()) {
+    // MCP 작업 줄: 끝을 적기 전에 앱이 꺼졌다 — 결과를 모른다. 끝 시각도 모르므로 비워 둔다.
+    if (record.kind === "mcp-operation") {
+      const metadata = record.metadata;
+      if (
+        !isOperationMetadata(metadata) ||
+        metadata.status !== "running" ||
+        metadata.startedAt >= options.startedBeforeMs
+      )
+        continue;
+      const agent = record.messageParams?.agent;
+      updates.push({
+        ...operationLogRecord(
+          { ...metadata, status: "error", state: "unknown", reason: "interrupted" },
+          typeof agent === "string" ? agent : metadata.agent,
+          new Date().toISOString(),
+        ),
+        // 같은 줄을 고친다.
+        id: record.id,
+        createdAt: record.createdAt,
+      });
+      continue;
+    }
     const open = record.kind ? OPEN_STATUSES[record.kind] : undefined;
     const metadata = record.metadata;
     if (!open || !metadata || typeof metadata.status !== "string" || !open.has(metadata.status)) {

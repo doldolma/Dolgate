@@ -1730,6 +1730,97 @@ describe("서비스", () => {
     }
   });
 
+  it("앱을 다시 켜기 전의 기록(로그)도 오래된 것부터 앞에 보이고, 정리하면 숨는다(로그에는 남는다)", () => {
+    const { service: started, backend } = start({ enabled: true, agents: [] });
+    service = started;
+    const entries = [
+      {
+        operationId: "old-2",
+        tool: "snippet_save",
+        agent: "codex",
+        label: "deploy",
+        vaultId: "personal",
+        status: "closed",
+        state: "succeeded",
+        startedAt: 2000,
+        endedAt: 2100,
+        change: "update",
+        changes: [{ field: "command", before: "a", after: "b" }],
+      },
+      {
+        operationId: "old-1",
+        tool: "run_command",
+        agent: "claude",
+        host: "stamp-a",
+        hostId: "a",
+        label: "host-a",
+        vaultId: "personal",
+        status: "running",
+        state: "queued",
+        command: "uptime",
+        startedAt: 1000,
+      },
+      // 지금 그 호스트가 다른 볼트에 있다 — 지금 기록과 같이 보이지 않는다.
+      {
+        operationId: "moved",
+        tool: "run_command",
+        agent: "claude",
+        host: "stamp-b",
+        hostId: "b",
+        label: "host-b",
+        vaultId: "team-1",
+        status: "closed",
+        state: "succeeded",
+        startedAt: 1500,
+        endedAt: 1600,
+      },
+    ];
+    Object.assign(backend, { pastOperations: () => entries });
+    const rows = service.jobs({ type: "detail", id: "" });
+    expect(rows.map((row) => [row.id, row.state, row.reason, row.past])).toEqual([
+      // 끝을 적기 전에 앱이 꺼졌다 — 결과를 모른다.
+      ["old-1", "unknown", "interrupted", true],
+      ["old-2", "succeeded", undefined, true],
+    ]);
+    expect(rows[0]).toMatchObject({ name: "run_command", host: "stamp-a", label: "host-a", command: "uptime", done: true });
+    expect(rows[0].stdout).toBeUndefined();
+    expect(rows[1]).toMatchObject({
+      name: "snippet_save",
+      host: "",
+      change: "update",
+      changes: [{ field: "command", before: "a", after: "b" }],
+    });
+    expect(service.jobs({ type: "clearFinished" })).toEqual([]);
+    // 정리한 때는 계정마다 기억한다(다시 켜도 숨는다).
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, "external-mcp.json"), "utf8"));
+    expect(Object.values(saved.cleared)).toEqual([expect.any(Number)]);
+    // 정리한 뒤의 기록은 보인다.
+    entries.push({ ...entries[1], operationId: "later", startedAt: Date.now() + 1000, status: "closed", state: "succeeded" });
+    expect(service.jobs().map((row) => row.id)).toEqual(["later"]);
+  });
+
+  it("호스트 권한으로 받지 않은 명령은 실행하지 않았으니 활동에 출력 칸이 없다", async () => {
+    peerScript({ team: "2DC432GLL2", id: "codex", productPath: true });
+    const { service: started, backend } = start({ enabled: true, agents: [] });
+    service = started;
+    Object.assign(backend, {
+      admit: () => {
+        throw new Fault("host_blocked");
+      },
+    });
+    const client = await connect(service.socketPath);
+    try {
+      expect(
+        await client.send("run_command", { hostId: "a", requestId: "r1", command: "uptime" }),
+      ).toMatchObject({ state: "failed", reason: "host_blocked" });
+      const [row] = service.jobs({ type: "detail", id: "" });
+      expect(row).toMatchObject({ command: "uptime", state: "failed", reason: "host_blocked" });
+      expect(row.outputBytes).toBeUndefined();
+    } finally {
+      client.close();
+    }
+  });
+
   it("출력은 보고 있는 호스트의 것만, 화면이 아직 갖지 않은 것만 보낸다", async () => {
     peerScript({ team: "2DC432GLL2", id: "codex", productPath: true });
     const { service } = start({ enabled: true, agents: [] }, async (j) => ({

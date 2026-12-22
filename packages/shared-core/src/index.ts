@@ -10,6 +10,7 @@ export * from "./port-forward-draft";
 export * from "./host-draft";
 export * from "./saved-credentials";
 export * from "./host-removal";
+export * from "./mcp-host-access";
 export * from "./aws-key-rejection";
 export * from "./aws-ssm-attempt";
 export * from "./aws-ws-proxy";

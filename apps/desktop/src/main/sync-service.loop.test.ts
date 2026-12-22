@@ -629,3 +629,59 @@ describe("데스크톱 개인 볼트 동기화", () => {
     });
   });
 });
+
+// MCP 호스트 권한 — 사람마다 다른 설정이라 호스트 레코드가 아니라 개인 볼트의 따로 된 종류(mcpHostRules)로 오간다.
+describe("MCP 호스트 권한 동기화", () => {
+  const RULE = { id: "host:h1", target: "host", targetId: "h1", access: "ask", updatedAt: T1 } as const;
+
+  it("정한 규칙을 올리고, 다른 기기가 고치거나 지운 규칙을 받는다", async () => {
+    const h = await createHarness();
+    h.storage.updateState((state) => {
+      state.data.hosts = [host("box", T1)];
+      state.settings.mcpHostRules = [{ ...RULE }];
+    });
+    await h.service.bootstrap();
+    const { decodeEncryptedPayload } = await import("./sync-service");
+    const uploaded = h.server.personal(CONTEXT.userId, "mcpHostRules", "host:h1")!;
+    expect(decodeEncryptedPayload(uploaded.encrypted_payload, CONTEXT.vaultKeyBase64)).toEqual(RULE);
+
+    const blocked = { ...RULE, access: "block", updatedAt: T2 };
+    h.server.writePersonal(CONTEXT.userId, "mcpHostRules", h.record(blocked));
+    await h.service.bootstrap();
+    expect(h.storage.getState().settings.mcpHostRules).toEqual([{ ...RULE, access: "block", updatedAt: T2 }]);
+
+    // 모르는 단계(다른 버전이 만든 것)는 없는 것으로 둔다.
+    h.server.writePersonal(CONTEXT.userId, "mcpHostRules", h.record({ ...RULE, access: "sometimes", updatedAt: T3 } as never));
+    await h.service.bootstrap();
+    h.service.pause();
+    expect(h.storage.getState().settings.mcpHostRules).toEqual([]);
+  });
+
+  it("다른 기기가 지운 호스트의 규칙은 지우고, 그 지움을 올린다", async () => {
+    const h = await createHarness();
+    h.storage.updateState((state) => {
+      state.data.hosts = [host("box", T1)];
+      state.settings.mcpHostRules = [{ ...RULE }];
+    });
+    await h.service.bootstrap();
+    h.server.writePersonal(CONTEXT.userId, "hosts", h.record(host("box", T2), T2));
+
+    await h.service.bootstrap();
+    await h.service.bootstrap();
+    h.service.pause();
+
+    expect(h.localHost()).toBeNull();
+    expect(h.storage.getState().settings.mcpHostRules).toEqual([]);
+    expect(h.server.personal(CONTEXT.userId, "mcpHostRules", "host:h1")?.deleted_at).toBeTruthy();
+  });
+
+  it("로그아웃하면 규칙도 비운다 — 다음에 들어온 계정에 남지 않게", async () => {
+    const h = await createHarness();
+    h.storage.updateState((state) => {
+      state.settings.mcpHostRules = [{ ...RULE }];
+    });
+    await h.service.purgeSyncedCache();
+    expect(h.storage.getState().settings.mcpHostRules).toEqual([]);
+  });
+});
+

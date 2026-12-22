@@ -1,3 +1,4 @@
+import type { McpHostRuleStore } from "../mcp-host-rules";
 import type {
   AppSettings,
   AwsSftpDiagnosticDetails,
@@ -146,6 +147,8 @@ export interface MainIpcContext {
   activityLogs: ActivityLogRepository;
   secretMetadata: SecretMetadataRepository;
   syncOutbox: SyncOutboxRepository;
+  /** MCP 호스트 권한 규칙(개인 설정). 없으면 규칙이 없는 것(모두 허용)으로 본다. */
+  mcpHostRules?: McpHostRuleStore;
   secretStore: SecretStore;
   awsService: AwsService;
   awsSsmTunnelService: AwsSsmTunnelService;

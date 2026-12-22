@@ -4,6 +4,7 @@ import type {
   McpConnectionEnded,
   McpConnectionRequest,
   McpConnectionState,
+  McpHostRuleInput,
   McpRequestAnswer,
   McpRequestItem,
   McpRow,
@@ -66,6 +67,16 @@ export const subscribeMcpRequest = (fn: () => void) =>
   api()?.onMcpRequestChanged?.(fn);
 export const fitMcpRequestWindow = (height: number) =>
   api()?.mcpRequestFit?.(height);
+
+/** MCP 호스트 권한 — 직접 정한 규칙(정하지 않은 호스트는 허용). */
+export const readMcpHostRules = async () =>
+  (await api()?.mcpHostRules?.()) ?? [];
+/** 규칙을 정하거나(access) 지운다(null). 정한 뒤의 규칙 목록을 돌려준다. */
+export const setMcpHostRule = async (input: McpHostRuleInput) =>
+  (await api()?.mcpSetHostRule?.(input)) ?? [];
+/** 매번 확인에 MCP 화면에서 답한다. */
+export const answerMcpConfirm = (id: string, decision: "allow" | "deny") =>
+  api()?.mcpConfirmAnswer?.(id, decision);
 
 /** 수동 등록용 설정 파일 저장. 저장 창은 메인이 띄우고 내용도 메인이 만든다. */
 export async function saveMcpConfig(

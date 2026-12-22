@@ -72,14 +72,17 @@ export type PortForwardStatus = 'stopped' | 'starting' | 'running' | 'error';
 export type DnsOverrideStatus = 'inactive' | 'active';
 export type KnownHostTrustStatus = 'trusted' | 'untrusted' | 'mismatch';
 export type ActivityLogLevel = 'info' | 'warn' | 'error';
-export type ActivityLogCategory = 'session' | 'audit';
+/** mcp: AI 에이전트가 MCP 로 한 작업(명령·파일·저장 데이터). MCP 화면의 활동이 이 로그를 보인다. */
+export type ActivityLogCategory = 'session' | 'audit' | 'mcp';
 export type ActivityLogKind =
   | 'generic'
   | 'session-lifecycle'
   | 'port-forward-lifecycle'
   | 'sftp-lifecycle'
   | 'container-lifecycle'
-  | 'container-action';
+  | 'container-action'
+  /** MCP 작업 하나(시작할 때 쓰고 끝나면 같은 줄을 고친다). metadata 는 McpOperationLogMetadata. */
+  | 'mcp-operation';
 /**
  * `local-only` 는 **계정 없이 이 기기에서만 쓰는 상태**다(데스크톱 전용).
  *

@@ -688,6 +688,46 @@ describe('LogsPanel', () => {
     expect(screen.getByText('조건에 맞는 로그가 없습니다.')).toBeInTheDocument();
   });
 
+  it('filters to MCP job lines with the MCP category', () => {
+    render(
+      <LogsPanel
+        logs={[
+          {
+            id: 'mcp-1',
+            level: 'info',
+            category: 'mcp',
+            kind: 'mcp-operation',
+            message: 'Claude Code · 명령 · nas · 완료',
+            messageKey: 'mcp.log.operation',
+            messageParams: { agent: 'Claude Code', tool: 'run_command', target: 'nas', state: 'succeeded' },
+            metadata: { operationId: '1', tool: 'run_command', agent: 'claude', label: 'nas', status: 'closed', state: 'succeeded', startedAt: 1 },
+            createdAt: '2026-03-29T00:03:00.000Z',
+            updatedAt: '2026-03-29T00:03:00.000Z'
+          },
+          {
+            id: 'audit-3',
+            level: 'info',
+            category: 'audit',
+            kind: 'generic',
+            message: 'known_hosts가 갱신되었습니다.',
+            metadata: null,
+            createdAt: '2026-03-29T00:02:00.000Z',
+            updatedAt: '2026-03-29T00:02:00.000Z'
+          }
+        ]}
+        onClear={vi.fn().mockResolvedValue(undefined)}
+        onOpenReplay={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    fireEvent.change(screen.getByLabelText('Category'), {
+      target: { value: 'mcp' }
+    });
+    // 작업 이름·결과는 그릴 때 그 언어로 다시 옮긴다.
+    expect(screen.getByText('Claude Code · 명령 · nas · 완료')).toBeInTheDocument();
+    expect(screen.queryByText('known_hosts가 갱신되었습니다.')).not.toBeInTheDocument();
+  });
+
   it('shows Replay only for ended sessions with a recording and opens it', () => {
     const onOpenReplay = vi.fn().mockResolvedValue(undefined);
     render(

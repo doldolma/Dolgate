@@ -1,3 +1,4 @@
+import type { McpHostAccess } from "@shared";
 export type McpClient =
   | "Claude Desktop"
   | "Claude Code"
@@ -33,6 +34,8 @@ export interface McpSettings {
     manual?: boolean;
     /** 등록 실패 코드(permission_denied·invalid_config 등). */
     error?: string;
+    /** 이 앱의 MCP 설정 파일 자리(홈 폴더는 ~). */
+    configPath?: string;
   }[];
   agents: {
     key: string;
@@ -56,6 +59,51 @@ export type McpControl =
    */
   | { type: "detail"; id: string; output?: string[]; have?: string[] }
   | { type: "closeAll" | "clearFinished" };
+/** 데이터 작업이 바꾼 칸 하나. 비밀값(비밀번호·키 등)은 값 없이 secret 만 둔다. */
+export interface McpChange {
+  field: string;
+  before?: string | null;
+  after?: string | null;
+  secret?: boolean;
+}
+
+/**
+ * MCP 작업 로그(분류 mcp, 종류 mcp-operation)의 metadata. 작업 하나가 로그 한 줄이고, 시작할 때 쓰고 끝나면 같은 줄을
+ * 고친다. MCP 화면의 활동이 이 로그로 다시 켠 뒤에도 기록을 보인다. 명령 출력은 넣지 않는다(로그는 개인 기록 동기화·
+ * 팀 기록으로도 올라간다) — 출력은 앱이 켜져 있는 동안만 활동에서 펼쳐 본다.
+ */
+export interface McpOperationLogMetadata {
+  operationId: string;
+  /** 도구(데이터 작업은 도구_동작, 예: port_forward_save). */
+  tool: string;
+  /** 에이전트(프로그램 키). */
+  agent: string;
+  /** 연결(호스트)의 표시 — 활동이 호스트별로 묶는다. 데이터 작업은 없다. */
+  host?: string;
+  hostId?: string;
+  /** 호스트 이름 또는 데이터 작업의 대상 이름. */
+  label: string;
+  vaultId?: string;
+  subject?: string;
+  /** 줄이 열렸는지(running)·잘 끝났는지(closed)·실패했는지(error) — 동기화가 시작과 끝 줄을 가른다(세션 로그와 같다). */
+  status: "running" | "closed" | "error";
+  state: string;
+  reason?: string;
+  message?: string;
+  displayMessage?: string;
+  /** 명령(비밀값을 가린 것). */
+  command?: string;
+  exitCode?: number;
+  remotePath?: string;
+  bytes?: number;
+  total?: number;
+  startedAt: number;
+  endedAt?: number;
+  /** 데이터 작업이 무엇을 했는지 — 만듦·고침·지움과 그 칸들. */
+  change?: "create" | "update" | "delete";
+  changes?: McpChange[];
+}
+
 export interface McpRow {
   start: number;
   end?: number;
@@ -88,6 +136,11 @@ export interface McpRow {
   bytes?: number;
   total?: number;
   connected: boolean;
+  /** 데이터 작업이 무엇을 했는지(만듦·고침·지움)와 바꾼 칸. */
+  change?: McpOperationLogMetadata["change"];
+  changes?: McpChange[];
+  /** 로그에서 읽은 지난 기록(앱을 다시 켜기 전) — 출력은 남아 있지 않다. */
+  past?: boolean;
 }
 /**
  * 메인이 메인 창에 부탁하는 MCP 연결. 사람이 호스트를 눌렀을 때와 같은 연결을 뒤에서 열고, 붙으면 그 탭을 가린다.
@@ -139,10 +192,40 @@ export type McpRequestItem =
       message?: string;
       /** 방금 넣은 비밀번호가 틀렸다. */
       retry: boolean;
+    }
+  | {
+      /** 매번 확인 — 에이전트가 이 호스트에 연결해도 되는지. */
+      kind: "connect";
+      id: string;
+      /** 호스트 이름. */
+      host: string;
+      /** 에이전트(프로그램 키). */
+      program: string;
     };
 export type McpRequestAnswer =
   | { kind: "approval"; decision: "allow" | "block" | "later" }
-  | { kind: "sudo"; password: string };
+  | { kind: "sudo"; password: string }
+  | { kind: "connect"; decision: "allow" | "deny" };
+
+/** 매번 확인 — 사용자의 답을 기다리는 연결(작은 요청 창과 MCP 화면의 호스트 권한에 같이 보인다). */
+export interface McpConnectConfirm {
+  id: string;
+  hostId: string;
+  /** 호스트 이름. */
+  host: string;
+  /** 에이전트(프로그램 키). */
+  program: string;
+  /** 묻기 시작한 시각(ISO). */
+  since: string;
+}
+
+/**
+ * MCP 호스트 권한 규칙을 정한다. access 가 null 이면 그 규칙을 지운다(위 그룹을 따름). 그룹은 볼트와 경로로 준다 — 기록
+ * 없이 호스트 경로로만 있는 그룹도 메인이 id 를 정한다.
+ */
+export type McpHostRuleInput =
+  | { target: "host"; hostId: string; access: McpHostAccess | null }
+  | { target: "group"; vaultId: string; path: string; access: McpHostAccess | null };
 
 /** 사용자가 손을 대야 하는 작업(비밀번호·OTP·호스트 키·SSO). */
 export interface McpWaiting {
@@ -163,6 +246,8 @@ export interface McpSummary {
   waiting: McpWaiting[];
   /** 승인을 기다리는 프로그램. */
   pending: { key: string }[];
+  /** 매번 확인 — 사용자의 답을 기다리는 연결(메인의 IPC 가 붙인다). */
+  confirming?: McpConnectConfirm[];
   /** 지금 붙어 있는 에이전트(프로그램) 수 — 요청을 보낸 뒤부터 그 브리지가 살아 있는 동안. 꺼져 있으면 0. */
   agents: number;
   /** 연결이 열려 있는 MCP SSH 호스트. */

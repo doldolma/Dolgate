@@ -1,6 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS, hostRecordToDraft, type HostDraft } from '@shared';
 import { resolveLocalHistoryScope } from './local-history-scope';
@@ -2059,6 +2059,45 @@ describe('ActivityLogRepository', () => {
       'b:closed',
       'a:closed',
     ]);
+  });
+
+  it('rewrites a row by appending it once more, keeps one row, and reads the newest after a restart', async () => {
+    const { ActivityLogRepository, tempDir } = await loadRepositories();
+    const logs = new ActivityLogRepository();
+    const operation = (id: string, createdAt: string, status: string) => ({
+      id,
+      level: 'info' as const,
+      category: 'mcp' as const,
+      kind: 'mcp-operation' as const,
+      message: id,
+      metadata: { operationId: id, status },
+      createdAt,
+      updatedAt: createdAt,
+    });
+    logs.append('info', 'audit', 'other row');
+    const observed: string[] = [];
+    logs.setObserver((record) => observed.push(`${record.id}:${(record.metadata as { status: string }).status}`));
+    logs.upsertAppend(operation('mcp-1', '2026-01-01T00:00:00.000Z', 'running'));
+    logs.upsertAppend(operation('mcp-2', '2026-01-02T00:00:00.000Z', 'running'));
+    logs.upsertAppend(operation('mcp-1', '2026-01-01T00:00:00.000Z', 'closed'));
+    expect(observed).toEqual(['mcp-1:running', 'mcp-2:running', 'mcp-1:closed']);
+    const statuses = () =>
+      logs
+        .listOfKind('mcp-operation', 10)
+        .map((entry) => `${entry.id}:${(entry.metadata as { status: string }).status}`);
+    expect(statuses()).toEqual(['mcp-2:running', 'mcp-1:closed']);
+    expect(logs.listOfKind('mcp-operation', 1)).toHaveLength(1);
+    expect(logs.list()).toHaveLength(3);
+
+    // 파일에는 덧붙였을 뿐이라 같은 줄이 두 번 있다 — 다시 열면 나중 것을 쓴다.
+    const file = resolveLocalHistoryScope(TEST_HISTORY_OWNER).activityLogFilePath;
+    expect(file.startsWith(tempDir)).toBe(true);
+    expect(readFileSync(file, 'utf8').trim().split('\n')).toHaveLength(4);
+    const stateStorage = await import('./state-storage');
+    stateStorage.resetDesktopStateStorageForTests();
+    stateStorage.getDesktopStateStorage().activateActivityLogScope(TEST_HISTORY_OWNER);
+    expect(statuses()).toEqual(['mcp-2:running', 'mcp-1:closed']);
+    expect(logs.list()).toHaveLength(3);
   });
 
   it('clears hasReplay for session logs whose recording no longer exists', async () => {

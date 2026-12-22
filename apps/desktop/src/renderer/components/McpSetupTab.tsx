@@ -14,7 +14,7 @@ import {
 } from "../../common/external-mcp";
 import { saveMcpConfig } from "../services/desktop/external-mcp";
 import { detectRendererPlatform } from "../store/utils/settings";
-import { Button } from "../ui";
+import { Button, InfoHint, InfoHintPoints } from "../ui";
 import { setupTone } from "./McpBadge";
 
 type Format = "JSON" | "TOML" | "Command";
@@ -112,9 +112,20 @@ export function McpSetupTab({
   return (
     <section className="grid gap-3 rounded-[12px] border border-[var(--border)] bg-[var(--surface-elevated)] p-[1.1rem]">
       <div className="flex items-center gap-2">
-        <h3 className="m-0 mr-auto text-[0.95rem] font-semibold text-[var(--text)]">
-          {translate("mcp.setup.title")}
-        </h3>
+        <div className="mr-auto flex items-center gap-1">
+          <h3 className="m-0 text-[0.95rem] font-semibold text-[var(--text)]">
+            {translate("mcp.setup.title")}
+          </h3>
+          <InfoHint label={translate("mcp.setup.about")}>
+            <InfoHintPoints
+              items={[
+                translate("mcp.setup.aboutRegister"),
+                translate("mcp.setup.aboutNewChat"),
+                translate("mcp.setup.aboutManual"),
+              ]}
+            />
+          </InfoHint>
+        </div>
         <Button
           size="sm"
           variant="secondary"
@@ -171,6 +182,15 @@ export function McpSetupTab({
             ) : null}
             {action(client)}
           </div>
+          {client.configPath &&
+          (client.installed || client.state !== "absent") ? (
+            <p
+              className="m-0 select-text truncate font-mono text-[0.72rem] text-[var(--text-soft)]"
+              title={client.configPath}
+            >
+              {client.configPath}
+            </p>
+          ) : null}
           {hint(client) ? (
             <p
               role={client.error ? "alert" : undefined}

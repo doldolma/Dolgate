@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { AuthState, HostRecord } from '@shared';
 import { ContainersShell } from './ContainersShell';
 
@@ -58,8 +58,8 @@ function createHostTab(hostId: string, title: string): HostTabRecord {
 
 interface ContainersShellHarnessProps {
   initialActiveHostId?: string;
-  onCloseHostContainersTab?: ReturnType<typeof vi.fn>;
-  onFocusHostContainersTab?: ReturnType<typeof vi.fn>;
+  onCloseHostContainersTab?: Mock;
+  onFocusHostContainersTab?: Mock;
   /** 호스트 목록에서 뺄 것 — 탭은 그대로 남는다(팀에서 빠지면 그 팀 호스트가 목록에서 사라진다). */
   goneHostIds?: string[];
   /** 탭에 담긴 까닭(앱이 닫으며 남긴 것). */

@@ -183,6 +183,21 @@ export function HomeShell({
       translate,
     ],
   );
+  // MCP 호스트 권한 탭의 볼트 — 팀이 없으면 개인 하나다.
+  const mcpVaults = useMemo(
+    () =>
+      browserVaults.length > 0
+        ? browserVaults
+        : [
+            {
+              id: PERSONAL_VAULT_ID,
+              name: translate("sidebar.personalVault"),
+              groups: homeViewModel.groups,
+              hosts: homeViewModel.hosts,
+            },
+          ],
+    [browserVaults, homeViewModel.groups, homeViewModel.hosts, translate],
+  );
   // 지금 위치가 팀 볼트면 그 팀 id. 새 호스트(빠른 연결 포함)는 그 팀에 만든다.
   const teamVaultId =
     typeof homeViewModel.currentVaultId === "string" &&
@@ -1276,7 +1291,7 @@ export function HomeShell({
 
               {homeViewModel.homeSection === "mcp" ? (
                 // 홈이 숨어 있는 동안에는 변경 알림을 받지 않는다(전송 중에는 0.35초마다 온다).
-                <ExternalMcpCard active={active} />
+                <ExternalMcpCard active={active} vaults={mcpVaults} />
               ) : null}
 
               {homeViewModel.homeSection === "logs" ? (

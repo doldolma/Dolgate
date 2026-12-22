@@ -160,8 +160,8 @@ func (runtime *Service) dialThroughLease(
 // ErrTailnetLoginRejected 는 컨트롤 플레인이 로그인을 거부했을 때다(잘못된 auth key 등).
 //
 // 다른 이유들과 성질이 다르다 — 기다리거나 다시 시도해서 풀리지 않고, 사람이 설정을 고쳐야 한다.
-// 그래서 이유를 함께 붙여 올린다.
-var ErrTailnetLoginRejected = errors.New("tailnet: the control plane rejected this login")
+// 그래서 이유를 함께 붙여 올린다. 노드를 올리는 중(Up)에 알게 되면 tailnet 이 같은 오류를 낸다.
+var ErrTailnetLoginRejected = tailnet.ErrLoginRejected
 
 // ErrTailnetNeedsAuth 는 노드 등록이 끝나지 않았을 때다. 호스트 연결 경로에서는 기다리지 않고
 // 곧바로 안내한다 — 인증은 설정 화면에서 해야 한다.

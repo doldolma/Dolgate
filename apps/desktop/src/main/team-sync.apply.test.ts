@@ -135,4 +135,25 @@ describe("team vault sync", () => {
     const row = harness.server.teams.get(TEAM_ID)!.records.get("workspaces")!.get("w-db")!;
     expect(open<{ groupName: string }>(row.encrypted_payload, harness.teamKey).groupName).toBe("ops");
   });
+
+  // MCP 호스트 권한은 내 개인 설정이다 — 팀원이 그 팀 호스트를 지우면 내가 정해 둔 규칙도 지워 개인 볼트의 지움으로 올린다.
+  it("forgets my MCP host rules for team hosts and groups another member deleted", async () => {
+    const harness = await createSyncedTeam(tempDir, []);
+    harness.server.putRecord(TEAM_ID, "hosts", "team-h", host("team-h", { updatedAt: T1 }), harness.teamKey, T1, "user-2");
+    await harness.tickLoops();
+    harness.storage.updateState((state) => {
+      state.settings.mcpHostRules = [
+        { id: "host:team-h", target: "host", targetId: "team-h", access: "block", updatedAt: T1 },
+        { id: "host:other", target: "host", targetId: "other", access: "ask", updatedAt: T1 },
+      ];
+    });
+
+    harness.server.deleteRecord(TEAM_ID, "hosts", "team-h", T2, "user-2");
+    await harness.tickLoops();
+
+    expect(harness.storage.getState().settings.mcpHostRules.map((rule) => rule.id)).toEqual(["host:other"]);
+    expect(harness.storage.getState().data.syncOutbox).toEqual(
+      expect.arrayContaining([expect.objectContaining({ kind: "mcpHostRules", recordId: "host:team-h" })]),
+    );
+  });
 });

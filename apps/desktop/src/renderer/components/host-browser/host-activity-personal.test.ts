@@ -38,3 +38,19 @@ describe('buildActivityEntries — 다른 기기의 개인 기록 줄', () => {
     });
   });
 });
+
+// MCP 작업 줄(명령마다 한 줄)은 호스트의 최근 활동에 넣지 않는다 — 접속 기록이 밀려난다. 기록 화면과 MCP 활동에서 본다.
+describe('buildActivityEntries — MCP 작업 줄', () => {
+  it('leaves MCP job lines out of a host\'s recent activity', () => {
+    const entries = buildActivityEntries({
+      localLogs: [
+        { ...session('mcp-op', { status: 'closed' }), category: 'mcp', kind: 'mcp-operation' } as ActivityLogRecord,
+        session('ssh', { status: 'closed' }),
+      ],
+      includeHost: () => true,
+      teams: [],
+      replayStatuses: new Map(),
+    });
+    expect(entries.map((entry) => entry.key)).toEqual(['ssh']);
+  });
+});

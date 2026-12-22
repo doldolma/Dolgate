@@ -2,6 +2,7 @@
 //
 // - 처음 보는 프로그램의 승인: MCP 화면의 승인 대기 항목과 같은 내용(서명·실행 경로·주의)과 나중에·차단·허용.
 // - sudo 비밀번호: 에이전트가 root 로 돌리려는 명령과, sudo 가 남긴 말, 입력칸.
+// - 연결 확인(매번 확인 호스트): 에이전트가 이 호스트에 연결해도 되는지. 허용하면 그 연결이 끊길 때까지 다시 묻지 않는다.
 //
 // 한 번에 하나씩 보여 준다. 답하면 메인이 다음 것을 주거나 창을 닫는다. 창 높이는 내용에 맞춰 메인에 알린다.
 
@@ -127,6 +128,8 @@ export function McpRequestWindow() {
         <ApprovalView key={item.id} item={item} onAnswer={answer} />
       ) : item?.kind === "sudo" ? (
         <SudoView key={item.id} item={item} onAnswer={answer} />
+      ) : item?.kind === "connect" ? (
+        <ConnectView key={item.id} item={item} onAnswer={answer} />
       ) : null}
     </div>
   );
@@ -260,5 +263,48 @@ function SudoView({
         </Button>
       </ModalFooter>
     </form>
+  );
+}
+
+function ConnectView({
+  item,
+  onAnswer,
+}: {
+  item: Extract<McpRequestItem, { kind: "connect" }>;
+  onAnswer: (answer: McpRequestAnswer | null) => void;
+}) {
+  const { t: translate } = useTranslation();
+  const name = useAgentName(item.program);
+  const decide = (decision: "allow" | "deny") =>
+    onAnswer({ kind: "connect", decision });
+  return (
+    <div
+      onKeyDown={(event: KeyboardEvent) => {
+        if (event.key === "Escape") onAnswer(null);
+      }}
+    >
+      <ModalHeader className="block">
+        <SectionLabel className="mb-1">MCP</SectionLabel>
+        <h1 className="m-0 text-base font-bold">
+          {translate("mcp.connect.title", { host: item.host })}
+        </h1>
+      </ModalHeader>
+      <ModalBody className="grid gap-3 text-sm">
+        <p className="m-0">
+          {translate("mcp.connect.message", { agent: name, host: item.host })}
+        </p>
+        <p className="m-0 text-xs text-[var(--text-soft)]">
+          {translate("mcp.connect.scope")}
+        </p>
+      </ModalBody>
+      <ModalFooter className="gap-2">
+        <Button variant="secondary" onClick={() => decide("deny")}>
+          {translate("mcp.connect.deny")}
+        </Button>
+        <Button variant="primary" onClick={() => decide("allow")}>
+          {translate("mcp.connect.allow")}
+        </Button>
+      </ModalFooter>
+    </div>
   );
 }
