@@ -1,6 +1,6 @@
 {
   "name": "@dolssh/mobile",
-  "version": "1.9.15",
+  "version": "1.10.0",
   "private": true,
   "scripts": {
     "dev:android": "node ./scripts/dev-android.cjs",
