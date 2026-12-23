@@ -384,18 +384,21 @@ it("확인되지 않은 위치는 접은 줄에서 잘리지 않게 아이콘으
   expect(screen.getAllByText("Codex")).toHaveLength(3);
 });
 
+// 시계는 멈춰 두고 손으로만 흘린다. 저절로 흐르게 두면 느린 컴퓨터(CI)에서는 1초 타이머가 걸리기 전에 3초를 흘려보낸다.
 it("updates the duration of a running operation every second", async () => {
-  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.useFakeTimers();
   try {
     jobs.mockResolvedValue([
       row({ id: "r", command: "sleep 60", start: Date.now() }),
     ]);
     render(<McpTabs />);
-    expect(await screen.findByText("0.0초")).toBeInTheDocument();
+    // 목록이 오고 타이머가 걸릴 때까지.
+    await act(async () => {});
+    expect(screen.getByText("0.0초")).toBeInTheDocument();
     await act(async () => {
       vi.advanceTimersByTime(3000);
     });
-    expect(screen.getByText(/^[3-4]\.\d초$/)).toBeInTheDocument();
+    expect(screen.getByText("3.0초")).toBeInTheDocument();
   } finally {
     vi.useRealTimers();
   }
