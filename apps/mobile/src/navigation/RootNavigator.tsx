@@ -1,11 +1,12 @@
 import React from "react";
-import { Pressable } from "react-native";
+import { Platform, Pressable } from "react-native";
 import { useTranslation } from "react-i18next";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import {
   createNativeStackNavigator,
 } from "@react-navigation/native-stack";
 import { useTheme } from "@react-navigation/native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Ionicons from "react-native-vector-icons/Ionicons";
 import type { AuthState } from "@dolssh/shared-core";
 import { AuthLandingScreen } from "../screens/AuthLandingScreen";
@@ -19,6 +20,7 @@ import {
   VaultSetupScreen,
   VaultUnlockScreen,
 } from "../screens/VaultGateScreen";
+import { useKeyboardOffScreen } from "../lib/keyboard-layout";
 import { useMobileAppStore } from "../store/useMobileAppStore";
 import { useMobilePalette } from "../theme";
 
@@ -107,6 +109,10 @@ function getTabIconName(
 
 function MainTabs(): React.JSX.Element {
   const palette = useMobilePalette();
+  const keyboardOffScreen = useKeyboardOffScreen();
+  const safeAreaInsets = useSafeAreaInsets();
+  // 안드로이드는 뒤로·홈·최근 앱 버튼이 앱 맨 아래에 겹쳐 선다. 그만큼 탭을 올려야 눌린다.
+  const systemBarHeight = Platform.OS === "android" ? safeAreaInsets.bottom : 0;
   // 원격 데스크톱 전체화면. 세션 화면이 스토어에 올리고 여기서 탭 바를 접는다 — 탭 바는
   // 내비게이터 소유라 화면 안에서는 숨길 수 없다. 세션이 사라지거나 다른 탭으로 옮기면
   // 스토어 값이 정리되므로(SessionScreen) 탭 바가 숨겨진 채 갇히지 않는다.
@@ -118,13 +124,13 @@ function MainTabs(): React.JSX.Element {
       backBehavior={MAIN_TAB_BACK_BEHAVIOR}
       screenOptions={({ route }) => ({
         headerShown: false,
-        tabBarHideOnKeyboard: true,
+        tabBarHideOnKeyboard: !keyboardOffScreen,
         tabBarStyle: immersive ? { display: 'none' } : {
           backgroundColor: palette.sessionToolbar,
           borderTopColor: palette.sessionToolbarBorder,
           borderTopWidth: 1,
-          height: 58,
-          paddingBottom: 4,
+          height: 58 + systemBarHeight,
+          paddingBottom: 4 + systemBarHeight,
           paddingTop: 4,
           elevation: 0,
           shadowOpacity: 0,

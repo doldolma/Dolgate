@@ -461,7 +461,8 @@ function SettingsContent({
       contentContainerStyle={[
         styles.content,
         {
-          paddingHorizontal: screenPadding.paddingHorizontal,
+          paddingLeft: screenPadding.paddingLeft,
+          paddingRight: screenPadding.paddingRight,
           paddingTop: screenPadding.paddingTop,
           paddingBottom: screenPadding.paddingBottom,
         },

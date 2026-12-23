@@ -1,7 +1,15 @@
 import React from 'react';
 import { Buffer } from 'buffer';
 import renderer, { act } from 'react-test-renderer';
-import { Keyboard, Platform, RefreshControl, StyleSheet, Text } from 'react-native';
+import {
+  Dimensions,
+  Keyboard,
+  Platform,
+  RefreshControl,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import type {
   AwsEc2HostRecord,
   AuthState,
@@ -14,6 +22,8 @@ import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
 } from '../src/lib/mobile';
+import type { TopRowLayout } from '../src/lib/screen-layout';
+import type { StatusArea } from '../src/lib/status-area';
 import {
   TERMINAL_PRIMARY_SHORTCUTS,
   TERMINAL_SECONDARY_SHORTCUTS,
@@ -69,7 +79,7 @@ function setPlatformOs(os: 'ios' | 'android') {
 
 function emitKeyboardEvent(
   name: string,
-  event?: { endCoordinates?: { height?: number } },
+  event?: { endCoordinates?: { height?: number; screenY?: number } },
 ) {
   const listeners = keyboardListeners.get(name);
   if (!listeners) {
@@ -129,12 +139,20 @@ jest.mock('../src/components/TerminalInputView', () => {
     ),
   };
 });
+const mockScreenPadding = {
+  paddingLeft: 0,
+  paddingRight: 0,
+  paddingTop: 16,
+  paddingBottom: 12,
+};
+let mockTopRow: TopRowLayout | null = null;
 jest.mock('../src/lib/screen-layout', () => ({
-  useScreenPadding: () => ({
-    paddingHorizontal: 0,
-    paddingTop: 16,
-    paddingBottom: 12,
-  }),
+  useScreenPadding: () => mockScreenPadding,
+  useTopRowLayout: () => mockTopRow,
+}));
+let mockStatusArea: StatusArea | null = null;
+jest.mock('../src/lib/status-area', () => ({
+  useStatusArea: () => mockStatusArea,
 }));
 jest.mock('react-native-safe-area-context', () => {
   const insets = { top: 0, bottom: 24, left: 0, right: 0 };
@@ -1665,6 +1683,190 @@ describe('SessionScreen', () => {
     });
   });
 
+  it('puts the session tabs beside the clock where the clock leaves room', async () => {
+    // 펼친 iPhone Duo — 시계가 오른쪽 위 한 칸만 차지한다.
+    mockTopRow = { paddingTop: 27, row: { marginRight: 144, paddingBottom: 9 } };
+    let tree: renderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = renderer.create(<SessionScreen />);
+      });
+
+      const isStyled = (key: string) => (node: renderer.ReactTestInstance) =>
+        node.type === View &&
+        StyleSheet.flatten(node.props.style)?.[key] !== undefined;
+      expect(
+        StyleSheet.flatten(tree!.root.findAll(isStyled('paddingTop'))[0].props.style)
+          .paddingTop,
+      ).toBe(27);
+      expect(
+        StyleSheet.flatten(tree!.root.findAll(isStyled('marginRight'))[0].props.style),
+      ).toMatchObject({ marginRight: 144, paddingBottom: 9 });
+    } finally {
+      mockTopRow = null;
+    }
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  it('keeps the terminal clear of a clock at the side while the key bar uses the full width', async () => {
+    // 카메라·시계가 오른쪽에 서는 화면.
+    mockScreenPadding.paddingRight = 84;
+    let tree: renderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = renderer.create(<SessionScreen />);
+      });
+
+      let screen = tree!.root.findByProps({ testID: 'session-screen-body' }).parent;
+      while (screen && StyleSheet.flatten(screen.props.style)?.paddingRight === undefined) {
+        screen = screen.parent;
+      }
+      expect(StyleSheet.flatten(screen!.props.style)).toMatchObject({
+        paddingLeft: 0,
+        paddingRight: 84,
+      });
+      expect(
+        StyleSheet.flatten(
+          tree!.root.findByProps({ testID: 'session-toolbar-shell' }).props.style,
+        ).right,
+      ).toBe(-84);
+    } finally {
+      mockScreenPadding.paddingRight = 0;
+    }
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  it('lets go of the iOS keyboard while the host key dialog is open', async () => {
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    await act(async () => {
+      jest.runOnlyPendingTimers();
+    });
+    const isInputFocused = () =>
+      tree!.root.find(node => (node.type as unknown) === 'TerminalInputView')
+        .props.focused;
+    expect(isInputFocused()).toBe(true);
+
+    await act(async () => {
+      useMobileAppStore.setState({
+        pendingServerKeyPrompt: {
+          hostId: 'host-2',
+          hostLabel: 'New host',
+          status: 'untrusted',
+          info: {} as never,
+        },
+      });
+    });
+    expect(isInputFocused()).toBe(false);
+
+    // 창이 떠 있는 동안 들어온 포커스 요청도 키보드를 다시 올리지 않는다.
+    mockNativeTerminalInputHandle!.focus.mockClear();
+    await act(async () => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '키보드 열기' })
+        .props.onPress();
+      jest.runOnlyPendingTimers();
+    });
+    expect(mockNativeTerminalInputHandle!.focus).not.toHaveBeenCalled();
+
+    await act(async () => {
+      useMobileAppStore.setState({ pendingServerKeyPrompt: null });
+    });
+    expect(isInputFocused()).toBe(true);
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  it.each([
+    ['with no height', 0],
+    ['below the screen', 226],
+  ])('does not take an iOS notice of a keyboard %s for an open keyboard', async (_name, height) => {
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+
+    // 펼친 iPhone Duo 를 돌리면 키보드 없이 이 알림만 온다.
+    const endCoordinates = { height, screenY: Dimensions.get('window').height };
+    await act(async () => {
+      emitKeyboardEvent('keyboardWillShow', { endCoordinates });
+      emitKeyboardEvent('keyboardDidShow', { endCoordinates });
+    });
+
+    expect(
+      tree!.root.findAllByProps({ accessibilityLabel: '키보드 닫기' }),
+    ).toHaveLength(0);
+    expect(
+      tree!.root.findAllByProps({ accessibilityLabel: '키보드 열기' }).length,
+    ).toBeGreaterThan(0);
+    // 키보드 자리를 비워 두지도 않는다.
+    expect(
+      StyleSheet.flatten(
+        tree!.root.findByProps({ testID: 'session-screen-body' }).props.style,
+      ).paddingBottom,
+    ).toBe(56);
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  it.each([
+    ['turned', { width: 669, height: 951 }, 311],
+    ['unfolded', { width: 466, height: 678 }, 265],
+  ])('keeps the toolbar above the iOS keyboard when the phone is %s with it open', async (_name, size, keyboardHeight) => {
+    const original = {
+      window: Dimensions.get('window'),
+      screen: Dimensions.get('screen'),
+    };
+    const setWindow = (next: { width: number; height: number }) => {
+      const window = { ...original.window, ...next };
+      Dimensions.set({ window, screen: window });
+    };
+    const showKeyboard = (height: number) =>
+      emitKeyboardEvent('keyboardWillShow', {
+        endCoordinates: {
+          height,
+          screenY: Dimensions.get('window').height - height,
+        },
+      });
+    const readPaddingBottom = () =>
+      StyleSheet.flatten(
+        tree.root.findByProps({ testID: 'session-screen-body' }).props.style,
+      ).paddingBottom;
+
+    act(() => setWindow(size));
+    let tree!: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    await act(async () => showKeyboard(keyboardHeight));
+    expect(readPaddingBottom()).toBe(56 + keyboardHeight);
+
+    // 펼친 iPhone Duo 의 가로 창. iOS 는 키보드를 닫았다가 새 높이로 다시 연다고 잇따라 알린다.
+    await act(async () => {
+      setWindow({ width: 951, height: 669 });
+      emitKeyboardEvent('keyboardWillHide');
+      showKeyboard(227);
+    });
+    expect(readPaddingBottom()).toBe(56 + 227);
+
+    await act(async () => {
+      tree.unmount();
+    });
+    act(() => Dimensions.set(original));
+  });
+
   it('adds keyboard inset to the session body so the toolbar can ride above the keyboard', async () => {
     let tree: renderer.ReactTestRenderer;
     await act(async () => {
@@ -1793,6 +1995,42 @@ describe('SessionScreen', () => {
     });
 
     expect(disconnectSession).toHaveBeenCalledWith('session-1');
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  it.each([
+    ['at its usual place', null, 62],
+    // iPhone Duo — 시계가 오른쪽 위 한 칸을 차지한다.
+    ['below a clock at the top right', { width: 144, height: 82 }, 82],
+  ])('opens the tab overflow menu %s', async (_place, area, top) => {
+    mockStatusArea = area;
+    let tree: renderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = renderer.create(<SessionScreen />);
+      });
+      await act(async () => {
+        await tree!.root
+          .findByProps({ accessibilityLabel: 'Synology 세션 메뉴' })
+          .props.onPress({ stopPropagation: jest.fn() });
+      });
+
+      let overlay = tree!.root.findByProps({
+        accessibilityLabel: 'Synology 세션 닫기',
+      }).parent;
+      while (
+        overlay &&
+        StyleSheet.flatten(overlay.props.style)?.paddingTop === undefined
+      ) {
+        overlay = overlay.parent;
+      }
+      expect(StyleSheet.flatten(overlay!.props.style).paddingTop).toBe(top);
+    } finally {
+      mockStatusArea = null;
+    }
 
     await act(async () => {
       tree!.unmount();

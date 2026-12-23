@@ -60,7 +60,8 @@ import {
 } from '../components/RemoteDesktopSurface';
 import { TerminalAutocompleteBar } from '../components/TerminalAutocompleteBar';
 import { useTerminalAutocomplete } from '../hooks/useTerminalAutocomplete';
-import { useScreenPadding } from '../lib/screen-layout';
+import { useScreenPadding, useTopRowLayout } from '../lib/screen-layout';
+import { useStatusArea } from '../lib/status-area';
 import {
   TERMINAL_PRIMARY_SHORTCUTS,
   TERMINAL_SECONDARY_SHORTCUTS,
@@ -72,6 +73,7 @@ import {
 import {
   getConnectionBodyPaddingBottom,
   getKeyboardDockInset,
+  useKeyboardOffScreen,
 } from '../lib/keyboard-layout';
 import {
   TERMINAL_GRID_REPORT_SCRIPT,
@@ -215,6 +217,12 @@ export function SessionScreen(): React.JSX.Element {
     bottomOffset: 4,
     bottomMin: 4,
   });
+  const topRow = useTopRowLayout({
+    rowHeight: 42,
+    paddingRight: screenPadding.paddingRight,
+    gapBelow: 4,
+  });
+  const statusArea = useStatusArea();
   const { width, height } = useWindowDimensions();
   const terminalRef = useRef<XtermWebViewHandle | null>(null);
   const nativeTerminalInputRef = useRef<TerminalInputViewHandle | null>(null);
@@ -235,7 +243,9 @@ export function SessionScreen(): React.JSX.Element {
   const [inputFocused, setInputFocused] = useState(true);
   const [keyboardRequestedVisible, setKeyboardRequestedVisible] =
     useState(false);
-  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [keyboardShown, setKeyboardShown] = useState(false);
+  const keyboardOffScreen = useKeyboardOffScreen();
+  const keyboardVisible = keyboardShown && !keyboardOffScreen;
   const [keyboardInset, setKeyboardInset] = useState(0);
   const [showMoreShortcuts, setShowMoreShortcuts] = useState(false);
   const [menuSessionId, setMenuSessionId] = useState<string | null>(null);
@@ -244,6 +254,15 @@ export function SessionScreen(): React.JSX.Element {
   // iOS도 네이티브 입력 오버레이를 쓴다 — WebView(xterm) 직접 입력은 iOS WKWebView에서
   // 한글 IME 조합이 글자마다 끊겨 자모가 분리된다(조합은 네이티브 UITextView에서만 안전).
   const useTerminalInputOverlay = true;
+  // iOS 의 키보드는 확인 창 위로 올라온다. 호스트 키 확인 창이 떠 있는데 터미널이 포커스를 쥐고 있으면 창의
+  // 버튼이 덮인다(펼친 iPhone Duo 에서는 신뢰 버튼이 거의 다). 그동안만 놓았다가 창이 닫히면 되돌린다.
+  const serverKeyPromptOpen = useMobileAppStore(
+    state => Platform.OS === 'ios' && Boolean(state.pendingServerKeyPrompt),
+  );
+  // 포커스 요청 콜백은 이 값을 ref 로 본다 — 의존성에 넣으면 콜백이 새로 만들어질 때마다 터미널 구독이 다시
+  // 걸리며 화면이 지워진다.
+  const serverKeyPromptOpenRef = useRef(serverKeyPromptOpen);
+  serverKeyPromptOpenRef.current = serverKeyPromptOpen;
   const keyboardClosedViewportHeightRef = useRef(height);
   const terminalViewportSizeRef = useRef<{
     width: number;
@@ -839,7 +858,10 @@ export function SessionScreen(): React.JSX.Element {
     keyboardVisible,
     keyboardInset: keyboardInset + (isAndroid ? safeAreaInsets.bottom : 0),
     currentViewportHeight: height,
-    keyboardClosedViewportHeight: keyboardClosedViewportHeightRef.current,
+    // iOS 는 키보드가 떠도 창이 줄지 않는다. 창이 낮아졌다면 폰을 돌리거나 접은 것이라 키보드 자리에서 빼지 않는다.
+    keyboardClosedViewportHeight: isAndroid
+      ? keyboardClosedViewportHeightRef.current
+      : height,
     minimumVisibleInset: isAndroid ? safeAreaInsets.bottom + 12 : 0,
   });
 
@@ -946,7 +968,7 @@ export function SessionScreen(): React.JSX.Element {
       }
 
       scheduleFrame(() => {
-        if (isAndroid && !force) {
+        if (serverKeyPromptOpenRef.current || (isAndroid && !force)) {
           return;
         }
         if (force) {
@@ -1030,7 +1052,7 @@ export function SessionScreen(): React.JSX.Element {
   }, [focusRequestedTerminalInput]);
 
   const closeKeyboard = useCallback(() => {
-    setKeyboardVisible(false);
+    setKeyboardShown(false);
     setKeyboardInset(0);
     if (Platform.OS === 'android') {
       setInputFocused(true);
@@ -1058,7 +1080,7 @@ export function SessionScreen(): React.JSX.Element {
     const syncKeyboardShown = (event?: {
       endCoordinates?: { height?: number };
     }) => {
-      setKeyboardVisible(true);
+      setKeyboardShown(true);
       setKeyboardInset(event?.endCoordinates?.height ?? 0);
       if (isAndroid) {
         setInputFocused(true);
@@ -1067,7 +1089,7 @@ export function SessionScreen(): React.JSX.Element {
       }
     };
     const syncKeyboardHidden = () => {
-      setKeyboardVisible(false);
+      setKeyboardShown(false);
       setKeyboardInset(0);
       if (isAndroid) {
         directTerminalInputSuppressedRef.current = false;
@@ -1348,7 +1370,8 @@ export function SessionScreen(): React.JSX.Element {
               backgroundColor: palette.sessionChrome,
               paddingTop: screenPadding.paddingTop,
               paddingBottom: screenPadding.paddingBottom,
-              paddingHorizontal: 14,
+              paddingLeft: 14 + screenPadding.paddingLeft,
+              paddingRight: 14 + screenPadding.paddingRight,
             },
           ]}
         >
@@ -1465,12 +1488,17 @@ export function SessionScreen(): React.JSX.Element {
           styles.screen,
           {
             backgroundColor: palette.sessionChrome,
-            paddingTop: immersive ? 0 : screenPadding.paddingTop,
+            paddingTop: immersive
+              ? 0
+              : topRow?.paddingTop ?? screenPadding.paddingTop,
+            // 카메라나 시계가 옆에 서는 화면에서 탭 줄과 터미널 글자가 그 밑에 깔리지 않게 한다.
+            paddingLeft: immersive ? 0 : screenPadding.paddingLeft,
+            paddingRight: immersive ? 0 : screenPadding.paddingRight,
           },
         ]}
       >
         {immersive ? null : (
-        <View style={styles.tabStripShell}>
+        <View style={[styles.tabStripShell, topRow?.row]}>
           <ScrollView
             horizontal
             contentContainerStyle={styles.tabStrip}
@@ -1614,6 +1642,8 @@ export function SessionScreen(): React.JSX.Element {
           <Pressable
             style={[
               styles.sessionMenuOverlay,
+              // 메뉴도 오른쪽 위에 뜬다. 시계가 그 자리에 있는 화면(iPhone Duo)에서는 시계 밑에서 시작한다.
+              statusArea && { paddingTop: statusArea.height },
               { backgroundColor: palette.overlay },
             ]}
             onPress={() => setMenuSessionId(null)}
@@ -1947,7 +1977,7 @@ export function SessionScreen(): React.JSX.Element {
                         ref={nativeTerminalInputRef}
                         clearToken={nativeInputClearToken}
                         focusToken={nativeInputFocusToken}
-                        focused={inputFocused}
+                        focused={inputFocused && !serverKeyPromptOpen}
                         softKeyboardEnabled={
                           isAndroid ? keyboardRequestedVisible : undefined
                         }
@@ -2102,6 +2132,9 @@ export function SessionScreen(): React.JSX.Element {
                   borderTopColor: palette.sessionToolbarBorder,
                   paddingBottom: screenPadding.paddingBottom,
                   bottom: toolbarKeyboardInset,
+                  // 아래쪽에는 가리는 것이 없다 — 화면에 준 좌우 여백을 도로 넓혀 폭을 다 쓴다.
+                  left: -screenPadding.paddingLeft,
+                  right: -screenPadding.paddingRight,
                 },
               ]}
             >

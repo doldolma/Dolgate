@@ -15,6 +15,7 @@ private enum RemoteDesktopOrientationPolicy {
 
 @main
 class AppDelegate: UIResponder, UIApplicationDelegate {
+  /// 앱의 창 — SceneDelegate 가 만들어 여기에도 둔다(화면 방향 고정이 이 창을 본다).
   var window: UIWindow?
 
   var reactNativeDelegate: ReactNativeDelegate?
@@ -40,6 +41,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
       object: nil
     )
 
+    VerticalStatusBar.applyToWholeApp()
+
     let delegate = ReactNativeDelegate()
     let factory = RCTReactNativeFactory(delegate: delegate)
     delegate.dependencyProvider = RCTAppDependencyProvider()
@@ -47,14 +50,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     reactNativeDelegate = delegate
     reactNativeFactory = factory
 
-    window = UIWindow(frame: UIScreen.main.bounds)
-
-    factory.startReactNative(
-      withModuleName: "Dolgate",
-      in: window,
-      launchOptions: launchOptions
-    )
-
+    // 창과 React Native 는 SceneDelegate 가 띄운다. iOS 27 SDK 부터 UIScene 생명주기가 아니면 앱이
+    // 아예 켜지지 않는다("UIScene life cycle is required for apps built with this SDK", TN3187).
     return true
   }
 
@@ -95,34 +92,97 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
       let preferences = UIWindowScene.GeometryPreferences.iOS(
         interfaceOrientations: .portrait
       )
-      windowScene.requestGeometryUpdate(preferences) { _ in }
+      if windowScene.effectiveGeometry.interfaceOrientation.isLandscape {
+        PortraitTurn.begin()
+      }
+      windowScene.requestGeometryUpdate(preferences) { _ in
+        // 펼친 아이폰 Duo·아이패드는 화면을 돌리지 않는다 — 기다릴 것이 없다.
+        DispatchQueue.main.async { PortraitTurn.end() }
+      }
     } else {
       UIViewController.attemptRotationToDeviceOrientation()
     }
   }
 
-  func application(
-    _ app: UIApplication,
-    open url: URL,
-    options: [UIApplication.OpenURLOptionsKey : Any] = [:]
-  ) -> Bool {
-    RCTLinkingManager.application(app, open: url, options: options)
+}
+
+/// 앱 창 하나를 맡는다. 링크(dolgate://)도 scene 으로 온다 — 앱 대리자의 open url·continue 는 scene 을
+/// 쓰는 앱에서 불리지 않는다.
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+  var window: UIWindow?
+
+  func scene(
+    _ scene: UIScene,
+    willConnectTo session: UISceneSession,
+    options connectionOptions: UIScene.ConnectionOptions
+  ) {
+    guard
+      let windowScene = scene as? UIWindowScene,
+      let appDelegate = UIApplication.shared.delegate as? AppDelegate,
+      let factory = appDelegate.reactNativeFactory
+    else {
+      return
+    }
+    let window = UIWindow(windowScene: windowScene)
+    self.window = window
+    appDelegate.window = window
+
+    factory.startReactNative(
+      withModuleName: "Dolgate",
+      in: window,
+      launchOptions: Self.launchOptions(from: connectionOptions)
+    )
   }
 
-  func application(
-    _ application: UIApplication,
-    continue userActivity: NSUserActivity,
-    restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void
-  ) -> Bool {
-    RCTLinkingManager.application(
-      application,
+  /// 앱이 꺼져 있을 때 링크로 켜지면 그 링크는 여기로만 온다 — 예전의 실행 옵션 모양으로 넘겨
+  /// Linking.getInitialURL 이 그대로 읽게 한다.
+  private static func launchOptions(
+    from options: UIScene.ConnectionOptions
+  ) -> [UIApplication.LaunchOptionsKey: Any]? {
+    if let url = options.urlContexts.first?.url {
+      return [.url: url]
+    }
+    if let activity = options.userActivities.first(where: {
+      $0.activityType == NSUserActivityTypeBrowsingWeb
+    }) {
+      let dictionary: [String: Any] = [
+        UIApplication.LaunchOptionsKey.userActivityType.rawValue: activity.activityType,
+        "UIApplicationLaunchOptionsUserActivityKey": activity,
+      ]
+      return [.userActivityDictionary: dictionary]
+    }
+    return nil
+  }
+
+  func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+    for context in URLContexts {
+      var options: [UIApplication.OpenURLOptionsKey: Any] = [
+        .openInPlace: context.options.openInPlace,
+      ]
+      if let source = context.options.sourceApplication {
+        options[.sourceApplication] = source
+      }
+      if let annotation = context.options.annotation {
+        options[.annotation] = annotation
+      }
+      _ = RCTLinkingManager.application(UIApplication.shared, open: context.url, options: options)
+    }
+  }
+
+  func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+    _ = RCTLinkingManager.application(
+      UIApplication.shared,
       continue: userActivity,
-      restorationHandler: restorationHandler
+      restorationHandler: { _ in }
     )
   }
 }
 
 class ReactNativeDelegate: RCTDefaultReactNativeFactoryDelegate {
+  override func createRootViewController() -> UIViewController {
+    RootViewController()
+  }
+
   override func sourceURL(for bridge: RCTBridge) -> URL? {
     self.bundleURL()
   }
@@ -133,6 +193,174 @@ class ReactNativeDelegate: RCTDefaultReactNativeFactoryDelegate {
 #else
     Bundle.main.url(forResource: "main", withExtension: "jsbundle")
 #endif
+  }
+}
+
+/// iPhone Duo 는 시계·와이파이를 화면 옆에 세로로 세우고 그 기둥만큼 화면을 비운다. 이를 끄면 시계가 오른쪽 위
+/// 한 칸으로 옮겨 가고 기둥이 사라진다. 세로로 서는 시계가 없는 기기에는 아무 영향이 없다.
+///
+/// 접은 채로 눕힌 화면은 세로가 짧아 위 한 줄을 내주는 쪽이 더 손해다. 그때는 시계를 옆에 그대로 둔다.
+///
+/// iOS 는 이 값을 맨 위에 뜬 화면에 묻는다. 바탕 화면만 끄면 팝업(React Native 의 Modal, 시스템 알림 창·파일
+/// 선택기)이 뜰 때마다 시계가 옆으로 돌아가므로, 화면마다 넣지 않고 기본 구현을 바꾼다.
+private enum VerticalStatusBar {
+  static func applyToWholeApp() {
+    guard
+      #available(iOS 27.1, *),
+      let getter = class_getInstanceMethod(
+        UIViewController.self,
+        #selector(getter: UIViewController.preferredVerticalBarBehavior)
+      )
+    else {
+      return
+    }
+    let behavior: @convention(block) (AnyObject) -> Int = { _ in
+      // 묻는 화면이 아니라 창의 높이로 답한다. 도는 동안에는 화면마다 아는 높이가 달라 답이 엇갈린다.
+      let window = (UIApplication.shared.delegate as? AppDelegate)?.window
+      let isShort = window?.traitCollection.verticalSizeClass == .compact
+      return (isShort ? UIVerticalBarBehavior.automatic : .disabled).rawValue
+    }
+    method_setImplementation(getter, imp_implementationWithBlock(behavior))
+  }
+}
+
+/// 시계·와이파이가 화면 오른쪽 위에서 차지하는 자리. 그 왼쪽을 앱이 쓸 수 있을 때만 있다.
+private struct StatusArea: Equatable {
+  /// 화면 오른쪽 끝에서 잰 폭.
+  let width: CGFloat
+  /// 화면 위 끝에서 잰 높이.
+  let height: CGFloat
+
+  @available(iOS 27.1, *)
+  init?(in view: UIView) {
+    let top = CGRect(x: 0, y: 0, width: view.bounds.width, height: view.safeAreaInsets.top)
+    let covered = view.reservedRegions(kind: .occlusion).map(\.frame).filter(top.intersects)
+    let widths = covered.map { region in
+      // 폰을 켠 뒤 처음 펼치면 iOS 가 이 자리를 90도 돌려서 알려 준다. 세로로 길면 그 길이가 폭이다.
+      region.height > region.width ? region.height : top.width - region.minX
+    }
+    // 보통 아이폰은 상태 표시가 폭 전체를 차지한다 — 쓸 자리가 없다.
+    guard !top.isEmpty, let width = widths.max(), width < top.width else {
+      return nil
+    }
+    self.width = width
+    height = top.height
+  }
+}
+
+/// 원격 데스크톱을 가로로 보다가 나오면 앱이 화면을 세로로 되돌린다. 도는 도중에 키보드를 열면 iOS 가 키보드
+/// 높이를 0 으로 알려 단축키 줄이 키보드 뒤로 들어가므로, 터미널 키보드는 다 돈 뒤에 연다. 메인 스레드에서만 쓴다.
+private enum PortraitTurn {
+  private static var timeout: DispatchWorkItem?
+  private static var waiting: [() -> Void] = []
+
+  static func begin() {
+    timeout?.cancel()
+    // 다 돌았다는 신호가 끝내 오지 않아도 키보드는 열려야 한다. 도는 데는 길어야 1초쯤 걸린다.
+    let item = DispatchWorkItem { end() }
+    timeout = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: item)
+  }
+
+  static func end() {
+    timeout?.cancel()
+    timeout = nil
+    let actions = waiting
+    waiting = []
+    actions.forEach { $0() }
+  }
+
+  /// 도는 중이면 다 돈 뒤에, 아니면 바로 한다.
+  static func whenDone(_ action: @escaping () -> Void) {
+    if timeout == nil {
+      action()
+    } else {
+      waiting.append(action)
+    }
+  }
+}
+
+/// 앱의 바탕 화면. 시계 자리를 읽어 JS 에 알린다 — 접거나 펴거나 돌려서 자리가 바뀌면 iOS 가 여기를 다시 부른다.
+private final class RootViewController: UIViewController {
+  // React Native 가 view 를 직접 끼워 넣어 viewDidLoad 는 불리지 않는다.
+  init() {
+    super.init(nibName: nil, bundle: nil)
+    if #available(iOS 27.1, *) {
+      // 눕히거나 세우면 시계를 둘 곳이 달라진다. iOS 는 스스로 다시 묻지 않는다.
+      registerForTraitChanges([UITraitVerticalSizeClass.self]) { (controller: Self, _) in
+        controller.setNeedsUpdateOfVerticalBarConfiguration()
+      }
+    }
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func viewWillTransition(
+    to size: CGSize,
+    with coordinator: UIViewControllerTransitionCoordinator
+  ) {
+    super.viewWillTransition(to: size, with: coordinator)
+    coordinator.animate(alongsideTransition: nil) { _ in PortraitTurn.end() }
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    if #available(iOS 27.1, *) {
+      StatusAreaModule.update(StatusArea(in: view))
+    }
+  }
+}
+
+/// 시계 자리를 JS 로 넘긴다. 읽는 쪽은 src/lib/status-area.ts.
+@objc(StatusAreaModule)
+final class StatusAreaModule: RCTEventEmitter {
+  private static let changed = Notification.Name("com.dolgate.statusArea")
+  // 바탕 화면은 메인 스레드에서 쓰고 JS 는 자기 스레드에서 읽는다.
+  private static let lock = NSLock()
+  private static var area: StatusArea?
+
+  fileprivate static func update(_ next: StatusArea?) {
+    lock.lock()
+    let isSame = area == next
+    area = next
+    lock.unlock()
+    if !isSame {
+      NotificationCenter.default.post(name: changed, object: nil)
+    }
+  }
+
+  @objc override static func requiresMainQueueSetup() -> Bool {
+    false
+  }
+
+  override func supportedEvents() -> [String] {
+    ["statusAreaChanged"]
+  }
+
+  override func startObserving() {
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(areaDidChange),
+      name: Self.changed,
+      object: nil
+    )
+  }
+
+  override func stopObserving() {
+    NotificationCenter.default.removeObserver(self, name: Self.changed, object: nil)
+  }
+
+  @objc private func areaDidChange() {
+    sendEvent(withName: "statusAreaChanged", body: nil)
+  }
+
+  @objc func current() -> [String: Double]? {
+    Self.lock.lock()
+    defer { Self.lock.unlock() }
+    return Self.area.map { ["width": Double($0.width), "height": Double($0.height)] }
   }
 }
 
@@ -482,16 +710,18 @@ final class TerminalInputContainerView: UIView, UITextViewDelegate {
     }
 
     DispatchQueue.main.async { [weak self] in
-      guard let self else {
-        return
-      }
-
-      if self.isInputFocused {
-        if force || !self.textView.isFirstResponder {
-          self.textView.becomeFirstResponder()
+      PortraitTurn.whenDone {
+        guard let self, self.window != nil else {
+          return
         }
-      } else if self.textView.isFirstResponder {
-        self.textView.resignFirstResponder()
+
+        if self.isInputFocused {
+          if force || !self.textView.isFirstResponder {
+            self.textView.becomeFirstResponder()
+          }
+        } else if self.textView.isFirstResponder {
+          self.textView.resignFirstResponder()
+        }
       }
     }
   }

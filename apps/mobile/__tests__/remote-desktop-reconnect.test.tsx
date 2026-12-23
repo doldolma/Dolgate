@@ -1,4 +1,5 @@
 import React from 'react';
+import { ScrollView } from 'react-native';
 import renderer, { act } from 'react-test-renderer';
 import { RemoteDesktopSurface } from '../src/components/RemoteDesktopSurface';
 
@@ -83,5 +84,22 @@ describe('원격 데스크톱 재연결', () => {
     await act(async () => {
       tree.unmount();
     });
+  });
+});
+
+describe('원격 데스크톱 안내 화면', () => {
+  // React Native(iOS)는 스크롤 영역을 버리지 않고 다음 화면에 물려주는데, centerContent 가 만든
+  // 여백은 지우지 않는다. 쓰면 세션을 끝낸 뒤 세션 탭과 단축키 줄이 오른쪽으로 밀린다.
+  it('centerContent 를 쓰지 않는다', async () => {
+    for (const status of ['connecting', 'error'] as const) {
+      const tree = await renderSurface({ status, onReconnect: jest.fn() });
+      expect(tree.root.findAll(node => node.type === ScrollView)).toHaveLength(1);
+      expect(
+        tree.root.findAll(node => node.props?.centerContent !== undefined),
+      ).toHaveLength(0);
+      await act(async () => {
+        tree.unmount();
+      });
+    }
   });
 });

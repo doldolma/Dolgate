@@ -149,9 +149,13 @@ class TerminalInputEditText(
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       importantForAutofill = IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
     }
+    // 키보드가 명령어를 멋대로 고치지 않게 한다(devl → devil). 구글 키보드는 보통 입력칸이면 추천을 끄라고 해도
+    // 고치고, 웹 입력칸이라고 해야 친 그대로 둔다.
     inputType =
       InputType.TYPE_CLASS_TEXT or
-        InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT or
+        InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+        InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
     imeOptions =
       EditorInfo.IME_FLAG_NO_EXTRACT_UI or
         EditorInfo.IME_FLAG_NO_FULLSCREEN or

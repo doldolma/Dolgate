@@ -1,5 +1,6 @@
 import React from "react";
 import renderer, { act } from "react-test-renderer";
+import { Dimensions, Keyboard, Platform, StyleSheet } from "react-native";
 import { NavigationContainer } from "@react-navigation/native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import type { AuthState } from "@dolssh/shared-core";
@@ -89,6 +90,26 @@ function hasHiddenTabBar(tree: renderer.ReactTestRenderer): boolean {
       flatten(node.props?.style).some((entry) => entry.display === "none"),
     { deep: true },
   ).length > 0;
+}
+
+/** 탭 바의 바깥 상자. 높이와 터치 여부가 여기 걸린다. */
+function findTabBar(tree: renderer.ReactTestRenderer): renderer.ReactTestInstance {
+  let node: renderer.ReactTestInstance | null = tree.root.findAll(
+    (candidate) =>
+      typeof candidate.type === "string" && candidate.props.role === "tablist",
+  )[0];
+  while (node && !["none", "auto"].includes(node.props.pointerEvents)) {
+    node = node.parent;
+  }
+  if (!node) {
+    throw new Error("탭 바를 찾지 못했다");
+  }
+  return node;
+}
+
+/** 키보드 때문에 탭 바가 숨었는가. 라이브러리는 숨긴 탭 바의 터치를 끈다. */
+function isTabBarHiddenForKeyboard(tree: renderer.ReactTestRenderer): boolean {
+  return findTabBar(tree).props.pointerEvents === "none";
 }
 
 describe("RootNavigator auth gating", () => {
@@ -195,7 +216,18 @@ describe("RootNavigator auth gating", () => {
 
   // 전체화면은 탭 바를 숨긴다. 탭 바는 내비게이터 소유라 세션 화면에서 못 감추므로 이
   // 연결(스토어 → screenOptions)이 끊기면 화면에서는 아무 일도 일어나지 않는다.
-  it("hides the bottom tab labels while a remote desktop session is immersive", async () => {
+  it("hides the bottom tabs for immersive remote desktop and for a real keyboard only", async () => {
+    const keyboardListeners = new Map<string, Set<(event: unknown) => void>>();
+    const addKeyboardListener = jest
+      .spyOn(Keyboard, "addListener")
+      .mockImplementation((name, listener) => {
+        const added = listener as (event: unknown) => void;
+        const listeners = keyboardListeners.get(name) ?? new Set();
+        keyboardListeners.set(name, listeners.add(added));
+        return {
+          remove: () => void listeners.delete(added),
+        } as ReturnType<typeof Keyboard.addListener>;
+      });
     const authenticatedState: AuthState = {
       status: "authenticated",
       session: {
@@ -246,9 +278,86 @@ describe("RootNavigator auth gating", () => {
     });
     expect(hasHiddenTabBar(tree!)).toBe(false);
 
+    // 키보드가 뜨면 숨되, 화면에 없는 키보드의 알림(펼친 iPhone Duo 를 돌릴 때 iOS 가 보낸다)에는 그대로 있어야 한다.
+    const windowHeight = Dimensions.get("window").height;
+    const showKeyboard = async (height: number, screenY: number) => {
+      await act(async () => {
+        for (const listener of keyboardListeners.get("keyboardWillShow") ?? []) {
+          listener({ endCoordinates: { height, screenY } });
+        }
+      });
+    };
+    await showKeyboard(0, windowHeight);
+    expect(isTabBarHiddenForKeyboard(tree!)).toBe(false);
+    await showKeyboard(227, windowHeight);
+    expect(isTabBarHiddenForKeyboard(tree!)).toBe(false);
+    await showKeyboard(227, windowHeight - 227);
+    expect(isTabBarHiddenForKeyboard(tree!)).toBe(true);
+    addKeyboardListener.mockRestore();
+
     await act(async () => {
       tree!.unmount();
     });
+  });
+
+  // 안드로이드 15 부터 앱이 시스템 버튼 밑까지 그린다. 비켜 앉지 않으면 탭 대신 폰의 홈 버튼이 눌린다.
+  it.each([
+    ["android", 58 + 48, 4 + 48],
+    ["ios", 58, 4],
+  ])("leaves room for the system buttons below the tabs on %s", async (os, height, paddingBottom) => {
+    const originalOs = Platform.OS;
+    Object.defineProperty(Platform, "OS", { configurable: true, get: () => os });
+    const authenticatedState: AuthState = {
+      status: "authenticated",
+      session: {
+        user: { id: "user-1", email: "mobile@example.com" },
+        tokens: {
+          accessToken: "access-token",
+          refreshToken: "refresh-token",
+          expiresInSeconds: 900,
+        },
+        vaultBootstrap: { keyBase64: "a2V5" },
+        offlineLease: {
+          token: "offline-token",
+          issuedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          verificationPublicKeyPem: "public-key",
+        },
+        syncServerTime: new Date().toISOString(),
+      },
+      offline: null,
+      errorMessage: null,
+    };
+    await act(async () => {
+      resetStore(authenticatedState);
+      useMobileAppStore.setState({ remoteDesktopImmersive: false });
+    });
+
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 411, height: 914 },
+            insets: { top: 32, left: 0, right: 0, bottom: 48 },
+          }}
+        >
+          <NavigationContainer>
+            <RootNavigator authState={authenticatedState} />
+          </NavigationContainer>
+        </SafeAreaProvider>,
+      );
+    });
+
+    expect(StyleSheet.flatten(findTabBar(tree!).props.style)).toMatchObject({
+      height,
+      paddingBottom,
+    });
+
+    await act(async () => {
+      tree!.unmount();
+    });
+    Object.defineProperty(Platform, "OS", { configurable: true, get: () => originalOs });
   });
 
   it("keeps the main tabs on Home with full visit-history back behavior", () => {

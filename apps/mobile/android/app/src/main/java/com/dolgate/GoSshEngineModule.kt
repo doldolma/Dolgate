@@ -9,6 +9,7 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -72,7 +73,7 @@ class GoSshEngineModule(
   }
 
   private val connections = ConcurrentHashMap<String, Conn>()
-  private val shells = ConcurrentHashMap<String, Shell>()
+  private val shells = ConcurrentHashMap<String, OpenShell>()
   private val shellListeners = ConcurrentHashMap<String, MutableSet<Long>>()
   private val sftpSessions = ConcurrentHashMap<String, SFTPSession>()
   private val ssmForwards = ConcurrentHashMap<String, SsmForward>()
@@ -325,7 +326,7 @@ class GoSshEngineModule(
           if (closed || invalidated.get()) {
             true
           } else {
-            shells[shellId] = shell
+            shells[shellId] = OpenShell(shell, executor)
             shellListeners[shellId] = java.util.Collections.synchronizedSet(mutableSetOf())
             false
           }
@@ -386,7 +387,7 @@ class GoSshEngineModule(
           if (closed || invalidated.get()) {
             true
           } else {
-            shells[shellId] = shell
+            shells[shellId] = OpenShell(shell, executor)
             shellListeners[shellId] = java.util.Collections.synchronizedSet(mutableSetOf())
             false
           }
@@ -446,7 +447,7 @@ class GoSshEngineModule(
 
   @ReactMethod
   fun sendData(shellId: String, dataBase64: String, promise: Promise) {
-    onWorker(promise) {
+    onWorker(promise, shells[shellId]?.input ?: executor) {
       requireShell(shellId).sendData(Base64.decode(dataBase64, Base64.NO_WRAP))
       null
     }
@@ -481,9 +482,9 @@ class GoSshEngineModule(
   @ReactMethod
   fun closeShell(shellId: String, promise: Promise) {
     onWorker(promise) {
-      val shell = shells.remove(shellId)
+      val open = shells.remove(shellId)
       shellListeners.remove(shellId)
-      shell?.close()
+      open?.shell?.close()
       null
     }
   }
@@ -558,7 +559,7 @@ class GoSshEngineModule(
     onWorker(promise) {
       // removeListener blocks until the listener has quiesced, so it must not run
       // on the JS thread.
-      shells[shellId]?.removeListener(listenerId.toLong())
+      shells[shellId]?.shell?.removeListener(listenerId.toLong())
       shellListeners[shellId]?.remove(listenerId.toLong())
       null
     }
@@ -730,7 +731,7 @@ class GoSshEngineModule(
         val snapshot =
           NativeResourceSnapshot(
             sftp = sftpSessions.values.toList(),
-            shells = shells.values.toList(),
+            shells = shells.values.map { it.shell },
             connections = connections.values.toList(),
             ssmForwards = ssmForwards.values.toList(),
           )
@@ -798,7 +799,7 @@ class GoSshEngineModule(
       ?: throw IllegalStateException("연결을 찾을 수 없습니다: $connectionId")
 
   private fun requireShell(shellId: String): Shell =
-    shells[shellId] ?: throw IllegalStateException("셸을 찾을 수 없습니다: $shellId")
+    shells[shellId]?.shell ?: throw IllegalStateException("셸을 찾을 수 없습니다: $shellId")
 
   private fun requireSftp(sftpId: String): SFTPSession =
     sftpSessions[sftpId] ?: throw IllegalStateException("SFTP 세션을 찾을 수 없습니다: $sftpId")
@@ -829,13 +830,13 @@ class GoSshEngineModule(
    * failures arrive as exceptions and are reported as a single error code so the
    * JS side can surface the message without matching on strings.
    */
-  private fun onWorker(promise: Promise, work: () -> Any?) {
+  private fun onWorker(promise: Promise, on: Executor = executor, work: () -> Any?) {
     if (invalidated.get()) {
       promise.reject(ERROR_CODE, INVALIDATED_MESSAGE)
       return
     }
     try {
-      executor.execute {
+      on.execute {
         if (invalidated.get()) {
           promise.reject(ERROR_CODE, INVALIDATED_MESSAGE)
           return@execute
@@ -869,6 +870,11 @@ class GoSshEngineModule(
   @ReactMethod
   fun closeRemoteDesktopTunnel(tunnelId: String, promise: Promise) {
     onWorker(promise) { engine.closeRemoteDesktopTunnel(tunnelId) }
+  }
+
+  private class OpenShell(val shell: Shell, pool: Executor) {
+    /** 글자는 하나씩 따로 온다. 풀에 바로 맡기면 늦게 온 글자가 먼저 나갈 수 있어 셸마다 줄을 세운다. */
+    val input = SerialExecutor(pool)
   }
 
   private data class NativeResourceSnapshot(

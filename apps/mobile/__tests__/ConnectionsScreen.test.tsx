@@ -28,7 +28,8 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 }));
 jest.mock("../src/lib/screen-layout", () => ({
   useScreenPadding: () => ({
-    paddingHorizontal: 16,
+    paddingLeft: 16,
+    paddingRight: 16,
     paddingTop: 16,
     paddingBottom: 12,
   }),

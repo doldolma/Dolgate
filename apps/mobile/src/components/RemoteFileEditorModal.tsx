@@ -26,7 +26,11 @@ export function RemoteFileEditorModal(): React.JSX.Element | null {
   const { t: translate } = useTranslation();
   const palette = useMobilePalette();
   // 전체화면 모달이라 위를 덮어 주는 네비게이션 헤더가 없다 — 안전 영역을 직접 피해야 한다.
-  const screenPadding = useScreenPadding({ topOffset: 8, includeSafeBottom: false });
+  const screenPadding = useScreenPadding({
+    horizontal: 0,
+    topOffset: 8,
+    includeSafeBottom: false,
+  });
   const editor = useMobileAppStore((state) => state.sftpEditor);
   const setContent = useMobileAppStore((state) => state.setSftpEditorContent);
   const save = useMobileAppStore((state) => state.saveSftpEditor);
@@ -108,6 +112,8 @@ export function RemoteFileEditorModal(): React.JSX.Element | null {
               backgroundColor: palette.surfaceSolid,
               borderBottomColor: palette.border,
               paddingTop: screenPadding.paddingTop,
+              paddingLeft: 16 + screenPadding.paddingLeft,
+              paddingRight: 16 + screenPadding.paddingRight,
             },
           ]}
         >
@@ -164,6 +170,8 @@ export function RemoteFileEditorModal(): React.JSX.Element | null {
               {
                 backgroundColor: palette.surfaceSolid,
                 borderBottomColor: palette.border,
+                paddingLeft: 16 + screenPadding.paddingLeft,
+                paddingRight: 16 + screenPadding.paddingRight,
               },
             ]}
           >
@@ -198,7 +206,15 @@ export function RemoteFileEditorModal(): React.JSX.Element | null {
           // 입력칸이 남은 공간을 채우고 스스로 스크롤한다. ScrollView 로 감싸면 스크롤
           // 제스처가 입력칸으로 전달돼 커서가 잡히고 키보드가 올라와, 한 화면을 넘는
           // 파일을 읽을 수 없다.
-          <View style={styles.body}>
+          <View
+            style={[
+              styles.body,
+              {
+                paddingLeft: 12 + screenPadding.paddingLeft,
+                paddingRight: 12 + screenPadding.paddingRight,
+              },
+            ]}
+          >
             <TextInput
               accessibilityLabel={translate("sftpEditor.title")}
               value={editor.content}

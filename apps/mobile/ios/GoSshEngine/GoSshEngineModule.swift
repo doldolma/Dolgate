@@ -35,7 +35,7 @@ final class GoSshEngineModule: RCTEventEmitter {
   private let registryLock = NSLock()
   private var invalidated = false
   private var connections: [String: MobileConn] = [:]
-  private var shells: [String: MobileShell] = [:]
+  private var shells: [String: OpenShell] = [:]
   private var sftpSessions: [String: MobileSFTPSession] = [:]
   private var ssmForwards: [String: MobileSsmForward] = [:]
   private var shellSuffix: Int64 = 0
@@ -78,7 +78,7 @@ final class GoSshEngineModule: RCTEventEmitter {
       return
     }
     invalidated = true
-    let openShells = Array(shells.values)
+    let openShells = shells.values.map(\.shell)
     let openSftp = Array(sftpSessions.values)
     let openConnections = Array(connections.values)
     let openSsmForwards = Array(ssmForwards.values)
@@ -441,7 +441,7 @@ final class GoSshEngineModule: RCTEventEmitter {
       self.registryLock.lock()
       let closedBeforeRegistration = closed || self.invalidated
       if !closedBeforeRegistration {
-        self.shells[shellId] = shell
+        self.shells[shellId] = OpenShell(shell: shell, pool: self.worker)
       }
       self.registryLock.unlock()
       if closedBeforeRegistration {
@@ -510,7 +510,7 @@ final class GoSshEngineModule: RCTEventEmitter {
       self.registryLock.lock()
       let closedBeforeRegistration = closed || self.invalidated
       if !closedBeforeRegistration {
-        self.shells[shellId] = shell
+        self.shells[shellId] = OpenShell(shell: shell, pool: self.worker)
       }
       self.registryLock.unlock()
       if closedBeforeRegistration {
@@ -578,7 +578,10 @@ final class GoSshEngineModule: RCTEventEmitter {
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) {
-    onWorker(resolve, reject) { [weak self] in
+    registryLock.lock()
+    let input = shells[shellId]?.input ?? worker
+    registryLock.unlock()
+    onWorker(resolve, reject, on: input) { [weak self] in
       guard let data = Data(base64Encoded: dataBase64) else { throw EngineError.badPayload }
       try self?.requireShell(shellId).send(data)
       return nil
@@ -655,7 +658,7 @@ final class GoSshEngineModule: RCTEventEmitter {
       guard let self else { return nil }
 
       self.registryLock.lock()
-      let shell = self.shells.removeValue(forKey: shellId)
+      let shell = self.shells.removeValue(forKey: shellId)?.shell
       self.registryLock.unlock()
 
       try shell?.close()
@@ -789,7 +792,7 @@ final class GoSshEngineModule: RCTEventEmitter {
       guard let self else { return nil }
 
       self.registryLock.lock()
-      let shell = self.shells[shellId]
+      let shell = self.shells[shellId]?.shell
       self.registryLock.unlock()
 
       // removeListener blocks until the listener has quiesced, so it must not
@@ -1055,7 +1058,7 @@ final class GoSshEngineModule: RCTEventEmitter {
 
   private func requireShell(_ shellId: String) throws -> MobileShell {
     registryLock.lock()
-    let shell = shells[shellId]
+    let shell = shells[shellId]?.shell
     registryLock.unlock()
     guard let shell else { throw EngineError.missingShell(shellId) }
     return shell
@@ -1085,6 +1088,7 @@ final class GoSshEngineModule: RCTEventEmitter {
   private func onWorker(
     _ resolve: @escaping RCTPromiseResolveBlock,
     _ reject: @escaping RCTPromiseRejectBlock,
+    on queue: DispatchQueue? = nil,
     _ work: @escaping () throws -> Any?
   ) {
     registryLock.lock()
@@ -1099,7 +1103,7 @@ final class GoSshEngineModule: RCTEventEmitter {
       return
     }
 
-    worker.async { [weak self] in
+    (queue ?? worker).async { [weak self] in
       guard let self else {
         reject(
           GoSshEngineModule.errorCode,
@@ -1154,6 +1158,17 @@ final class GoSshEngineModule: RCTEventEmitter {
       try engine.closeRemoteDesktopTunnel(tunnelId)
       return nil
     }
+  }
+}
+
+private struct OpenShell {
+  let shell: MobileShell
+  /// 글자는 하나씩 따로 온다. 동시에 도는 큐에 바로 맡기면 늦게 온 글자가 먼저 나갈 수 있어 셸마다 줄을 세운다.
+  let input: DispatchQueue
+
+  init(shell: MobileShell, pool: DispatchQueue) {
+    self.shell = shell
+    input = DispatchQueue(label: "com.dolgate.gosshengine.input", target: pool)
   }
 }
 

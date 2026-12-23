@@ -13,6 +13,7 @@ import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
 } from "../src/lib/mobile";
+import type { TopRowLayout } from "../src/lib/screen-layout";
 import { applyMobileLanguage } from "../src/i18n";
 import { ActionSheet } from "../src/components/ActionSheet";
 import { GroupActionSheet } from "../src/components/GroupActionSheet";
@@ -62,12 +63,15 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
   removeItem: jest.fn(async () => null),
   clear: jest.fn(async () => null),
 }));
+let mockTopRow: TopRowLayout | null = null;
 jest.mock("../src/lib/screen-layout", () => ({
   useScreenPadding: () => ({
-    paddingHorizontal: 16,
+    paddingLeft: 16,
+    paddingRight: 16,
     paddingTop: 16,
     paddingBottom: 12,
   }),
+  useTopRowLayout: () => mockTopRow,
 }));
 
 function collectText(
@@ -459,6 +463,46 @@ describe("HomeScreen group browsing", () => {
       jest.runOnlyPendingTimers();
       tree!.unmount();
     });
+  });
+
+  it("puts the search row beside the clock only where the clock leaves room", async () => {
+    const readTop = async () => {
+      let tree: renderer.ReactTestRenderer;
+      await act(async () => {
+        tree = renderHome();
+      });
+      // 검색창에서 위로 올라가며 그 값을 정한 칸을 찾는다.
+      const styleAbove = (key: "gap" | "paddingTop") => {
+        let node = tree!.root.findByType(TextInput).parent;
+        while (node && StyleSheet.flatten(node.props.style)?.[key] === undefined) {
+          node = node.parent;
+        }
+        return StyleSheet.flatten(node!.props.style);
+      };
+      const top = {
+        screen: styleAbove("paddingTop").paddingTop,
+        row: styleAbove("gap"),
+      };
+      await act(async () => {
+        jest.runOnlyPendingTimers();
+        tree!.unmount();
+      });
+      return top;
+    };
+
+    const usual = await readTop();
+    expect(usual.screen).toBe(16);
+    expect(usual.row).not.toHaveProperty("marginRight");
+
+    // 펼친 iPhone Duo — 시계가 오른쪽 위 한 칸만 차지한다.
+    mockTopRow = { paddingTop: 24, row: { marginRight: 132, paddingBottom: 0 } };
+    try {
+      const beside = await readTop();
+      expect(beside.screen).toBe(24);
+      expect(beside.row).toMatchObject({ marginRight: 132, paddingBottom: 0 });
+    } finally {
+      mockTopRow = null;
+    }
   });
 
   // 글자마다 화면에 붙은 카드(밀기 줄·애니메이션 포함)를 전부 다시 그리면 호스트가 많을 때 글자마다 0.5~2초씩

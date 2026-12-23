@@ -8,10 +8,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Alert,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -31,6 +28,7 @@ import {
   type HostFormKind,
 } from "../components/HostFormFields";
 import Ionicons from "react-native-vector-icons/Ionicons";
+import { FormScrollView } from "../components/FormScrollView";
 import { ListPickerModal } from "../components/ListPickerModal";
 import { SettingsGroup, SettingsRow } from "../components/SettingsList";
 import type { RootStackParamList } from "../navigation/RootNavigator";
@@ -312,19 +310,16 @@ export function RemoteDesktopHostFormScreen({
   };
 
   return (
-    <KeyboardAvoidingView
-      style={[styles.screen, { backgroundColor: palette.background }]}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-    >
-      <ScrollView
+    <>
+      <FormScrollView
         contentContainerStyle={[
           styles.content,
           {
-            paddingHorizontal: screenPadding.paddingHorizontal,
+            paddingLeft: screenPadding.paddingLeft,
+            paddingRight: screenPadding.paddingRight,
             paddingBottom: screenPadding.paddingBottom + 24,
           },
         ]}
-        keyboardShouldPersistTaps="handled"
       >
         {createKind ? (
           <HostKindField
@@ -573,7 +568,7 @@ export function RemoteDesktopHostFormScreen({
                 : translate("hostForm.addHost")}
           </Text>
         </Pressable>
-      </ScrollView>
+      </FormScrollView>
 
       <ListPickerModal
         visible={picker === "group"}
@@ -606,7 +601,7 @@ export function RemoteDesktopHostFormScreen({
         }}
         onClose={() => setPicker(null)}
       />
-    </KeyboardAvoidingView>
+    </>
   );
 }
 
@@ -631,7 +626,6 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     textAlign: "right",
   },
-  screen: { flex: 1 },
   content: { gap: 16, paddingTop: 12 },
   error: { fontSize: 13, paddingHorizontal: 4 },
   saveButton: {

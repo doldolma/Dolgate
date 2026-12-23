@@ -926,8 +926,9 @@ export function RemoteDesktopSurface({
             <ScrollView
               style={styles.overlayScroll}
               contentContainerStyle={styles.overlayContent}
-              // 세로 공간이 모자랄 때만 스크롤한다. 남을 때는 가운데에 그대로 둔다.
-              centerContent
+              // 세로 공간이 모자랄 때만 스크롤한다. 남을 때는 가운데에 그대로 둔다(overlayContent).
+              // centerContent 는 쓰지 않는다 — iOS 에서 그 여백이 지워지지 않아, 이 스크롤 영역을
+              // 물려받는 세션 탭과 단축키 줄이 오른쪽으로 밀린다.
               showsVerticalScrollIndicator={false}
             >
               <Text style={styles.protocolBadge}>{protocol.toUpperCase()}</Text>

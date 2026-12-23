@@ -1,8 +1,6 @@
 import React, { useEffect, useCallback, useMemo, useRef, useState } from "react";
 import {
   Alert,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -30,6 +28,7 @@ import type {
   HostStartupCommand,
 } from "@dolssh/shared-core";
 import type { RootStackParamList } from "../navigation/RootNavigator";
+import { FormScrollView } from "../components/FormScrollView";
 import { SettingsGroup, SettingsRow } from "../components/SettingsList";
 import Ionicons from "react-native-vector-icons/Ionicons";
 import {
@@ -202,7 +201,8 @@ function AwsEc2HostForm({ host }: { host: AwsEc2HostRecord }): React.JSX.Element
       contentContainerStyle={[
         styles.content,
         {
-          paddingHorizontal: screenPadding.paddingHorizontal,
+          paddingLeft: screenPadding.paddingLeft,
+          paddingRight: screenPadding.paddingRight,
           paddingTop: 14,
           paddingBottom: screenPadding.paddingBottom,
         },
@@ -638,20 +638,17 @@ export function HostFormScreen(): React.JSX.Element {
   }
 
   return (
-    <KeyboardAvoidingView
-      style={[styles.screen, { backgroundColor: palette.background }]}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-    >
-      <ScrollView
+    <>
+      <FormScrollView
         contentContainerStyle={[
           styles.content,
           {
-            paddingHorizontal: screenPadding.paddingHorizontal,
+            paddingLeft: screenPadding.paddingLeft,
+            paddingRight: screenPadding.paddingRight,
             paddingTop: 14,
             paddingBottom: screenPadding.paddingBottom,
           },
         ]}
-        keyboardShouldPersistTaps="handled"
       >
         {!hostId ? (
           <HostKindField
@@ -1034,7 +1031,7 @@ export function HostFormScreen(): React.JSX.Element {
               : translate("hostForm.addHost")}
           </Text>
         </Pressable>
-      </ScrollView>
+      </FormScrollView>
       <ListPickerModal
         visible={picker === "group"}
         title={translate("hostForm.fields.group")}
@@ -1133,7 +1130,7 @@ export function HostFormScreen(): React.JSX.Element {
         }}
         onClose={() => setSnippetPickerOpen(false)}
       />
-    </KeyboardAvoidingView>
+    </>
   );
 }
 

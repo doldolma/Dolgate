@@ -1,15 +1,13 @@
 import React, { useState } from 'react';
 import {
   Alert,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { FormScrollView } from '../components/FormScrollView';
 import { useScreenPadding } from '../lib/screen-layout';
 import { describeTeamsLeftOnVaultReset } from '../lib/vault-reset-teams';
 import { useMobileAppStore } from '../store/useMobileAppStore';
@@ -39,58 +37,53 @@ function VaultGateShell({
   );
 
   return (
-    <KeyboardAvoidingView
-      style={[styles.screen, { backgroundColor: palette.background }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    <FormScrollView
+      contentContainerStyle={[
+        styles.content,
+        {
+          paddingLeft: screenPadding.paddingLeft,
+          paddingRight: screenPadding.paddingRight,
+          paddingTop: screenPadding.paddingTop,
+          paddingBottom: screenPadding.paddingBottom,
+        },
+      ]}
     >
-      <ScrollView
-        contentContainerStyle={[
-          styles.content,
+      <Text style={[styles.title, { color: palette.text }]}>{title}</Text>
+      {email ? (
+        <Text style={[styles.accountText, { color: palette.mutedText }]}>
+          {email}
+        </Text>
+      ) : null}
+      <Text style={[styles.subtitle, { color: palette.mutedText }]}>
+        {subtitle}
+      </Text>
+
+      <View
+        style={[
+          styles.card,
           {
-            paddingHorizontal: screenPadding.paddingHorizontal,
-            paddingTop: screenPadding.paddingTop,
-            paddingBottom: screenPadding.paddingBottom,
+            backgroundColor: palette.surface,
+            borderColor: palette.border,
           },
         ]}
-        keyboardShouldPersistTaps="handled"
       >
-        <Text style={[styles.title, { color: palette.text }]}>{title}</Text>
-        {email ? (
-          <Text style={[styles.accountText, { color: palette.mutedText }]}>
-            {email}
-          </Text>
-        ) : null}
-        <Text style={[styles.subtitle, { color: palette.mutedText }]}>
-          {subtitle}
+        {children}
+      </View>
+
+      <Pressable
+        accessibilityRole="button"
+        disabled={logoutDisabled}
+        onPress={() => void logout()}
+        style={[
+          styles.logoutButton,
+          logoutDisabled ? styles.disabledButton : null,
+        ]}
+      >
+        <Text style={[styles.logoutText, { color: palette.mutedText }]}>
+          {translate("vaultGate.switchAccount")}
         </Text>
-
-        <View
-          style={[
-            styles.card,
-            {
-              backgroundColor: palette.surface,
-              borderColor: palette.border,
-            },
-          ]}
-        >
-          {children}
-        </View>
-
-        <Pressable
-          accessibilityRole="button"
-          disabled={logoutDisabled}
-          onPress={() => void logout()}
-          style={[
-            styles.logoutButton,
-            logoutDisabled ? styles.disabledButton : null,
-          ]}
-        >
-          <Text style={[styles.logoutText, { color: palette.mutedText }]}>
-            {translate("vaultGate.switchAccount")}
-          </Text>
-        </Pressable>
-      </ScrollView>
-    </KeyboardAvoidingView>
+      </Pressable>
+    </FormScrollView>
   );
 }
 
@@ -642,9 +635,6 @@ export function VaultErrorScreen(): React.JSX.Element {
 }
 
 const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-  },
   content: {
     flexGrow: 1,
     justifyContent: 'center',

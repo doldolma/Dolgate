@@ -1,4 +1,5 @@
 #import <React/RCTComponent.h>
+#import <React/RCTEventEmitter.h>
 #import <React/RCTViewManager.h>
 
 @interface RCT_EXTERN_REMAP_MODULE(TerminalInputView, TerminalInputViewManager, RCTViewManager)
@@ -71,5 +72,12 @@ RCT_EXTERN_METHOD(openBrowser:(NSString *)urlString
 
 RCT_EXTERN_METHOD(closeBrowser:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
+
+@end
+
+@interface RCT_EXTERN_MODULE(StatusAreaModule, RCTEventEmitter)
+
+// 첫 화면을 그리기 전에 알아야 윗줄이 한 번 튀지 않는다 — 그래서 기다리지 않고 바로 돌려받는다.
+RCT_EXTERN__BLOCKING_SYNCHRONOUS_METHOD(current)
 
 @end

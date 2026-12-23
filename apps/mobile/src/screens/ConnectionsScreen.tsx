@@ -72,7 +72,8 @@ export function ConnectionsScreen(): React.JSX.Element {
         styles.screen,
         {
           backgroundColor: palette.background,
-          paddingHorizontal: screenPadding.paddingHorizontal,
+          paddingLeft: screenPadding.paddingLeft,
+          paddingRight: screenPadding.paddingRight,
           paddingTop: screenPadding.paddingTop,
         },
       ]}

@@ -1,3 +1,51 @@
+import { useEffect, useState } from 'react';
+import { Dimensions, Keyboard, Platform } from 'react-native';
+
+/**
+ * iOS 가 키보드가 떴다고 알려 왔지만 화면에는 없는 동안 참.
+ *
+ * 펼친 iPhone Duo 를 돌리면 iOS 가 높이가 0 이거나 화면 아래로 벗어난 키보드를 떴다고 알린다. 진짜로 받으면
+ * 탭 바가 숨고 키보드 자리가 비는데, 짝이 되는 숨김 알림은 오지 않아서 키보드를 한 번 열었다 닫기 전까지
+ * 돌아오지 않는다.
+ */
+export function useKeyboardOffScreen(): boolean {
+  const [offScreen, setOffScreen] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS !== 'ios') {
+      return;
+    }
+    // 알려 온 키보드의 윗변. 높이가 0 이면 어디에도 없으니 무한대로 둔다. 키보드를 여닫을 때마다 화면을 다시
+    // 그리지 않게, 상태로는 결과만 둔다.
+    let keyboardTop: number | null = null;
+    const update = () => {
+      const next =
+        keyboardTop !== null &&
+        keyboardTop > Dimensions.get('window').height - 1;
+      if (next) {
+        // 그 뒤에 폰을 접거나 펴서 창 높이가 바뀌어도, 다음 알림이 올 때까지는 없는 키보드다.
+        keyboardTop = Infinity;
+      }
+      setOffScreen(next);
+    };
+    const subscriptions = [
+      Keyboard.addListener('keyboardWillShow', ({ endCoordinates }) => {
+        keyboardTop =
+          endCoordinates.height === 0 ? Infinity : endCoordinates.screenY;
+        update();
+      }),
+      Keyboard.addListener('keyboardWillHide', () => {
+        keyboardTop = null;
+        update();
+      }),
+      Dimensions.addEventListener('change', update),
+    ];
+    return () => subscriptions.forEach(subscription => subscription.remove());
+  }, []);
+
+  return offScreen;
+}
+
 export function getKeyboardDockInset(params: {
   keyboardVisible: boolean;
   keyboardInset: number;

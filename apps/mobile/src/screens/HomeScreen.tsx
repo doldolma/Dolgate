@@ -44,7 +44,7 @@ import type {
   MainTabParamList,
   RootStackParamList,
 } from "../navigation/RootNavigator";
-import { useScreenPadding } from "../lib/screen-layout";
+import { useScreenPadding, useTopRowLayout } from "../lib/screen-layout";
 import { useMobileAppStore } from "../store/useMobileAppStore";
 import {
   listHosts,
@@ -370,6 +370,11 @@ export function HomeScreen(): React.JSX.Element {
   const { t: translate } = useTranslation();
   const palette = useMobilePalette();
   const screenPadding = useScreenPadding();
+  const topRow = useTopRowLayout({
+    rowHeight: 48,
+    paddingRight: screenPadding.paddingRight,
+    gapBelow: 12,
+  });
   const navigation =
     useNavigation<NavigationProp<MainTabParamList & RootStackParamList>>();
   const listRef = useRef<FlatList<HomeListItem> | null>(null);
@@ -1034,12 +1039,13 @@ export function HomeScreen(): React.JSX.Element {
           styles.screen,
           {
             backgroundColor: palette.background,
-            paddingHorizontal: screenPadding.paddingHorizontal,
-            paddingTop: screenPadding.paddingTop,
+            paddingLeft: screenPadding.paddingLeft,
+            paddingRight: screenPadding.paddingRight,
+            paddingTop: topRow?.paddingTop ?? screenPadding.paddingTop,
           },
         ]}
       >
-        <View style={styles.searchRow}>
+        <View style={[styles.searchRow, topRow?.row]}>
           <TextInput
             ref={searchInputRef}
             value={query}

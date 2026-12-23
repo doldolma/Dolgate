@@ -15,6 +15,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { SettingsGroup, SettingsRow } from './SettingsList';
 import { useMobilePalette } from '../theme';
 
@@ -116,7 +117,11 @@ export function ListPickerModal({
       visible={visible}
       onRequestClose={onClose}
     >
-      <View style={[styles.sheet, { backgroundColor: palette.background }]}>
+      {/* 카메라나 시계가 옆에 서는 화면에서 닫기 버튼이 그 밑에 깔리지 않게 한다. */}
+      <SafeAreaView
+        edges={['left', 'right']}
+        style={[styles.sheet, { backgroundColor: palette.background }]}
+      >
         <View style={[styles.bar, { borderBottomColor: palette.border }]}>
           <View style={styles.barSide} />
           <Text style={[styles.title, { color: palette.text }]} numberOfLines={1}>
@@ -211,7 +216,7 @@ export function ListPickerModal({
           ) : null}
         </ScrollView>
         {children}
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 }

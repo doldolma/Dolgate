@@ -1,11 +1,18 @@
 package com.dolgate
 
 import android.content.Intent
+import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.WindowInsets
+import androidx.annotation.RequiresApi
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
+import com.facebook.react.uimanager.PixelUtil.pxToDp
 
 class MainActivity : ReactActivity() {
 
@@ -32,6 +39,52 @@ class MainActivity : ReactActivity() {
     requestedOrientation =
         android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     super.onCreate(null)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      announceKeyboardResize()
+    }
+  }
+
+  /**
+   * 키보드가 열린 채 높이가 바뀌면 열릴 때와 같은 알림(keyboardDidShow)을 다시 보낸다. 글자 칸에서 비밀번호 칸으로
+   * 옮기면 숫자 줄이 붙어 키보드가 높아지는데, React Native 는 안드로이드 11 부터 열리고 닫힐 때만 알려서 그 칸이
+   * 가려진다.
+   */
+  @RequiresApi(Build.VERSION_CODES.R)
+  private fun announceKeyboardResize() {
+    val root = window.decorView
+    var shownHeight: Int? = null
+    root.viewTreeObserver.addOnGlobalLayoutListener {
+      val insets = root.rootWindowInsets ?: return@addOnGlobalLayoutListener
+      val height =
+          if (insets.isVisible(WindowInsets.Type.ime())) {
+            insets.getInsets(WindowInsets.Type.ime()).bottom -
+                insets.getInsets(WindowInsets.Type.systemBars()).bottom
+          } else {
+            null
+          }
+      if (height != null && shownHeight != null && height != shownHeight) {
+        sendKeyboardShown(root, height)
+      }
+      shownHeight = height
+    }
+  }
+
+  private fun sendKeyboardShown(root: View, height: Int) {
+    val visible = Rect().also(root::getWindowVisibleDisplayFrame)
+    val endCoordinates =
+        Arguments.createMap().apply {
+          putDouble("screenX", visible.left.pxToDp().toDouble())
+          putDouble("screenY", visible.bottom.pxToDp().toDouble())
+          putDouble("width", visible.width().pxToDp().toDouble())
+          putDouble("height", height.pxToDp().toDouble())
+        }
+    val event =
+        Arguments.createMap().apply {
+          putMap("endCoordinates", endCoordinates)
+          putString("easing", "keyboard")
+          putDouble("duration", 0.0)
+        }
+    reactHost?.currentReactContext?.emitDeviceEvent("keyboardDidShow", event)
   }
 
   override fun onNewIntent(intent: Intent) {

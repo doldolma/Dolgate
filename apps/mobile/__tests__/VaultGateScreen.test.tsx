@@ -1,6 +1,7 @@
 import React from 'react';
 import renderer, { act } from 'react-test-renderer';
 import { Alert } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { describeTeamsLeftOnVaultReset } from '../src/lib/vault-reset-teams';
 import { VaultUnlockScreen } from '../src/screens/VaultGateScreen';
 import { useMobileAppStore } from '../src/store/useMobileAppStore';
@@ -20,13 +21,6 @@ jest.mock('react-native-keychain', () => ({
   getGenericPassword: jest.fn(async () => null),
   setGenericPassword: jest.fn(async () => true),
   resetGenericPassword: jest.fn(async () => true),
-}));
-jest.mock('../src/lib/screen-layout', () => ({
-  useScreenPadding: () => ({
-    paddingHorizontal: 16,
-    paddingTop: 16,
-    paddingBottom: 12,
-  }),
 }));
 
 const RESET_BODY =
@@ -99,7 +93,16 @@ describe('VaultUnlockScreen reset', () => {
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
     let tree: renderer.ReactTestRenderer | undefined;
     await act(async () => {
-      tree = renderer.create(<VaultUnlockScreen />);
+      tree = renderer.create(
+        <SafeAreaProvider
+          initialMetrics={{
+            frame: { x: 0, y: 0, width: 390, height: 844 },
+            insets: { top: 0, left: 0, right: 0, bottom: 0 },
+          }}
+        >
+          <VaultUnlockScreen />
+        </SafeAreaProvider>,
+      );
     });
     mounted.push(tree!);
     const forgot = tree!.root.findAll(
