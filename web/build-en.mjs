@@ -17,6 +17,7 @@ const PAGES = [
   { source: "index.html", dict: "i18n.en.json", out: join("en", "index.html"), koLangHref: "../" },
   { source: "tailscale.html", dict: "i18n.en.tailscale.json", out: join("en", "tailscale.html"), koLangHref: "../tailscale.html" },
   { source: "aws-ssm.html", dict: "i18n.en.aws-ssm.json", out: join("en", "aws-ssm.html"), koLangHref: "../aws-ssm.html" },
+  { source: "mcp.html", dict: "i18n.en.mcp.json", out: join("en", "mcp.html"), koLangHref: "../mcp.html" },
 ];
 
 let failed = false;

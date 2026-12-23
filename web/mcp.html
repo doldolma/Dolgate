@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI 에이전트용 SSH MCP 서버 — 키를 넘기지 않고 서버 작업 맡기기 | Dolgate</title>
+  <meta name="description" content="Claude Code·Codex·Cursor 같은 AI 에이전트가 Dolgate에 저장된 호스트에서 명령을 실행하고 파일을 주고받습니다. SSH 키는 넘기지 않고, 접속은 Dolgate가 대신합니다." />
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg" />
+  <link rel="apple-touch-icon" href="./assets/icon-192.png" />
+  <link rel="canonical" href="https://doldolma.github.io/Dolgate/mcp.html" />
+  <link rel="alternate" hreflang="ko" href="https://doldolma.github.io/Dolgate/mcp.html" />
+  <link rel="alternate" hreflang="en" href="https://doldolma.github.io/Dolgate/en/mcp.html" />
+  <link rel="alternate" hreflang="x-default" href="https://doldolma.github.io/Dolgate/mcp.html" />
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b0e18" />
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f7fb" />
+  <meta property="og:title" content="AI 에이전트용 SSH MCP 서버 — 키를 넘기지 않고 서버 작업 맡기기" />
+  <meta property="og:description" content="에이전트는 요청만 하고 접속은 Dolgate가 합니다. 그룹·호스트마다 허용, 매번 확인, 막음 중에서 고릅니다." />
+  <meta property="og:image" content="./assets/hosts-workspace.png" />
+  <style>
+    /* index.html 과 같은 디자인 토큰 — 가이드 페이지는 본문 중심이라 필요한 부분만 가져온다.
+       토큰 값을 바꿀 때는 index.html 과 함께 바꿀 것. */
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e18;
+      --panel: #141728;
+      --panel-2: #181c30;
+      --line: #262b45;
+      --line-strong: #34406e;
+      --nav-bg: #0b0e18cc;
+      --text: #e8ebf5;
+      --text-soft: #9aa3c0;
+      --accent: #2d7cff;
+      --accent-soft: #2d7cff2b;
+      --green: #35d49a;
+      --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Cascadia Mono", monospace;
+    }
+    @media (prefers-color-scheme: light) {
+      :root:not([data-theme="dark"]) {
+        color-scheme: light;
+        --bg: #f6f7fb; --panel: #ffffff; --panel-2: #eef1f8;
+        --line: #dde2f0; --line-strong: #b9c3e2; --nav-bg: #f6f7fbcc;
+        --text: #181c2e; --text-soft: #5a6382;
+        --accent: #2361e8; --accent-soft: #2361e81f; --green: #0b9e6f;
+      }
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f6f7fb; --panel: #ffffff; --panel-2: #eef1f8;
+      --line: #dde2f0; --line-strong: #b9c3e2; --nav-bg: #f6f7fbcc;
+      --text: #181c2e; --text-soft: #5a6382;
+      --accent: #2361e8; --accent-soft: #2361e81f; --green: #0b9e6f;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", sans-serif;
+      line-height: 1.7; -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    img { max-width: 100%; display: block; }
+    code { font-family: var(--mono); font-size: .92em; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 0 24px; }
+
+    nav { position: sticky; top: 0; z-index: 50; backdrop-filter: blur(14px); background: var(--nav-bg); border-bottom: 1px solid var(--line); }
+    .nav-inner { display: flex; align-items: center; gap: 28px; height: 60px; max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
+    .brand img { width: 26px; height: 26px; border-radius: 6px; }
+    .nav-links { display: flex; gap: 22px; font-size: .92rem; color: var(--text-soft); }
+    .nav-links a:hover { color: var(--text); }
+    .nav-links a[aria-current] { color: var(--text); }
+    .nav-spacer { flex: 1; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 9px 18px; border-radius: 10px; font-size: .95rem; font-weight: 600; border: 1px solid var(--line); color: var(--text); transition: border-color .15s, background .15s; }
+    .btn:hover { border-color: var(--line-strong); background: var(--panel); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { background: #3f89ff; border-color: #3f89ff; }
+    .nav-actions { display: flex; align-items: center; gap: 8px; }
+    .nav-actions .btn { height: 36px; line-height: 1; white-space: nowrap; }
+    .btn-sm { padding: 0 14px; font-size: .88rem; }
+    .icon-btn { width: 36px; padding: 0; justify-content: center; font-size: .82rem; cursor: pointer; background: transparent; font-family: var(--mono); letter-spacing: .02em; border-color: transparent; color: var(--text-soft); }
+    .icon-btn:hover { border-color: transparent; background: var(--panel-2); color: var(--text); }
+
+    .page { padding: 64px 0 24px; }
+    .page .kicker { font-family: var(--mono); font-size: .82rem; color: var(--accent); letter-spacing: .08em; text-transform: uppercase; }
+    .page h1 { margin-top: 10px; font-size: clamp(1.7rem, 4vw, 2.4rem); line-height: 1.3; letter-spacing: -0.02em; word-break: keep-all; }
+    .page .lede { margin-top: 16px; color: var(--text-soft); font-size: 1.06rem; word-break: keep-all; }
+    .page h2 { margin: 44px 0 12px; font-size: 1.25rem; letter-spacing: -0.01em; word-break: keep-all; }
+    .page p { margin: 12px 0; word-break: keep-all; }
+    .page p, .page li { color: var(--text); }
+    .page .muted { color: var(--text-soft); }
+
+    ol.steps { margin: 16px 0 0; padding: 0; list-style: none; counter-reset: n; }
+    ol.steps li { position: relative; padding: 14px 16px 14px 52px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); margin-top: 10px; counter-increment: n; word-break: keep-all; }
+    ol.steps li::before { content: counter(n); position: absolute; left: 16px; top: 14px; width: 24px; height: 24px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: .9rem; display: flex; align-items: center; justify-content: center; }
+    ul.checks { margin: 16px 0 0; padding: 0; list-style: none; }
+    ul.checks li { padding: 6px 0 6px 26px; position: relative; word-break: keep-all; }
+    ul.checks li::before { content: "✓"; position: absolute; left: 0; color: var(--green); font-weight: 700; }
+
+    /* 권한 세 단계 — 앱의 호스트 권한 탭과 같은 색 점을 쓴다. */
+    ul.levels { margin: 16px 0 0; padding: 0; list-style: none; }
+    ul.levels li { padding: 6px 0 6px 26px; position: relative; word-break: keep-all; }
+    ul.levels li::before { content: ""; position: absolute; left: 3px; top: 15px; width: 10px; height: 10px; border-radius: 50%; background: var(--green); }
+    ul.levels li:nth-child(2)::before { background: #d59b2d; }
+    ul.levels li:nth-child(3)::before { background: #dd5b5b; }
+
+    /* 화면 속 글자가 읽히도록 본문 폭보다 넓게 둔다. */
+    .shot { width: min(calc(100vw - 48px), 1000px); margin: 26px 0 14px 50%; transform: translateX(-50%); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--panel); }
+    .shot img { width: 100%; height: auto; }
+
+    .cta-band { margin: 56px 0 0; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); padding: 28px; text-align: center; }
+    .cta-band p { color: var(--text-soft); margin-top: 6px; word-break: keep-all; }
+    .cta-row { margin-top: 18px; display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+
+    footer { border-top: 1px solid var(--line); padding: 36px 0 48px; margin-top: 64px; }
+    .foot { display: flex; gap: 18px; flex-wrap: wrap; font-size: .9rem; color: var(--text-soft); max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+    .foot a:hover { color: var(--text); }
+    .foot .spacer { flex: 1; }
+
+    @media (max-width: 720px) { .nav-links { display: none; } }
+    @media (max-width: 560px) { .nav-inner { gap: 12px; } }
+  </style>
+</head>
+<body>
+
+<nav>
+  <div class="nav-inner">
+    <a class="brand" href="./"><img src="./assets/icon-192.png" alt="" />Dolgate</a>
+    <div class="nav-links">
+      <a href="./#features" data-i18n="nav.features">기능</a>
+      <a href="./tailscale.html">Tailscale</a>
+      <a href="./aws-ssm.html">AWS SSM</a>
+      <a href="./mcp.html" aria-current="page">MCP</a>
+      <a href="./#download" data-i18n="nav.download">다운로드</a>
+    </div>
+    <div class="nav-spacer"></div>
+    <div class="nav-actions">
+      <a class="btn icon-btn" id="lang-link" href="./en/mcp.html" hreflang="en" title="English" aria-label="English">EN</a>
+      <button class="btn icon-btn" id="theme-toggle" type="button" data-i18n-title="theme.button" title="테마 전환" aria-label="테마 전환">◐</button>
+      <a class="btn btn-sm" href="https://github.com/doldolma/dolgate" target="_blank" rel="noopener">GitHub ↗</a>
+    </div>
+  </div>
+</nav>
+
+<main class="page">
+  <div class="wrap">
+    <div class="kicker">MCP server</div>
+    <h1 data-i18n="mcp.h1">서버 일은 AI 에이전트에게,<br />SSH 키는 넘기지 않고</h1>
+    <p class="lede" data-i18n="mcp.lede">Claude Code·Codex·Cursor 같은 AI 에이전트가 Dolgate에 저장된 호스트에서 명령을 실행하고 파일을 주고받습니다. 접속은 Dolgate가 대신하므로, 저장된 키와 비밀번호는 에이전트에게 보이지 않습니다.</p>
+    <p class="muted" data-i18n="mcp.status">데스크톱 앱(Windows · macOS · Linux) 1.10.0부터 쓸 수 있고, 기본으로 꺼져 있습니다.</p>
+
+    <h2 data-i18n="mcp.why.h2">에이전트에게 서버를 맡기려면 보통 키부터 내줘야 합니다</h2>
+    <p data-i18n="mcp.why.p1">에이전트가 터미널에서 직접 <code>ssh</code>로 접속하려면 이 컴퓨터의 SSH 키를 쓸 수 있어야 합니다. 그러면 일부 서버만 골라 맡기기 어렵고, 일회용 코드나 브라우저 로그인이 필요한 서버에는 혼자 접속하지 못합니다.</p>
+    <p data-i18n="mcp.why.p2">Dolgate의 MCP 서버를 쓰면 에이전트는 요청만 하고, 접속은 Dolgate가 합니다. 호스트를 직접 열 때와 같은 방식이라 점프 호스트, AWS SSM, Warpgate, tailnet을 거쳐야 하는 호스트에도 그대로 접속합니다. 사람이 답해야 할 때는 Dolgate 창이 앞으로 나와 묻고, 답하면 작업이 이어집니다.</p>
+    <p data-i18n="mcp.why.p3">명령 실행과 파일 전송 말고도, 포트 포워딩을 켜고 끄거나 호스트·그룹·스니펫을 만들고 고치고 지울 수 있습니다.</p>
+
+    <h2 data-i18n="mcp.how.h2">쓰는 방법</h2>
+    <ol class="steps">
+      <li data-i18n="mcp.how.s1"><b>MCP 켜기</b> — 홈 화면 사이드바 맨 아래에서 MCP를 누르고 켭니다.</li>
+      <li data-i18n="mcp.how.s2"><b>호스트 권한 정하기</b> — 기본값이 허용이므로, 운영 서버처럼 조심해야 할 그룹은 먼저 매번 확인으로 바꿔 둡니다.</li>
+      <li data-i18n="mcp.how.s3"><b>에이전트 등록</b> — Claude Desktop, Claude Code, Codex, Cursor, GitHub Copilot, Antigravity는 버튼 하나로 등록합니다. 다른 에이전트는 앱에 나오는 설정을 복사해 그 에이전트의 MCP 설정에 붙여 넣습니다.</li>
+      <li data-i18n="mcp.how.s4"><b>요청하기</b> — 에이전트를 완전히 종료했다가 다시 켜고, 새 대화에서 “Dolgate로 web-01 디스크 사용량 확인해 줘”처럼 말합니다.</li>
+    </ol>
+    <p class="muted" data-i18n="mcp.how.note">Dolgate가 실행 중이고 잠금이 풀려 있어야 합니다. Dolgate가 확인하지 못한 프로그램은 처음 연결할 때 허용할지 묻습니다.</p>
+    <figure class="shot">
+      <picture>
+        <source data-theme-image="dark" srcset="./assets/mcp-agents-dark.webp" media="(prefers-color-scheme: dark)" />
+        <img src="./assets/mcp-agents.webp" width="1600" height="1055" loading="lazy" decoding="async"
+             data-i18n-alt="mcp.shot.agents" alt="에이전트 연결 탭 — 등록된 에이전트와 Dolgate를 쓰도록 허용된 프로그램" />
+      </picture>
+    </figure>
+
+    <h2 data-i18n="mcp.perm.h2">어디까지 맡길지는 호스트마다 정합니다</h2>
+    <p data-i18n="mcp.perm.p">그룹이나 호스트마다 셋 중 하나를 고릅니다. 따로 정하지 않은 호스트는 그룹의 설정을 따릅니다. 설정은 모든 에이전트에 똑같이 적용됩니다.</p>
+    <ul class="levels">
+      <li data-i18n="mcp.perm.i1"><b>허용</b> — 묻지 않고 접속합니다. 기본값입니다.</li>
+      <li data-i18n="mcp.perm.i2"><b>매번 확인</b> — 새로 접속할 때마다 먼저 묻습니다. 한 번 허용하면 그 접속이 끊길 때까지 다시 묻지 않습니다.</li>
+      <li data-i18n="mcp.perm.i3"><b>막음</b> — 에이전트가 보는 목록에서 빠지고, 요청해도 거절합니다.</li>
+    </ul>
+    <figure class="shot">
+      <picture>
+        <source data-theme-image="dark" srcset="./assets/mcp-host-permissions-dark.webp" media="(prefers-color-scheme: dark)" />
+        <img src="./assets/mcp-host-permissions.webp" width="1600" height="1055" loading="lazy" decoding="async"
+             data-i18n-alt="mcp.shot.hosts" alt="호스트 권한 탭 — Production 그룹은 매번 확인, 호스트 하나는 막음" />
+      </picture>
+    </figure>
+
+    <h2 data-i18n="mcp.act.h2">에이전트가 무엇을 했는지 볼 수 있습니다</h2>
+    <p data-i18n="mcp.act.p">활동 탭에 에이전트가 실행한 명령과 출력, 주고받은 파일이 보입니다. 진행 중인 작업은 바로 멈출 수 있습니다. 기록은 앱을 다시 켜도 남지만, 명령 출력은 남기지 않습니다.</p>
+    <figure class="shot">
+      <picture>
+        <source data-theme-image="dark" srcset="./assets/mcp-activity-dark.webp" media="(prefers-color-scheme: dark)" />
+        <img src="./assets/mcp-activity.webp" width="1600" height="1055" loading="lazy" decoding="async"
+             data-i18n-alt="mcp.shot.activity" alt="활동 탭 — 에이전트가 실행한 명령과 출력, 진행 중인 업로드" />
+      </picture>
+    </figure>
+    <p data-i18n="mcp.act.note">명령 출력은 에이전트에게 전달되고, 보통 AI 모델을 운영하는 회사로도 전송됩니다. Dolgate가 비밀번호나 API 키처럼 잘 알려진 형태의 비밀값을 먼저 가리지만 전부 걸러 내지는 못하니, 내용이 밖으로 나가면 안 되는 호스트는 막음으로 정하세요.</p>
+    <p class="muted" data-i18n="mcp.docs">지원하는 에이전트, sudo, 한도, 문제 해결은 <a style="color:var(--accent)" href="https://github.com/doldolma/dolgate/blob/main/docs/mcp.ko.md" target="_blank" rel="noopener">MCP 가이드 문서</a>에 있습니다.</p>
+
+    <div class="cta-band">
+      <b data-i18n="mcp.cta.h">쓰던 AI 에이전트에게 서버 일을 맡겨 보세요</b>
+      <p data-i18n="mcp.cta.p">Windows · macOS · Linux 데스크톱 앱, 오픈소스(MIT)</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="./#download" data-i18n="mcp.cta.dl">다운로드</a>
+        <a class="btn" href="https://github.com/doldolma/dolgate" target="_blank" rel="noopener">GitHub ↗</a>
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="foot">
+    <span data-i18n="foot.license">© 2026 doldolma · MIT License</span>
+    <div class="spacer"></div>
+    <a href="https://github.com/doldolma/dolgate" target="_blank" rel="noopener">GitHub</a>
+    <a href="https://github.com/doldolma/dolgate/releases" target="_blank" rel="noopener" data-i18n="foot.releases">릴리즈</a>
+  </div>
+</footer>
+
+<script>
+  window.dolgateStrings = {
+    themePrefix: "테마",
+    themeHint: "클릭해서 전환",
+    themeAuto: "시스템 설정 따름",
+    themeLight: "라이트",
+    themeDark: "다크",
+  };
+</script>
+
+<script>
+  // 테마 토글: 시스템(auto) → 라이트 → 다크 순환. index.html 과 같은 규칙·저장 키.
+  (() => {
+    const KEY = "dolgate-theme";
+    const root = document.documentElement;
+    const btn = document.getElementById("theme-toggle");
+    const metas = document.querySelectorAll('meta[name="theme-color"]');
+    const darkImages = document.querySelectorAll('source[data-theme-image="dark"]');
+    const COLORS = { dark: "#0b0e18", light: "#f6f7fb" };
+    const ICONS = { auto: "◐", light: "☀", dark: "☾" };
+    const S = window.dolgateStrings;
+    const LABELS = { auto: S.themeAuto, light: S.themeLight, dark: S.themeDark };
+    const ORDER = ["auto", "light", "dark"];
+    const current = () => {
+      const t = localStorage.getItem(KEY);
+      return t === "light" || t === "dark" ? t : "auto";
+    };
+    const apply = (mode) => {
+      if (mode === "auto") delete root.dataset.theme;
+      else root.dataset.theme = mode;
+      metas.forEach((m) => {
+        const scheme = (m.media || "").includes("dark") ? "dark" : "light";
+        m.content = mode === "auto" ? COLORS[scheme] : COLORS[mode];
+      });
+      darkImages.forEach((source) => {
+        source.media = mode === "auto"
+          ? "(prefers-color-scheme: dark)"
+          : mode === "dark" ? "all" : "not all";
+      });
+      btn.textContent = ICONS[mode];
+      btn.title = `${S.themePrefix}: ${LABELS[mode]} (${S.themeHint})`;
+      btn.setAttribute("aria-label", btn.title);
+    };
+    btn.addEventListener("click", () => {
+      const next = ORDER[(ORDER.indexOf(current()) + 1) % ORDER.length];
+      if (next === "auto") localStorage.removeItem(KEY);
+      else localStorage.setItem(KEY, next);
+      apply(next);
+    });
+    apply(current());
+  })();
+</script>
+
+</body>
+</html>

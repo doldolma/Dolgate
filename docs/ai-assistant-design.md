@@ -1,6 +1,8 @@
 # Dolgate AI Assistant
 
 > Status: guide to the current feature. Covers the providers, context, tools, and security boundaries of the AI panel that works alongside SSH/EC2 sessions.
+>
+> This is the panel inside Dolgate. Letting external agents such as Claude Code or Codex use your hosts is a separate feature; see [AI agent access (MCP)](./mcp.md).
 
 ## Goal
 

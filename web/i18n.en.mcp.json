@@ -1,0 +1,50 @@
+{
+  "meta": {
+    "title": "SSH MCP server for AI agents — without handing over your keys | Dolgate",
+    "description": "Let AI agents such as Claude Code, Codex and Cursor run commands on your saved hosts and transfer files. You never hand over an SSH key — Dolgate makes the connection.",
+    "ogTitle": "SSH MCP server for AI agents — without handing over your keys",
+    "ogDescription": "Agents ask, Dolgate connects. Choose Allow, Ask each time or Block for each group and host."
+  },
+  "keys": {
+    "nav.features": "Features",
+    "nav.download": "Download",
+    "theme.button": "Switch theme",
+    "foot.license": "© 2026 doldolma · MIT License",
+    "foot.releases": "Releases",
+    "mcp.h1": "Let AI agents work on your servers<br />without handing over your SSH keys",
+    "mcp.lede": "AI agents such as Claude Code, Codex and Cursor run commands on the hosts saved in Dolgate and transfer files. Dolgate makes the connection, so agents never see your saved keys or passwords.",
+    "mcp.status": "Available in the desktop app (Windows · macOS · Linux) from version 1.10.0. Off by default.",
+    "mcp.why.h2": "Giving an agent a server usually starts with giving it a key",
+    "mcp.why.p1": "For an agent to run <code>ssh</code> in a terminal, it needs access to the SSH keys on your computer. After that it is hard to limit which servers it can reach, and it gets stuck on any server that needs a one-time code or a browser sign-in.",
+    "mcp.why.p2": "With Dolgate's MCP server, the agent only asks and Dolgate connects. It connects the same way it does when you click the host yourself, including jump hosts, AWS SSM, Warpgate and tailnets. When a person is needed, the Dolgate window comes forward to ask you, and the work carries on once you answer.",
+    "mcp.why.p3": "Besides running commands and transferring files, agents can start and stop port forwards, and create, edit and delete hosts, groups and snippets.",
+    "mcp.how.h2": "How to use it",
+    "mcp.how.s1": "<b>Turn on MCP</b> — click MCP at the bottom of the Home sidebar and turn it on.",
+    "mcp.how.s2": "<b>Set host permissions</b> — the default is Allow, so set groups that need extra care, such as production, to Ask each time first.",
+    "mcp.how.s3": "<b>Register your agent</b> — one click for Claude Desktop, Claude Code, Codex, Cursor, GitHub Copilot and Antigravity. For other agents, copy the configuration from the app into the agent's MCP settings.",
+    "mcp.how.s4": "<b>Ask</b> — quit the agent completely, start it again, and say something like “Check the disk usage on web-01 with Dolgate” in a new chat.",
+    "mcp.how.note": "Dolgate has to be running and unlocked. If Dolgate cannot verify a program, it asks you whether to allow it the first time it connects.",
+    "mcp.shot.agents": "Agent connections tab — registered agents and the programs allowed to use Dolgate",
+    "mcp.perm.h2": "You decide how far agents can go",
+    "mcp.perm.p": "Pick one of three settings for each group or host. Hosts without their own setting follow their group, and the settings apply to every agent.",
+    "mcp.perm.i1": "<b>Allow</b> — connects without asking. This is the default.",
+    "mcp.perm.i2": "<b>Ask each time</b> — asks you before each new connection, and not again until that connection closes.",
+    "mcp.perm.i3": "<b>Block</b> — the host disappears from the lists agents see, and requests to it are refused.",
+    "mcp.shot.hosts": "Host permissions tab — the Production group set to Ask each time and one host blocked",
+    "mcp.act.h2": "See what they did",
+    "mcp.act.p": "The Activity tab shows the commands agents ran with their output, and the files they transferred. You can stop anything that is still running. The record stays after a restart, without the command output.",
+    "mcp.shot.activity": "Activity tab — commands agents ran with their output, and an upload in progress",
+    "mcp.act.note": "Command output goes to the agent, and from there usually to the company that runs its AI model. Dolgate masks common kinds of secrets first but cannot catch everything, so set hosts whose contents must not leave your network to Block.",
+    "mcp.docs": "Supported agents, sudo, limits and troubleshooting are covered in the <a style=\"color:var(--accent)\" href=\"https://github.com/doldolma/dolgate/blob/main/docs/mcp.md\" target=\"_blank\" rel=\"noopener\">MCP guide</a>.",
+    "mcp.cta.h": "Put the AI agent you already use to work on your servers",
+    "mcp.cta.p": "Desktop app for Windows · macOS · Linux, open source (MIT)",
+    "mcp.cta.dl": "Download"
+  },
+  "runtime": {
+    "themePrefix": "Theme",
+    "themeHint": "click to switch",
+    "themeAuto": "follows the system",
+    "themeLight": "light",
+    "themeDark": "dark"
+  }
+}

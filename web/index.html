@@ -206,6 +206,8 @@
     .card p { margin-top: 8px; color: var(--text-soft); font-size: .92rem; }
     .card .card-more { display: inline-block; margin-top: 10px; font-size: .88rem; font-weight: 600; color: var(--accent); }
     .card .card-more:hover { text-decoration: underline; }
+    /* 여섯 장이 꽉 찬 격자 아래에 한 줄을 다 쓰는 카드. */
+    .card-wide { grid-column: 1 / -1; }
 
     .chips { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 34px; }
     .chip {
@@ -422,6 +424,9 @@
       <div class="card"><div class="ico">🌐</div><h3 data-i18n="card.tailnet.t">Tailscale 내장</h3>
         <p data-i18n="card.tailnet.d">앱 자체가 tailnet 노드로 참여합니다. Tailscale 클라이언트도 VPN 권한도 없이 tailnet 안의 호스트에 붙고, OS의 라우팅·DNS는 건드리지 않습니다.</p>
         <a class="card-more" href="./tailscale.html" data-i18n="card.more">자세히 →</a></div>
+      <div class="card card-wide"><div class="ico">🔌</div><h3 data-i18n="card.mcp.t">AI 에이전트 연결 (MCP)</h3>
+        <p data-i18n="card.mcp.d">Claude Code·Codex·Cursor 같은 AI 에이전트가 Dolgate에 저장된 호스트에서 명령을 실행하고 파일을 주고받습니다. SSH 키는 넘기지 않고, 접속은 Dolgate가 대신합니다. 어디까지 맡길지는 그룹·호스트마다 허용, 매번 확인, 막음 중에서 고릅니다.</p>
+        <a class="card-more" href="./mcp.html" data-i18n="card.more">자세히 →</a></div>
     </div>
 
     <div class="chips">
@@ -489,6 +494,14 @@
       </figure>
       <figure class="deck-slide">
         <picture>
+          <source data-theme-image="dark" srcset="./assets/mcp-activity-dark.webp"
+                  media="(prefers-color-scheme: dark)" />
+          <img src="./assets/mcp-activity.webp" width="1600" height="1055" loading="lazy" decoding="async"
+               data-i18n-alt="screens.s9.t" alt="AI 에이전트 연결 (MCP)" />
+        </picture>
+      </figure>
+      <figure class="deck-slide">
+        <picture>
           <source data-theme-image="dark" srcset="./assets/sftp-dark.webp"
                   media="(prefers-color-scheme: dark)" />
           <img src="./assets/sftp.webp" width="1600" height="1055" loading="lazy" decoding="async"
@@ -535,6 +548,10 @@
         <span data-i18n="screens.s5.d">지금 세션의 호스트 정보와 터미널 출력을 근거로 답합니다. 조회는 자동, 변경은 승인한 뒤에 실행합니다.</span>
       </p>
       <p class="deck-cap">
+        <b data-i18n="screens.s9.t">AI 에이전트 연결 (MCP)</b>
+        <span data-i18n="screens.s9.d">Claude Code·Codex 같은 에이전트가 실행한 명령과 주고받은 파일을 한곳에서 봅니다. 진행 중인 작업은 바로 멈출 수 있습니다.</span>
+      </p>
+      <p class="deck-cap">
         <b data-i18n="screens.s6.t">듀얼 패널 SFTP</b>
         <span data-i18n="screens.s6.d">왼쪽 로컬·오른쪽 원격을 나란히 두고 옮깁니다. 원격 파일은 내려받지 않고 그 자리에서 편집할 수 있습니다.</span>
       </p>
@@ -552,6 +569,7 @@
       <button class="deck-arrow" type="button" data-nav="prev" data-i18n-title="screens.prev" title="이전 화면">&lsaquo;</button>
       <button class="deck-arrow" type="button" data-nav="next" data-i18n-title="screens.next" title="다음 화면">&rsaquo;</button>
       <div class="deck-dots">
+        <button class="deck-dot" type="button"></button>
         <button class="deck-dot" type="button"></button>
         <button class="deck-dot" type="button"></button>
         <button class="deck-dot" type="button"></button>
@@ -583,7 +601,7 @@
       </div></div>
       <div class="sec-item"><div class="mark">✓</div><div>
         <b data-i18n="sec.item3.t">필요한 것만 동기화</b>
-        <span data-i18n="sec.item3.d">터미널 출력, 세션 녹화, 활동 로그, AI API 키는 서버로 전송되지 않고 기기에만 남습니다.</span>
+        <span data-i18n="sec.item3.d">AI API 키는 서버로 보내지 않습니다. 세션 녹화와 활동 로그도 기기에만 남습니다. 기록 동기화를 켰을 때만(기본 꺼짐) 종단간 암호화해서 서버에 올립니다.</span>
       </div></div>
       <div class="sec-item"><div class="mark">✓</div><div>
         <b data-i18n="sec.item4.t">신뢰를 강요하지 않음</b>
@@ -645,6 +663,7 @@
     <a href="https://github.com/doldolma/dolgate" target="_blank" rel="noopener">GitHub</a>
     <a href="./tailscale.html">Tailscale</a>
     <a href="./aws-ssm.html">AWS SSM</a>
+    <a href="./mcp.html">MCP</a>
     <a href="https://github.com/doldolma/dolgate/tree/main/docs" target="_blank" rel="noopener" data-i18n="foot.docs">문서</a>
     <a href="https://github.com/doldolma/dolgate/releases" target="_blank" rel="noopener" data-i18n="foot.releases">릴리즈</a>
     <a href="https://github.com/doldolma/dolgate/blob/main/PRIVACY.md" target="_blank" rel="noopener" data-i18n="foot.privacy">개인정보 처리방침</a>

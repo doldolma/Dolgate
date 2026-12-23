@@ -20,6 +20,7 @@ Dolgate는 별도 도구 설치 없이 사설 인프라에 접속합니다. **Ta
 - **명령 블록** — 실행한 명령마다 성공·실패와 소요 시간을 표시합니다. 출력만 복사하거나 바로 재실행하고, 실패한 명령만 골라 이동할 수 있습니다.
 - **tmux control mode** — 원격 tmux 윈도우를 앱 탭으로, 패인을 분할 화면으로 보여주고 detach된 세션에 다시 붙습니다.
 - **AI 어시스턴트** — `Cmd/Ctrl+I`로 열어 현재 SSH 세션의 호스트 정보와 최근 터미널 출력을 바탕으로 질문하고, 승인된 도구로 조회·실행을 도와줍니다.
+- **AI 에이전트 연결(MCP)** — Claude Code·Codex·Cursor 같은 AI 에이전트가 SSH 키를 넘겨받지 않고도 Dolgate에 저장된 호스트에서 작업합니다. 접속은 Dolgate가 대신하고, 어느 호스트를 허용할지는 직접 정하며, 에이전트가 실행한 작업을 볼 수 있습니다. 기본으로 꺼져 있습니다.
 - **세션 녹화 및 재생** — 종료된 터미널 세션을 로컬에 저장하고, 타임라인으로 다시 볼 수 있습니다. 기록 동기화를 켜면(기본 꺼짐) 기록과 리플레이를 종단간 암호화해 내 다른 데스크톱에서도 봅니다.
 - **셀프호스팅 동기화 & 종단간 암호화** — 호스트·세션·스니펫을 데스크톱↔모바일로 동기화하는 `sync-api`를 직접 띄울 수 있습니다. 데이터는 업로드 전에 기기에서 암호화되고 복호화 키는 사용자의 동기화 암호로 보호되므로, 서버에는 암호문만 남습니다(zero-knowledge).
 - **세션 공유 & 협업** — 실행 중인 세션을 브라우저 viewer 링크로 공유하고 실시간 채팅으로 함께 봅니다.
@@ -77,6 +78,17 @@ Linux `deb`와 ARM64 빌드는 [GitHub Releases](https://github.com/doldolma/dol
 - Provider — OpenAI-compatible API(OpenAI·Ollama·LM Studio·vLLM 등), Anthropic Claude API, Codex(ChatGPT 계정 로그인)
 - 도구 — 웹 검색/URL 읽기, 숨은 SSH exec 조회, 보이는 터미널 실행, 질문 시점 기준 이전 터미널 scrollback 읽기
 - 안전장치 — 시크릿 redaction, 변경 명령 승인, 정지 버튼
+
+**AI 에이전트 연결 (MCP)**
+
+- 에이전트 — Claude Code·Claude Desktop·Codex·Cursor·GitHub Copilot·Antigravity는 버튼 하나로 등록, 그 밖의 MCP 에이전트는 직접 설정
+- 할 수 있는 일 — 명령 실행, 파일 전송, 포트 포워딩, 호스트·그룹·스니펫 관리
+- 접속 — 호스트를 직접 열 때와 같은 방식으로 Dolgate가 접속합니다(점프 호스트·AWS SSM·tailnet 포함)
+- 인증 — OTP, 호스트 키 확인, `sudo` 비밀번호는 필요할 때 Dolgate 창에서 묻습니다. 저장된 시크릿은 에이전트에게 보이지 않습니다
+- 호스트 권한 — 그룹·호스트마다 허용(기본값)·매번 확인·막음 중에서 선택
+- 활동 — 실행한 작업과 명령 출력 보기, 진행 중인 작업 중지, 앱을 다시 켜도 남는 기록(명령 출력 제외)
+
+설정 방법과 에이전트에게 무엇이 보이는지는 [MCP 가이드](./docs/mcp.ko.md)를 참고하세요.
 
 **파일 전송**
 
@@ -168,6 +180,7 @@ SSH-over-SSM과 AWS SFTP에는 EC2 Instance Connect 공개키 주입 권한이 �
 - [Desktop 문서](./docs/desktop.md)
 - [Tailscale / Headscale 가이드](./docs/tailscale.md)
 - [AI 어시스턴트](./docs/ai-assistant-design.md)
+- [AI 에이전트 연결 (MCP)](./docs/mcp.ko.md)
 - [AWS / SSM 설정 가이드](./docs/aws.ko.md)
 - [데이터 보호 (E2EE)](./docs/data-protection.md)
 - [소스에서 빌드하기](./docs/build-from-source.md)

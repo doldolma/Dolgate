@@ -15,6 +15,7 @@ Its central role today is handling terminal and remote screen sessions in one UI
 - OS notifications on command completion (for long-running or failed commands, via shell integration)
 - Command blocks (shell-integration based: dot markers, hover actions, sticky header, command palette)
 - AI assistant (session-context questions, inspect/run tools, provider choice)
+- AI agent access over MCP (Claude Code, Codex, Cursor, and others work on your saved hosts without holding your keys; off by default)
 - Dual-panel SFTP browser and file transfer
 - Terminal file transfer (drag SFTP upload / remote `sz` ZMODEM download)
 - Built-in editing of remote SFTP files (in-app text editing and save, conflict detection, sudo save)
@@ -153,6 +154,18 @@ In the AI panel to the right of the terminal, you can ask about the current sess
 - **Constraints**: host exec tools are exposed only when the session has an SSH client. Plain SSH, Warpgate SSH, and EC2 SSH-over-SSM share the same SSH connection; paths without an SSH client, like the raw SSM shell fallback, may have limited execution tools.
 
 The design (context composition, provider egress boundaries, tool safeguards) is written up in [ai-assistant-design](./ai-assistant-design.md).
+
+## AI agent access (MCP)
+
+External AI agents such as Claude Code, Claude Desktop, Codex, Cursor, GitHub Copilot, and Antigravity can work on your saved hosts through Dolgate's built-in MCP server. The agent never receives your saved keys or passwords: it asks Dolgate, and Dolgate connects the way it does when you click the host. It is off by default.
+
+- **Setup**: on the Home screen, click **MCP** at the bottom of the sidebar, turn it on, click **Register** next to your agent, then quit the agent completely and start it again.
+- **What agents can do**: run commands (including `sudo`), transfer files, control port forwards, and manage hosts, groups, and snippets. Commands and files do not work on RDP, VNC, serial, ECS, and Windows EC2 hosts, but agents can still read and change their settings.
+- **Host permissions**: set each group or host to **Allow** (default), **Ask each time**, or **Block**.
+- **Prompts**: OTP codes, new host keys, browser sign-ins, and `sudo` passwords are asked in Dolgate, not in the agent.
+- **Activity**: shows what agents did, with command output, and lets you stop what is running. The record stays in Logs after a restart, without the output.
+
+Command output does reach the agent, and usually the company behind its AI model. Supported agents, permissions, and what agents can see are covered in the [MCP guide](./mcp.md).
 
 ## SSH Agent authentication and forwarding
 
@@ -313,5 +326,6 @@ For recordings you can revisit later, see [session recording and replay](#sessio
 ## Related guides
 
 - To run the app locally or create your own build, see [building from source](./build-from-source.md).
+- To let AI agents work on your hosts, see the [AI agent access (MCP) guide](./mcp.md).
 - AWS/SSM operational prerequisites and example IAM permissions are in the [AWS / SSM setup guide](./aws.md).
 - To run your own login and sync server, see the [self-hosting guide](./sync-api-self-hosting.md).

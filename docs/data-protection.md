@@ -41,6 +41,12 @@ Afterwards, other devices detect the generation change on the server and switch 
 
 > **Caution — recovery only works from a device that still has local data.** Run the reset on the device you normally use, the one that holds your data. **Signing out deletes this device's sync data, including keychain secrets**, so if you have forgotten the passphrase and sign out first, there is no local data left to recover from. If you reset from a fresh device with no data, a device that does have data will re-upload it the next time it syncs, after the new passphrase is entered there.
 
+## AI agents (MCP)
+
+When you turn on [AI agent access](./mcp.md), agents ask Dolgate to connect for them. They never receive saved passwords, private keys, passphrases, or certificates; they only learn whether one is saved.
+
+**What they do receive is outside the protection described above.** Host names, addresses, usernames, environment variables set on hosts, snippets, file lists, and command output go to the agent in readable form, and usually on to the company that runs its AI model. Dolgate masks common secret formats in command output, but pattern matching cannot catch everything. Set hosts whose contents must stay private to **Block** in the MCP screen's Host permissions. MCP is off by default.
+
 ## Host file export
 
 Separately from sync, the desktop app can export selected hosts to a file. This is **the only path where credentials leave the device as a file**, so handle it with care.

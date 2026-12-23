@@ -20,6 +20,7 @@ Hosts, credentials and snippets sync between devices with **end-to-end encryptio
 - **Command blocks** — every command you run shows its exit status and duration. Copy just the output, re-run it, or jump between failed commands.
 - **tmux control mode** — remote tmux windows become app tabs and panes become splits, and you can reattach to detached sessions.
 - **AI assistant** — open it with `Cmd/Ctrl+I` to ask questions grounded in the current SSH session's host details and recent terminal output, with approved tools for inspecting and running things.
+- **AI agent access (MCP)** — let Claude Code, Codex, Cursor and other AI agents work on your saved hosts without giving them SSH keys. Dolgate makes the connection, you choose which hosts are allowed, and you can see what they ran. Off by default.
 - **Session recording and replay** — finished terminal sessions are stored locally and replayable on a timeline. Optional history sync (off by default) shares your activity and replays end-to-end encrypted with your other desktops.
 - **Self-hosted sync & end-to-end encryption** — run your own `sync-api` to sync hosts, sessions and snippets between desktop and mobile. Data is encrypted on the device before upload and the decryption key is protected by your sync passphrase, so the server only ever holds ciphertext (zero-knowledge).
 - **Session sharing & collaboration** — share a running session as a browser viewer link and watch it together with live chat.
@@ -77,6 +78,17 @@ To run or build the app yourself, see the [building from source guide](./docs/bu
 - Providers — OpenAI-compatible APIs (OpenAI, Ollama, LM Studio, vLLM and others), Anthropic Claude API, Codex (ChatGPT account login)
 - Tools — web search and URL reading, hidden SSH exec for inspection, running commands in the visible terminal, reading terminal scrollback from before the question
 - Safeguards — secret redaction, approval for mutating commands, and a stop button
+
+**AI agent access (MCP)**
+
+- Agents — Claude Code, Claude Desktop, Codex, Cursor, GitHub Copilot and Antigravity register with one click; other MCP agents work with a manual setup
+- What they can do — run commands, transfer files, control port forwards, and manage hosts, groups and snippets
+- Connections — made by Dolgate the same way as when you open the host yourself, through jump hosts, AWS SSM and tailnets
+- Sign-in — OTP codes, host keys and `sudo` passwords are asked in Dolgate when needed, and saved secrets are never shown to the agent
+- Host permissions — allow (default), ask each time, or block, per group or host
+- Activity — what agents did, with command output, a stop button, and a log that survives restarts (without the output)
+
+See the [MCP guide](./docs/mcp.md) for setup and for what agents can and cannot see.
 
 **File transfer**
 
@@ -168,6 +180,7 @@ SSH-over-SSM and AWS SFTP require EC2 Instance Connect public key injection perm
 - [Desktop](./docs/desktop.md)
 - [Tailscale / Headscale guide](./docs/tailscale.md)
 - [AI assistant](./docs/ai-assistant-design.md)
+- [AI agent access (MCP)](./docs/mcp.md)
 - [AWS / SSM setup guide](./docs/aws.md)
 - [Data protection (E2EE)](./docs/data-protection.md)
 - [Building from source](./docs/build-from-source.md)

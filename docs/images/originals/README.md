@@ -7,6 +7,9 @@ downscaled and cannot be scaled back up.
 
 `command-blocks` and `autocomplete` are region captures, not whole windows — do not upscale them.
 
+`mcp-*` were not taken with `screencapture`: they are page captures of the app at 1440×949 @2x with
+sample hosts and agents, and the three window buttons were drawn in afterwards.
+
 Two assets are not a straight resize of their original:
 
 ```bash
