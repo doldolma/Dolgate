@@ -519,12 +519,10 @@ describe("연결 설정 탭", () => {
     expect(document.querySelector('a[href^="data:"]')).toBeNull();
   });
 
-  it("Linux 에서는 Claude Desktop·ChatGPT 를 말하지 않고, 등록은 같은 클라이언트 이름으로 한다", async () => {
-    platform.value = "linux";
+  it("ChatGPT 를 말하지 않고, 등록은 같은 클라이언트 이름으로 한다", async () => {
     api.settings.mockResolvedValue(
       state({
         clients: [
-          { name: "Claude Code", installed: true, state: "absent" },
           { name: "Codex / ChatGPT", installed: true, state: "absent" },
         ],
       }),
@@ -532,28 +530,12 @@ describe("연결 설정 탭", () => {
     showMcpView({ tab: "setup" });
     render(<ExternalMcpCard />);
     expect(await screen.findByText("Codex", { exact: true })).toBeVisible();
-    expect(screen.getByText("등록 후 새 대화를 시작하세요.")).toBeVisible();
-    expect(screen.queryByText(/Claude Desktop/)).toBeNull();
     expect(screen.queryByText(/ChatGPT/)).toBeNull();
-    fireEvent.click(screen.getAllByRole("button", { name: "등록" })[1]);
+    fireEvent.click(screen.getByRole("button", { name: "등록" }));
     expect(api.settings).toHaveBeenCalledWith({
       type: "register",
       client: "Codex / ChatGPT",
     });
-  });
-
-  it("macOS 에서는 Codex / ChatGPT 를 그대로 말한다", async () => {
-    api.settings.mockResolvedValue(
-      state({
-        clients: [
-          { name: "Codex / ChatGPT", installed: true, state: "absent" },
-        ],
-      }),
-    );
-    showMcpView({ tab: "setup" });
-    render(<ExternalMcpCard />);
-    expect(await screen.findByText("Codex / ChatGPT")).toBeVisible();
-    expect(screen.getByText("등록 후 새 대화를 시작하세요.")).toBeVisible();
   });
 });
 
@@ -582,7 +564,7 @@ describe("탭", () => {
     fireEvent.click(await screen.findByRole("button", { name: "에이전트 연결 설명" }));
     const setup = screen.getByRole("tooltip");
     expect(setup).toHaveTextContent("설정 파일에 Dolgate MCP를 등록합니다");
-    expect(setup).toHaveTextContent("새 대화를 시작하면");
+    expect(setup).toHaveTextContent("완전히 종료했다가 다시 켜면");
     expect(setup).toHaveTextContent("아래 직접 설정을 복사해 넣습니다");
     fireEvent.click(screen.getByRole("button", { name: "에이전트 연결 설명" }));
 

@@ -5,11 +5,9 @@
 // 성공색, 나머지는 중립이다.
 
 import type { ReactNode } from "react";
-import { useTranslation } from "react-i18next";
 import type { McpSettings } from "../../common/external-mcp";
 import { cn } from "../lib/cn";
-import { detectRendererPlatform } from "../store/utils/settings";
-import { Badge, StatusBadge, type StatusBadgeTone } from "../ui";
+import { StatusBadge, type StatusBadgeTone } from "../ui";
 
 export function McpBadge({
   tone,
@@ -58,21 +56,4 @@ export function setupTone(
     return "error";
   if (client.state === "registered") return "running";
   return "neutral";
-}
-
-/**
- * MCP 화면 제목 옆의 "실험적" 표시. Windows·Linux 지원은 실험적으로 먼저 낸다 — macOS 에는 붙이지 않는다.
- * 사용자를 기다리는 것이 아니라 중립색이다(강조색이면 목록의 "승인 대기" 와 같아 보인다).
- */
-export function McpExperimentalBadge() {
-  const { t: translate } = useTranslation();
-  if (detectRendererPlatform() === "darwin") return null;
-  return (
-    <Badge
-      tone="neutral"
-      className="min-h-0 whitespace-nowrap px-2 py-[0.1rem] text-xs"
-    >
-      {translate("mcp.experimental")}
-    </Badge>
-  );
 }

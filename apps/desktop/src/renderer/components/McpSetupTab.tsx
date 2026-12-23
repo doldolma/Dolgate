@@ -29,11 +29,11 @@ function quote(value: string, windows: boolean) {
 }
 
 /**
- * 클라이언트의 보이는 이름. Linux 에는 ChatGPT 앱이 없어 Codex 설정을 쓰는 것은 Codex(CLI·IDE 확장)뿐이다.
- * 이름 자체는 메인과 주고받는 키라 그대로 둔다.
+ * 클라이언트의 보이는 이름. Codex 설정을 읽는 것은 Codex(CLI·IDE 확장·ChatGPT 앱 안의 Codex)뿐이고 ChatGPT 채팅은
+ * 로컬 MCP 서버에 붙지 못한다. 이름 자체는 메인과 주고받는 키라 그대로 둔다.
  */
-function clientLabel(name: Client["name"], linux: boolean) {
-  return linux && name === "Codex / ChatGPT" ? "Codex" : name;
+function clientLabel(name: Client["name"]) {
+  return name === "Codex / ChatGPT" ? "Codex" : name;
 }
 
 export function McpSetupTab({
@@ -44,9 +44,7 @@ export function McpSetupTab({
   onAction: (action: McpAction) => void;
 }) {
   const { t: translate } = useTranslation();
-  // Linux 에는 Claude Desktop 이 없다(메인도 그 줄을 주지 않는다).
   const platform = detectRendererPlatform();
-  const linux = platform === "linux";
   const [manual, setManual] = useState(false);
   const [format, setFormat] = useState<Format>("JSON");
   const [copied, setCopied] = useState(false);
@@ -131,7 +129,7 @@ export function McpSetupTab({
             <InfoHintPoints
               items={[
                 translate("mcp.setup.aboutRegister"),
-                translate("mcp.setup.aboutNewChat"),
+                translate("mcp.setup.aboutRestart"),
                 translate("mcp.setup.aboutManual"),
               ]}
             />
@@ -161,7 +159,7 @@ export function McpSetupTab({
         >
           <div className="flex flex-wrap items-center gap-2">
             <span className="flex-1 text-[var(--text)]">
-              {clientLabel(client.name, linux)}
+              {clientLabel(client.name)}
             </span>
             {client.connected ? (
               <span className="text-xs text-[var(--success-text)]">

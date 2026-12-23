@@ -650,25 +650,19 @@ describe("MCP 화면", () => {
 });
 
 describe("MCP 를 켜는 OS", () => {
-  it("macOS·Linux·Windows 에서 켜고 그 밖의 OS 에서는 켜지 않는다", () => {
-    for (const [platform, created] of [
-      ["darwin", 1],
-      ["linux", 1],
-      ["win32", 1],
-      ["freebsd", 0],
-    ] as const) {
-      onPlatform(platform);
-      f.created = 0;
-      register();
-      expect(f.created).toBe(created);
-      // Windows 의 브리지는 dolgate-mcp.exe 다.
-      if (created)
-        expect(path.basename(f.binary)).toBe(
-          platform === "win32" ? "dolgate-mcp.exe" : "dolgate-mcp",
-        );
-      expect(
-        f.handlers.get(ipcChannels.settings.mcpSummary)!(from(win(1))),
-      ).toEqual(created ? { ...f.summary, confirming: [] } : null);
-    }
+  it.each([
+    ["darwin", "dolgate-mcp"],
+    ["linux", "dolgate-mcp"],
+    // Windows 의 브리지는 dolgate-mcp.exe 다.
+    ["win32", "dolgate-mcp.exe"],
+  ] as const)("%s 에서 켠다", (platform, bridge) => {
+    onPlatform(platform);
+    f.created = 0;
+    register();
+    expect(f.created).toBe(1);
+    expect(path.basename(f.binary)).toBe(bridge);
+    expect(
+      f.handlers.get(ipcChannels.settings.mcpSummary)!(from(win(1))),
+    ).toEqual({ ...f.summary, confirming: [] });
   });
 });

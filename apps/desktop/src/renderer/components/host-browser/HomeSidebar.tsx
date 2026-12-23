@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { detectRendererPlatform } from "../../store/utils/settings";
 import { useMcpSummary } from "../mcp-state";
 import { normalizeGroupPath } from "@shared";
 import type { HomeSection } from "../../store/types";
@@ -21,7 +20,6 @@ import {
   MoreVertical,
   Plus,
   Plug,
-  Scissors,
   Settings,
   Star,
   TriangleAlert,
@@ -64,21 +62,16 @@ interface HomeSidebarProps {
 const ROW_HOVER =
   "hover:bg-[color-mix(in_srgb,var(--surface-elevated)_72%,transparent_28%)] hover:text-[var(--text)]";
 
-// MCP 는 macOS·Linux·Windows 에서 켜진다. OS 를 알 수 없으면 그 자리에 Snippets(설정 > 스니펫으로 간다)를 둔다.
-const RENDERER_PLATFORM = detectRendererPlatform();
 const SECTION_ITEMS: Array<{
   section: HomeSection;
   label: string;
   Icon: LucideIcon;
 }> = [
   { section: "portForwarding", label: "Port Forwarding", Icon: ArrowLeftRight },
-  RENDERER_PLATFORM !== "unknown"
-    ? { section: "mcp", label: "MCP", Icon: Plug }
-    : { section: "snippets", label: "Snippets", Icon: Scissors },
+  { section: "mcp", label: "MCP", Icon: Plug },
   { section: "logs", label: "Logs", Icon: List },
   { section: "settings", label: "Settings", Icon: Settings },
 ];
-const HAS_MCP_SECTION = SECTION_ITEMS.some((item) => item.section === "mcp");
 
 export function HomeSidebar({
   hb,
@@ -89,7 +82,7 @@ export function HomeSidebar({
 }: HomeSidebarProps) {
   const { t: translate } = useTranslation();
   // MCP 배지는 지금 붙어 있는 에이전트 수다(MCP 화면과 같은 요약을 본다). 꺼져 있으면 없다.
-  const mcpSummary = useMcpSummary(HAS_MCP_SECTION);
+  const mcpSummary = useMcpSummary();
   const mcpAgents = mcpSummary?.enabled ? (mcpSummary.agents ?? 0) : 0;
   const {
     hosts,

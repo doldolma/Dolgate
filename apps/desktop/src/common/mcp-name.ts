@@ -14,10 +14,8 @@ const KNOWN_AGENTS: Record<string, { name: string; client: McpClient }> = {
     client: "Claude Code",
   },
   "2DC432GLL2/codex": { name: "Codex", client: "Codex / ChatGPT" },
-  "2DC432GLL2/com.openai.codex": {
-    name: "Codex / ChatGPT",
-    client: "Codex / ChatGPT",
-  },
+  // ChatGPT 앱. 로컬 MCP 를 쓰는 것은 그 안의 Codex 뿐이라 Codex 로 부른다.
+  "2DC432GLL2/com.openai.codex": { name: "Codex", client: "Codex / ChatGPT" },
   // 편집기는 앱 묶음 안의 도우미·에이전트 서버가 MCP 서버를 띄운다. 브리지가 그 회사 서명과 앱 묶음 위치를
   // 확인하면 어느 도우미였든 앱의 ID 로 알린다(cmd/dolgate-mcp/identify.go 의 editors).
   "UBF8T346G9/com.microsoft.VSCode": {
@@ -85,6 +83,13 @@ const LINUX_AGENTS: Array<{
   name: string;
   client: McpClient;
 }> = [
+  // 공식 패키지(deb): /usr/lib/claude-desktop. macOS 처럼 MCP 서버를 disclaimer 를 거쳐 띄우고, 그것이 없으면
+  // 앱이 바로 띄운다.
+  {
+    pattern: /\/claude-desktop\/(?:resources\/disclaimer|claude-desktop)$/,
+    name: "Claude Desktop",
+    client: "Claude Desktop",
+  },
   // 공식 설치: ~/.local/share/claude/versions/<버전>(파일 이름이 버전이다).
   {
     pattern: /\/claude\/versions\/\*$/,

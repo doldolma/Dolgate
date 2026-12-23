@@ -11,7 +11,6 @@ import {
   configPath,
   installed,
   matchesClient,
-  platformClients,
   registration,
   registrationError,
 } from "./registration";
@@ -1031,6 +1030,8 @@ describe("Linux 등록", () => {
     process.env.PATH = path.join(home, "empty-path");
     delete process.env.CODEX_HOME;
     delete process.env.CLAUDE_CONFIG_DIR;
+    // GitHub 의 ubuntu 는 이 값을 정해 둔다.
+    delete process.env.XDG_CONFIG_HOME;
     // /usr/local/bin 은 이 컴퓨터(또는 CI)의 진짜 폴더다 — 거기 있는 것은 없다고 본다.
     const access = fs.accessSync;
     vi.spyOn(fs, "accessSync").mockImplementation((file, mode) => {
@@ -1048,14 +1049,15 @@ describe("Linux 등록", () => {
     fs.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
   }
 
-  it("Claude Desktop 은 없고, 설정은 ~/.claude.json 과 $CODEX_HOME/config.toml 이다", () => {
-    expect(platformClients()).toEqual([
-      "Claude Code",
-      "Codex / ChatGPT",
-      "Cursor",
-      "GitHub Copilot",
-      "Antigravity",
-    ]);
+  it("설정 파일 자리: Claude Desktop 은 ~/.config/Claude, 나머지는 홈 아래다", () => {
+    const desktop = "Claude/claude_desktop_config.json";
+    expect(configPath("Claude Desktop", home)).toBe(
+      path.join(home, ".config", desktop),
+    );
+    process.env.XDG_CONFIG_HOME = path.join(home, "xdg");
+    expect(configPath("Claude Desktop", home)).toBe(
+      path.join(home, "xdg", desktop),
+    );
     expect(configPath("Claude Code", home)).toBe(
       path.join(home, ".claude.json"),
     );
@@ -1066,8 +1068,26 @@ describe("Linux 등록", () => {
     expect(configPath("Codex / ChatGPT", home)).toBe(
       path.join(home, "codex-home", "config.toml"),
     );
+    // macOS 는 XDG_CONFIG_HOME 을 보지 않는다.
     onPlatform("darwin");
-    expect(platformClients()).toContain("Claude Desktop");
+    expect(configPath("Claude Desktop", home)).toBe(
+      path.join(home, "Library/Application Support", desktop),
+    );
+  });
+
+  it("Claude Desktop 은 공식 패키지의 실행 이름(claude-desktop)으로 알아본다", () => {
+    expect(installed("Claude Desktop", home)).toBe(false);
+    // Claude Code 의 claude 는 Claude Desktop 이 아니다.
+    executable(path.join(home, "bin/claude"));
+    process.env.PATH = path.join(home, "bin");
+    expect(installed("Claude Desktop", home)).toBe(false);
+    executable(path.join(home, "bin/claude-desktop"));
+    expect(installed("Claude Desktop", home)).toBe(true);
+    // 직접 고를 때는 설치 폴더의 실행 파일도 받는다.
+    const app = path.join(home, "usr/lib/claude-desktop/claude-desktop");
+    executable(app);
+    expect(matchesClient("Claude Desktop", app)).toBe(true);
+    expect(matchesClient("Claude Code", app)).toBe(false);
   });
 
   it("아무것도 없으면 감지하지 않는다", () => {
@@ -1470,6 +1490,7 @@ describe("서비스", () => {
     process.env.COPILOT_HOME = path.join(dir, "copilot");
     process.env.APPDATA = path.join(dir, "Roaming");
     process.env.LOCALAPPDATA = path.join(dir, "Local");
+    delete process.env.XDG_CONFIG_HOME;
   });
   afterEach(() => {
     service?.close();
@@ -2238,12 +2259,13 @@ describe("서비스", () => {
     });
     // 다른 사용자가 고칠 수 없게 됐으면 표시도 내린다.
     expect(agents[0].writable).toBeUndefined();
-    // Claude Desktop 행은 없다.
+    // 연결 목록은 macOS·Windows 와 같다.
     expect(
       service
         .settings({ type: "read", clients: true })
         .clients.map((c) => c.name),
     ).toEqual([
+      "Claude Desktop",
       "Claude Code",
       "Codex / ChatGPT",
       "Cursor",
@@ -2544,6 +2566,7 @@ describe("서비스", () => {
     expect(notified).toHaveBeenCalled();
     const rows = service.settings({ type: "read" }).clients;
     expect(rows.map((row) => [row.name, row.state])).toEqual([
+      ["Claude Desktop", "absent"],
       ["Claude Code", "registered"],
       ["Codex / ChatGPT", "conflict"],
       ["Cursor", "absent"],

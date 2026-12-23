@@ -4571,7 +4571,6 @@
       "turnOff": "Turn off",
       "turnOn": "Turn on"
     },
-    "experimental": "Experimental",
     "issue": {
       "bridge_unavailable": "The MCP bridge executable is missing. Reinstall Dolgate.",
       "socket_unavailable": "Couldn't open the connection point for agents. Restart Dolgate."
@@ -4725,17 +4724,17 @@
         "error": "Error"
       },
       "manualHint": "This entry was added manually, so Dolgate leaves it alone. Delete it from the configuration file to unregister.",
-      "conflictHint": "Another entry is registered under the same name (dolgate). Check the dolgate entry in the configuration file or use manual registration below.",
+      "conflictHint": "Another entry is registered under the same name (dolgate). Check the dolgate entry in the configuration file or use the manual setup below.",
       "wrongFile": "That file isn't this agent's program. Choose another file or use the manual setup below.",
       "error": {
-        "permission_denied": "No permission to write the configuration file. Check its permissions or use manual registration below.",
-        "read_only": "The configuration file is in a read-only location. Use manual registration below.",
+        "permission_denied": "No permission to write the configuration file. Check its permissions or use the manual setup below.",
+        "read_only": "The configuration file is in a read-only location. Use the manual setup below.",
         "no_space": "Not enough disk space to write the configuration. Free up space and try again.",
         "invalid_config": "The configuration file is malformed. Fix the JSON or TOML error, then refresh.",
         "config_changed": "The configuration file changed during registration. Refresh and try again.",
-        "config_mismatch": "Couldn't verify the result, so the file was left unchanged. Use manual registration below.",
+        "config_mismatch": "Couldn't verify the result, so the file was left unchanged. Use the manual setup below.",
         "bridge_unavailable": "The MCP bridge executable is missing. Reinstall Dolgate.",
-        "unknown": "Couldn't process the configuration. Refresh or use manual registration below."
+        "unknown": "Couldn't process the configuration. Refresh or use the manual setup below."
       },
       "formatCommand": "Command line",
       "copy": "Copy",
@@ -4746,11 +4745,11 @@
       "saveFailed": "Couldn't save the configuration file.",
       "reveal": "Reveal bridge",
       "title": "Agents",
-      "restartShort": "Start a new chat after registering.",
+      "restartShort": "After registering, quit the agent completely and start it again.",
       "manualToggle": "Manual setup (JSON · TOML · command line)",
       "about": "About agents",
       "aboutRegister": "Registers Dolgate MCP in the settings of AI agents such as Claude and Codex",
-      "aboutNewChat": "After registering, start a new chat in that agent to use Dolgate",
+      "aboutRestart": "After registering, quit that agent completely and start it again to use Dolgate",
       "aboutManual": "For agents not listed, copy the manual setup below"
     },
     "approval": {

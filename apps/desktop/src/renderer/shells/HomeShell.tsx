@@ -49,7 +49,6 @@ import { LogsPanel } from "../components/LogsPanel";
 import { OpenSshImportDialog } from "../components/OpenSshImportDialog";
 import { PortForwardingPanel } from "../components/PortForwardingPanel";
 import { ExternalMcpCard } from "../components/ExternalMcpCard";
-import { McpExperimentalBadge } from "../components/McpBadge";
 import { SnippetsPanel } from "../components/SnippetsPanel";
 import type { SecretEditDialogRequest } from "../components/SecretEditDialog";
 import { SettingsPanel } from "../components/SettingsPanel";
@@ -1245,10 +1244,6 @@ export function HomeShell({
               <h2 className="text-[1rem] font-bold text-[var(--text)]">
                 {sectionTitle}
               </h2>
-              {homeViewModel.homeSection === "mcp" ? (
-                // Windows·Linux 는 실험적으로 먼저 낸다.
-                <McpExperimentalBadge />
-              ) : null}
             </div>
             <main className="min-h-0 flex-1 overflow-auto px-[1.1rem] pb-[1.3rem] pt-[1.1rem]">
               {homeViewModel.homeSection === "portForwarding" ? (

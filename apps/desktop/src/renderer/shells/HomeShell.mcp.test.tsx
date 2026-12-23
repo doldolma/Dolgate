@@ -1,18 +1,8 @@
 import { render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { HomeShell } from "./HomeShell";
 
-/**
- * MCP 화면 제목 옆의 "실험적" 표시가 홈의 제목 줄에 실제로 붙는지 본다. 표시 자체의 시험(McpBadge.test)은 홈이
- * 그것을 그리지 않아도 초록이다.
- */
-
-// 렌더러가 보는 OS. 따로 정하지 않으면 macOS 다(jsdom 은 시험을 돌린 OS 를 따라가 CI 에서 달라진다).
-const platform = vi.hoisted(() => ({ value: "darwin" }));
-vi.mock("../store/utils/settings", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../store/utils/settings")>()),
-  detectRendererPlatform: () => platform.value,
-}));
+/** MCP 화면은 어느 OS 에서나 같다. */
 
 vi.mock("../components/ExternalMcpCard", () => ({
   ExternalMcpCard: () => <div data-testid="mcp-card" />,
@@ -33,7 +23,7 @@ function stub(overrides: Record<string, unknown>) {
   }) as never;
 }
 
-function home() {
+function home(desktopPlatform: "darwin" | "linux" | "win32") {
   return (
     <HomeShell
       active
@@ -43,7 +33,7 @@ function home() {
         capabilities: {},
       })}
       offlineLeaseExpiryLabel={null}
-      desktopPlatform="darwin"
+      desktopPlatform={desktopPlatform}
       homeViewModel={stub({
         hosts: [],
         groups: [],
@@ -65,28 +55,14 @@ function home() {
   );
 }
 
-beforeEach(() => {
-  platform.value = "darwin";
-});
-
 describe("HomeShell MCP 화면", () => {
-  it.each(["linux", "win32"])(
-    "%s 에서는 제목 MCP 옆에 실험적 표시를 붙인다",
+  it.each(["darwin", "linux", "win32"] as const)(
+    "%s 에서도 제목 줄에는 뒤로 가기와 제목만 있다",
     (os) => {
-      platform.value = os;
-      render(home());
+      render(home(os));
       const title = screen.getByRole("heading", { name: "MCP", level: 2 });
-      expect(title.parentElement).toContainElement(screen.getByText("실험적"));
+      expect(title.parentElement!.textContent).toBe("HostsMCP");
       expect(screen.getByTestId("mcp-card")).toBeInTheDocument();
     },
   );
-
-  it("macOS 에서는 붙이지 않는다", () => {
-    render(home());
-    expect(
-      screen.getByRole("heading", { name: "MCP", level: 2 }),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId("mcp-card")).toBeInTheDocument();
-    expect(screen.queryByText("실험적")).toBeNull();
-  });
 });

@@ -27,7 +27,12 @@ const programs: Record<
   McpClient,
   { apps: string[]; bins: string[]; exes: string[] }
 > = {
-  "Claude Desktop": { apps: ["Claude.app"], bins: [], exes: ["claude.exe"] },
+  "Claude Desktop": {
+    apps: ["Claude.app"],
+    // Linux 공식 패키지(deb)의 실행 이름. macOS 는 앱 묶음, Windows 는 claude.exe 로 알아본다.
+    bins: ["claude-desktop"],
+    exes: ["claude.exe"],
+  },
   "Claude Code": { apps: [], bins: ["claude"], exes: ["claude.exe"] },
   "Codex / ChatGPT": {
     apps: ["Codex.app", "ChatGPT.app"],
@@ -52,12 +57,6 @@ const programs: Record<
 };
 // 경로 규칙. Windows 는 path.win32 — 실행 중인 OS 의 path 와 같고, 시험에서 Windows 로 놓고 볼 수 있다.
 const paths = () => (process.platform === "win32" ? path.win32 : path);
-/** 이 OS 에서 등록할 수 있는 클라이언트. Linux 에는 Claude Desktop 공식판이 없다. */
-export function platformClients(): McpClient[] {
-  return process.platform === "linux"
-    ? clients.filter((name) => name !== "Claude Desktop")
-    : clients;
-}
 const codexHome = (home: string) =>
   process.env.CODEX_HOME || paths().join(home, ".codex");
 const localAppData = (home: string) =>
@@ -95,19 +94,23 @@ function claudeDesktopFolders(home: string) {
 // Claude Code 는 사용자 범위 등록(맨 위 mcpServers)을 ~/.claude.json 에, Codex 는 $CODEX_HOME/config.toml 에
 // 둔다. Cursor 는 ~/.cursor/mcp.json, GitHub Copilot(VS Code·Copilot CLI)은 $COPILOT_HOME/mcp-config.json,
 // Antigravity 는 ~/.gemini/config/mcp_config.json 이다. macOS·Linux·Windows 가 같다(Windows 의 ~ 는 %USERPROFILE%).
-// Claude Desktop 만 OS 마다 다르다 — Windows 는 claudeDesktopFolders 다.
+// Claude Desktop 만 OS 마다 다르다 — 자기 앱 데이터 폴더에 둔다(Windows 는 claudeDesktopFolders, Linux 는
+// $XDG_CONFIG_HOME/Claude, 보통 ~/.config/Claude).
 export function configPath(name: McpClient, home: string) {
   const p = paths();
   if (name === "Claude Desktop") {
-    if (process.platform !== "win32")
-      return p.join(
-        home,
-        "Library/Application Support/Claude/claude_desktop_config.json",
+    const file = "claude_desktop_config.json";
+    if (process.platform === "win32") {
+      const [packaged, shared] = claudeDesktopFolders(home).map((dir) =>
+        p.join(dir, file),
       );
-    const [packaged, shared] = claudeDesktopFolders(home).map((dir) =>
-      p.join(dir, "claude_desktop_config.json"),
-    );
-    return fs.existsSync(packaged) ? packaged : shared;
+      return fs.existsSync(packaged) ? packaged : shared;
+    }
+    const appData =
+      process.platform === "linux"
+        ? process.env.XDG_CONFIG_HOME || p.join(home, ".config")
+        : p.join(home, "Library/Application Support");
+    return p.join(appData, "Claude", file);
   }
   if (name === "Claude Code")
     return process.env.CLAUDE_CONFIG_DIR

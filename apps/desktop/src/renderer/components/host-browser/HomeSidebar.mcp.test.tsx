@@ -8,10 +8,6 @@ import { showMcpView } from "../mcp-state";
 import { HomeSidebar } from "./HomeSidebar";
 import type { HostBrowserModel } from "./useHostBrowser";
 
-vi.mock("../../store/utils/settings", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../store/utils/settings")>()),
-  detectRendererPlatform: () => "darwin",
-}));
 const api = vi.hoisted(() => ({ summary: vi.fn() }));
 vi.mock("../../services/desktop/external-mcp", () => ({
   readMcpSummary: api.summary,

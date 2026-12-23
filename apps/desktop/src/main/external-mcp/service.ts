@@ -34,10 +34,10 @@ import {
 import {
   atomic,
   clientEntry,
+  clients,
   configPath,
   installed,
   matchesClient,
-  platformClients,
   registration,
   registrationError,
 } from "./registration";
@@ -1132,7 +1132,7 @@ export function createMcpService(
   const shownPath = (file: string) =>
     file.startsWith(home + path.sep) ? "~" + file.slice(home.length) : file;
   function readClients(action: McpAction) {
-    return platformClients().map((name) => {
+    return clients.map((name) => {
       const picked =
         action.type === "locate" && action.client === name && action.path;
       if (picked) locations.set(name, picked);
@@ -1185,7 +1185,7 @@ export function createMcpService(
   const follow = setTimeout(() => {
     if (issue || !moved.length) return;
     let changed = false;
-    for (const name of platformClients())
+    for (const name of clients)
       try {
         const file = configPath(name, home);
         const shape = clientEntry(name);

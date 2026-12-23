@@ -137,14 +137,20 @@ export function McpAgentsTab({
       ) : null}
       {agents.map((agent) => {
         const state = stateKey(agent);
-        const connected = agent.connected ? (
-          <span
-            className="text-[var(--success-text)]"
-            aria-label={translate("mcp.agents.connected")}
-          >
-            {" ●"}
+        // 연결된 점은 글자(●)가 아니라 동그라미로 그려 이름과 가운데를 맞춘다. 글자로 두면 앞 아이콘의 아래 끝에
+        // 맞춰져 이름보다 처지고, 글꼴마다 자리가 다르다. 이름은 줄 가운데보다 조금 위에 놓여 점도 1px 올린다.
+        const name = (
+          <span className="inline-flex min-w-0 max-w-full items-center gap-[0.4rem]">
+            <McpAgentName agentKey={agent.key} />
+            {agent.connected ? (
+              <span
+                role="img"
+                aria-label={translate("mcp.agents.connected")}
+                className="relative -top-px h-[0.6rem] w-[0.6rem] shrink-0 rounded-full bg-[var(--success-text)]"
+              />
+            ) : null}
           </span>
-        ) : null;
+        );
         // 허용 버튼이 있는 줄(승인 대기·차단됨)에는 승인 창과 같은 주의를 적는다 — 여기서 허용해도 무엇이
         // 들어오는지 알고 누르게.
         const cautions = agent.allowed ? null : (
@@ -158,8 +164,7 @@ export function McpAgentsTab({
             >
               <div className="flex flex-wrap items-center gap-2">
                 <strong className="text-[var(--text)]">
-                  <McpAgentName agentKey={agent.key} />
-                  {connected}
+                  {name}
                 </strong>
                 <McpBadge tone="starting">
                   {translate("mcp.agents.state.pending")}
@@ -189,8 +194,7 @@ export function McpAgentsTab({
           >
             <summary className="flex cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
               <span className="min-w-0 flex-1 text-[var(--text)]">
-                <McpAgentName agentKey={agent.key} />
-                {connected}
+                {name}
                 {facts(agent)}
               </span>
               <span className="text-xs text-[var(--text-soft)]">

@@ -10,6 +10,7 @@ describe("MCP 프로그램 이름", () => {
       signer: "Q6L2SF6YDW/disclaimer",
     });
     expect(describeMcpAgent("2DC432GLL2/codex").name).toBe("Codex");
+    expect(describeMcpAgent("2DC432GLL2/com.openai.codex").name).toBe("Codex");
     expect(mcpAgentClient("Q6L2SF6YDW/disclaimer")).toBe("Claude Desktop");
     expect(mcpAgentClient("2DC432GLL2/com.openai.codex")).toBe(
       "Codex / ChatGPT",
@@ -86,6 +87,9 @@ describe("MCP 프로그램 이름", () => {
 
 describe("Linux 프로그램 이름", () => {
   it.each([
+    // Claude Desktop 은 MCP 서버를 disclaimer 를 거쳐 띄운다. 없으면 앱이 바로 띄운다.
+    ["linux:/usr/lib/claude-desktop/resources/disclaimer", "Claude Desktop"],
+    ["linux:/usr/lib/claude-desktop/claude-desktop", "Claude Desktop"],
     ["linux:/home/u/.local/share/claude/versions/*", "Claude Code"],
     [
       "linux:/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
@@ -109,7 +113,7 @@ describe("Linux 프로그램 이름", () => {
     ],
   ])("%s 는 알려진 클라이언트로 부르고 그 연결로 센다", (key, client) => {
     expect(describeMcpAgent(key)).toEqual({
-      name: client === "Claude Code" ? "Claude Code" : "Codex",
+      name: client === "Codex / ChatGPT" ? "Codex" : client,
       known: true,
       unverified: false,
     });
@@ -119,6 +123,8 @@ describe("Linux 프로그램 이름", () => {
   it("서명이 없으니 서명 칸을 주지 않고, 모르는 프로그램은 파일 이름으로 부른다", () => {
     for (const key of [
       "linux:/usr/bin/python3.12",
+      // Claude Desktop 의 폴더가 아닌 곳에 있는 같은 이름의 파일.
+      "linux:/tmp/disclaimer",
       // 버전 칸이 * 가 아니면(정확한 경로) 공식 설치 키가 아니다 — 이름만 파일 이름이다.
       "linux:/home/u/.local/share/claude/versions/2.1.353",
       "linux:/home/u/.codex/packages/standalone/releases/0.179.0-x/bin/codex",

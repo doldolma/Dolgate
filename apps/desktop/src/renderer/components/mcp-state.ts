@@ -67,7 +67,7 @@ function subscribeSummary(listener: () => void) {
 const subscribeNothing = () => () => {};
 const readSummary = () => summary;
 
-/** 요약. enabled 가 false 면 구독하지 않는다(MCP 메뉴가 없는 플랫폼). */
+/** 요약. enabled 가 false 면 구독하지 않는다(홈이 숨어 MCP 화면이 보이지 않는 동안). */
 export function useMcpSummary(enabled = true): McpSummary | null {
   return useSyncExternalStore(
     enabled ? subscribeSummary : subscribeNothing,

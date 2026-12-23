@@ -103,7 +103,7 @@ export function registerExternalMcp(
       deliveredTo.delete(id);
       waitingRequests.delete(id);
     }
-    if (lost.length) backend?.connectionsInterrupted(lost);
+    if (lost.length) backend.connectionsInterrupted(lost);
   };
   const watch = (contents: WebContents) => {
     if (watched.has(contents)) return;
@@ -218,22 +218,15 @@ export function registerExternalMcp(
   };
 
   // macOS·Linux 는 소켓 파일, Windows 는 named pipe 로 브리지와 이야기한다(external-mcp/service.ts).
-  const backend =
-    process.platform === "darwin" ||
-    process.platform === "linux" ||
-    process.platform === "win32"
-      ? new DesktopBackend(mcpContext, mcpWindows)
-      : undefined;
-  const externalMcp = backend
-    ? createMcpService(
-        app.getPath("userData"),
-        bridgeBinary,
-        app.isPackaged,
-        () => mcpContext.authService.getState(),
-        undefined,
-        backend,
-      )
-    : null;
+  const backend = new DesktopBackend(mcpContext, mcpWindows);
+  const externalMcp = createMcpService(
+    app.getPath("userData"),
+    bridgeBinary,
+    app.isPackaged,
+    () => mcpContext.authService.getState(),
+    undefined,
+    backend,
+  );
 
   // "나중에" 를 고른 프로그램. 이번 실행 동안은 다시 묻지 않는다(MCP 화면에서 정할 수 있다).
   const deferred = new Set<string>();
@@ -244,7 +237,7 @@ export function registerExternalMcp(
    * 요청한 것만 묻는다 — 지난 실행부터 기다리던 것은 MCP 화면에 남아 있다.
    */
   function approvals() {
-    if (!externalMcp || quitting) return;
+    if (quitting) return;
     const pending = externalMcp.pending();
     const active = (key: string) => pending.some((a) => a.key === key);
     // 꺼져 있는 동안에는 대기 목록이 비어 보인다. 그때 "나중에" 를 지우면 다시 켜자마자 묻는다 — 결정했거나
@@ -285,7 +278,7 @@ export function registerExternalMcp(
   const onFocus = (_event: unknown, window?: BrowserWindow) => {
     if (window && isAppWindow(window)) lastFocused = window;
   };
-  if (externalMcp) app.on("browser-window-focus", onFocus);
+  app.on("browser-window-focus", onFocus);
   app.once("will-quit", () => {
     quitting = true;
     app.off("browser-window-focus", onFocus);
@@ -295,22 +288,22 @@ export function registerExternalMcp(
     for (const w of BrowserWindow.getAllWindows())
       if (!w.isDestroyed()) w.webContents.send(ipcChannels.settings.mcpChanged);
   }
-  externalMcp?.listeners.add(refresh);
+  externalMcp.listeners.add(refresh);
   // 호스트 권한이 바뀌면(이 기기·다른 기기) 화면이 다시 읽는다.
-  if (externalMcp) onMcpHostRulesChanged(refresh);
+  onMcpHostRulesChanged(refresh);
   const trusted = (event: IpcMainInvokeEvent | IpcMainEvent) =>
     event.senderFrame === event.sender.mainFrame &&
     !!BrowserWindow.fromWebContents(event.sender);
   // 모든 창에 같은 목록을 준다. 끊기·끄기 확인의 개수는 요약(mcpSummary)이 센다.
   ipcMain.handle(ipcChannels.settings.mcpJobs, (event, action) =>
-    trusted(event) ? (externalMcp?.jobs(action) ?? []) : [],
+    trusted(event) ? externalMcp.jobs(action) : [],
   );
   ipcMain.handle(ipcChannels.settings.mcpSummary, (event) => {
     if (!trusted(event)) return null;
-    const summary = externalMcp?.summary() ?? null;
-    return summary
-      ? { ...summary, confirming: [...confirming.values()].map((entry) => entry.item) }
-      : null;
+    return {
+      ...externalMcp.summary(),
+      confirming: [...confirming.values()].map((entry) => entry.item),
+    };
   });
   // MCP 화면: 매번 확인에 답한다(작은 창과 같은 것 — 먼저 온 답이 이긴다).
   ipcMain.handle(
@@ -389,7 +382,7 @@ export function registerExternalMcp(
       if (!trusted(event) || typeof state?.requestId !== "string") return;
       if (deliveredTo.get(state.requestId) !== event.sender) return;
       const waiting = typeof state.waiting === "string" ? state.waiting : null;
-      backend?.noteConnectionState(state.requestId, waiting);
+      backend.noteConnectionState(state.requestId, waiting);
       if (!waiting) {
         waitingRequests.delete(state.requestId);
         return;
@@ -408,7 +401,7 @@ export function registerExternalMcp(
       if (deliveredTo.get(ended.requestId) !== event.sender) return;
       deliveredTo.delete(ended.requestId);
       waitingRequests.delete(ended.requestId);
-      backend?.connectionEnded(
+      backend.connectionEnded(
         ended.requestId,
         ended.outcome === "cancelled" ? "cancelled" : "failed",
         typeof ended.message === "string" ? ended.message : undefined,
@@ -421,7 +414,7 @@ export function registerExternalMcp(
     ipcChannels.settings.mcpPortForwardFailed,
     (event, failed: { ruleId?: unknown; message?: unknown }) => {
       if (!trusted(event) || typeof failed?.ruleId !== "string") return;
-      backend?.portForwardFailed(
+      backend.portForwardFailed(
         failed.ruleId,
         typeof failed.message === "string" ? failed.message : "",
       );
@@ -452,8 +445,7 @@ export function registerExternalMcp(
   ipcMain.handle(
     ipcChannels.settings.mcpSaveConfig,
     async (event, format): Promise<McpSaveConfigResult> => {
-      if (!trusted(event) || !externalMcp)
-        return { canceled: true, savedPath: null };
+      if (!trusted(event)) return { canceled: true, savedPath: null };
       if (format !== "JSON" && format !== "TOML")
         throw new Error(t("mcp.setup.saveFailed"));
       const extension = format === "JSON" ? ".json" : ".toml";
@@ -485,12 +477,12 @@ export function registerExternalMcp(
   );
   ipcMain.handle(ipcChannels.settings.mcp, async (event, action) => {
     if (!trusted(event)) return null;
-    if (action?.type === "reveal" && externalMcp) {
+    if (action?.type === "reveal") {
       const state = externalMcp.settings({ type: "read" });
       if (state.bridge) shell.showItemInFolder(state.bridge.command);
       return state;
     }
-    if (action?.type === "locate" && externalMcp) {
+    if (action?.type === "locate") {
       const options = {
         properties: ["openFile", "showHiddenFiles"] as Array<
           "openFile" | "showHiddenFiles"
@@ -506,7 +498,7 @@ export function registerExternalMcp(
         path: picked.canceled ? undefined : picked.filePaths[0],
       });
     }
-    return externalMcp?.settings(action) ?? null;
+    return externalMcp.settings(action);
   });
-  app.once("will-quit", () => externalMcp?.close());
+  app.once("will-quit", () => externalMcp.close());
 }

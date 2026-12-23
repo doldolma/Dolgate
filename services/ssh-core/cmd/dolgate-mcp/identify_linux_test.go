@@ -28,6 +28,13 @@ func init() {
 	helpers["connect-then-exec"] = connectThenExec
 	helpers["fake-dolgate"] = fakeDolgateServer
 	helpers["start-bridge"] = startBridge
+	helpers["stay"] = stayAlive
+}
+
+// stayAlive keeps the process running until it is killed.
+func stayAlive() int {
+	time.Sleep(time.Minute)
+	return 0
 }
 
 // holdConnection connects to DOLGATE_MCP_SOCKET as a bridge does, prints its
@@ -327,14 +334,18 @@ func TestProcfsOfThisKernel(t *testing.T) {
 		t.Errorf("own exe info %+v %v", info, err)
 	}
 
-	// The command name of a process may hold parentheses and spaces.
-	sleep, err := exec.LookPath("sleep")
-	if err != nil {
-		t.Skip("no sleep")
+	// A child is this test itself, not sleep: where one binary holds sleep and
+	// other tools (uutils on Ubuntu 26.04), a copy with another name exits at once.
+	stay := func(binary string) *exec.Cmd {
+		cmd := exec.Command(binary, "-test.run=^$")
+		cmd.Env = append(os.Environ(), "DOLGATE_MCP_HELPER=stay")
+		return cmd
 	}
+
+	// The command name of a process may hold parentheses and spaces.
 	odd := filepath.Join(tempDir(t), "a) S 1 (b")
-	copyFile(t, sleep, odd, 0o755)
-	child := exec.Command(odd, "60")
+	copyFile(t, testBinary(t), odd, 0o755)
+	child := stay(odd)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +374,7 @@ func TestProcfsOfThisKernel(t *testing.T) {
 	// The pidfd of a socket's peer. SO_PEERPIDFD (Linux 6.5) pins the
 	// process that connected, whatever pid it is given; before, the pid is
 	// all there is.
-	other := exec.Command(sleep, "60")
+	other := stay(testBinary(t))
 	if err := other.Start(); err != nil {
 		t.Fatal(err)
 	}
