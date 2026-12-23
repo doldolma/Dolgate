@@ -314,6 +314,7 @@ describe("TeamReplayUploads", () => {
     expect(server.replays.get("rec-14")?.segments.size).toBeGreaterThan(0);
   });
 
+  // 수 MB 의 출력을 실제로 그려서 전체 시험과 함께 돌면 기본 제한(5초)을 넘기도 한다.
   it("sends snapshots so a viewer can jump without the whole recording", async () => {
     const server = createServer();
     const replayDir = tempDir("team-replay-local-");
@@ -334,10 +335,11 @@ describe("TeamReplayUploads", () => {
     // 스냅샷은 앞 구간까지 다 그린 화면이다(재생 창이 뜨는 스냅샷과 같다) — 재생기는 그 구간의 첫 항목부터 잇는다.
     expect(snapshot.atMs).toBe(segments[snapshot.segment - 1]!.endAtMs);
     expect(snapshot.data).toContain("xxxx");
-  });
+  }, 20_000);
 
   // 넓은 화면에 칸마다 색이 다른 출력이 스크롤백을 채우면 스냅샷이 수 MB 가 된다 — 서버·앞단의 본문 한도(1MB)를 넘어
   // 예전에는 앞단의 413 에 같은 스냅샷을 끝없이 다시 보내 녹화가 끝나지 않았다. 그 스냅샷만 건너뛴다.
+  // 수 MB 의 출력을 실제로 그려서 전체 시험과 함께 돌면 기본 제한(5초)을 넘기도 한다.
   it("skips a snapshot too big to upload and still sends the later ones and the end", async () => {
     const server = createServer();
     const replayDir = tempDir("team-replay-local-");
@@ -393,7 +395,7 @@ describe("TeamReplayUploads", () => {
     expect(opened.end).not.toBeNull();
     expect(truncated).not.toHaveBeenCalled();
     expect(waiting()).toEqual([]);
-  });
+  }, 20_000);
 
   describe("끝난 녹화 올리기(개인 기록의 예전 녹화)", () => {
     const LONG: Array<[number, string]> = Array.from({ length: 12 }, (_value, index) => [

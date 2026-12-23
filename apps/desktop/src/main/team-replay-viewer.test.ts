@@ -195,6 +195,7 @@ describe("TeamReplayViewer", () => {
     expect(sameEntries(repaired, await readLocal(replayDir, rec(3))).data).toBe(true);
   });
 
+  // 수 MB 의 출력을 실제로 그려서 전체 시험과 함께 돌면 기본 제한(5초)을 넘기도 한다.
   it("jumps far with one snapshot and the segments after it, without the ones before", async () => {
     const server = createFakeTeamReplayServer();
     const { replayDir } = await uploadSession(server, rec(4), BIG_SESSION);
@@ -229,7 +230,7 @@ describe("TeamReplayViewer", () => {
     // 묶음을 다 이으면 로컬 녹화와 같다.
     const played = await readAll(viewer, rec(4), view.segments.length);
     expect(sameEntries(played, await readLocal(replayDir, rec(4)))).toEqual({ atMs: true, dataEnd: true, data: true });
-  });
+  }, 20_000);
 
   it("plays only the segments that follow on from the start", async () => {
     const server = createFakeTeamReplayServer();

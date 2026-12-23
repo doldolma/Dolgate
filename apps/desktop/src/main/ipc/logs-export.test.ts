@@ -61,8 +61,8 @@ describe("logs:export-csv", () => {
     // 확장자가 없으면 붙인다.
     expect(result).toEqual({ canceled: false, savedPath: `${target}.csv` });
     expect(readFileSync(`${target}.csv`, "utf8")).toBe(CSV);
-    // 암호를 푼 글이라 나만 읽게 쓴다.
-    expect(statSync(`${target}.csv`).mode & 0o777).toBe(0o600);
+    // 암호를 푼 글이라 나만 읽게 쓴다. Windows 에는 이 권한 비트가 없다(저장한 폴더의 권한을 따르고, 늘 0o666 으로 보인다).
+    if (process.platform !== "win32") expect(statSync(`${target}.csv`).mode & 0o777).toBe(0o600);
     expect(readdirSync(folder).filter((name) => name.endsWith(".tmp"))).toEqual([]);
     const [window, options] = dialogMock.showSaveDialog.mock.calls[0]!;
     expect(window).toEqual({ id: 1 });

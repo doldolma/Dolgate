@@ -43,6 +43,7 @@ describe('sync-runtime-deps target filtering', () => {
     );
   });
 
+  // 설치된 패키지 수백 개를 읽어서 다른 시험 묶음과 함께 돌면 기본 제한(5초)을 넘기도 한다.
   it('keeps the Codex wrapper package separate from native release resources', async () => {
     const packages = await syncRuntimeDeps.collectRuntimeDependencyGraph();
     const packageNames = packages.map((runtimePackage) => runtimePackage.name);
@@ -51,7 +52,7 @@ describe('sync-runtime-deps target filtering', () => {
     expect(packageNames).not.toContain('@openai/codex-darwin-arm64');
     expect(packageNames).not.toContain('@openai/codex-darwin-x64');
     expect(packageNames).not.toContain('@openai/codex-win32-x64');
-  });
+  }, 20_000);
 
   it('removes read-only nested dependency trees', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dolgate-runtime-deps-'));
