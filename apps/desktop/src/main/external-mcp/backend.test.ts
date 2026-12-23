@@ -1,8 +1,14 @@
-import { it, expect, vi, afterAll } from "vitest";
+import { it, expect, vi, afterAll, afterEach, beforeEach } from "vitest";
 import { DesktopBackend, page, type SudoAsk } from "./backend";
 import type { MainIpcContext } from "../ipc/context";
 import type { Args } from "./operations";
 vi.mock("electron", () => ({ ipcMain: {} }));
+// 이 시험의 localPath 는 macOS·Linux 의 경로(/…)다 — Windows 에서 돌려도 같게 본다.
+const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+beforeEach(() =>
+  Object.defineProperty(process, "platform", { ...realPlatform, value: "darwin" }),
+);
+afterEach(() => Object.defineProperty(process, "platform", realPlatform));
 it("lists every host kind with the tools it supports and binds the page cursor to filters", () => {
   const base = {
     kind: "ssh",
@@ -1105,8 +1111,9 @@ it("hides secrets in failure messages and clips them to 512 characters", async (
 it("rejects relative remote paths with a reason the agent can act on", async () => {
   const { call } = sftpBackend({});
   const result = await call("list_files", { remotePath: "volume1/docs" });
-  expect(result).toEqual({
+  expect(result).toMatchObject({
     reason: "invalid_arguments",
+    field: "remotePath",
     message: expect.stringContaining("absolute SFTP path"),
   });
   expect(() =>

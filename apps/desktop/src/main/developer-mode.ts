@@ -21,7 +21,7 @@ export function resolveDeveloperMode(stored: boolean | null | undefined): boolea
   return typeof stored === 'boolean' ? stored : defaultDeveloperMode();
 }
 
-/** 이 기기에서 개발자 모드가 켜졌는가 — 켜져 있어야 팀 기능을 쓴다. 부를 때마다 상태를 읽는다. */
+/** 이 기기에서 개발자 모드가 켜졌는가 — 켜져 있어야 팀 기능을 쓴다. 부를 때마다 상태를 읽는다(호스트를 찾을 때마다 부른다). */
 export function isDeveloperModeOn(): boolean {
-  return resolveDeveloperMode(getDesktopStateStorage().getState().settings.developerMode);
+  return resolveDeveloperMode(getDesktopStateStorage().read((state) => state.settings.developerMode));
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,6 +181,85 @@ func TestCatalog(t *testing.T) {
 	for _, text := range []string{"one non-interactive command", "SSH host saved in Dolgate", "truncated:true means the output was cut"} {
 		if !strings.Contains(descriptions["run_command"], text) {
 			t.Errorf("run_command description lacks %q", text)
+		}
+	}
+}
+
+// The hints say what a tool really does: clients decide from them whether to
+// ask the user first, so a tool that changes something must never be listed as
+// read only here.
+func TestAnnotations(t *testing.T) {
+	type hints struct {
+		ReadOnly    *bool `json:"readOnlyHint"`
+		Destructive *bool `json:"destructiveHint"`
+		Idempotent  *bool `json:"idempotentHint"`
+		OpenWorld   *bool `json:"openWorldHint"`
+	}
+	var list []struct {
+		Name        string `json:"name"`
+		Annotations hints  `json:"annotations"`
+	}
+	if err := json.Unmarshal(testCatalog(t).tools, &list); err != nil {
+		t.Fatal(err)
+	}
+	readOnly := []string{"get_status", "list_hosts", "get_host", "list_files", "get_operation", "list_port_forwards", "list_credentials", "list_groups", "list_snippets"}
+	// Tools that only add something: they never overwrite, delete or stop.
+	additive := []string{"upload_file", "download_file"}
+	// Tools that reach a remote host. The others stay in Dolgate's saved data.
+	remote := []string{"run_command", "list_files", "upload_file", "download_file", "cancel_operation", "port_forward"}
+	for _, tool := range list {
+		a := tool.Annotations
+		if a.ReadOnly == nil || a.Destructive == nil || a.Idempotent == nil || a.OpenWorld == nil {
+			t.Errorf("%s: a hint is missing", tool.Name)
+			continue
+		}
+		reads := slices.Contains(readOnly, tool.Name)
+		if *a.ReadOnly != reads {
+			t.Errorf("%s: readOnlyHint %v", tool.Name, *a.ReadOnly)
+		}
+		if want := !reads && !slices.Contains(additive, tool.Name); *a.Destructive != want {
+			t.Errorf("%s: destructiveHint %v", tool.Name, *a.Destructive)
+		}
+		if *a.OpenWorld != slices.Contains(remote, tool.Name) {
+			t.Errorf("%s: openWorldHint %v", tool.Name, *a.OpenWorld)
+		}
+		if reads && !*a.Idempotent {
+			t.Errorf("%s: a read is idempotent", tool.Name)
+		}
+		if tool.Name == "run_command" && *a.Idempotent {
+			t.Error("run_command: running a command again may do more")
+		}
+	}
+}
+
+// Some model APIs refuse a tool whose schema has oneOf, anyOf or allOf at the
+// top, and an object argument without properties tells an agent nothing about
+// what goes into it.
+func TestSchemas(t *testing.T) {
+	var list []struct {
+		Name        string                     `json:"name"`
+		InputSchema map[string]json.RawMessage `json:"inputSchema"`
+	}
+	if err := json.Unmarshal(testCatalog(t).tools, &list); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range list {
+		for _, key := range []string{"oneOf", "anyOf", "allOf", "not", "enum"} {
+			if _, ok := tool.InputSchema[key]; ok {
+				t.Errorf("%s: %s at the top of the schema", tool.Name, key)
+			}
+		}
+		var properties map[string]struct {
+			Type       string                     `json:"type"`
+			Properties map[string]json.RawMessage `json:"properties"`
+		}
+		if err := json.Unmarshal(tool.InputSchema["properties"], &properties); err != nil {
+			t.Fatal(err)
+		}
+		for name, property := range properties {
+			if property.Type == "" || property.Type == "object" && len(property.Properties) == 0 {
+				t.Errorf("%s.%s says nothing about its value", tool.Name, name)
+			}
 		}
 	}
 }

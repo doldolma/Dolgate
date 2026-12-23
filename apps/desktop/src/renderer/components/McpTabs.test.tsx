@@ -350,6 +350,40 @@ it("shows transfer progress with a percentage and the agent of each operation", 
   expect(screen.getByText("Claude Code")).toBeInTheDocument();
 });
 
+// 접은 줄의 에이전트 칸은 좁다. 배지를 두면 칸 끝에서 잘려, 주의 아이콘으로 표시하고 글자는 툴팁과 펼친 화면에 둔다.
+it("확인되지 않은 위치는 접은 줄에서 잘리지 않게 아이콘으로 보이고, 펼치면 글자로 보인다", async () => {
+  jobs.mockResolvedValue([
+    row({
+      id: "c",
+      program: "win:OpenAI OpCo, LLC/codex/unrecognized-path/0f50a18a0f1070de",
+      command: "uptime",
+      done: true,
+      state: "succeeded",
+    }),
+    row({
+      id: "k",
+      program: "win:OpenAI OpCo, LLC/codex",
+      command: "date",
+      done: true,
+      state: "succeeded",
+    }),
+  ]);
+  render(<McpTabs />);
+  const line = await screen.findByRole("button", { name: /uptime.*Codex.*확인되지 않은 위치/ });
+  expect(within(line).getByTitle("확인되지 않은 위치")).toBeInTheDocument();
+  // 글자는 스크린 리더에만 읽힌다.
+  expect(within(line).getByText("확인되지 않은 위치").className).toBe("sr-only");
+  expect(within(line).getByText("Codex").className).toContain("truncate");
+  fireEvent.click(line);
+  const shown = screen
+    .getAllByText("확인되지 않은 위치")
+    .filter((element) => element.className !== "sr-only");
+  expect(shown).toHaveLength(1);
+  // 확인된 에이전트는 펼쳐도 다시 적지 않는다.
+  await expand(/date/);
+  expect(screen.getAllByText("Codex")).toHaveLength(3);
+});
+
 it("updates the duration of a running operation every second", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   try {

@@ -25,9 +25,9 @@ it("offers exactly the tools Dolgate handles", () => {
   );
 });
 
-// scripts/build-mcp.cjs builds the bridge on macOS and Linux (Windows comes
-// later).
-it.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+// scripts/build-mcp.cjs builds the bridge on macOS, Linux and Windows.
+const windows = process.platform === "win32";
+it.skipIf(!windows && process.platform !== "darwin" && process.platform !== "linux")(
   "initializes without the app and returns valid boolean MCP results",
   () => {
     execFileSync(process.execPath, ["scripts/build-mcp.cjs"]);
@@ -46,8 +46,12 @@ it.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
         )
         .join("\n") + "\n";
     const results = execFileSync(
-      path.resolve(".tmp/mcp/dolgate-mcp"),
-      ["--socket", "/dev/null/dolgate.sock"],
+      path.resolve(".tmp/mcp", windows ? "dolgate-mcp.exe" : "dolgate-mcp"),
+      // Nothing listens there.
+      [
+        "--socket",
+        windows ? "\\\\.\\pipe\\dolgate-test-none" : "/dev/null/dolgate.sock",
+      ],
       { input, encoding: "utf8" },
     )
       .trim()

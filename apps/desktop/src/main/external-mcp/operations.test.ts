@@ -1,4 +1,4 @@
-import { it, expect, vi, afterEach } from "vitest";
+import { it, expect, vi, afterEach, beforeEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +6,11 @@ import { Fault, Operations, type Args, type Job, validate } from "./operations";
 const caller = { program: "p", account: "a", owner: "one", valid: () => true };
 const args = { hostId: "h", command: "private text", requestId: "1" } as Args;
 const roots: string[] = [];
+// 따로 정하지 않으면 macOS·Linux 의 경로(/…)를 쓴다 — Windows 에서 돌려도 같게.
+const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+const onPlatform = (value: NodeJS.Platform) =>
+  Object.defineProperty(process, "platform", { ...realPlatform, value });
+beforeEach(() => onPlatform("darwin"));
 function setup() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "operations-"));
   roots.push(dir);
@@ -21,6 +26,7 @@ function setup() {
   return { ops: new Operations(file, backend), backend, file };
 }
 afterEach(() => {
+  Object.defineProperty(process, "platform", realPlatform);
   vi.useRealTimers();
   for (const dir of roots.splice(0)) fs.rmSync(dir, { recursive: true });
 });
@@ -297,14 +303,130 @@ it("explains relative remote paths instead of only rejecting them", async () => 
       hostId: "h",
       remotePath: "docs",
     } as Args),
-  ).toEqual({
+  ).toMatchObject({
     reason: "invalid_arguments",
+    field: "remotePath",
     message: expect.stringContaining('starting with "/"'),
   });
-  await expect(
-    ops.call(caller, "list_files", { hostId: "h", search: "" } as Args),
-  ).rejects.toThrow("invalid_arguments");
+  expect(
+    await ops.call(caller, "list_files", { hostId: "h", search: "" } as Args),
+  ).toMatchObject({ reason: "invalid_arguments", field: "search" });
   expect(backend.run).not.toHaveBeenCalled();
+});
+
+// 이유 코드만 돌려주면 에이전트가 무엇을 고칠지 몰라 같은 요청을 되풀이한다.
+it("names the wrong argument and what it takes, and keeps the requestId free for the corrected call", async () => {
+  const { ops, backend } = setup();
+  backend.run.mockResolvedValue({ exitCode: 0 });
+  const refused = async (name: string, a: Record<string, unknown>) => {
+    const reply = await ops.call(caller, name, a as unknown as Args);
+    expect(reply).toMatchObject({ reason: "invalid_arguments", nextStep: expect.stringContaining("call again") });
+    expect(reply).not.toHaveProperty("state");
+    return [reply.field, reply.message];
+  };
+  const base = { requestId: "same" };
+  expect(await refused("run_command", { ...base, hostId: "h" })).toEqual(["command", "command is required."]);
+  expect(await refused("run_command", { hostId: "h", command: "ls" })).toEqual(["requestId", "requestId is required."]);
+  expect(await refused("run_command", { ...base, hostId: "h", command: "ls", timeout: 5000 })).toEqual([
+    "timeout",
+    "timeout must be a number from 1 to 1800 (seconds).",
+  ]);
+  // 저장할 칸을 묶음 인자 밖에 풀어 넣었다.
+  expect(await refused("save_host", { ...base, kind: "ssh", hostname: "a" })).toEqual([
+    "kind",
+    "kind is not an argument of save_host, which takes requestId, hostId, vaultId, host. Fields to save go inside host.",
+  ]);
+  expect(await refused("save_host", { ...base, host: "ssh" })).toEqual(["host", "host must be an object with the fields to save."]);
+  expect(await refused("port_forward", { ...base, action: "restart" })).toEqual([
+    "action",
+    "action must be one of start, stop, save, delete.",
+  ]);
+  expect(await refused("port_forward", { ...base, action: "save" })).toEqual(["rule", "rule is required."]);
+  expect(await refused("get_operation", { operationId: "a", requestId: "b" })).toEqual([
+    undefined,
+    "Give exactly one of operationId and requestId.",
+  ]);
+  expect(await refused("upload_file", { ...base, hostId: "h", localPath: "/tmp/a", remotePath: "/srv/" })).toEqual([
+    "remotePath",
+    "remotePath must name a file, not a folder.",
+  ]);
+  expect(backend.run).not.toHaveBeenCalled();
+  // 거절한 요청은 작업을 만들지 않았다 — 같은 요청 번호로 고쳐 부를 수 있다.
+  expect(await ops.call(caller, "run_command", { ...base, hostId: "h", command: "ls" } as Args)).toMatchObject({
+    state: "succeeded",
+  });
+  // 이미 쓴 번호를 다른 인자로 쓰면 무엇을 해야 할지 알린다.
+  await expect(
+    ops.call(caller, "run_command", { ...base, hostId: "h", command: "pwd" } as Args),
+  ).rejects.toMatchObject({ message: "request_conflict", detail: { nextStep: expect.stringContaining("new requestId") } });
+});
+
+it("reports the time spent waiting for the user apart from the whole duration", async () => {
+  const { ops, backend } = setup();
+  let finish!: (value: Record<string, unknown>) => void;
+  backend.run.mockImplementation(() => new Promise<Record<string, unknown>>((resolve) => (finish = resolve)));
+  vi.useFakeTimers();
+  const pending = ops.call(caller, "run_command", args);
+  await vi.advanceTimersByTimeAsync(1000);
+  // 1초 뒤부터 사람을 기다린다.
+  backend.waiting.mockReturnValue("credentials_required");
+  for (const job of ops.jobs.values()) ops.noteWaiting(job);
+  await vi.advanceTimersByTimeAsync(8000);
+  const waiting = await pending;
+  expect(waiting).toMatchObject({ state: "waiting_auth", durationMs: 9000, waitedMs: 8000 });
+  await vi.advanceTimersByTimeAsync(2000);
+  backend.waiting.mockReturnValue(undefined);
+  for (const job of ops.jobs.values()) ops.noteWaiting(job);
+  await vi.advanceTimersByTimeAsync(500);
+  finish({ exitCode: 0 });
+  await vi.advanceTimersByTimeAsync(0);
+  const look = () => ops.call(caller, "get_operation", { operationId: waiting.operationId } as Args);
+  expect(await look()).toMatchObject({ state: "succeeded", durationMs: 11500, waitedMs: 10000 });
+  // 끝난 뒤에는 늘지 않는다.
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(await look()).toMatchObject({ durationMs: 11500, waitedMs: 10000 });
+  // 기다리지 않은 작업에는 싣지 않는다.
+  backend.run.mockResolvedValue({ exitCode: 0 });
+  expect(await ops.call(caller, "run_command", { ...args, requestId: "2" })).not.toHaveProperty("waitedMs");
+});
+
+it("takes this computer's own paths for localPath and explains the others", async () => {
+  const { ops, backend } = setup();
+  backend.run.mockResolvedValue({});
+  let n = 0;
+  const send = (localPath: string) =>
+    ops.call(caller, "upload_file", {
+      hostId: "h",
+      requestId: "p" + n++,
+      remotePath: "/srv/a.txt",
+      localPath,
+    } as Args);
+  const refused = (example: string) =>
+    expect.objectContaining({
+      reason: "invalid_arguments",
+      field: "localPath",
+      message: expect.stringContaining(example),
+    });
+  onPlatform("win32");
+  for (const ok of [
+    "C:\\Users\\me\\올릴 파일.txt",
+    "d:/data/a.txt",
+    "\\\\nas\\share\\a.txt",
+    "C:\\Users\\me\\.env",
+  ])
+    expect(await send(ok), ok).toMatchObject({ state: "succeeded" });
+  // Git Bash 의 경로, 상대 경로, 드라이브만 적은 경로는 Windows 가 다른 자리로 읽는다.
+  for (const bad of ["/c/Users/me/a.txt", "~/a.txt", "a.txt", "C:a.txt", "\\Users\\me\\a.txt"])
+    expect(await send(bad), bad).toEqual(refused("C:\\Users\\me\\file.txt"));
+  for (const folder of ["C:\\Users\\me\\", "C:\\Users\\me\\..", "C:/Users/me/", "C:/Users/."])
+    expect(await send(folder), folder).toEqual(refused("not a folder"));
+  expect(backend.run).toHaveBeenCalledTimes(4);
+  onPlatform("linux");
+  // \\ 는 macOS·Linux 에서 파일 이름에 들 수 있는 글자다.
+  expect(await send("/tmp/a\\")).toMatchObject({ state: "succeeded" });
+  for (const bad of ["C:\\Users\\me\\a.txt", "a.txt"])
+    expect(await send(bad), bad).toEqual(refused('starting with "/"'));
+  expect(await send("/tmp/")).toEqual(refused("not a folder"));
 });
 
 // 사람을 기다리는 동안에는 대기 상태와 함께 사용자에게 전할 안내가 간다. 끝나면 안내는 사라진다.

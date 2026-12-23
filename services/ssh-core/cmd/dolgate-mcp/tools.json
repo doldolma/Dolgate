@@ -1,5 +1,5 @@
 {
-  "instructions": "Use Dolgate for non-interactive SSH commands and SFTP. Check get_status first. If not ready, follow nextStep and ask the user to resolve approval or authentication in Dolgate. Find the intended personal or team host with list_hosts and use its hostId. Ask if ambiguous. Commands do not share shell state. For root, set sudo:true on run_command. If a result says truncated, narrow the output with head, tail or grep and run again. Use a fresh requestId per intent. After a lost response look up the original requestId with get_operation and reuse it for any retry. Poll pending operations by operationId with backoff; while a command runs, pass the previous output.cursor as outputCursor to read only its new output. For waiting_auth tell the user what nextStep says (Dolgate shows the prompt in its window); the operation continues by itself. When connecting fails, failure gives the cause (code), the stage that failed, retry (later, credentials, user, settings or no), the jump host that failed and, for hosts behind a tailnet, the tailnet state. Never automatically repeat unknown or expired outcomes. Cancelling asks the remote command to stop: state cancelled means it stopped, unknown means it may still be running. Call list_files without remotePath to discover sftpHome, which may differ from shell HOME. Use absolute localPath on the Dolgate computer and remotePath on the host. Transfers never overwrite existing files. port_forward runs the user's saved port forwards; save_host, save_group, snippet and port_forward save change the user's saved data, which syncs to their other devices. delete_host and delete_group delete it on all their devices, and Dolgate cannot undo that. The user can set host permissions in Dolgate: list_hosts leaves out hosts they blocked for agents (host_blocked if you name one), hosts marked access ask make Dolgate ask the user before each new connection (the operation waits in waiting_auth; connection_denied if they decline or do not answer, then ask the user before trying again), and hosts or groups with a permission cannot be changed, moved or deleted by agents (host_restricted).",
+  "instructions": "Dolgate runs non-interactive SSH commands and SFTP transfers on the user's saved hosts, and edits the hosts, groups, snippets and port forwards saved in it. Check get_status first; if not ready, do what nextStep says. Find the host with list_hosts (vault tells personal and team hosts apart) and use its hostId; ask the user if it is ambiguous. Commands do not share shell state. Give each intent a new requestId. After a lost response call get_operation with that requestId, and reuse it for any retry; never repeat an unknown or expired outcome on your own. Poll an operation that has not finished with get_operation, with backoff. In waiting_auth Dolgate is asking the user in its own window: tell them what nextStep says; it continues by itself. If a result says truncated, narrow the output with head, tail or grep and run again. When connecting fails, failure gives the cause (code), the stage and whether to retry (later, credentials, user, settings or no). Changes to saved data sync to the user's other devices and deletions cannot be undone, so be sure the user wants them. The user decides which hosts agents may use or change: host_blocked, connection_denied and host_restricted are their answers, so do not work around them.",
   "tools": [
     {
       "name": "get_status",
@@ -9,65 +9,85 @@
         "properties": {},
         "required": [],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "list_hosts",
-      "description": "Search hosts saved in Dolgate. capabilities lists the tools that work on each host. Filter by group, tag or search. Use hostId for operations; vault and vaultId tell personal and team hosts apart. Hosts the user blocked for agents are not listed. access:\"ask\" means Dolgate asks the user each time an agent connects to that host.",
+      "description": "Search hosts saved in Dolgate. capabilities lists the tools that work on each host. Hosts the user blocked for agents are not listed; access:\"ask\" means Dolgate asks the user each time an agent connects. address and group are called hostname and groupName in get_host and save_host.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "search": {
             "type": "string",
-            "description": "Text to match in the listing."
+            "description": "Text in the name or address."
           },
           "group": {
             "type": "string",
-            "description": "Host group filter."
+            "description": "Group path; includes its subgroups."
           },
           "tag": {
             "type": "string",
-            "description": "Host tag filter."
+            "description": "Exact tag."
           },
           "cursor": {
             "type": "string",
-            "description": "nextCursor from the preceding page with identical filters."
+            "description": "nextCursor of the previous page, with the same filters."
           },
           "limit": {
             "type": "integer",
-            "description": "Maximum entries to return per page."
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Entries per page, default 100."
           }
         },
         "required": [],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "get_host",
-      "description": "Read one saved host's settings, in the shape save_host takes. Saved secrets are never shown: credentials gives the credentialId of the saved credential the host uses and says only whether a password, private key, passphrase or certificate is saved.",
+      "description": "Read one saved host in the shape save_host takes. Secrets are never shown: credentials gives the credentialId in use and says only whether a password, private key, passphrase or certificate is saved.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "hostId": {
             "type": "string",
-            "description": "Exact ID returned by list_hosts."
+            "description": "hostId from list_hosts."
           }
         },
         "required": [
           "hostId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "run_command",
-      "description": "Run one non-interactive command on an SSH host saved in Dolgate. To run it as root, set sudo:true instead of writing sudo in command. On mosh or AWS SSM shell connections the command is typed into a terminal: stdout holds stdout and stderr together, and the exit code may be unknown. Timeout in seconds (1-1800, default 60). truncated:true means the output was cut. While it runs, replies carry output (what it printed so far, whole lines) with a cursor for get_operation. Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal.",
+      "description": "Run one non-interactive command on an SSH host saved in Dolgate. For root set sudo:true instead of writing sudo in command. truncated:true means the output was cut. While it runs, replies carry the output so far with a cursor for get_operation. On mosh and AWS SSM shells stdout also holds stderr, and the exit code may be unknown. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "hostId": {
             "type": "string",
-            "description": "Exact ID returned by list_hosts."
+            "description": "hostId from list_hosts."
           },
           "command": {
             "type": "string",
@@ -75,15 +95,17 @@
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           },
           "timeout": {
             "type": "integer",
-            "description": "Command timeout in seconds (1–1800, default 60)."
+            "minimum": 1,
+            "maximum": 1800,
+            "description": "Seconds, default 60."
           },
           "sudo": {
             "type": "boolean",
-            "description": "Run the whole command as root. Dolgate tries sudo without a password first, then the password this host signs in with. If sudo still needs a password, Dolgate asks the user for it in a small window and the operation waits (waiting_auth, reason sudo_password) until they answer. On mosh or AWS SSM shell connections only sudo without a password works. Do not also write sudo in command."
+            "description": "Run the whole command as root. Dolgate uses the password this host signs in with, or asks the user for one (waiting_auth). On mosh and AWS SSM shells only sudo without a password works."
           }
         },
         "required": [
@@ -92,17 +114,23 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
       }
     },
     {
       "name": "list_files",
-      "description": "Omit remotePath to discover the SFTP home, or list an absolute SFTP path. Page limit 1-500. Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal.",
+      "description": "List a remote folder over SFTP. Omit remotePath to discover sftpHome, which may differ from the shell's HOME. If it has not finished, poll get_operation.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "hostId": {
             "type": "string",
-            "description": "Exact ID returned by list_hosts."
+            "description": "hostId from list_hosts."
           },
           "remotePath": {
             "type": "string",
@@ -110,48 +138,56 @@
           },
           "search": {
             "type": "string",
-            "description": "Text to match in the listing."
+            "description": "Text in the file name."
           },
           "cursor": {
             "type": "string",
-            "description": "nextCursor from the preceding page with identical filters."
+            "description": "nextCursor of the previous page, with the same filters."
           },
           "limit": {
             "type": "integer",
-            "description": "Maximum entries to return per page."
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Entries per page, default 100."
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
           "hostId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
       "name": "upload_file",
-      "description": "Upload one file using absolute paths. Never overwrites. Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal.",
+      "description": "Upload one file from the Dolgate computer. Never overwrites. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "hostId": {
             "type": "string",
-            "description": "Exact ID returned by list_hosts."
+            "description": "hostId from list_hosts."
           },
           "localPath": {
             "type": "string",
-            "description": "Absolute file path on the Dolgate computer."
+            "description": "Absolute file path on the Dolgate computer. On Windows, a drive path such as C:\\Users\\me\\file.txt."
           },
           "remotePath": {
             "type": "string",
-            "description": "Absolute path on the remote host."
+            "description": "Absolute file path on the remote host."
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
@@ -161,29 +197,35 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
       "name": "download_file",
-      "description": "Download one file using absolute paths. Never overwrites. Use a unique requestId per intent. Reuse it after lost responses. Poll get_operation until terminal.",
+      "description": "Download one file to the Dolgate computer. Never overwrites. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "hostId": {
             "type": "string",
-            "description": "Exact ID returned by list_hosts."
+            "description": "hostId from list_hosts."
           },
           "remotePath": {
             "type": "string",
-            "description": "Absolute path on the remote host."
+            "description": "Absolute file path on the remote host."
           },
           "localPath": {
             "type": "string",
-            "description": "Absolute file path on the Dolgate computer."
+            "description": "Absolute file path on the Dolgate computer. On Windows, a drive path such as C:\\Users\\me\\file.txt."
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
@@ -193,11 +235,17 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
       "name": "get_operation",
-      "description": "Poll by operationId or requestId. While a command runs, output holds what it printed so far (stdout, stderr, cursor); skipped counts characters you missed and more:true means more is ready now. Transfers report bytesCompleted and bytesTotal.",
+      "description": "Poll an operation by operationId or requestId (give exactly one). While a command runs, output holds what it printed so far (stdout, stderr, cursor); skipped counts characters you missed and more:true means more is ready now. Transfers report bytesCompleted and bytesTotal. durationMs covers the whole operation, waitedMs the part spent waiting for the user.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -207,7 +255,7 @@
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "requestId of the operation."
           },
           "outputCursor": {
             "type": "string",
@@ -215,24 +263,18 @@
           }
         },
         "required": [],
-        "additionalProperties": false,
-        "oneOf": [
-          {
-            "required": [
-              "operationId"
-            ]
-          },
-          {
-            "required": [
-              "requestId"
-            ]
-          }
-        ]
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "cancel_operation",
-      "description": "Stop one operation by operationId or requestId.",
+      "description": "Stop an operation by operationId or requestId (give exactly one). state cancelled means it stopped, unknown that the remote command may still be running.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -242,28 +284,22 @@
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "requestId of the operation."
           }
         },
         "required": [],
-        "additionalProperties": false,
-        "oneOf": [
-          {
-            "required": [
-              "operationId"
-            ]
-          },
-          {
-            "required": [
-              "requestId"
-            ]
-          }
-        ]
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
       }
     },
     {
       "name": "list_port_forwards",
-      "description": "List saved port forward rules (ssh, aws-ssm for EC2, ecs-task, container) with their current runtime state. Each rule has the fields port_forward save takes.",
+      "description": "List saved port forward rules with their runtime state. Each rule has the fields port_forward save takes.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -273,24 +309,32 @@
           },
           "search": {
             "type": "string",
-            "description": "Text to match in the listing."
+            "description": "Text in the rule's or host's name."
           },
           "cursor": {
             "type": "string",
-            "description": "nextCursor from the preceding page with identical filters."
+            "description": "nextCursor of the previous page, with the same filters."
           },
           "limit": {
             "type": "integer",
-            "description": "Maximum entries to return per page."
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Entries per page, default 100."
           }
         },
         "required": [],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "port_forward",
-      "description": "Start, stop, save or delete a saved port forward rule, as the user would in Dolgate. start waits until it runs; if Dolgate needs the user (password, sign-in code, host key, AWS sign-in) it shows them the prompt and the operation waits (waiting_auth). A started forward keeps running until stopped or Dolgate quits. save creates a rule (no ruleId) or changes only the given fields of one; changes sync to the user's other devices. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "description": "Start, stop, save or delete a saved port forward rule. start waits until it runs; if it needs a password, code or approval Dolgate asks the user (waiting_auth). It keeps running until stopped or Dolgate quits. save creates a rule (no ruleId) or changes only the given fields; save and delete sync to the user's other devices. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -306,15 +350,99 @@
           },
           "ruleId": {
             "type": "string",
-            "description": "ruleId from list_port_forwards. Required except to save a new rule."
+            "description": "From list_port_forwards. Required except to save a new rule."
           },
           "rule": {
             "type": "object",
-            "description": "Fields to save: label, hostId, transport (ssh, aws-ssm, ecs-task or container), bindAddress, bindPort. ssh: mode (local, remote or dynamic), targetHost, targetPort. aws-ssm: targetKind (instance-port or remote-host), targetPort, remoteHost. ecs-task: serviceName, containerName, targetPort. container: containerId, containerName, containerRuntime (docker or podman), networkName, targetPort."
+            "description": "For save. A new rule needs label, hostId, bindPort and what its transport needs.",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "hostId": {
+                "type": "string",
+                "description": "Its kind must fit transport."
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "ssh",
+                  "aws-ssm",
+                  "ecs-task",
+                  "container"
+                ],
+                "description": "ssh (default) for ssh hosts, aws-ssm for aws-ec2, ecs-task for aws-ecs, container for containers on ssh, aws-ec2 or warpgate-ssh."
+              },
+              "bindAddress": {
+                "type": "string",
+                "description": "Local address, default 127.0.0.1."
+              },
+              "bindPort": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65535,
+                "description": "Local port. 0 picks a free one (ecs-task, container)."
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "local",
+                  "remote",
+                  "dynamic"
+                ],
+                "description": "ssh, default local. dynamic is a SOCKS proxy without a target."
+              },
+              "targetHost": {
+                "type": "string",
+                "description": "ssh: required for local and remote."
+              },
+              "targetPort": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "description": "Required except for dynamic."
+              },
+              "targetKind": {
+                "type": "string",
+                "enum": [
+                  "instance-port",
+                  "remote-host"
+                ],
+                "description": "aws-ssm, default instance-port."
+              },
+              "remoteHost": {
+                "type": "string",
+                "description": "aws-ssm: for remote-host."
+              },
+              "serviceName": {
+                "type": "string",
+                "description": "ecs-task."
+              },
+              "containerName": {
+                "type": "string",
+                "description": "ecs-task: required. container: shown name."
+              },
+              "containerId": {
+                "type": "string",
+                "description": "container."
+              },
+              "containerRuntime": {
+                "type": "string",
+                "enum": [
+                  "docker",
+                  "podman"
+                ],
+                "description": "container, default docker."
+              },
+              "networkName": {
+                "type": "string",
+                "description": "container."
+              }
+            }
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
@@ -322,11 +450,17 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
       }
     },
     {
       "name": "save_host",
-      "description": "Create a host (no hostId) or change only the given fields of one, with the same rules as Dolgate's host form. host.kind is ssh, aws-ec2, aws-ecs, warpgate-ssh, serial, rdp or vnc; get_host of a similar host shows the fields. Credentials go in host too: ssh takes password, privateKey (PEM text), passphrase and certificate; rdp and vnc take username, domain and password. Dolgate keeps them in its secret store and never shows them again (get_host only says which are saved); omit them to keep the saved ones. New values make a new saved credential. To use one that is already saved instead, give host.credentialId from list_credentials: it must be in the host's vault and fit the host as in the form (ssh password authentication needs a saved password, privateKey a saved key, certificate a saved key and certificate; rdp and vnc need a credential of their kind with a password). Give credentialId or new values, not both. Changes sync to the user's other devices. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "description": "Create a host (no hostId) or change only the given fields of one. get_host of a similar host shows what its kind uses; every field it shows is accepted, others are refused. Passwords and keys go to Dolgate's secret store and are never shown again; leave them out to keep the saved ones. Give new ones or a saved credentialId, not both. Syncs to the user's other devices. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -336,15 +470,208 @@
           },
           "vaultId": {
             "type": "string",
-            "description": "Vault for a new host: personal (default), or a team's vaultId from list_hosts."
+            "description": "Vault for a new one: personal (default), or a team's vaultId."
           },
           "host": {
             "type": "object",
-            "description": "Host fields to save, plus credentials: for ssh password, privateKey (PEM text), passphrase and certificate; for rdp and vnc username, domain and password. Or credentialId from list_credentials to use a saved credential."
+            "description": "Fields to save; each says which kinds take it. Also true or false: rdp adminSession, useAllMonitors, audioEnabled, microphoneEnabled, cameraEnabled, clipboardEnabled; vnc viewOnly, shared. vnc imageQuality: lossless, balanced or fast. warpgate-ssh needs warpgateBaseUrl, warpgateSshHost, warpgateSshPort, warpgateTargetId, warpgateTargetName and warpgateUsername.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "ssh",
+                  "aws-ec2",
+                  "aws-ecs",
+                  "warpgate-ssh",
+                  "serial",
+                  "rdp",
+                  "vnc"
+                ],
+                "description": "Required to create; cannot change."
+              },
+              "label": {
+                "type": "string",
+                "description": "Name in Dolgate. Default: the address."
+              },
+              "groupName": {
+                "type": "string",
+                "description": "Group path such as prod/web; empty for none."
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "hostname": {
+                "type": "string",
+                "description": "ssh, rdp, vnc: address. Required to create."
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "description": "ssh (default 22), rdp (3389), vnc (5900), serial over TCP."
+              },
+              "username": {
+                "type": "string",
+                "description": "ssh: login name. rdp, vnc: account, saved with password."
+              },
+              "authType": {
+                "type": "string",
+                "enum": [
+                  "password",
+                  "privateKey",
+                  "keyboardInteractive",
+                  "certificate",
+                  "agent"
+                ],
+                "description": "ssh, default password. agent is the SSH agent on the Dolgate computer."
+              },
+              "password": {
+                "type": "string",
+                "description": "ssh, rdp, vnc."
+              },
+              "privateKey": {
+                "type": "string",
+                "description": "ssh: PEM text."
+              },
+              "passphrase": {
+                "type": "string",
+                "description": "ssh: of privateKey."
+              },
+              "certificate": {
+                "type": "string",
+                "description": "ssh: certificate text, with privateKey."
+              },
+              "domain": {
+                "type": "string",
+                "description": "rdp, vnc: saved with password."
+              },
+              "credentialId": {
+                "type": "string",
+                "description": "ssh, rdp, vnc: a saved credential from list_credentials, in the host's vault, instead of new values. It must hold what authType needs (rdp, vnc: a password)."
+              },
+              "jumpHostIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "ssh: hostIds of ssh hosts to go through, first hop first; empty for none."
+              },
+              "tailnetId": {
+                "type": "string",
+                "description": "ssh, rdp, vnc: tailnet to connect through, as get_host shows it; empty for none."
+              },
+              "useMosh": {
+                "type": "boolean",
+                "description": "ssh: not with jump hosts."
+              },
+              "agentForwarding": {
+                "type": "boolean",
+                "description": "ssh, aws-ec2."
+              },
+              "startupCommand": {
+                "type": "object",
+                "description": "ssh, aws-ec2, warpgate-ssh: runs when a terminal opens.",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "command",
+                      "snippet"
+                    ]
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "snippetId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              "env": {
+                "type": "array",
+                "description": "ssh: environment variables.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "key": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "value"
+                  ]
+                }
+              },
+              "awsProfileName": {
+                "type": "string",
+                "description": "aws-ec2, aws-ecs: required to create."
+              },
+              "awsRegion": {
+                "type": "string",
+                "description": "aws-ec2, aws-ecs: required to create."
+              },
+              "awsInstanceId": {
+                "type": "string",
+                "description": "aws-ec2: required to create."
+              },
+              "awsSshUsername": {
+                "type": "string",
+                "description": "aws-ec2."
+              },
+              "awsSshPort": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "description": "aws-ec2."
+              },
+              "awsEcsClusterArn": {
+                "type": "string",
+                "description": "aws-ecs: required to create."
+              },
+              "awsEcsClusterName": {
+                "type": "string",
+                "description": "aws-ecs: required to create."
+              },
+              "transport": {
+                "type": "string",
+                "enum": [
+                  "local",
+                  "raw-tcp",
+                  "rfc2217"
+                ],
+                "description": "serial: local uses devicePath, the others host and port."
+              },
+              "devicePath": {
+                "type": "string",
+                "description": "serial: such as COM3 or /dev/ttyUSB0."
+              },
+              "host": {
+                "type": "string",
+                "description": "serial."
+              },
+              "baudRate": {
+                "type": "integer",
+                "description": "serial, default 115200."
+              },
+              "sshTunnelHostId": {
+                "type": "string",
+                "description": "vnc: hostId of an ssh host to tunnel through; not with tailnetId."
+              }
+            }
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
@@ -352,11 +679,17 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
       }
     },
     {
       "name": "delete_host",
-      "description": "Delete saved hosts, as the user would in Dolgate. Saved credentials that only these hosts used are deleted with them; ones other hosts still use stay. Other hosts stop using a deleted host as a jump host. If any hostId is unknown, or the user can only view a team vault, nothing is deleted. This deletes on all the user's devices and Dolgate cannot undo it, so be sure the user wants it. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "description": "Delete saved hosts on all the user's devices. Dolgate cannot undo it, so be sure the user wants it. Saved credentials that only these hosts used are deleted too, and other hosts stop using them as jump hosts. If any hostId is unknown, or the user can only view its team vault, nothing is deleted. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -367,11 +700,11 @@
             },
             "minItems": 1,
             "maxItems": 100,
-            "description": "Exact IDs returned by list_hosts, 1 to 100."
+            "description": "hostIds from list_hosts, 1 to 100."
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
@@ -379,11 +712,17 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "list_credentials",
-      "description": "List saved credentials in each vault, for save_host's host.credentialId. Secrets are never shown: password, privateKey, passphrase and certificate say only whether each is saved. kind is ssh, rdp or vnc; linkedHosts is how many hosts use it.",
+      "description": "List saved credentials, for save_host's host.credentialId. Secrets are never shown: password, privateKey, passphrase and certificate say only whether each is saved. linkedHosts is how many hosts use it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -393,19 +732,27 @@
           },
           "search": {
             "type": "string",
-            "description": "Text to match in the listing."
+            "description": "Text in the name, username or domain."
           },
           "cursor": {
             "type": "string",
-            "description": "nextCursor from the preceding page with identical filters."
+            "description": "nextCursor of the previous page, with the same filters."
           },
           "limit": {
             "type": "integer",
-            "description": "Maximum entries to return per page."
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Entries per page, default 100."
           }
         },
         "required": [],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
@@ -420,16 +767,22 @@
           },
           "search": {
             "type": "string",
-            "description": "Text to match in the listing."
+            "description": "Text in the path."
           }
         },
         "required": [],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "save_group",
-      "description": "Create a group (newPath only) or rename or move one (path to newPath); its hosts and subgroups follow. Changes sync to the user's other devices. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "description": "Create a group (newPath only), or rename or move one (path to newPath) with its hosts and subgroups. Syncs to the user's other devices. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -447,7 +800,7 @@
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
@@ -455,17 +808,23 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "delete_group",
-      "description": "Delete a host group, as the user would in Dolgate. mode reparent-descendants (default) deletes only the group and moves its hosts and subgroups up one level; delete-subtree also deletes its subgroups and every host in them, with the saved credentials only those hosts used; other hosts stop using those hosts as jump hosts. If the user can only view the team vault, nothing changes. This deletes on all the user's devices and Dolgate cannot undo it, so be sure the user wants it. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "description": "Delete a host group on all the user's devices. Dolgate cannot undo it, so be sure the user wants it. By default only the group goes and its hosts and subgroups move up one level; delete-subtree also deletes its subgroups, every host in them and the saved credentials only those hosts used. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "vaultId": {
             "type": "string",
-            "description": "personal (default), or a team's vaultId from list_hosts."
+            "description": "personal, or a team's vaultId from list_hosts."
           },
           "path": {
             "type": "string",
@@ -481,7 +840,7 @@
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
@@ -489,11 +848,17 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
       }
     },
     {
       "name": "list_snippets",
-      "description": "List saved command snippets (label, command, keyword). {{name}} in a command is a variable to fill in before running it with run_command.",
+      "description": "List saved command snippets. {{name}} in a command is a variable to fill in before running it with run_command.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -503,24 +868,32 @@
           },
           "search": {
             "type": "string",
-            "description": "Text to match in the listing."
+            "description": "Text in the label, command or keyword."
           },
           "cursor": {
             "type": "string",
-            "description": "nextCursor from the preceding page with identical filters."
+            "description": "nextCursor of the previous page, with the same filters."
           },
           "limit": {
             "type": "integer",
-            "description": "Maximum entries to return per page."
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Entries per page, default 100."
           }
         },
         "required": [],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
       }
     },
     {
       "name": "snippet",
-      "description": "Save a snippet (no snippetId creates one; otherwise only the given fields change) or delete one. Changes sync to the user's other devices. Use a unique requestId per intent. Poll get_operation until terminal.",
+      "description": "Save a snippet (no snippetId creates one; otherwise only the given fields change) or delete one. Syncs to the user's other devices. New requestId per intent, the same one to retry; poll get_operation until it ends.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -534,19 +907,31 @@
           },
           "snippetId": {
             "type": "string",
-            "description": "snippetId from list_snippets. Required except to save a new snippet."
+            "description": "From list_snippets. Required except to save a new snippet."
           },
           "vaultId": {
             "type": "string",
-            "description": "Vault for a new snippet: personal (default), or a team's vaultId."
+            "description": "Vault for a new one: personal (default), or a team's vaultId."
           },
           "snippet": {
             "type": "object",
-            "description": "Fields to save: label, command, keyword."
+            "description": "For save. A new snippet needs label and command.",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "keyword": {
+                "type": "string",
+                "description": "Word that suggests it in the terminal; empty for none."
+              }
+            }
           },
           "requestId": {
             "type": "string",
-            "description": "Stable ID for one intent, reused for retries."
+            "description": "Your ID for this intent; the same one to retry."
           }
         },
         "required": [
@@ -554,6 +939,12 @@
           "requestId"
         ],
         "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
       }
     }
   ]

@@ -34,6 +34,8 @@ export interface McpSettings {
     manual?: boolean;
     /** 등록 실패 코드(permission_denied·invalid_config 등). */
     error?: string;
+    /** 방금 "경로 선택" 으로 고른 파일이 이 에이전트의 실행 파일이 아니었다. */
+    wrongFile?: boolean;
     /** 이 앱의 MCP 설정 파일 자리(홈 폴더는 ~). */
     configPath?: string;
   }[];

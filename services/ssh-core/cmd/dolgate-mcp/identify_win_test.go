@@ -69,6 +69,14 @@ func TestWindowsIdentifySignedProducts(t *testing.T) {
 	}{
 		{`C:\Users\me\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe`, "Anthropic, PBC", claudeDesktop, true},
 		{`C:\Users\me\.local\bin\claude.exe`, "Anthropic, PBC", claudeCode, true},
+		// Where the packaged apps and the copies they keep really run from.
+		{`C:\Program Files\WindowsApps\Claude_19.56994.1.0_x64__pzs8sxrjxfjjc\app\claude.exe`, "Anthropic, PBC", claudeDesktop, true},
+		{`C:\Users\me\AppData\Roaming\Claude\claude-code\2.1.355\3a052a0fad0a\claude.exe`, "Anthropic, PBC", claudeCode, true},
+		{`C:\Users\me\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code\2.1.355\3a052a0fad0a\claude.exe`, "Anthropic, PBC", claudeCode, true},
+		{`C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.4371.0_x64__2p2nqsd0c76g0\app\resources\codex.exe`, "OpenAI OpCo, LLC", "codex", true},
+		{`C:\Users\me\AppData\Local\OpenAI\Codex\bin\9e1da79431da526b\codex.exe`, "OpenAI OpCo, LLC", "codex", true},
+		// The folder alone is not enough: another publisher's file in it is not the product.
+		{`C:\Users\me\AppData\Local\OpenAI\Codex\bin\codex.exe`, "Someone Else", "codex.exe", false},
 		{`C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe`, "Microsoft Corporation", "com.microsoft.VSCode", true},
 		{`C:\Users\me\AppData\Local\Programs\cursor\Cursor.exe`, "Anysphere, Inc.", "com.todesktop.230313mzl4w4u92", true},
 		// The same signed file copied elsewhere keeps the product's id but is not the product.

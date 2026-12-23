@@ -18,6 +18,22 @@ export class Fault extends Error {
 /** 상대 경로는 셸의 현재 폴더가 아니라 SFTP 서버 기준으로 풀려 엉뚱한 곳을 가리킨다. */
 const relativeRemotePath =
   'remotePath must be an absolute SFTP path starting with "/". Omit remotePath in list_files to see the SFTP home, then use the absolute paths it returns.';
+/**
+ * Dolgate 가 도는 컴퓨터의 전체 경로인가. Windows 는 드라이브(C:\… 나 C:/…)나 네트워크(\\서버\…) 경로다. 에이전트가 쓰는
+ * 셸(Git Bash)의 /c/… 는 Windows 가 다른 자리로 읽는다.
+ */
+const isLocalPath = (file: string) =>
+  process.platform === "win32"
+    ? /^(?:[A-Za-z]:[\\/]|\\\\[^\\/])/.test(file)
+    : file.startsWith("/");
+const relativeLocalPath = () =>
+  "localPath must be an absolute path on the Dolgate computer" +
+  (process.platform === "win32"
+    ? ', such as "C:\\Users\\me\\file.txt". Shell forms like "/c/Users/me/file.txt" or "~" do not work.'
+    : ' starting with "/".');
+/** 파일이 아니라 폴더를 가리키는 모양(구분 기호나 . · .. 로 끝난다). */
+const endsInFolder = (file: string, windows = false) =>
+  (windows ? /[\\/]\.{0,2}$/ : /\/\.{0,2}$/).test(file);
 export interface Args {
   hostId: string;
   requestId?: string;
@@ -81,6 +97,9 @@ export interface Job {
   endpointId?: string;
   /** 지금 사람을 기다리는 이유(sudo 비밀번호 등). 연결을 기다리는 것은 백엔드가 따로 안다. */
   waitingFor?: string;
+  /** 사람을 기다린 시간(ms, 끝난 기다림까지)과 지금 기다림이 시작된 때 — noteWaiting. */
+  waitedMs?: number;
+  waitingSince?: number;
   /** 실행 중인 명령의 출력(이어 받을 위치로 나눠 준다 — live-output.ts). */
   live?: { read(cursor?: string): Record<string, unknown> };
   /** 호스트가 아니라 앱의 저장 데이터(규칙·호스트·그룹·스니펫)를 다루는 작업이다 — 볼트를 아직 볼 수 있는지로 결과를 준다. */
@@ -171,6 +190,38 @@ const groupRemoveModes = ["reparent-descendants", "delete-subtree"];
 /** 글자 인자 하나(빈 값·NUL·너무 긴 값은 받지 않는다). */
 const badText = (v: unknown, max = 4096) =>
   typeof v !== "string" || !v.trim() || v.includes("\0") || v.length > max;
+/** 인자가 틀렸다 — 무엇이 왜 틀렸는지 함께 알린다. 작업을 만들기 전이라 요청 번호는 쓰지 않은 것이다. */
+const badArgument = (message: string, field?: string) =>
+  new Fault("invalid_arguments", {
+    ...(field ? { field } : {}),
+    message,
+    nextStep: "Nothing was done. Correct the arguments and call again.",
+  });
+/** 인자 하나의 문제(없으면 undefined). 묶음 인자(host·rule·snippet) 안의 칸은 save-input.ts 가 본다. */
+function argumentProblem(k: string, v: unknown, actions?: readonly string[]) {
+  if (k === "limit" || k === "timeout") {
+    const max = k === "limit" ? 500 : 1800;
+    return Number.isInteger(v) && (v as number) >= 1 && (v as number) <= max
+      ? undefined
+      : `must be a number from 1 to ${max}${k === "timeout" ? " (seconds)" : ""}.`;
+  }
+  if (k === "sudo") return typeof v === "boolean" ? undefined : "must be true or false.";
+  if (objectArgs.has(k))
+    return !v || typeof v !== "object" || Array.isArray(v)
+      ? "must be an object with the fields to save."
+      : JSON.stringify(v).length > 65536
+        ? "is too large (at most 64 KiB)."
+        : undefined;
+  if (k === "action") return actions?.includes(v as string) ? undefined : `must be one of ${actions?.join(", ")}.`;
+  if (k === "mode")
+    return groupRemoveModes.includes(v as string) ? undefined : `must be one of ${groupRemoveModes.join(", ")}.`;
+  if (k === "hostIds")
+    return Array.isArray(v) && v.length >= 1 && v.length <= 100 && !v.some((id) => badText(id))
+      ? undefined
+      : "must be a list of 1 to 100 hostIds.";
+  const max = k === "command" ? 65536 : 4096;
+  return badText(v, max) ? `must be a non-empty string of at most ${max} characters.` : undefined;
+}
 export function validate(name: string, a: Args) {
   const data = Object.hasOwn(dataTools, name) ? dataTools[name] : undefined;
   const keys = Object.hasOwn(readTools, name)
@@ -184,79 +235,54 @@ export function validate(name: string, a: Args) {
           : Object.hasOwn(fields, name)
             ? ["hostId", "requestId", ...fields[name]]
             : undefined;
-  if (!keys) throw new Fault("invalid_arguments");
-  if (
-    !a ||
-    typeof a !== "object" ||
-    Array.isArray(a) ||
-    Object.entries(a).some(
-      ([k, v]) =>
-        !keys.includes(k) ||
-        (["limit", "timeout"].includes(k)
-          ? !Number.isInteger(v) || v < 1 || v > (k === "limit" ? 500 : 1800)
-          : k === "sudo"
-            ? typeof v !== "boolean"
-            : objectArgs.has(k)
-              ? !v ||
-                typeof v !== "object" ||
-                Array.isArray(v) ||
-                JSON.stringify(v).length > 65536
-              : k === "action"
-                ? !data?.actions?.includes(v as string)
-                : k === "hostIds"
-                  ? !Array.isArray(v) ||
-                    v.length < 1 ||
-                    v.length > 100 ||
-                    v.some((id) => badText(id))
-                  : k === "mode"
-                    ? !groupRemoveModes.includes(v as string)
-                    : badText(v, k === "command" ? 65536 : 4096)),
-    )
-  )
-    throw new Fault("invalid_arguments");
+  if (!keys) throw badArgument(`${name} is not a Dolgate tool.`);
+  if (!a || typeof a !== "object" || Array.isArray(a)) throw badArgument("Arguments must be an object.");
+  // 저장할 내용은 묶음 인자 안에 있어야 한다 — 밖에 풀어 넣은 칸은 어디로 옮길지 알린다.
+  const inside = data?.keys.find((key) => objectArgs.has(key));
+  for (const [k, v] of Object.entries(a)) {
+    if (!keys.includes(k))
+      throw badArgument(
+        `${k} is not an argument of ${name}, which takes ${keys.join(", ") || "none"}.` +
+          (inside ? ` Fields to save go inside ${inside}.` : ""),
+        k,
+      );
+    const problem = argumentProblem(k, v, data?.actions);
+    if (problem) throw badArgument(`${k} ${problem}`, k);
+  }
+  const need = (...required: (keyof Args)[]) => {
+    for (const key of required) if (a[key] === undefined) throw badArgument(`${key} is required.`, key);
+  };
   if (Object.hasOwn(readTools, name)) {
-    if (name === "get_host" && !a.hostId) throw new Fault("invalid_arguments");
+    if (name === "get_host") need("hostId");
     return;
   }
   if (name.endsWith("_operation")) {
-    if (!!a.operationId === !!a.requestId) throw new Fault("invalid_arguments");
+    if (!!a.operationId === !!a.requestId) throw badArgument("Give exactly one of operationId and requestId.");
     return;
   }
   if (data) {
-    const need = (ok: unknown) => {
-      if (!ok) throw new Fault("invalid_arguments");
-    };
-    need(a.requestId);
-    if (data.actions) need(a.action);
-    if (name === "port_forward")
-      need(a.action === "save" ? a.rule : a.ruleId);
-    if (name === "save_host") need(a.host);
-    if (name === "delete_host") need(a.hostIds);
-    if (name === "save_group") need(a.newPath);
-    if (name === "delete_group") need(a.path);
-    if (name === "snippet")
-      need(a.action === "save" ? a.snippet : a.snippetId);
+    need("requestId");
+    if (data.actions) need("action");
+    if (name === "port_forward") need(a.action === "save" ? "rule" : "ruleId");
+    if (name === "save_host") need("host");
+    if (name === "delete_host") need("hostIds");
+    if (name === "save_group") need("newPath");
+    if (name === "delete_group") need("path");
+    if (name === "snippet") need(a.action === "save" ? "snippet" : "snippetId");
     return;
   }
-  if (
-    name !== "run_command" &&
-    a.remotePath !== undefined &&
-    !a.remotePath.startsWith("/")
-  )
-    throw new Fault("invalid_arguments", { message: relativeRemotePath });
-  if (
-    !Object.hasOwn(fields, name) ||
-    !a.hostId ||
-    (!a.requestId && name !== "list_files") ||
-    (name === "run_command"
-      ? !a.command
-      : (!(name === "list_files" && a.remotePath === undefined) &&
-          !a.remotePath?.startsWith("/")) ||
-        (name !== "list_files" &&
-          (!a.localPath?.startsWith("/") ||
-            [a.remotePath, a.localPath].some((p) => /\/(\.{0,2})$/.test(p)))))
-  )
-    throw new Fault("invalid_arguments");
+  need("hostId");
+  if (name !== "list_files") need("requestId");
+  if (name === "run_command") {
+    need("command");
+    return;
+  }
+  if (a.remotePath !== undefined && !a.remotePath.startsWith("/")) throw badArgument(relativeRemotePath, "remotePath");
+  if (name === "list_files") return;
+  need("remotePath", "localPath");
+  if (!isLocalPath(a.localPath)) throw badArgument(relativeLocalPath(), "localPath");
+  for (const [key, windows] of [["remotePath", false], ["localPath", process.platform === "win32"]] as const)
+    if (endsInFolder(a[key], windows)) throw badArgument(`${key} must name a file, not a folder.`, key);
 }
 export class Operations {
   jobs = new Map<string, Job>();
@@ -310,6 +336,18 @@ export class Operations {
         j.hidden = true;
         this.cancel(j);
       }
+    }
+  }
+  /**
+   * 사람을 기다린 시간을 센다 — 기다리기 시작하거나 끝난 것을 볼 때마다 부른다(작업을 읽을 때, 끝날 때, 앱이 0.35초마다 보는
+   * 때). durationMs 에서 이것을 빼면 Dolgate 와 원격이 쓴 시간이다.
+   */
+  noteWaiting(j: Job, now = Date.now()) {
+    const waiting = !j.end && !!this.backend.waiting?.(j);
+    if (waiting) j.waitingSince ??= now;
+    else if (j.waitingSince !== undefined) {
+      j.waitedMs = (j.waitedMs ?? 0) + now - j.waitingSince;
+      j.waitingSince = undefined;
     }
   }
   cancel(j: Job) {
@@ -369,6 +407,7 @@ export class Operations {
           direction: j.name === "upload_file" ? "upload" : "download",
         };
       j.end = Date.now();
+      this.noteWaiting(j, j.end);
       j.weight = Buffer.byteLength(JSON.stringify([j.args, j.result]));
       const t = this.tickets.get(
         hash(j.caller.account, j.caller.program, j.args.requestId),
@@ -418,7 +457,11 @@ export class Operations {
     let j = this.jobs.get(a.operationId ?? ticket?.id ?? "");
     if (ticket && ticket.owner !== owner) throw new Fault("owner_unverified");
     if (ticket && !lookup && ticket.digest !== digest)
-      throw new Fault("request_conflict");
+      throw new Fault("request_conflict", {
+        message: "This requestId was already used with other arguments.",
+        nextStep:
+          "Use a new requestId for a new or corrected request. To see what the earlier one did, call get_operation with this requestId.",
+      });
     if (j) {
       if (
         hash(j.caller.account, j.caller.program, j.caller.owner) !== owner ||
@@ -497,6 +540,9 @@ export class Operations {
       ]).finally(() => clearTimeout(timer));
     }
     if (!this.safe(j) || j.hidden) throw new Fault("access_denied");
+    const now = Date.now();
+    this.noteWaiting(j, now);
+    const waited = (j.waitedMs ?? 0) + (j.waitingSince === undefined ? 0 : now - j.waitingSince);
     const waiting = j.end ? undefined : this.backend.waiting?.(j);
     const { operationId, state, reason, bytesCompleted, bytesTotal, result } =
       j;
@@ -504,7 +550,9 @@ export class Operations {
     return {
       operationId,
       requestId: j.args.requestId,
-      durationMs: (j.end ?? Date.now()) - j.start,
+      durationMs: (j.end ?? now) - j.start,
+      // 그중 사람의 답(로그인·비밀번호·승인)을 기다린 시간. 기다리지 않았으면 싣지 않는다.
+      ...(waited > 0 ? { waitedMs: waited } : {}),
       state: waiting ? "waiting_auth" : state,
       reason: waiting ?? reason,
       bytesCompleted,

@@ -228,6 +228,10 @@ describe("목록과 거절", () => {
     expect(admit("save_host", { hostId: "dev-box", host: { groupName: "stage" } })).toBeNull();
     expect(admit("save_host", { host: { kind: "ssh", groupName: "prod" } })).toBe("host_blocked");
     expect(admit("save_host", { host: { kind: "ssh", groupName: "dev" } })).toBeNull();
+    // list_hosts 의 이름(group)으로 줘도 막은 그룹에는 넣지 못한다. 둘 다 오면 둘 다 본다.
+    expect(admit("save_host", { host: { kind: "ssh", group: "prod" } })).toBe("host_blocked");
+    expect(admit("save_host", { hostId: "dev-box", host: { group: "prod" } })).toBe("host_blocked");
+    expect(admit("save_host", { host: { kind: "ssh", groupName: "dev", group: "prod" } })).toBe("host_blocked");
     expect(admit("delete_host", { hostIds: ["dev-box", "stage-api"] })).toBe("host_restricted");
     expect(admit("delete_host", { hostIds: ["dev-box"] })).toBeNull();
     expect(admit("save_group", { path: "stage", newPath: "elsewhere" })).toBe("host_restricted");

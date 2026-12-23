@@ -450,7 +450,7 @@ function normalizeAiSettings(value: unknown): AiSettings | null {
   };
 }
 
-function isTerminalThemeId(value: unknown): value is TerminalThemeId {
+export function isTerminalThemeId(value: unknown): value is TerminalThemeId {
   return (
     value === 'dolssh-dark' ||
     value === 'dolssh-light' ||
@@ -1981,6 +1981,16 @@ class DesktopStateStorage {
   getState(): DesktopStateFile {
     this.ensureLoaded();
     return deepClone(this.state);
+  }
+
+  /**
+   * 상태에서 고른 것만 복사해 돌려준다. 레코드 하나를 찾는 읽기는 이것을 쓴다 — getState 는 상태 전체를 복사해서, 호스트마다
+   * 부르면 호스트 수만큼 복사가 쌓인다(호스트 180개에서 MCP 의 호스트 목록이 2초를 넘었고 그동안 메인이 멈췄다).
+   */
+  read<T>(pick: (state: DesktopStateFile) => T): T {
+    this.ensureLoaded();
+    const picked = pick(this.state);
+    return picked === undefined ? picked : deepClone(picked);
   }
 
   updateState(mutator: (draft: DesktopStateFile) => void): DesktopStateFile {

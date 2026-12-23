@@ -197,8 +197,7 @@ vi.mock("electron", () => ({
   },
 }));
 
-// 이 시험은 따로 정하지 않으면 macOS 로 돈다(CI 의 ubuntu 에서도 같게). Windows 는 MCP 가 아직 없다.
-const win32 = process.platform === "win32";
+// 이 시험은 따로 정하지 않으면 macOS 로 돈다(CI 의 ubuntu 나 Windows 에서도 같게).
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
 function onPlatform(platform: NodeJS.Platform) {
   Object.defineProperty(process, "platform", {
@@ -245,7 +244,7 @@ beforeEach(() => {
   register();
 });
 
-describe.skipIf(win32)("처음 보는 프로그램의 승인", () => {
+describe("처음 보는 프로그램의 승인", () => {
   it("요청 창으로 하나씩 묻고 허용·차단을 저장한다", async () => {
     f.pending = [
       { key: "A/a", path: "/usr/bin/a", writable: true, seen: fresh() },
@@ -299,7 +298,7 @@ describe.skipIf(win32)("처음 보는 프로그램의 승인", () => {
   });
 });
 
-describe.skipIf(win32)("MCP 연결 부탁", () => {
+describe("MCP 연결 부탁", () => {
   const take = (w: InstanceType<typeof f.FakeWindow>) =>
     f.handlers.get(ipcChannels.settings.mcpPendingConnections)!(from(w));
 
@@ -405,7 +404,7 @@ describe.skipIf(win32)("MCP 연결 부탁", () => {
   });
 });
 
-describe.skipIf(win32)("sudo 비밀번호", () => {
+describe("sudo 비밀번호", () => {
   it("요청 창으로 묻고 받은 값을 돌려준다(닫으면 null)", async () => {
     const signal = new AbortController().signal;
     const typed = mcpWindows().askSudo(
@@ -461,7 +460,7 @@ describe.skipIf(win32)("sudo 비밀번호", () => {
   });
 });
 
-describe.skipIf(win32)("매번 확인", () => {
+describe("매번 확인", () => {
   const ask = (signal = new AbortController().signal) =>
     mcpWindows().confirmConnection!(
       { hostId: "h1", host: "prod-db", program: "claude" },
@@ -535,7 +534,7 @@ describe.skipIf(win32)("매번 확인", () => {
   });
 });
 
-describe.skipIf(win32)("호스트 권한 규칙", () => {
+describe("호스트 권한 규칙", () => {
   function withRules(options: { editable?: boolean } = {}) {
     for (const quit of f.quitters.splice(0)) quit();
     f.listeners.clear();
@@ -603,7 +602,7 @@ describe.skipIf(win32)("호스트 권한 규칙", () => {
   });
 });
 
-describe.skipIf(win32)("MCP 화면", () => {
+describe("MCP 화면", () => {
   it("모든 창에 같은 작업 목록을 준다", () => {
     f.rows = [
       { id: "1", name: "run_command", host: "h" },
@@ -650,7 +649,7 @@ describe.skipIf(win32)("MCP 화면", () => {
   });
 });
 
-describe.skipIf(win32)("MCP 를 켜는 OS", () => {
+describe("MCP 를 켜는 OS", () => {
   it("macOS·Linux·Windows 에서 켜고 그 밖의 OS 에서는 켜지 않는다", () => {
     for (const [platform, created] of [
       ["darwin", 1],

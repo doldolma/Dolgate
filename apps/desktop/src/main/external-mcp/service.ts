@@ -55,6 +55,7 @@ const legacyAutomatic = new Set([
 // 활동 화면이 기억하는 작업 수와 작업당 출력. 앱이 떠 있는 동안 메모리에만 둔다.
 const HISTORY_LIMIT = 200;
 const OUTPUT_LIMIT = 64 * 1024;
+const since = (start: number) => Math.round(performance.now() - start);
 // 이보다 작은 출력은 화면이 묻지 않아도 같이 보낸다(처음부터 펼쳐 보여 준다).
 const INLINE_OUTPUT = 2048;
 // 한 번에 보내는 큰 출력 수. 펼친 것이 많아도 한 응답이 수 MB 가 되지 않게 한다.
@@ -282,15 +283,37 @@ export function status(
   };
 }
 /**
+ * 브리지가 뒤늦게 알게 된 Windows 설치 위치(cmd/dolgate-mcp/identify_win.go 의 windowsProducts)와 그 제품. 1.10.0 은 여기서
+ * 실행된 것을 "확인되지 않은 위치" 로 물었고, 그 기록의 키는 이제 오지 않는다.
+ */
+const WINDOWS_PLACES: Array<[RegExp, string]> = [
+  [/\\windowsapps\\claude_/i, "com.anthropic.claudefordesktop"],
+  [/\\claude\\claude-code\\/i, "com.anthropic.claude-code"],
+  [/\\windowsapps\\openai\.codex_/i, "codex"],
+  [/\\openai\\codex\\bin\\/i, "codex"],
+];
+/** 확인되지 않은 위치의 기록인데 지금은 브리지가 아는 위치면, 그 제품의 키. */
+function recognizedKey(agent: McpSettings["agents"][number]) {
+  const [team, , mark] = agent.key.split("/");
+  if (!team.startsWith("win:") || "/" + mark !== MCP_UNRECOGNIZED_SUFFIX)
+    return undefined;
+  const id = WINDOWS_PLACES.find(([place]) => place.test(agent.path ?? ""))?.[1];
+  const key = team + "/" + id;
+  return known.has(key) ? key : undefined;
+}
+/**
  * 기록 옮기기. 자동 허용 표시(automatic)가 없던 기록은 그때 자동으로 만들던 키의 허용만 자동이고, 나머지는
  * 사용자가 직접 정한 것이다. 승인 대기는 지우지 않는다 — 지우면 다음 접속에서 바로 자동 허용된다.
  * 확인되지 않은 위치의 기록이 서명마다 하나이던 때의 것은 그 기록의 실행 파일 것으로 옮긴다. 경로가 없는
  * 그런 기록은 버린다 — 지금 키는 실행 파일 경로의 해시로 끝나 다시는 맞지 않는다(대기는 제목 표시줄 수에
  * 영영 남고, 허용·차단은 아무 데도 적용되지 않는다). 경로로 가르는 키(Linux·macOS 의 서명 없는 프로그램)는
  * 서명이 아니라 실행 파일 경로라 옮기지 않는다 — 파일 이름이 마침 unrecognized-path 여도 그 프로그램의 기록이다.
+ * 이제 아는 위치의 기록(recognizedKey)은 그 제품의 기록으로 합친다 — 그러지 않으면 차단해 둔 프로그램이 자동으로
+ * 허용된다. 판마다 따로 묻던 것이 하나가 되므로, 하나라도 차단했으면 차단, 아니면 허용한 것을 남긴다.
  */
 export function migrateAgents(agents: McpSettings["agents"]) {
   const byKey = new Map<string, McpSettings["agents"][number]>();
+  const recognized: McpSettings["agents"] = [];
   for (const a of agents) {
     if (a.automatic === undefined)
       a.automatic = a.allowed === true && legacyAutomatic.has(a.key);
@@ -304,9 +327,15 @@ export function migrateAgents(agents: McpSettings["agents"]) {
         a.path,
       );
     }
+    const key = recognizedKey(a);
+    if (key) recognized.push({ ...a, key });
     // 같은 키가 둘이면 나중 것(파일 뒤쪽이 최근에 고친 것이다)을 남긴다.
-    byKey.set(a.key, a);
+    else byKey.set(a.key, a);
   }
+  const weight = (a?: McpSettings["agents"][number]) =>
+    !a ? -1 : a.allowed === false ? 2 : a.allowed ? 1 : 0;
+  for (const a of recognized)
+    if (weight(a) > weight(byKey.get(a.key))) byKey.set(a.key, a);
   return [...byKey.values()];
 }
 function byteLength(text: string) {
@@ -651,6 +680,7 @@ export function createMcpService(
       }
     }
     if (!ops?.jobs.size && !backend?.links.size && !previous) return;
+    for (const j of ops?.jobs.values() ?? []) if (!j.end) ops?.noteWaiting(j);
     sweep();
     const next = ops?.jobs.size
       ? JSON.stringify(
@@ -868,6 +898,7 @@ export function createMcpService(
     return result;
   }
   async function dispatch(line: string, peer?: Peer, refused?: string) {
+    const start = performance.now();
     try {
       const req = JSON.parse(line);
       if (
@@ -879,7 +910,8 @@ export function createMcpService(
         followBridges();
       }
       const state = status(auth(), guard, peer, refused);
-      if (!state.ready || req.name === "get_status" || !peer) return state;
+      if (!state.ready || !peer) return state;
+      if (req.name === "get_status") return { ...state, durationMs: since(start) };
       if (!backend || !ops) return { reason: "tool_unavailable" };
       if (
         typeof req.owner !== "string" ||
@@ -897,11 +929,13 @@ export function createMcpService(
       // 읽기는 바로 답한다(요청 기록이 없다).
       if (Object.hasOwn(readTools, req.name)) {
         validate(req.name, req.arguments);
-        return backend.read(
+        const result = backend.read(
           req.name,
           req.arguments,
           hash(scope, caller.program, caller.owner),
         );
+        // 요청을 받아 답을 만들기까지 Dolgate 가 쓴 시간 — 클라이언트가 잰 전체와 견줘 어디서 느린지 가른다.
+        return { ...result, durationMs: since(start) };
       }
       return accessStep(await ops.call(caller, req.name, req.arguments));
     } catch (e) {
@@ -964,15 +998,21 @@ export function createMcpService(
     ];
     save();
   }
+  // DOLGATE_MCP_LOG 를 켜고 앱을 띄우면 요청마다 단계별 시간을 메인 프로세스의 콘솔에 남긴다(느린 도구를 찾을 때). 도구
+  // 이름과 숫자만 적는다 — 인자·호스트·명령·결과는 적지 않는다.
+  const timingLog = !!process.env.DOLGATE_MCP_LOG;
   const sockets = new Set<net.Socket>();
   const server = net.createServer({ pauseOnConnect: true }, (socket) => {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
     socket.on("error", () => {});
     socket.setTimeout(FIRST_REQUEST_MS, () => socket.destroy());
+    const opened = performance.now();
     void identify(binary, socket, packaged)
       .then(({ peer, reason }) => {
         if (socket.destroyed) return;
+        // 새 연결마다 한 번, 붙은 프로그램을 확인하는 데 든 시간(첫 요청이 기다린다).
+        let identified: number | undefined = since(opened);
         let line = "";
         socket.setEncoding("utf8");
         const read = (chunk: string) => {
@@ -982,11 +1022,13 @@ export function createMcpService(
           const message = line;
           line = "";
           let persistent = false;
+          let tool: unknown;
           let who: Peer | undefined;
           let refused = reason;
           try {
             const request = JSON.parse(message);
             persistent = request.keepAlive === true;
+            tool = request.name;
             who = sameParent(peer, request) ? peer : undefined;
             if (peer && !who)
               refused = "the program that started this MCP server exited";
@@ -997,9 +1039,23 @@ export function createMcpService(
           socket.setTimeout(14000);
           void (async () => {
             if (who?.team && guard.enabled) note(who);
-            const result = await dispatch(message, who, refused);
+            const asked = performance.now();
+            const result: Record<string, unknown> = await dispatch(message, who, refused);
+            const handled = since(asked);
             if (socket.destroyed) return;
             const reply = JSON.stringify({ ...result, version: 1 });
+            if (timingLog) {
+              const parts = [
+                ...(identified === undefined ? [] : [`identify=${identified}ms`]),
+                `handle=${handled}ms`,
+                ...(result.operationId
+                  ? [`state=${result.state}`, `operation=${result.durationMs}ms`, `waited=${result.waitedMs ?? 0}ms`]
+                  : []),
+                `reply=${reply.length}`,
+              ];
+              console.log(`[mcp] ${/^[a-z_]{1,40}$/.test(String(tool)) ? tool : "unknown"} ${parts.join(" ")}`);
+            }
+            identified = undefined;
             if (!persistent || !who?.team) {
               socket.end(reply);
               return;
@@ -1077,12 +1133,19 @@ export function createMcpService(
     file.startsWith(home + path.sep) ? "~" + file.slice(home.length) : file;
   function readClients(action: McpAction) {
     return platformClients().map((name) => {
-      if (action.type === "locate" && action.client === name && action.path)
-        locations.set(name, action.path);
+      const picked =
+        action.type === "locate" && action.client === name && action.path;
+      if (picked) locations.set(name, picked);
       const candidate = locations.get(name);
       const found =
         installed(name, home) ||
         !!(candidate && matchesClient(name, candidate));
+      const row = {
+        name,
+        installed: found,
+        // 고른 파일이 이 에이전트의 것이 아니다. 알리지 않으면 "감지 안 됨" 그대로라 왜 안 되는지 모른다.
+        ...(picked && !found ? { wrongFile: true } : {}),
+      };
       try {
         const file = configPath(name, home);
         const all = action.type === "register" && action.client === "all";
@@ -1100,17 +1163,15 @@ export function createMcpService(
         const state = registration(file, binary, socketPath, op, moved, shape);
         return state === "manual"
           ? {
-              name,
-              installed: found,
+              ...row,
               state: "registered" as const,
               manual: true,
               configPath: shownPath(file),
             }
-          : { name, installed: found, state, configPath: shownPath(file) };
+          : { ...row, state, configPath: shownPath(file) };
       } catch (e) {
         return {
-          name,
-          installed: found,
+          ...row,
           state: "conflict" as const,
           error: registrationError(e),
         };

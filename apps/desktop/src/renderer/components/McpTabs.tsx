@@ -14,6 +14,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { McpChange, McpControl, McpRow } from "../../common/external-mcp";
+import { describeMcpAgent } from "../../common/mcp-name";
 import { getFormatLocale } from "../i18n";
 import { cn } from "../lib/cn";
 import { formatFileSize } from "../lib/file-size";
@@ -308,10 +309,15 @@ export function McpTabs({ active = true }: { active?: boolean }) {
   };
 
   // 상태·호스트·에이전트·작업·시간과 이유·종료 코드·걸린 시간, 진행 중이면 중지. 한 줄로 접은 작업을 펼쳤을 때는
-  // 그 줄에 이미 있는 상태·호스트·에이전트·시간을 다시 적지 않는다(compact).
+  // 그 줄에 이미 있는 상태·호스트·에이전트·시간을 다시 적지 않는다(compact). 확인되지 않은 위치의 에이전트만 다시 적는다 —
+  // 접은 줄에는 주의 아이콘뿐이다.
   const meta = (row: McpRow, compact = false) => (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-soft)]">
-      {compact ? null : (
+      {compact ? (
+        describeMcpAgent(row.program).unverified ? (
+          <McpAgentName agentKey={row.program} />
+        ) : null
+      ) : (
         <>
           {statusBadge(row)}
           <strong className="text-[0.82rem] text-[var(--text)]">
@@ -533,9 +539,7 @@ export function McpTabs({ active = true }: { active?: boolean }) {
           <span className="truncate font-mono text-[0.8rem] text-[var(--text)]">
             {summaryText(row)}
           </span>
-          <span className="truncate">
-            <McpAgentName agentKey={row.program} />
-          </span>
+          <McpAgentName agentKey={row.program} compact />
           <span className="text-right tabular-nums">{time(row)}</span>
         </button>
         {open ? (

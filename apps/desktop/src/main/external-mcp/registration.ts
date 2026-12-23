@@ -60,23 +60,55 @@ export function platformClients(): McpClient[] {
 }
 const codexHome = (home: string) =>
   process.env.CODEX_HOME || paths().join(home, ".codex");
+const localAppData = (home: string) =>
+  process.env.LOCALAPPDATA || path.win32.join(home, "AppData", "Local");
+const roamingAppData = (home: string) =>
+  process.env.APPDATA || path.win32.join(home, "AppData", "Roaming");
+/**
+ * Windows 의 MSIX(Microsoft Store 방식) 앱의 패키지 이름. 실행 파일은 C:\Program Files\WindowsApps 아래 판마다 다른 폴더에
+ * 있고 그 목록은 볼 수 없다 — 설치된 동안에만 있는 사용자별 별칭 폴더(%LOCALAPPDATA%\Microsoft\WindowsApps\<이름>)로
+ * 알아본다. %LOCALAPPDATA%\Packages\<이름> 은 앱을 지워도 남는다.
+ */
+const windowsPackages: Partial<Record<McpClient, string>> = {
+  "Claude Desktop": "Claude_pzs8sxrjxfjjc",
+  "Codex / ChatGPT": "OpenAI.Codex_2p2nqsd0c76g0",
+};
+/**
+ * Windows 의 Claude Desktop 이 설정과 내려받은 Claude Code 를 두는 폴더. MSIX 앱이 %APPDATA% 에 새로 만드는 파일은
+ * Windows 가 패키지 전용 폴더로 돌리고, 앱은 그쪽을 먼저 읽는다(없으면 %APPDATA%). 예전 설치판에서 옮겨 온 PC 는
+ * %APPDATA% 의 파일을 계속 쓴다.
+ */
+function claudeDesktopFolders(home: string) {
+  const p = path.win32;
+  return [
+    p.join(
+      localAppData(home),
+      "Packages",
+      windowsPackages["Claude Desktop"]!,
+      "LocalCache",
+      "Roaming",
+      "Claude",
+    ),
+    p.join(roamingAppData(home), "Claude"),
+  ];
+}
 // Claude Code 는 사용자 범위 등록(맨 위 mcpServers)을 ~/.claude.json 에, Codex 는 $CODEX_HOME/config.toml 에
 // 둔다. Cursor 는 ~/.cursor/mcp.json, GitHub Copilot(VS Code·Copilot CLI)은 $COPILOT_HOME/mcp-config.json,
 // Antigravity 는 ~/.gemini/config/mcp_config.json 이다. macOS·Linux·Windows 가 같다(Windows 의 ~ 는 %USERPROFILE%).
-// Claude Desktop 만 OS 마다 다르다 — Windows 는 %APPDATA%\Claude 다.
+// Claude Desktop 만 OS 마다 다르다 — Windows 는 claudeDesktopFolders 다.
 export function configPath(name: McpClient, home: string) {
   const p = paths();
-  if (name === "Claude Desktop")
-    return process.platform === "win32"
-      ? p.join(
-          process.env.APPDATA || p.join(home, "AppData", "Roaming"),
-          "Claude",
-          "claude_desktop_config.json",
-        )
-      : p.join(
-          home,
-          "Library/Application Support/Claude/claude_desktop_config.json",
-        );
+  if (name === "Claude Desktop") {
+    if (process.platform !== "win32")
+      return p.join(
+        home,
+        "Library/Application Support/Claude/claude_desktop_config.json",
+      );
+    const [packaged, shared] = claudeDesktopFolders(home).map((dir) =>
+      p.join(dir, "claude_desktop_config.json"),
+    );
+    return fs.existsSync(packaged) ? packaged : shared;
+  }
   if (name === "Claude Code")
     return process.env.CLAUDE_CONFIG_DIR
       ? p.join(process.env.CLAUDE_CONFIG_DIR, ".claude.json")
@@ -150,19 +182,28 @@ function linuxBinDirs(home: string) {
   ];
 }
 /**
- * Windows 에서 PATH 밖까지 볼 곳: 각 앱이 사용자별로 설치되는 자리와 npm 전역 설치(%APPDATA%\npm).
+ * Windows 에서 PATH 밖까지 볼 곳: 각 앱이 사용자별로 설치되는 자리와 npm 전역 설치(%APPDATA%\npm). MSIX 로 설치되는
+ * 앱은 windowsPackages 로 본다.
  */
 function windowsInstalls(name: McpClient, home: string) {
   const p = path.win32;
-  const local = process.env.LOCALAPPDATA || p.join(home, "AppData", "Local");
-  const roaming = process.env.APPDATA || p.join(home, "AppData", "Roaming");
+  const local = localAppData(home);
+  const roaming = roamingAppData(home);
   const programFiles = process.env.ProgramFiles || "C:\\Program Files";
   const npm = (bin: string) => p.join(roaming, "npm", bin + ".cmd");
   switch (name) {
     case "Claude Desktop":
       return [p.join(local, "AnthropicClaude", "claude.exe")];
     case "Claude Code":
-      return [p.join(home, ".local", "bin", "claude.exe"), npm("claude")];
+      return [
+        p.join(home, ".local", "bin", "claude.exe"),
+        npm("claude"),
+        // Claude Desktop 이 Code 탭에 쓰려고 내려받은 것: claude-code\<버전>\<해시>\claude.exe(예전에는 해시 폴더가 없다).
+        ...claudeDesktopFolders(home)
+          .flatMap((dir) => children(p.join(dir, "claude-code")))
+          .flatMap((version) => [version, ...children(version)])
+          .map((dir) => p.join(dir, "claude.exe")),
+      ];
     case "Codex / ChatGPT":
       return [npm("codex")];
     case "Cursor":
@@ -186,7 +227,12 @@ export function installed(name: McpClient, home: string) {
       .split(";")
       .filter(Boolean);
     const dirs = (process.env.PATH ?? "").split(";").filter(Boolean);
+    const packaged = windowsPackages[name];
     return (
+      (!!packaged &&
+        fs.existsSync(
+          p.join(localAppData(home), "Microsoft", "WindowsApps", packaged),
+        )) ||
       windowsInstalls(name, home).some((file) => matchesClient(name, file)) ||
       programs[name].bins.some((bin) =>
         dirs.some((dir) =>
@@ -399,7 +445,9 @@ export function registration(
   // 빈 파일은 빈 설정이다 — 앱이 미리 만들어 두기만 한 파일이 있다(Antigravity 1.x 의 mcp_config.json 은 0바이트로
   // 생긴다).
   const text = original?.trim() ? original : toml ? "" : "{}";
-  const read = (s: string) => (toml ? parse(s) : JSON.parse(s));
+  // 메모장이나 PowerShell 5.1 로 저장한 파일은 앞에 BOM 이 붙는다. JSON.parse 는 그것을 오류로 본다.
+  const read = (s: string) =>
+    toml ? parse(s) : JSON.parse(s.replace(/^\uFEFF/, ""));
   const doc = read(text);
   const key = toml ? "mcp_servers" : "mcpServers";
   if (!doc || typeof doc !== "object" || Array.isArray(doc))

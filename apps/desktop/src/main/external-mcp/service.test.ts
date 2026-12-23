@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import net from "node:net";
-import { spawn } from "node:child_process";
+import { spawn, type SpawnOptions } from "node:child_process";
 import { once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -35,6 +35,19 @@ import {
 
 // 이 파일의 시험은 따로 정하지 않으면 macOS 동작(서명 키·자동 허용)을 본다 — CI(ubuntu)에서도 같게.
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+// Windows 에서 돌리는 중인가. 유닉스 소켓을 열 수 없어, 소켓으로 주고받는 시험은 Windows 의 named pipe 로 돈다.
+const onWindows = process.platform === "win32";
+// 브리지 대신 세우는 스크립트(start 가 쓴다)를 Windows 는 바로 실행하지 못한다 — node 로 돌린다.
+vi.mock("node:child_process", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...real,
+    spawn: (command: string, args: string[], options: SpawnOptions) =>
+      process.platform === "win32" && /[\\/]dolgate-mcp$/.test(command)
+        ? real.spawn(process.execPath, [command, ...args], options)
+        : real.spawn(command, args, options),
+  };
+});
 function onPlatform(platform: NodeJS.Platform) {
   Object.defineProperty(process, "platform", {
     ...realPlatform,
@@ -439,6 +452,7 @@ describe("기록 옮기기", () => {
   });
 
   it("경로 없는 옛 대기 기록은 다시 읽으면 대기 목록에서도 사라진다", () => {
+    if (onWindows) onPlatform("win32");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-migrate-"));
     try {
       fs.writeFileSync(
@@ -614,11 +628,44 @@ describe("Linux 키와 승인", () => {
   });
 });
 
-// Windows 는 named pipe 로 붙고, 서명한 게시자와 설치 폴더로 알아본 알려진 제품만 자동 허용한다. 이 Mac 에서는
-// 파이프를 열 수 없어 규칙만 본다 — 실제 동작은 Windows PC 에서 확인한다.
+// Windows 는 named pipe 로 붙고, 서명한 게시자와 설치 폴더로 알아본 알려진 제품만 자동 허용한다. 여기서는 어느 OS 에서나
+// 규칙을 본다 — 파이프로 주고받는 것은 이 파일을 Windows 에서 돌릴 때 "서비스" 시험이 본다.
 describe("Windows", () => {
   const auth = { status: "local-only" } as const;
   const home = "C:\\Users\\me";
+  // Windows 경로(역슬래시)로 묻는 것을 이 컴퓨터의 임시 폴더에서 답한다(macOS·Linux 에서도 돌게).
+  function windowsDisk() {
+    onPlatform("win32");
+    const disk = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-win-"));
+    const saved = process.env;
+    const local = path.win32.join(disk, "Local");
+    const roaming = path.win32.join(disk, "Roaming");
+    process.env = { PATH: "", LOCALAPPDATA: local, APPDATA: roaming, ProgramFiles: path.win32.join(disk, "Programs") };
+    const real = (file: fs.PathLike) => String(file).replaceAll("\\", path.sep);
+    const { existsSync, statSync, readdirSync } = fs;
+    vi.spyOn(fs, "existsSync").mockImplementation((file) => existsSync(real(file)));
+    vi.spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike) => statSync(real(file))) as typeof fs.statSync);
+    vi.spyOn(fs, "readdirSync").mockImplementation(((file: fs.PathLike) => readdirSync(real(file))) as typeof fs.readdirSync);
+    return {
+      home: path.win32.join(disk, "me"),
+      local,
+      roaming,
+      folder: (...parts: string[]) => fs.mkdirSync(real(path.win32.join(...parts)), { recursive: true }),
+      file(...parts: string[]) {
+        const file = path.win32.join(...parts);
+        fs.mkdirSync(path.dirname(real(file)), { recursive: true });
+        fs.writeFileSync(real(file), "");
+        return file;
+      },
+      close() {
+        vi.restoreAllMocks();
+        process.env = saved;
+        fs.rmSync(disk, { recursive: true, force: true });
+      },
+    };
+  }
+  const claudePackage = "Claude_pzs8sxrjxfjjc";
+  const codexPackage = "OpenAI.Codex_2p2nqsd0c76g0";
 
   it("파이프 이름을 사용자와 userData 로 가른다", () => {
     const dir = home + "\\AppData\\Roaming\\Dolgate";
@@ -705,10 +752,104 @@ describe("Windows", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("Microsoft Store 방식으로 설치된 Claude Desktop·Codex 를 별칭 폴더로 감지한다(지운 뒤에도 남는 Packages 폴더는 아니다)", () => {
+    const disk = windowsDisk();
+    try {
+      for (const name of [claudePackage, codexPackage]) disk.folder(disk.local, "Packages", name);
+      expect(installed("Claude Desktop", disk.home)).toBe(false);
+      expect(installed("Codex / ChatGPT", disk.home)).toBe(false);
+      disk.folder(disk.local, "Microsoft", "WindowsApps", claudePackage);
+      expect(installed("Claude Desktop", disk.home)).toBe(true);
+      expect(installed("Codex / ChatGPT", disk.home)).toBe(false);
+      disk.folder(disk.local, "Microsoft", "WindowsApps", codexPackage);
+      expect(installed("Codex / ChatGPT", disk.home)).toBe(true);
+      // Claude Desktop 만 있고 아직 Claude Code 를 내려받지 않았다.
+      expect(installed("Claude Code", disk.home)).toBe(false);
+    } finally {
+      disk.close();
+    }
+  });
+
+  it.each([
+    ["%APPDATA% 의 것", ["Roaming", "Claude", "claude-code", "2.1.355", "3a052a0fad0a"]],
+    ["해시 폴더가 없던 것", ["Roaming", "Claude", "claude-code", "2.1.100"]],
+    [
+      "패키지 전용 폴더의 것",
+      ["Local", "Packages", claudePackage, "LocalCache", "Roaming", "Claude", "claude-code", "2.1.355", "3a052a0fad0a"],
+    ],
+  ])("Claude Desktop 이 내려받은 Claude Code 를 감지한다: %s", (_name, parts) => {
+    const disk = windowsDisk();
+    try {
+      disk.folder(disk.local, "..", ...parts);
+      expect(installed("Claude Code", disk.home)).toBe(false);
+      disk.file(disk.local, "..", ...parts, "claude.exe");
+      expect(installed("Claude Code", disk.home)).toBe(true);
+      expect(installed("Claude Desktop", disk.home)).toBe(false);
+    } finally {
+      disk.close();
+    }
+  });
+
+  it("Claude Desktop 이 전용 폴더의 설정을 읽는 PC 에서는 그 파일에 등록한다", () => {
+    const disk = windowsDisk();
+    try {
+      const shared = disk.file(disk.roaming, "Claude", "claude_desktop_config.json");
+      expect(configPath("Claude Desktop", disk.home)).toBe(shared);
+      const packaged = disk.file(
+        disk.local, "Packages", claudePackage, "LocalCache", "Roaming", "Claude", "claude_desktop_config.json",
+      );
+      expect(configPath("Claude Desktop", disk.home)).toBe(packaged);
+    } finally {
+      disk.close();
+    }
+  });
+
+  it("이제 아는 위치의 확인되지 않은 기록은 그 제품의 기록으로 합치고, 차단은 풀지 않는다", () => {
+    const seen = "2026-12-23T00:00:00.000Z";
+    const claude = "win:Anthropic, PBC/com.anthropic.claudefordesktop";
+    const codex = "win:OpenAI OpCo, LLC/codex";
+    const codexApp = (version: string) =>
+      `C:\\Program Files\\WindowsApps\\OpenAI.Codex_${version}_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe`;
+    const at = (signer: string, where: string, allowed: boolean | null) => ({
+      key: signer + "/unrecognized-path/" + hashOf(where),
+      path: where,
+      allowed,
+      automatic: false,
+      seen,
+    });
+    const downloads = "C:\\Users\\me\\Downloads\\claude.exe";
+    const agents = migrateAgents([
+      // 앱이 업데이트될 때마다 따로 물었다 — 한 판을 차단했다.
+      at(codex, codexApp("26.1215.4371.0"), false),
+      at(codex, codexApp("26.1218.5643.0"), true),
+      at(codex, "C:\\Users\\me\\AppData\\Local\\OpenAI\\Codex\\bin\\9e1da79431da526b\\codex.exe", null),
+      { key: codex, path: "C:\\Users\\me\\.codex\\x\\codex.exe", allowed: true, automatic: true, seen },
+      // 1.10.0 은 Claude Desktop 에 든 Claude Code 를 Claude Desktop 으로 불렀다.
+      at(claude, "C:\\Users\\me\\AppData\\Roaming\\Claude\\claude-code\\2.1.355\\3a052a0fad0a\\claude.exe", true),
+      at(claude, "C:\\Program Files\\WindowsApps\\Claude_19.56994.1.0_x64__pzs8sxrjxfjjc\\app\\claude.exe", null),
+      // 여전히 모르는 위치는 그대로 그 파일의 기록이다.
+      at(claude, downloads, false),
+    ]);
+    expect(agents.map((a) => [a.key, a.allowed, a.automatic])).toEqual([
+      [codex, false, false],
+      [claude + "/unrecognized-path/" + hashOf(downloads), false, false],
+      ["win:Anthropic, PBC/com.anthropic.claude-code", true, false],
+      [claude, null, false],
+    ]);
+    onPlatform("win32");
+    const guard = { enabled: true, agents };
+    const from = (id: string, publisher: string) =>
+      status(auth, guard, { team: "win:" + publisher, id, productPath: true });
+    expect(from("codex", "OpenAI OpCo, LLC").reason).toBe("access_denied");
+    expect(from("com.anthropic.claude-code", "Anthropic, PBC").ready).toBe(true);
+    expect(from("com.anthropic.claudefordesktop", "Anthropic, PBC").reason).toBe("approval_required");
+  });
 });
 
-describe("소켓 폴더", () => {
-  const uid = process.getuid!();
+// 유닉스 소켓을 두는 폴더. Windows 에는 없다(named pipe).
+describe.skipIf(onWindows)("소켓 폴더", () => {
+  const uid = process.getuid?.() ?? 0;
   const runtime = "/run/user/" + uid;
   const dir = "/home/u/.config/Dolgate";
   const tmp = "/tmp/dolgate-" + uid + "-" + hashOf(dir);
@@ -799,7 +940,38 @@ describe("소켓 폴더", () => {
   });
 });
 
-describe("MCP 소켓을 여는 두 번째 앱", () => {
+describe("MCP 파이프를 여는 두 번째 앱", () => {
+  it.runIf(onWindows)("살아 있는 앱의 파이프는 그대로 두고 두 번째 앱이 문제를 알리며, 앱이 끝나면 다시 연다", async () => {
+    onPlatform("win32");
+    const data = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-pipe-"));
+    const open = () =>
+      createMcpService(data, path.join(data, "dolgate-mcp"), false, () => ({ status: "local-only" }) as never, data);
+    const issue = (service: ReturnType<typeof open>) => service.settings({ type: "read" }).issue;
+    fs.writeFileSync(path.join(data, "dolgate-mcp"), "");
+    const first = open();
+    try {
+      await once(first.server, "listening");
+      const second = open();
+      await vi.waitFor(() => expect(issue(second)).toBe("socket_unavailable"));
+      second.close();
+      expect(issue(first)).toBeUndefined();
+      const probe = net.connect(first.socketPath);
+      await once(probe, "connect");
+      probe.destroy();
+      first.close();
+      await once(first.server, "close");
+      const third = open();
+      await once(third.server, "listening");
+      expect(issue(third)).toBeUndefined();
+      third.close();
+    } finally {
+      first.close();
+      fs.rmSync(data, { recursive: true, force: true });
+    }
+  });
+});
+
+describe.skipIf(onWindows)("MCP 소켓을 여는 두 번째 앱", () => {
   // 켜 둔 앱이 있는데 한 번 더 실행되면(리눅스에서 아이콘을 다시 누르거나 dolgate:// 링크) 그 실행이 켜 둔 앱의 소켓을
   // 지우면 에이전트가 앱에 붙지 못한다. 살아 있는 소켓은 두고, 답이 없는(지난 실행이 남긴) 소켓만 바꾼다.
   it("살아 있는 앱의 소켓은 지우지 않고, 남은 소켓만 바꾼다", async () => {
@@ -862,7 +1034,7 @@ describe("Linux 등록", () => {
     // /usr/local/bin 은 이 컴퓨터(또는 CI)의 진짜 폴더다 — 거기 있는 것은 없다고 본다.
     const access = fs.accessSync;
     vi.spyOn(fs, "accessSync").mockImplementation((file, mode) => {
-      if (String(file).startsWith("/usr/local/bin/"))
+      if (String(file).startsWith(path.join("/usr/local/bin/")))
         throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
       return access(file, mode);
     });
@@ -927,12 +1099,13 @@ describe("Linux 등록", () => {
   it("root 로 깐 npm 위치(/usr/local/bin)도 본다", () => {
     const access = fs.accessSync;
     const stat = fs.statSync;
+    const codex = path.join("/usr/local/bin/codex");
     vi.mocked(fs.accessSync).mockImplementation((file, mode) => {
-      if (String(file) === "/usr/local/bin/codex") return;
+      if (String(file) === codex) return;
       return access(file, mode);
     });
     vi.spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike) =>
-      String(file) === "/usr/local/bin/codex"
+      String(file) === codex
         ? ({ isFile: () => true } as fs.Stats)
         : stat(file)) as typeof fs.statSync);
     expect(installed("Codex / ChatGPT", home)).toBe(true);
@@ -1001,6 +1174,24 @@ describe("등록 상태", () => {
       `model = "x"\n# BEGIN Dolgate managed MCP\n[mcp_servers.dolgate]\ncommand = ${JSON.stringify(bin)}\nargs = ["--socket","sock"]\n# END Dolgate managed MCP\n`,
     );
     expect(registration(file, bin, "sock", "read")).toBe("registered");
+  });
+
+  // 메모장이나 PowerShell 5.1(Out-File -Encoding utf8)로 저장한 파일은 BOM 으로 시작한다.
+  it.each([
+    ["config.toml", '\uFEFFmodel = "x"\r\n'],
+    [".claude.json", '\uFEFF{\r\n  "theme": "dark"\r\n}\r\n'],
+  ])("%s: BOM 으로 시작하는 설정에도 등록하고 해제한다", (name, text) => {
+    const file = path.join(root, name);
+    const realBin = path.join(root, "dolgate-mcp");
+    fs.writeFileSync(realBin, "");
+    fs.writeFileSync(file, text);
+    expect(registration(file, realBin, "sock", "read")).toBe("absent");
+    expect(registration(file, realBin, "sock", "register")).toBe("registered");
+    expect(registration(file, realBin, "sock", "read")).toBe("registered");
+    expect(registration(file, realBin, "sock", "remove")).toBe("absent");
+    // 다른 설정은 그대로다. JSON 은 클라이언트도 BOM 을 오류로 볼 수 있어 떼고 쓴다.
+    if (name.endsWith(".toml")) expect(fs.readFileSync(file, "utf8")).toBe(text);
+    else expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ theme: "dark" });
   });
 
   // Linux 는 실행마다 /run/user/<uid> 상태에 따라 소켓 폴더가 바뀔 수 있다. 다른 실행의 자리를 가리키는 Dolgate
@@ -1266,11 +1457,19 @@ describe("서비스", () => {
   let dir: string;
   let service: ReturnType<typeof createMcpService> | undefined;
   const env = { ...process.env };
+  // Linux 모양의 식별(경로 키·ppid)을 보는 시험. 보는 규칙은 OS 를 가리지 않아 Windows 에서는 named pipe 로 그대로 돈다.
+  const asLinux = () => {
+    if (!onWindows) onPlatform("linux");
+  };
   beforeEach(() => {
+    if (onWindows) onPlatform("win32");
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-svc-"));
-    // 등록 상태를 읽을 때 사용자 설정을 건드리지 않게 한다.
+    // 등록 상태를 읽거나 등록할 때 사용자 설정을 건드리지 않게 한다(Windows 는 Claude Desktop 설정이 %APPDATA% 에 있다).
     process.env.CLAUDE_CONFIG_DIR = path.join(dir, "claude");
     process.env.CODEX_HOME = path.join(dir, "codex");
+    process.env.COPILOT_HOME = path.join(dir, "copilot");
+    process.env.APPDATA = path.join(dir, "Roaming");
+    process.env.LOCALAPPDATA = path.join(dir, "Local");
   });
   afterEach(() => {
     service?.close();
@@ -1294,7 +1493,10 @@ describe("서비스", () => {
     const bin = path.join(dir, "dolgate-mcp");
     fs.writeFileSync(
       bin,
-      '#!/bin/sh\nif [ -n "$FAKE_MCP_FAIL" ]; then printf "%s\\n" "$FAKE_MCP_FAIL" >&2; exit 1; fi\nprintf "%s" "$FAKE_MCP_PEER"\n',
+      onWindows
+        ? "const { FAKE_MCP_FAIL: fail, FAKE_MCP_PEER: peer } = process.env;\n" +
+            'if (fail) { process.stderr.write(fail + "\\n"); process.exitCode = 1; } else process.stdout.write(peer);\n'
+        : '#!/bin/sh\nif [ -n "$FAKE_MCP_FAIL" ]; then printf "%s\\n" "$FAKE_MCP_FAIL" >&2; exit 1; fi\nprintf "%s" "$FAKE_MCP_PEER"\n',
       {
         mode: 0o755,
       },
@@ -1535,7 +1737,9 @@ describe("서비스", () => {
 
   it("붙어 있는 에이전트를 프로그램마다 한 번 세고, 브리지가 끝나면 몇 초 안에 알린다", async () => {
     // 브리지 대신 잠깐 사는 프로세스 둘 — 같은 프로그램의 창 두 개다.
-    const bridges = [spawn("sleep", ["30"]), spawn("sleep", ["30"])];
+    const bridge = () =>
+      spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"]);
+    const bridges = [bridge(), bridge()];
     const { service } = start({
       enabled: true,
       agents: [
@@ -1601,7 +1805,7 @@ describe("서비스", () => {
     expect(Date.parse(service.pending()[0].seen)).toBeLessThan(
       service.startedAt,
     );
-    const inodes: number[] = [];
+    const inodes: bigint[] = [];
     for (const where of ["/A/codex", "/B/codex", "/A/codex", "/B/codex"]) {
       peerScript({
         team: "2DC432GLL2",
@@ -1613,7 +1817,7 @@ describe("서비스", () => {
       const reply = await client.send("get_status");
       client.close();
       expect(reply.reason).toBe("approval_required");
-      inodes.push(fs.statSync(file).ino);
+      inodes.push(fs.statSync(file, { bigint: true }).ino);
     }
     // 첫 요청(이번 실행에서 처음)과 처음 보는 경로 B 에서만 썼다.
     expect(new Set(inodes).size).toBe(2);
@@ -1799,6 +2003,63 @@ describe("서비스", () => {
     expect(service.jobs().map((row) => row.id)).toEqual(["later"]);
   });
 
+  it("조회에도 처리 시간을 싣고, 틀린 인자는 어느 것이 왜 틀렸는지 알린다", async () => {
+    peerScript({ team: "2DC432GLL2", id: "codex", productPath: true });
+    const { service } = start({ enabled: true, agents: [] });
+    const client = await connect(service.socketPath);
+    try {
+      expect(await client.send("get_status")).toMatchObject({ ready: true, durationMs: expect.any(Number) });
+      const listed = await client.send("list_hosts", {});
+      expect(listed).toMatchObject({ items: [], durationMs: expect.any(Number) });
+      expect(listed.durationMs).toBeLessThan(1000);
+      expect(await client.send("list_hosts", { query: "nas" })).toMatchObject({
+        reason: "invalid_arguments",
+        field: "query",
+        message: expect.stringContaining("which takes search, group, tag, limit, cursor"),
+      });
+    } finally {
+      client.close();
+    }
+  });
+
+  it("DOLGATE_MCP_LOG 를 켰을 때만 단계별 시간을 남기고, 도구 이름과 숫자만 적는다", async () => {
+    peerScript({ team: "2DC432GLL2", id: "codex", productPath: true });
+    const printed = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const lines = () => printed.mock.calls.map((call) => call.join(" ")).filter((line) => line.startsWith("[mcp]"));
+    const talk = async () => {
+      const { service } = start({ enabled: true, agents: [] }, async () => ({
+        stdout: "secret-output\n",
+        stderr: "",
+        exitCode: 0,
+      }));
+      const client = await connect(service.socketPath);
+      try {
+        await client.send("list_hosts", { search: "secret-search" });
+        await client.send("run_command", { hostId: "secret-host", requestId: randomUUID(), command: "secret-command" });
+        await client.send("secret tool", { password: "secret-password" });
+      } finally {
+        client.close();
+        service.close();
+      }
+    };
+    await talk();
+    expect(lines()).toEqual([]);
+    vi.stubEnv("DOLGATE_MCP_LOG", "1");
+    try {
+      await talk();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(lines()).toEqual([
+      // 연결마다 한 번, 붙은 프로그램을 확인한 시간이 첫 요청에 붙는다.
+      expect.stringMatching(/^\[mcp\] list_hosts identify=\d+ms handle=\d+ms reply=\d+$/),
+      expect.stringMatching(
+        /^\[mcp\] run_command handle=\d+ms state=succeeded operation=\d+ms waited=0ms reply=\d+$/,
+      ),
+      expect.stringMatching(/^\[mcp\] unknown handle=\d+ms reply=\d+$/),
+    ]);
+  });
+
   it("호스트 권한으로 받지 않은 명령은 실행하지 않았으니 활동에 출력 칸이 없다", async () => {
     peerScript({ team: "2DC432GLL2", id: "codex", productPath: true });
     const { service: started, backend } = start({ enabled: true, agents: [] });
@@ -1890,7 +2151,47 @@ describe("서비스", () => {
     await vi.waitFor(() => expect(notified).toHaveBeenCalledTimes(1));
   });
 
-  it("Linux: 경로 키로 묻고 경로·쓰기 가능 여부를 남기며, 허용하면 버전이 바뀌어도 같은 키로 통과한다", async () => {
+  it("고른 파일이 그 에이전트의 것이 아니면 알리고, 맞는 것을 고르거나 다시 읽으면 거둔다", () => {
+    const { service } = start({ enabled: true, agents: [] });
+    // 이 컴퓨터에 깔린 Cursor 를 보지 않게 한다.
+    const stat = fs.statSync;
+    vi.spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike) => {
+      if (String(file).startsWith(dir)) return stat(file);
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    }) as typeof fs.statSync);
+    const cursor = (action: Parameters<typeof service.settings>[0]) => {
+      const { installed, wrongFile } = service
+        .settings(action)
+        .clients.find((c) => c.name === "Cursor")!;
+      return { installed, wrongFile };
+    };
+    const file = (name: string) => {
+      const where = path.join(dir, name);
+      fs.writeFileSync(where, "", { mode: 0o755 });
+      return where;
+    };
+    const pick = (where?: string) =>
+      cursor({ type: "locate", client: "Cursor", path: where });
+    const none = { installed: false, wrongFile: undefined };
+    const wrong = { installed: false, wrongFile: true };
+    expect(cursor({ type: "read", clients: true })).toEqual(none);
+    expect(pick(file("other.exe"))).toEqual(wrong);
+    // 변경 알림으로 다시 그려도 남고, 다른 에이전트 줄에는 뜨지 않는다.
+    expect(cursor({ type: "read" })).toEqual(wrong);
+    expect(
+      service.settings({ type: "read" }).clients.filter((c) => c.wrongFile),
+    ).toHaveLength(1);
+    expect(cursor({ type: "read", clients: true })).toEqual(none);
+    // 고르지 않고 닫았으면 알릴 것이 없다.
+    pick(file("other.exe"));
+    expect(pick()).toEqual(none);
+    expect(pick(file(onWindows ? "Cursor.exe" : "cursor"))).toEqual({
+      installed: true,
+      wrongFile: undefined,
+    });
+  });
+
+  it.skipIf(onWindows)("Linux: 경로 키로 묻고 경로·쓰기 가능 여부를 남기며, 허용하면 버전이 바뀌어도 같은 키로 통과한다", async () => {
     onPlatform("linux");
     const versions = "/home/u/.local/share/claude/versions/";
     const claude = (version: string, writable?: boolean) =>
@@ -1952,7 +2253,7 @@ describe("서비스", () => {
   });
 
   it("Linux: 허용한 뒤에 다른 사용자도 고칠 수 있게 되면 다시 묻고, 차단은 그대로 둔다", async () => {
-    onPlatform("linux");
+    asLinux();
     const seen = "2026-12-01T00:00:00.000Z";
     const agent = "/home/u/bin/agent";
     const blocked = "/home/u/bin/blocked";
@@ -2090,7 +2391,7 @@ describe("서비스", () => {
   });
 
   it("식별 결과의 모양이 틀리면 확인하지 못한 것으로 본다", async () => {
-    onPlatform("linux");
+    asLinux();
     const { service } = start({ enabled: true, agents: [] });
     for (const peer of [
       { team: "linux", id: "relative/path" },
@@ -2207,7 +2508,7 @@ describe("서비스", () => {
     });
   });
 
-  it("Linux: 소켓 자리가 지난 실행과 다르면 Dolgate 가 넣은 등록만 새 자리로 고치고 알린다", async () => {
+  it.skipIf(onWindows)("Linux: 소켓 자리가 지난 실행과 다르면 Dolgate 가 넣은 등록만 새 자리로 고치고 알린다", async () => {
     onPlatform("linux");
     const bin = path.join(dir, "dolgate-mcp");
     const current = mcpSocketDirectory(dir) + "/mcp.sock";
@@ -2252,7 +2553,7 @@ describe("서비스", () => {
   });
 
   it("Linux: 요청에 적힌 부모가 식별한 부모와 다르면(클라이언트가 그 사이 끝남) 확인하지 못한 것으로 보고 기록하지 않는다", async () => {
-    onPlatform("linux");
+    asLinux();
     const where = "/home/u/bin/agent";
     peerScript({ team: "linux", id: where, path: where, ppid: 4242 });
     const { service } = start({ enabled: true, agents: [] });
@@ -2280,7 +2581,7 @@ describe("서비스", () => {
   });
 
   it("식별 도우미가 거절한 이유를 unverified_client 안내에 붙인다(경로·여러 줄은 싣지 않는다)", async () => {
-    onPlatform("linux");
+    asLinux();
     const { service } = start({ enabled: true, agents: [] });
     const ask = async () => {
       const client = await connect(service.socketPath);
@@ -2306,7 +2607,7 @@ describe("서비스", () => {
   });
 
   it("요청의 부모가 다르면 그 이유(클라이언트가 끝남)를 안내에 붙인다", async () => {
-    onPlatform("linux");
+    asLinux();
     peerScript({
       team: "linux",
       id: "/home/u/bin/agent",
@@ -2339,7 +2640,7 @@ describe("서비스", () => {
   });
 
   it("기록이 100개로 가득 차면 가장 오래 보지 못한 승인 대기를 비우고 새 프로그램을 묻는다", async () => {
-    onPlatform("linux");
+    asLinux();
     const at = (minute: number) =>
       new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString();
     // 앞 50개는 허용·차단, 뒤 50개는 대기. 대기 중 app99 를 가장 오래 보지 못했다.
@@ -2372,7 +2673,7 @@ describe("서비스", () => {
   });
 
   it("허용·차단만으로 100개가 차 있으면 기록하지 않고 기록을 지우라고 알린다", async () => {
-    onPlatform("linux");
+    asLinux();
     const agents = Array.from({ length: 100 }, (_, i) => ({
       key: "linux:/opt/old/app" + i,
       path: "/opt/old/app" + i,

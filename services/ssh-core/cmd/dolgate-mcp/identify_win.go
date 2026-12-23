@@ -21,7 +21,9 @@ func windowsTeam(publisher string) string {
 }
 
 // windowsProductRule is an app Dolgate knows on Windows: who signs it, its
-// executable and the folders it is installed in (lower case, backslashes).
+// executable and the folders it is installed in (lower case, backslashes). A
+// packaged (MSIX) app's folder is named after its version, so only the start
+// of that name is given.
 type windowsProductRule struct {
 	publishers []string
 	exe        string
@@ -34,20 +36,32 @@ type windowsProductRule struct {
 // one that differs on a real machine only costs an approval: the program is
 // then asked about once instead of allowed automatically.
 var windowsProducts = []windowsProductRule{
-	// Claude Desktop installs per user: %LOCALAPPDATA%\AnthropicClaude\app-<version>\claude.exe.
-	{publishers: []string{"Anthropic, PBC"}, exe: "claude.exe", id: claudeDesktop, folders: []string{`\anthropicclaude\`}},
-	// Claude Code: the native installer (%USERPROFILE%\.local\bin, versions under ...\claude\versions) or npm.
+	// Claude Desktop: the packaged app
+	// (%ProgramFiles%\WindowsApps\Claude_<version>_x64__<publisher>\app) or the
+	// older per-user installer (%LOCALAPPDATA%\AnthropicClaude\app-<version>).
+	{
+		publishers: []string{"Anthropic, PBC"},
+		exe:        "claude.exe",
+		id:         claudeDesktop,
+		folders:    []string{`\windowsapps\claude_`, `\anthropicclaude\`},
+	},
+	// Claude Code: the native installer (%USERPROFILE%\.local\bin, versions
+	// under ...\claude\versions), npm, or the copy Claude Desktop downloads for
+	// its Code tab (%APPDATA%\Claude\claude-code\<version>\<hash>).
 	{
 		publishers: []string{"Anthropic, PBC"},
 		exe:        "claude.exe",
 		id:         claudeCode,
-		folders:    []string{`\.local\bin\`, `\claude\versions\`, `\node_modules\@anthropic-ai\claude-code\`},
+		folders:    []string{`\.local\bin\`, `\claude\versions\`, `\node_modules\@anthropic-ai\claude-code\`, `\claude\claude-code\`},
 	},
+	// Codex: npm, $CODEX_HOME, the packaged Codex/ChatGPT app
+	// (%ProgramFiles%\WindowsApps\OpenAI.Codex_<version>_x64__<publisher>\app\resources)
+	// or the copy that app keeps (%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>).
 	{
 		publishers: []string{"OpenAI", "OpenAI, L.L.C.", "OpenAI OpCo, LLC"},
 		exe:        "codex.exe",
 		id:         "codex",
-		folders:    []string{`\node_modules\@openai\codex\`, `\.codex\`},
+		folders:    []string{`\node_modules\@openai\codex\`, `\.codex\`, `\windowsapps\openai.codex_`, `\openai\codex\bin\`},
 	},
 	{publishers: []string{"Microsoft Corporation"}, exe: "code.exe", id: "com.microsoft.VSCode", folders: []string{`\microsoft vs code\`}},
 	{

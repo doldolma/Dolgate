@@ -443,6 +443,47 @@ describe("연결 설정 탭", () => {
     expect(screen.queryByRole("button", { name: "경로 선택" })).toBeNull();
   });
 
+  it("고른 파일이 그 에이전트의 것이 아니면 그 줄에 알리고, 다시 고를 수 있게 한다", async () => {
+    const client = { name: "Claude Desktop", installed: false, state: "absent" } as const;
+    api.settings.mockImplementation(async (action: { type: string }) =>
+      state({ clients: [action.type === "locate" ? { ...client, wrongFile: true } : client] }),
+    );
+    showMcpView({ tab: "setup" });
+    render(<ExternalMcpCard />);
+    const pick = await screen.findByRole("button", { name: "경로 선택" });
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(pick);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "고른 파일이 이 에이전트의 실행 파일이 아닙니다. 다시 고르거나 아래 직접 설정을 쓰세요.",
+    );
+    expect(screen.getByText("감지 안 됨")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "경로 선택" })).toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      "darwin",
+      "/Applications/Dol gate.app/dolgate-mcp",
+      "/tmp/dolgate-501-abc/mcp.sock",
+      "'/Applications/Dol gate.app/dolgate-mcp' '--socket' '/tmp/dolgate-501-abc/mcp.sock'",
+    ],
+    // Windows 의 cmd 는 작은따옴표를 따옴표로 보지 않는다.
+    [
+      "win32",
+      "C:\\Users\\홍 길동\\@dolssh\\dolgate-mcp.exe",
+      "\\\\.\\pipe\\dolgate-____-abc-mcp",
+      '"C:\\Users\\홍 길동\\@dolssh\\dolgate-mcp.exe" --socket \\\\.\\pipe\\dolgate-____-abc-mcp',
+    ],
+  ])("명령줄은 그 OS 의 셸에 그대로 붙여 넣을 수 있는 따옴표로 감싼다(%s)", async (os, command, socket, line) => {
+    platform.value = os;
+    api.settings.mockResolvedValue(state({ bridge: { command, args: ["--socket", socket] } }));
+    showMcpView({ tab: "setup" });
+    render(<ExternalMcpCard />);
+    fireEvent.click(await screen.findByRole("button", { name: /직접 설정/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "명령줄" }));
+    expect(screen.getByText(/--socket/).textContent).toBe(line);
+  });
+
   it("수동 TOML 에 Dolgate 표시를 넣고, 복사됨을 알리고, 저장은 메인의 저장 창으로 한다", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {

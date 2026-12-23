@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { hostRecordToDraft, type HostRecord } from "@shared";
 import type { MainIpcContext } from "../ipc/context";
 import { DataTools, forwardDraft } from "./data-tools";
 import { Fault, type Args, type Job } from "./operations";
@@ -13,6 +14,7 @@ const actions = vi.hoisted(() => ({
 vi.mock("../ipc/port-forwards-dns", () => ({ portForwardActions: () => actions }));
 
 const host = { id: "h1", kind: "ssh", label: "web" };
+const cluster = { id: "c1", kind: "aws-ecs", label: "cluster" };
 const rule = {
   id: "r1",
   label: "db",
@@ -35,7 +37,7 @@ function setup(options: { window?: boolean } = {}) {
   const ctx = {
     vaults: {
       getPortForward: (id: string) => (id === rule.id ? rule : null),
-      getHost: (id: string) => (id === host.id ? host : null),
+      getHost: (id: string) => [host, cluster].find((entry) => entry.id === id) ?? null,
       scopeOfPortForward: () => ({ id: "personal" }),
       scopeOfHost: () => ({ id: "personal" }),
       getScope: (id: string) => (id === "personal" ? { id } : null),
@@ -199,10 +201,15 @@ describe("포트포워딩 도구", () => {
     expect(changed.change).toBe("update");
     expect(changed.changes).toEqual([{ field: "targetPort", before: "5432", after: "5433" }]);
 
-    const moved = job({ action: "save", ruleId: "r1", rule: { transport: "ecs-task", serviceName: "api", containerName: "app" } });
+    const moved = job({
+      action: "save",
+      ruleId: "r1",
+      rule: { transport: "ecs-task", hostId: "c1", serviceName: "api", containerName: "app" },
+    });
     await tools.run(moved);
     expect(moved.changes).toEqual(
       expect.arrayContaining([
+        { field: "hostId", before: "web", after: "cluster" },
         { field: "transport", before: "ssh", after: "ecs-task" },
         { field: "serviceName", after: "api" },
         { field: "targetHost", before: "db.internal" },
@@ -240,6 +247,42 @@ describe("포트포워딩 도구", () => {
     const stopped = job({ action: "stop", ruleId: "r1" });
     await tools.run(stopped);
     expect(stopped.change).toBeUndefined();
+  });
+
+  it("틀린 규칙은 어느 칸이 왜 틀렸는지 알리고, 호스트의 종류가 전송 방식에 맞는지 저장 전에 본다", async () => {
+    const { tools, job } = setup();
+    const refused = async (given: Record<string, unknown>, ruleId?: string) => {
+      try {
+        await tools.run(job({ action: "save", ruleId, rule: given }));
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+    const good = { label: "db", hostId: "h1", bindPort: 15432, targetHost: "db.internal", targetPort: 5432 };
+    for (const [given, field, message] of [
+      [{ ...good, hostId: undefined }, "rule.hostId", "is required"],
+      [{ ...good, label: " " }, "rule.label", "must not be empty"],
+      [{ ...good, bindPort: undefined }, "rule.bindPort", "1 to 65535"],
+      [{ ...good, bindPort: 0 }, "rule.bindPort", "0 picks a free port for ecs-task"],
+      [{ ...good, targetHost: undefined }, "rule.targetHost", "is required for local and remote ssh rules"],
+      [{ ...good, targetPort: null }, "rule.targetPort", "is required for local and remote ssh rules"],
+      [{ ...good, hostId: "c1" }, "rule.transport", "ssh does not work with this host (aws-ecs). It takes ecs-task."],
+      [
+        { label: "x", hostId: "h1", transport: "ecs-task", bindPort: 0, serviceName: "api", containerName: "app", targetPort: 80 },
+        "rule.transport",
+        "ecs-task does not work with this host (ssh). It takes ssh or container.",
+      ],
+    ] as const)
+      expect(await refused(given), field).toMatchObject({
+        message: "invalid_arguments",
+        detail: { field, message: expect.stringContaining(message), nextStep: expect.any(String) },
+      });
+    // 호스트를 바꾸지 않으면 다시 보지 않는다(지워진 호스트의 규칙도 이름은 고칠 수 있다).
+    actions.update.mockImplementation(async (id, draft) => ({ ...rule, ...draft, id }));
+    expect(await refused({ label: "db2" }, "r1")).toBeUndefined();
+    expect(await refused({ hostId: "gone" }, "r1")).toMatchObject({ detail: { field: "rule.hostId" } });
+    expect(actions.create).not.toHaveBeenCalled();
   });
 
   it("목록은 저장할 때와 같은 필드에 지금 상태를 붙인다", () => {
@@ -343,6 +386,9 @@ describe("호스트·그룹 도구", () => {
         getBySecretRef: (ref: string) => metadata[ref] ?? null,
         list: () => Object.values(metadata),
       },
+      tailnets: { list: () => [{ id: "tailnet-1" }] },
+      snippets: { getById: (id: string) => (id === "s1" ? { id } : null) },
+      awsProfiles: { getMetadataById: (id: string) => (id === "p1" ? { id } : null) },
     };
     const emitWorkspaceChanged = vi.fn();
     const ctx = {
@@ -504,9 +550,139 @@ describe("호스트·그룹 도구", () => {
     const rdp = job("save_host", { hostId: "r1", host: { password: "new-pass" } });
     await tools.run(rdp);
     expect(rdp.changes).toEqual([{ field: "password", secret: true }]);
-    const account = job("save_host", { hostId: "r1", host: { username: "ops" } });
+    const account = job("save_host", { hostId: "r1", host: { username: "ops", password: "new-pass" } });
     await tools.run(account);
-    expect(account.changes).toEqual([{ field: "username", before: "Administrator", after: "ops" }]);
+    expect(account.changes).toEqual([
+      { field: "username", before: "Administrator", after: "ops" },
+      { field: "password", secret: true },
+    ]);
+  });
+
+  // 실제 에이전트(ChatGPT)가 list_hosts 의 응답을 보고 만든 입력이다. 전에는 "Cannot read properties of undefined" 로 실패했다.
+  it("list_hosts 의 이름(address·group)으로 온 새 호스트를 저장한다", async () => {
+    const { tools, job } = hosts();
+    saving.createHost.mockImplementation(async (draft) => ({ ...draft, id: "new", createdAt: "x", updatedAt: "x" }));
+    const j = job("save_host", {
+      vaultId: "personal",
+      host: { label: "test", group: "test", kind: "ssh", address: "192.0.2.1", port: 22, username: "test" },
+    });
+    expect(await tools.run(j)).toMatchObject({ host: { hostname: "192.0.2.1", groupName: "test", authType: "password" } });
+    const [draft] = saving.createHost.mock.calls[0];
+    expect(draft).toMatchObject({ hostname: "192.0.2.1", groupName: "test" });
+    expect(draft).not.toHaveProperty("address");
+    expect(draft).not.toHaveProperty("group");
+    // 이름을 주지 않으면 폼처럼 주소로 짓는다(빈 이름으로 저장하지 않는다).
+    await tools.run(job("save_host", { host: { kind: "ssh", hostname: "db.internal" } }));
+    expect(saving.createHost.mock.calls[1][0]).toMatchObject({ label: "db.internal" });
+  });
+
+  // 에이전트는 get_host 로 받은 것에서 한 칸만 바꿔 통째로 되돌려 보내곤 한다.
+  it.each([
+    { kind: "ssh", hostname: "a", port: 22, username: "", authType: "agent", env: [{ key: "A", value: " 1 " }], jumpHostId: "gone", jumpHostIds: ["gone"], tailnetId: "gone", useMosh: false },
+    { kind: "rdp", hostname: "a", port: 3389, certificateFingerprint: "ab", monitors: [1], drivePath: "C:\\x", colorDepth: 32 },
+    { kind: "vnc", hostname: "a", port: 5900, sshTunnelHostId: "gone", viewOnly: true, imageQuality: "fast" },
+    { kind: "serial", transport: "local", devicePath: "COM3", baudRate: 9600, dataBits: 8, parity: "none", stopBits: 1, flowControl: "none", transmitLineEnding: "none", localEcho: false, localLineEditing: false },
+    // AWS 프로필을 지우면 그것을 쓰던 호스트의 이름 칸이 빈다.
+    { kind: "aws-ec2", awsProfileName: "", awsProfileId: "gone", awsRegion: "r", awsInstanceId: "i-1", awsSshMetadataStatus: "ready", awsSshPort: 2222 },
+    { kind: "aws-ecs", awsProfileName: "", awsRegion: "r", awsEcsClusterArn: "arn", awsEcsClusterName: "c" },
+    { kind: "warpgate-ssh", warpgateBaseUrl: "https://w", warpgateSshHost: "w", warpgateSshPort: 2222, warpgateTargetId: "t", warpgateTargetName: "db", warpgateUsername: "me" },
+  ])("$kind: get_host 가 보여 준 것을 이름만 바꿔 되돌려 보내면 나머지 칸은 그대로 저장된다", async (fields) => {
+    const { tools, job, records } = hosts();
+    const record = { id: "x1", label: "old", groupName: "prod", tags: ["t"], terminalThemeId: null, favorite: true, createdAt: "x", updatedAt: "x", ...fields };
+    records.push(record);
+    saving.updateHost.mockImplementation(async (id, draft) => ({ ...record, ...draft, id }));
+    const { host: shown } = tools.read("get_host", { hostId: "x1" } as Args, "s") as { host: Record<string, unknown> };
+    const j = job("save_host", { hostId: "x1", host: { ...JSON.parse(JSON.stringify(shown)), label: "new" } });
+    await tools.run(j);
+    expect(saving.updateHost.mock.lastCall![1]).toEqual({ ...hostRecordToDraft(record as unknown as HostRecord), label: "new" });
+    expect(j.changes).toEqual(expect.arrayContaining([{ field: "label", before: "old", after: "new" }]));
+    expect(j.changes).toHaveLength(1);
+  });
+
+  it("점프 호스트를 비우면 옛 한 홉 칸도 비운다(남으면 저장소가 그 홉을 되살린다)", async () => {
+    const { tools, job, records } = hosts();
+    records.push({ ...sshHost, id: "h4", jumpHostId: "h3", jumpHostIds: ["h3"] });
+    saving.updateHost.mockImplementation(async (id, draft) => ({ ...sshHost, ...draft, id }));
+    const saved = async (given: Record<string, unknown>) => {
+      await tools.run(job("save_host", { hostId: "h4", host: given }));
+      return saving.updateHost.mock.lastCall![1];
+    };
+    expect(await saved({ jumpHostIds: [] })).toMatchObject({ jumpHostId: null, jumpHostIds: [] });
+    expect(await saved({ jumpHostIds: ["h1", "h3"] })).toMatchObject({ jumpHostId: "h1", jumpHostIds: ["h1", "h3"] });
+    expect(await saved({ jumpHostId: "h1" })).toMatchObject({ jumpHostId: "h1", jumpHostIds: ["h1"] });
+    // 다른 칸만 고치면 그대로다.
+    expect(await saved({ port: 2222 })).toMatchObject({ jumpHostId: "h3", jumpHostIds: ["h3"] });
+  });
+
+  it("없는 것을 가리키거나 함께 쓸 수 없는 칸은 저장 전에 알린다", async () => {
+    const { tools, job, records } = hosts();
+    records.push({ ...sshHost, id: "h4", jumpHostId: "deleted", jumpHostIds: ["deleted"], tailnetId: "gone" });
+    const refused = (given: Record<string, unknown>, hostId?: string) =>
+      tools.run(job("save_host", { hostId, host: given })).then(
+        () => undefined,
+        (error: Fault) => error.detail,
+      );
+    const ssh = { kind: "ssh", hostname: "a" };
+    for (const [given, field] of [
+      [{ ...ssh, jumpHostIds: ["web"] }, "host.jumpHostIds[0]"],
+      [{ ...ssh, jumpHostIds: ["h1", "r1"] }, "host.jumpHostIds[1]"],
+      [{ ...ssh, tailnetId: "work" }, "host.tailnetId"],
+      [{ ...ssh, startupCommand: { type: "snippet", snippetId: "deploy" } }, "host.startupCommand.snippetId"],
+      [{ ...ssh, useMosh: true, jumpHostIds: ["h1"] }, "host.useMosh"],
+      [{ kind: "vnc", hostname: "a", sshTunnelHostId: "r1" }, "host.sshTunnelHostId"],
+      [{ kind: "vnc", hostname: "a", sshTunnelHostId: "h1", tailnetId: "tailnet-1" }, "host.sshTunnelHostId"],
+      [{ kind: "serial", label: "x" }, "host.devicePath"],
+      [{ kind: "serial", label: "x", transport: "raw-tcp", host: "10.0.0.1" }, "host.port"],
+      [{ kind: "serial", label: "x", devicePath: "COM3", host: "10.0.0.1" }, "host.host"],
+      [
+        { kind: "aws-ec2", awsProfileName: "p", awsRegion: "r", awsInstanceId: "i", awsProfileId: "nope" },
+        "host.awsProfileId",
+      ],
+      [{ kind: "ftp", hostname: "a" }, "host.kind"],
+    ] as const)
+      expect(await refused(given), field).toMatchObject({ field });
+    expect(saving.createHost).not.toHaveBeenCalled();
+    // 자기 자신을 거칠 수 없다.
+    expect(await refused({ jumpHostIds: ["h1"] }, "h1")).toMatchObject({ field: "host.jumpHostIds[0]" });
+    // 전부터 있던 참조는 가리키는 것이 지워졌어도 다른 칸을 고칠 때 막지 않는다.
+    saving.updateHost.mockImplementation(async (id, draft) => ({ ...sshHost, ...draft, id }));
+    expect(await refused({ label: "x", jumpHostIds: ["deleted"], tailnetId: "gone" }, "h4")).toBeUndefined();
+  });
+
+  // 저장 함수는 새 비밀번호가 있을 때만 RDP·VNC 의 계정을 저장한다 — 계정만 받아 놓고 바꿨다고 답하면 안 된다.
+  it("RDP·VNC 의 계정만 바꾸려 하면 비밀번호와 함께 달라고 한다", async () => {
+    const { tools, job } = hosts();
+    for (const args of [{ hostId: "r1", host: { username: "ops" } }, { host: { kind: "vnc", hostname: "a", domain: "CORP" } }])
+      await expect(tools.run(job("save_host", args))).rejects.toMatchObject({
+        message: "invalid_arguments",
+        detail: { field: expect.stringMatching(/^host\.(username|domain)$/), message: expect.stringContaining("Give host.password too") },
+      });
+    expect(saving.updateHost).not.toHaveBeenCalled();
+    expect(saving.createHost).not.toHaveBeenCalled();
+  });
+
+  it("앱의 버그로 난 내부 오류는 원문을 에이전트에게 보이지 않고, 저장이 거절한 이유는 그대로 알린다", async () => {
+    const { tools, job } = hosts();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      saving.updateHost.mockRejectedValueOnce(new TypeError("Cannot read properties of undefined (reading 'trim')"));
+      await expect(tools.run(job("save_host", { hostId: "h1", host: { port: 23 } }))).rejects.toMatchObject({
+        message: "execution_failed",
+        detail: {
+          message: expect.not.stringContaining("undefined"),
+          nextStep: expect.stringContaining("Do not repeat"),
+        },
+      });
+      // 개발자가 볼 곳에는 남긴다.
+      expect(String(logged.mock.calls[0])).toContain("reading 'trim'");
+      saving.updateHost.mockRejectedValueOnce(new Error("다른 볼트의 점프 호스트입니다."));
+      await expect(tools.run(job("save_host", { hostId: "h1", host: { port: 23 } }))).rejects.toMatchObject({
+        message: "execution_failed",
+        detail: { message: "다른 볼트의 점프 호스트입니다." },
+      });
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   it("list_credentials 는 볼트마다 저장된 자격증명과, 무엇이 저장됐는지만 보인다", () => {
@@ -721,6 +897,29 @@ describe("호스트·그룹 도구", () => {
       { field: "path", before: "prod/web", after: "stage/api" },
       { field: "groups", after: "stage" },
     ]);
+  });
+
+  it("그룹을 옮길 수 없는 이유를 알린다(없는 그룹, 이미 있는 경로, 자기 안)", async () => {
+    const { tools, job } = hosts({ groups: ["prod", "prod/web", "dev"] });
+    const refused = (args: Partial<Args>) => tools.run(job("save_group", args)).catch((error: unknown) => error);
+    saving.renameGroup.mockRejectedValueOnce(new Error("Group not found"));
+    expect(await refused({ path: "gone", newPath: "gone2" })).toMatchObject({
+      message: "not_found",
+      detail: { nextStep: expect.stringContaining("list_groups") },
+    });
+    saving.renameGroup.mockRejectedValueOnce(new Error("Group already exists"));
+    expect(await refused({ path: "dev", newPath: "prod" })).toMatchObject({
+      message: "invalid_arguments",
+      detail: { field: "newPath", message: expect.stringContaining("already a group") },
+    });
+    // 자기 안으로 옮기는 것은 위 그룹을 만들기 전에 거절한다.
+    expect(await refused({ path: "prod", newPath: "prod/new/prod" })).toMatchObject({
+      message: "invalid_arguments",
+      detail: { field: "newPath", message: expect.stringContaining("inside the group") },
+    });
+    expect(saving.createGroup).not.toHaveBeenCalled();
+    expect(saving.moveGroup).not.toHaveBeenCalled();
+    expect(await refused({ newPath: " / " })).toMatchObject({ detail: { field: "newPath" } });
   });
 
   it("그룹은 호스트가 쓰는 경로까지 보이고, 없는 위 그룹부터 만들며, 옮기고 이름을 바꾼다", async () => {

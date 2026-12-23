@@ -20,7 +20,13 @@ import { setupTone } from "./McpBadge";
 type Format = "JSON" | "TOML" | "Command";
 type Client = McpSettings["clients"][number];
 
-const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+/**
+ * 셸에 그대로 붙여 넣을 수 있는 인자. Windows 의 cmd 는 작은따옴표를 모른다 — 큰따옴표는 cmd 와 PowerShell 이 모두 안다.
+ */
+function quote(value: string, windows: boolean) {
+  if (!windows) return "'" + value.replaceAll("'", "'\\''") + "'";
+  return /^[\w.:\\-]+$/.test(value) ? value : '"' + value + '"';
+}
 
 /**
  * 클라이언트의 보이는 이름. Linux 에는 ChatGPT 앱이 없어 Codex 설정을 쓰는 것은 Codex(CLI·IDE 확장)뿐이다.
@@ -39,7 +45,8 @@ export function McpSetupTab({
 }) {
   const { t: translate } = useTranslation();
   // Linux 에는 Claude Desktop 이 없다(메인도 그 줄을 주지 않는다).
-  const linux = detectRendererPlatform() === "linux";
+  const platform = detectRendererPlatform();
+  const linux = platform === "linux";
   const [manual, setManual] = useState(false);
   const [format, setFormat] = useState<Format>("JSON");
   const [copied, setCopied] = useState(false);
@@ -57,7 +64,9 @@ export function McpSetupTab({
   const config = !bridge
     ? ""
     : format === "Command"
-      ? [bridge.command, ...bridge.args].map(quote).join(" ")
+      ? [bridge.command, ...bridge.args]
+          .map((value) => quote(value, platform === "win32"))
+          .join(" ")
       : mcpConfigText(format, bridge);
 
   const stateLabel = (client: Client) =>
@@ -103,11 +112,13 @@ export function McpSetupTab({
       ? translate("mcp.setup.error." + client.error, {
           defaultValue: translate("mcp.setup.error.unknown"),
         })
-      : client.state === "conflict"
-        ? translate("mcp.setup.conflictHint")
-        : client.manual
-          ? translate("mcp.setup.manualHint")
-          : null;
+      : client.wrongFile
+        ? translate("mcp.setup.wrongFile")
+        : client.state === "conflict"
+          ? translate("mcp.setup.conflictHint")
+          : client.manual
+            ? translate("mcp.setup.manualHint")
+            : null;
 
   return (
     <section className="grid gap-3 rounded-[12px] border border-[var(--border)] bg-[var(--surface-elevated)] p-[1.1rem]">
@@ -193,10 +204,10 @@ export function McpSetupTab({
           ) : null}
           {hint(client) ? (
             <p
-              role={client.error ? "alert" : undefined}
+              role={client.error || client.wrongFile ? "alert" : undefined}
               className={
                 "m-0 select-text text-xs " +
-                (client.error
+                (client.error || client.wrongFile
                   ? "text-[var(--danger-text)]"
                   : "text-[var(--text-soft)]")
               }

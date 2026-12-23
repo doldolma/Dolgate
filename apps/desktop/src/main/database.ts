@@ -1014,6 +1014,8 @@ function normalizeTerminalFontFamilyForPlatform(value: TerminalFontFamilyId): Te
 
 const stateStorage = {
   getState: () => getDesktopStateStorage().getState(),
+  read: <T>(pick: (state: ReturnType<ReturnType<typeof getDesktopStateStorage>["getState"]>) => T) =>
+    getDesktopStateStorage().read(pick),
   updateState: (updater: Parameters<ReturnType<typeof getDesktopStateStorage>["updateState"]>[0]) =>
     getDesktopStateStorage().updateState(updater),
   readManagedAwsProfileValue: (profileId: string, teamId: string | null) =>
@@ -1057,11 +1059,11 @@ export class HostRepository {
   constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
 
   list(): HostRecord[] {
-    return this.root.data(stateStorage.getState()).hosts.sort(compareHosts);
+    return stateStorage.read((state) => this.root.data(state).hosts).sort(compareHosts);
   }
 
   getById(id: string): HostRecord | null {
-    return this.root.data(stateStorage.getState()).hosts.find((record) => record.id === id) ?? null;
+    return stateStorage.read((state) => this.root.data(state).hosts.find((record) => record.id === id) ?? null);
   }
 
   create(id: string, draft: HostDraft, secretRef?: string | null): HostRecord {
@@ -1432,9 +1434,9 @@ export class GroupRepository {
   constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
 
   list(): GroupRecord[] {
-    return this.root
-      .data(stateStorage.getState())
-      .groups.sort((left, right) => left.path.localeCompare(right.path));
+    return stateStorage
+      .read((state) => this.root.data(state).groups)
+      .sort((left, right) => left.path.localeCompare(right.path));
   }
 
   getByPath(targetPath: string): GroupRecord | null {
@@ -1765,7 +1767,7 @@ export class SettingsRepository {
   }
 
   get(): AppSettings {
-    const state = stateStorage.getState();
+    const state = stateStorage.read(({ settings, terminal, updater }) => ({ settings, terminal, updater }));
     const serverUrlOverride = state.settings.serverUrlOverride ?? null;
     return {
       theme: state.settings.theme,
@@ -2209,9 +2211,9 @@ export class PortForwardRepository {
   constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
 
   list(): PortForwardRuleRecord[] {
-    return this.root
-      .data(stateStorage.getState())
-      .portForwards.sort((left, right) => {
+    return stateStorage
+      .read((state) => this.root.data(state).portForwards)
+      .sort((left, right) => {
         const updatedCompare = right.updatedAt.localeCompare(left.updatedAt);
         if (updatedCompare !== 0) {
           return updatedCompare;
@@ -2221,7 +2223,7 @@ export class PortForwardRepository {
   }
 
   getById(id: string): PortForwardRuleRecord | null {
-    return this.root.data(stateStorage.getState()).portForwards.find((record) => record.id === id) ?? null;
+    return stateStorage.read((state) => this.root.data(state).portForwards.find((record) => record.id === id) ?? null);
   }
 
   create(draft: PortForwardDraft): PortForwardRuleRecord {
@@ -2469,11 +2471,11 @@ export class SnippetRepository {
   constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
 
   list(): SnippetRecord[] {
-    return this.root.data(stateStorage.getState()).snippets.slice().sort(compareSnippets);
+    return stateStorage.read((state) => this.root.data(state).snippets).sort(compareSnippets);
   }
 
   getById(id: string): SnippetRecord | null {
-    return this.root.data(stateStorage.getState()).snippets.find((record) => record.id === id) ?? null;
+    return stateStorage.read((state) => this.root.data(state).snippets.find((record) => record.id === id) ?? null);
   }
 
   create(draft: SnippetDraft): SnippetRecord {
@@ -2936,14 +2938,16 @@ export class SecretMetadataRepository {
   }
 
   getBySecretRef(secretRef: string): SecretMetadataRecord | null {
-    const state = stateStorage.getState();
-    const record = this.root.data(state).secretMetadata.find((entry) => entry.secretRef === secretRef);
-    return record ? withLinkedHostCount(record, this.root.data(state).hosts) : null;
+    return stateStorage.read((state) => {
+      const record = this.root.data(state).secretMetadata.find((entry) => entry.secretRef === secretRef);
+      return record ? withLinkedHostCount(record, this.root.data(state).hosts) : null;
+    });
   }
 
   list(): SecretMetadataRecord[] {
-    const state = stateStorage.getState();
-    return this.root.data(state).secretMetadata.map((record) => withLinkedHostCount(record, this.root.data(state).hosts)).sort(compareLabels);
+    return stateStorage
+      .read((state) => this.root.data(state).secretMetadata.map((record) => withLinkedHostCount(record, this.root.data(state).hosts)))
+      .sort(compareLabels);
   }
 
   replaceAll(records: SecretMetadataRecord[]): void {

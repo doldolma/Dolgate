@@ -4726,6 +4726,7 @@
       },
       "manualHint": "This entry was added manually, so Dolgate leaves it alone. Delete it from the configuration file to unregister.",
       "conflictHint": "Another entry is registered under the same name (dolgate). Check the dolgate entry in the configuration file or use manual registration below.",
+      "wrongFile": "That file isn't this agent's program. Choose another file or use the manual setup below.",
       "error": {
         "permission_denied": "No permission to write the configuration file. Check its permissions or use manual registration below.",
         "read_only": "The configuration file is in a read-only location. Use manual registration below.",

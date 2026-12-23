@@ -5,6 +5,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import {
   canUseSavedCredential,
   checkPortForwardDraft,
+  deriveDefaultHostLabel,
   getParentGroupPath,
   isGroupWithinPath,
   getUnusedSavedCredentialsAfterHostDeletion,
@@ -44,6 +45,18 @@ import {
   type ConnectConfirmRequest,
 } from "./host-access";
 import { changesOf, listChange, textOf, type FieldView } from "./changes";
+import {
+  badField,
+  checkHostTogether,
+  givenGroups,
+  hostKinds,
+  readHostInput,
+  readRuleInput,
+  readSnippetInput,
+  transportHosts,
+  transports,
+  type Transport,
+} from "./save-input";
 import type { McpChange } from "../../common/external-mcp";
 
 /** 창에 맡기는 일(사람이 그 창에서 누른 것처럼). ipc/external-mcp.ts 가 준다. */
@@ -60,35 +73,36 @@ export interface DataWindows {
 /** 사람이 창에서 답하기를 기다리는 시간(비밀번호 입력 등). 연결 도구와 같다. */
 const ANSWER_MS = 300000;
 
-/** 포트포워딩 입력의 문제(에이전트가 읽는다). */
-const forwardProblems: Record<PortForwardDraftProblem, string> = {
-  nameRequired: "rule.label is required.",
-  hostRequired: "rule.hostId is required (a hostId from list_hosts).",
-  localPortInvalid:
-    "rule.bindPort must be a port from 1 to 65535 (0 picks a free port for ecs-task and container rules).",
-  serviceRequired: "rule.serviceName is required for ecs-task rules.",
-  containerRequired:
-    "rule.containerName (ecs-task) or rule.containerId (container) is required.",
-  containerNetworkRequired: "rule.networkName is required for container rules.",
-  targetPortRequired: "rule.targetPort is required.",
-  targetPortInvalid: "rule.targetPort must be a port from 1 to 65535.",
-  ssmLoopbackRequired:
-    "aws-ssm rules must bind to a loopback address such as 127.0.0.1.",
-  remoteHostRequired:
-    "rule.remoteHost is required when rule.targetKind is remote-host.",
-  targetHostPortInvalid:
-    "local and remote ssh rules need rule.targetHost and rule.targetPort (1-65535).",
-};
+/** 포트포워딩 입력의 문제(에이전트가 읽는다) — 어느 칸이 왜. */
+function refuseForward(problem: PortForwardDraftProblem, draft: PortForwardDraft): never {
+  const targetless = draft.transport === "ssh" && !draft.targetHost?.trim();
+  const [field, message] = (
+    {
+      nameRequired: ["rule.label", "is required."],
+      hostRequired: ["rule.hostId", "is required (a hostId from list_hosts)."],
+      localPortInvalid: [
+        "rule.bindPort",
+        "must be a port from 1 to 65535 (0 picks a free port for ecs-task and container rules).",
+      ],
+      serviceRequired: ["rule.serviceName", "is required for ecs-task rules."],
+      containerRequired:
+        draft.transport === "container"
+          ? ["rule.containerId", "is required for container rules."]
+          : ["rule.containerName", "is required for ecs-task rules."],
+      containerNetworkRequired: ["rule.networkName", "is required for container rules."],
+      targetPortRequired: ["rule.targetPort", "is required."],
+      targetPortInvalid: ["rule.targetPort", "must be a port from 1 to 65535."],
+      ssmLoopbackRequired: ["rule.bindAddress", "must be a loopback address such as 127.0.0.1 for aws-ssm rules."],
+      remoteHostRequired: ["rule.remoteHost", "is required when rule.targetKind is remote-host."],
+      targetHostPortInvalid: [
+        targetless ? "rule.targetHost" : "rule.targetPort",
+        "is required for local and remote ssh rules (targetHost and targetPort).",
+      ],
+    } satisfies Record<PortForwardDraftProblem, [string, string]>
+  )[problem];
+  return badField(field, message);
+}
 
-const hostKinds: readonly HostKind[] = [
-  "ssh",
-  "aws-ec2",
-  "aws-ecs",
-  "warpgate-ssh",
-  "serial",
-  "rdp",
-  "vnc",
-];
 /** 새 호스트에 주지 않은 칸의 값 — 호스트 폼이 처음 보여 주는 값과 같다. */
 const newHostDefaults: Partial<Record<HostKind, Record<string, unknown>>> = {
   ssh: { port: 22, username: "", authType: "password" },
@@ -121,66 +135,17 @@ const storedOnlyKeys = [
 ];
 
 /**
- * 입력에서 비밀값을 떼어 비밀 저장소에 넣을 모양으로 바꾼다. SSH 는 password·passphrase·privateKey(PEM)·certificate,
- * RDP·VNC 는 계정(username·domain)과 password 다 — SSH 의 username 은 호스트 레코드의 칸이라 떼지 않는다.
- */
-function takeSecrets(input: Record<string, unknown>, kind: HostKind) {
-  const text = (key: string) => {
-    const value = input[key];
-    delete input[key];
-    if (value === undefined || value === null) return undefined;
-    if (typeof value !== "string") invalid(`host.${key} must be a string.`);
-    return value;
-  };
-  const secrets: HostSecretInput = {};
-  const password = text("password");
-  if (kind === "ssh") {
-    const passphrase = text("passphrase");
-    const privateKey = text("privateKey");
-    const certificate = text("certificate");
-    if (password !== undefined) secrets.password = password;
-    if (passphrase !== undefined) secrets.passphrase = passphrase;
-    if (privateKey !== undefined) secrets.privateKeyPem = privateKey;
-    if (certificate !== undefined) secrets.certificateText = certificate;
-  } else if (kind === "rdp" || kind === "vnc") {
-    const username = text("username");
-    const domain = text("domain");
-    if (password !== undefined) secrets.password = password;
-    if (username !== undefined) secrets.username = username;
-    if (domain !== undefined) secrets.domain = domain;
-  }
-  return secrets;
-}
-
-const transports = ["ssh", "aws-ssm", "ecs-task", "container"] as const;
-const modes = ["local", "remote", "dynamic"] as const;
-const targetKinds = ["instance-port", "remote-host"] as const;
-const runtimes = ["docker", "podman"] as const;
-
-function invalid(message: string): never {
-  throw new Fault("invalid_arguments", { message });
-}
-function oneOf<T extends string>(
-  value: unknown,
-  allowed: readonly T[],
-  name: string,
-  fallback: T,
-): T {
-  if (value === undefined || value === null) return fallback;
-  if (typeof value === "string" && (allowed as readonly string[]).includes(value))
-    return value as T;
-  return invalid(`${name} must be one of ${allowed.join(", ")}.`);
-}
-
-/**
  * 저장할 규칙 입력: 지금 규칙(새로 만들면 없다)에 준 필드를 덮는다. 전송 방식마다 그 방식의 필드만 옮긴다 — 방식을
- * 바꿨을 때 앞 방식의 필드가 남지 않게. 검사는 화면과 같은 checkPortForwardDraft 가 한다.
+ * 바꿨을 때 앞 방식의 필드가 남지 않게. 칸마다의 검사는 readRuleInput, 규칙 전체의 검사는 화면과 같은
+ * checkPortForwardDraft 가 한다.
  */
 export function forwardDraft(
   current: PortForwardRuleRecord | null | undefined,
   input: Record<string, unknown>,
+  vaultId?: string,
 ): PortForwardDraft {
-  const merged: Record<string, unknown> = { ...(current ?? {}), ...input };
+  const shown = current ? forwardView(current, vaultId ?? "") : null;
+  const merged: Record<string, unknown> = { ...shown, ...readRuleInput(input, shown) };
   const text = (key: string) =>
     typeof merged[key] === "string" ? (merged[key] as string) : "";
   const number = (key: string) =>
@@ -192,7 +157,8 @@ export function forwardDraft(
     hostId: text("hostId"),
     bindPort: number("bindPort"),
   };
-  const transport = oneOf(merged.transport, transports, "rule.transport", "ssh");
+  const oneOf = <T extends string>(key: string, fallback: T) => (merged[key] as T | undefined) ?? fallback;
+  const transport = oneOf<Transport>("transport", "ssh");
   if (transport === "ecs-task")
     return {
       ...base,
@@ -209,12 +175,7 @@ export function forwardDraft(
       bindAddress: "127.0.0.1",
       containerId: text("containerId"),
       containerName: text("containerName"),
-      containerRuntime: oneOf(
-        merged.containerRuntime,
-        runtimes,
-        "rule.containerRuntime",
-        "docker",
-      ),
+      containerRuntime: oneOf("containerRuntime", "docker"),
       networkName: text("networkName"),
       targetPort: number("targetPort"),
     };
@@ -224,12 +185,7 @@ export function forwardDraft(
       ...base,
       transport,
       bindAddress,
-      targetKind: oneOf(
-        merged.targetKind,
-        targetKinds,
-        "rule.targetKind",
-        "instance-port",
-      ),
+      targetKind: oneOf("targetKind", "instance-port"),
       targetPort: number("targetPort"),
       remoteHost: text("remoteHost") || null,
     };
@@ -237,7 +193,7 @@ export function forwardDraft(
     ...base,
     transport,
     bindAddress,
-    mode: oneOf(merged.mode, modes, "rule.mode", "local"),
+    mode: oneOf("mode", "local"),
     targetHost: text("targetHost") || null,
     targetPort: optionalNumber("targetPort"),
   };
@@ -267,6 +223,23 @@ function credentialView(entry: SecretMetadataRecord, vaultId: string) {
 const SNIPPET_KEYS = ["label", "command", "keyword"] as const;
 function snippetFields(snippet: Pick<SnippetRecord, "label" | "command" | "keyword">) {
   return { label: snippet.label, command: snippet.command, keyword: snippet.keyword ?? null };
+}
+/** 그룹 저장 함수가 던진 것 — 없는 경로와 이미 있는 경로는 에이전트가 고칠 수 있는 입력이다. */
+function groupFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : "";
+  if (message === "Group not found")
+    return new Fault("not_found", {
+      message: "No group has this path in this vault.",
+      nextStep: "Call list_groups for current paths.",
+    });
+  try {
+    if (message === "Group already exists") badField("newPath", "is already a group in this vault. Choose another path.");
+    if (message.startsWith("Group cannot be moved into itself"))
+      badField("newPath", "is inside the group being moved. Choose a path outside it.");
+  } catch (fault) {
+    return fault;
+  }
+  return error;
 }
 /** 규칙의 저장 칸(id·시각을 뺀 것) — 무엇이 바뀌었는지 견줄 때 쓴다. */
 function forwardFields(rule: PortForwardRuleRecord): Record<string, unknown> {
@@ -359,8 +332,9 @@ export class DataTools {
       if (a.ruleId && !rule) throw this.missing("rule");
       const hostId =
         rule?.hostId ?? (typeof a.rule?.hostId === "string" ? a.rule.hostId : "");
-      const host = hostId ? vaults.getHost(hostId) : null;
-      if (!host) throw new Fault("host_unavailable");
+      if (!hostId) badField("rule.hostId", "is required (a hostId from list_hosts).");
+      const host = vaults.getHost(hostId);
+      if (!host) throw this.missingHost();
       const label =
         typeof a.rule?.label === "string" ? a.rule.label : (rule?.label ?? "");
       return at(
@@ -375,7 +349,7 @@ export class DataTools {
       const label = typeof a.host?.label === "string" ? a.host.label : "";
       return host
         ? at(vaults.scopeOfHost(host.id).id, label || host.label)
-        : at(this.vaultFor(a.vaultId), label || String(a.host?.hostname ?? ""));
+        : at(this.vaultFor(a.vaultId), label || String(a.host?.hostname ?? a.host?.address ?? ""));
     }
     if (name === "delete_host") {
       const hosts = this.hostsOf(a.hostIds ?? []);
@@ -423,11 +397,11 @@ export class DataTools {
       const current = a.hostId ? vaults.getHost(a.hostId) : null;
       if (current) refuseChange(access.host(current.id).access);
       // 막은 그룹에는 넣지 않는다(에이전트에게 보이지 않는 그룹이다). 더 엄한 그룹으로 옮기는 것은 막지 않는다.
-      const groupName =
-        a.host && Object.hasOwn(a.host, "groupName") ? a.host.groupName : current?.groupName;
+      // 그룹은 list_hosts 의 이름(group)으로도 온다 — 둘 다 본다.
+      const given = givenGroups(a.host);
       const vaultId = current ? vaults.scopeOfHost(current.id).id : (a.vaultId ?? PERSONAL_VAULT_ID);
-      if (typeof groupName === "string" && access.group(vaultId, groupName).access === "block")
-        throw hostBlocked();
+      for (const group of given.length ? given : [current?.groupName])
+        if (typeof group === "string" && access.group(vaultId, group).access === "block") throw hostBlocked();
       return;
     }
     if (name === "delete_host") {
@@ -497,7 +471,7 @@ export class DataTools {
       if (j.name === "snippet") return await this.snippet(j);
       throw new Fault("tool_unavailable");
     } catch (error) {
-      throw this.failure(error);
+      throw this.failure(error, j.name);
     }
   }
 
@@ -558,26 +532,12 @@ export class DataTools {
     }
     const current = a.snippetId ? this.snippetOf(a.snippetId) : null;
     if (a.snippetId && !current) throw this.missingSnippet();
-    const merged: Record<string, unknown> = {
-      label: current?.label ?? "",
-      command: current?.command ?? "",
-      keyword: current?.keyword ?? null,
-      ...(a.snippet ?? {}),
-    };
-    const text = (key: string, required: boolean) => {
-      const value = merged[key];
-      if (value === null || value === undefined) {
-        if (required) invalid(`snippet.${key} is required.`);
-        return null;
-      }
-      if (typeof value !== "string" || (required && !value.trim()))
-        invalid(`snippet.${key} must be ${required ? "a non-empty" : "a"} string.`);
-      return value;
-    };
     const draft = {
-      label: text("label", true)!.trim(),
-      command: text("command", true)!,
-      keyword: text("keyword", false)?.trim() || null,
+      label: "",
+      command: "",
+      keyword: null,
+      ...(current ? snippetFields(current) : {}),
+      ...readSnippetInput(a.snippet ?? {}, current ? this.snippetView(current) : null),
     };
     const record = current
       ? await this.snippets.update(current.id, draft)
@@ -633,29 +593,29 @@ export class DataTools {
 
   /**
    * 호스트를 만들거나 준 필드만 고친다 — 지금 레코드를 수정용 입력으로 바꾼 것(화면의 복제·그룹 이동과 같은 변환)에 준
-   * 필드를 덮어 화면과 같은 저장 함수로 저장한다. 검사는 호스트 폼과 같고, 다시 읽을 때 버려지지 않는 모양인지도 본다.
+   * 필드를 덮어 화면과 같은 저장 함수로 저장한다. 칸마다의 검사는 readHostInput, 호스트 전체의 검사는 호스트 폼과 같고,
+   * 다시 읽을 때 버려지지 않는 모양인지도 본다.
    */
   private async saveHost(j: Job) {
     const a = j.args;
-    const input: Record<string, unknown> = { ...(a.host ?? {}) };
+    const wanted = a.host ?? {};
     const current = a.hostId ? this.ctx.vaults.getHost(a.hostId) : null;
     if (a.hostId && !current) throw this.missingHost();
-    if (current && input.kind !== undefined && input.kind !== current.kind)
-      invalid("host.kind cannot change. Create a new host for another kind.");
-    const kind = (current?.kind ?? input.kind) as HostKind;
-    if (!hostKinds.includes(kind))
-      invalid(`host.kind must be one of ${hostKinds.join(", ")}.`);
+    if (current && wanted.kind !== undefined && wanted.kind !== current.kind)
+      badField("host.kind", `cannot change (this host is ${current.kind}). Create a new host for another kind.`);
+    const kind = (current?.kind ?? wanted.kind) as HostKind;
+    if (!hostKinds.includes(kind)) badField("host.kind", `must be one of ${hostKinds.join(", ")}.`);
+    const {
+      fields: input,
+      secrets,
+      credentialId,
+    } = readHostInput(kind, wanted, current && (hostRecordToDraft(current) as unknown as Record<string, unknown>));
     // 저장된 자격증명을 고르거나(credentialId) 새 값을 주거나 — 폼에서도 둘 중 하나다.
-    const credentialId = input.credentialId;
-    delete input.credentialId;
-    if (credentialId !== undefined && (typeof credentialId !== "string" || !credentialId.trim()))
-      invalid("host.credentialId must be a credentialId from list_credentials.");
-    const secrets = takeSecrets(input, kind);
     if (credentialId !== undefined && Object.keys(secrets).length > 0)
-      invalid(
-        "Give host.credentialId or new credential values (password, privateKey, passphrase, certificate, and for rdp and vnc username and domain), not both.",
+      badField(
+        "host.credentialId",
+        "cannot be given with new credential values (password, privateKey, passphrase, certificate, and for rdp and vnc username and domain). Give one or the other, not both.",
       );
-    for (const key of storedOnlyKeys) delete input[key];
     const base = current
       ? (hostRecordToDraft(current) as unknown as Record<string, unknown>)
       : {
@@ -666,23 +626,33 @@ export class DataTools {
           ...newHostDefaults[kind],
         };
     const draft = { ...base, ...input, kind } as unknown as HostDraft;
-    if (typeof draft.label !== "string") invalid("host.label must be a string.");
+    if (draft.kind === "ssh") {
+      // 옛 한 홉 칸(jumpHostId)은 첫 홉과 같게 둔다 — 목록을 비웠는데 옛 칸이 남으면 저장소가 그 홉을 되살린다.
+      if ("jumpHostIds" in input) draft.jumpHostId = draft.jumpHostIds?.[0] ?? null;
+      else if ("jumpHostId" in input) draft.jumpHostIds = draft.jumpHostId ? [draft.jumpHostId] : [];
+    }
+    checkHostTogether(draft as unknown as Record<string, unknown>, new Set(Object.keys(input)), !current);
+    // 이름을 비우면 폼처럼 주소 등에서 만든다.
+    draft.label = draft.label.trim() || deriveDefaultHostLabel(draft);
     if (!isHostDraftValid(draft))
-      invalid(
-        "host is missing what its kind needs (for example a hostname and a port from 1 to 65535). Compare with get_host of a similar host.",
+      badField(
+        "host",
+        "is missing what its kind needs (for example a hostname and a port from 1 to 65535). Compare with get_host of a similar host.",
       );
     // 다시 읽을 때 종류마다 꼭 있어야 하는 칸이 없거나 모양이 틀리면 저장소가 그 호스트를 버린다 — 저장하기 전에 같은
     // 규칙으로 본다.
     const at = new Date().toISOString();
     if (!normalizeHostRecord({ ...draft, id: "check", createdAt: at, updatedAt: at }))
-      invalid(
-        "host has fields of the wrong kind or misses fields its kind needs. Compare with get_host of a similar host.",
+      badField(
+        "host",
+        "has fields of the wrong kind or misses fields its kind needs. Compare with get_host of a similar host.",
       );
     const scope = current
       ? this.ctx.vaults.scopeOfHost(current.id)
       : this.ctx.vaults.getScope(this.vaultFor(a.vaultId));
+    if (scope) this.checkReferences(input, scope, current);
     let saved: SecretMetadataRecord | null | undefined;
-    if (typeof credentialId === "string") {
+    if (credentialId !== undefined) {
       saved = this.chosenCredential(draft, credentialId, scope);
       (draft as { secretRef?: string | null }).secretRef = credentialId;
     } else {
@@ -692,10 +662,19 @@ export class DataTools {
     // 키·인증서 인증은 그 내용이 있어야 한다(호스트 폼과 같다).
     if (draft.kind === "ssh" && (draft.authType === "privateKey" || draft.authType === "certificate")) {
       if (!secrets.privateKeyPem && !saved?.hasManagedPrivateKey)
-        invalid("host.privateKey (the PEM text) is needed for privateKey and certificate authentication.");
+        badField(
+          "host.privateKey",
+          `(the PEM text) is needed for authType ${draft.authType}, or a saved one in host.credentialId.`,
+        );
       if (draft.authType === "certificate" && !secrets.certificateText && !saved?.hasCertificate)
-        invalid("host.certificate is needed for certificate authentication.");
+        badField("host.certificate", "is needed for authType certificate, or a saved one in host.credentialId.");
     }
+    // RDP·VNC 의 계정은 비밀번호와 한 자격증명으로 저장한다 — 비밀번호 없이 준 계정은 저장할 곳이 없어 말없이 사라진다.
+    if ((kind === "rdp" || kind === "vnc") && secrets.password === undefined && Object.keys(secrets).length > 0)
+      badField(
+        secrets.username !== undefined ? "host.username" : "host.domain",
+        `is saved with the password for ${kind} hosts. Give host.password too, or leave it out: Dolgate asks for the account when the user connects.`,
+      );
     // RDP·VNC 의 새 비밀번호만 받았으면 계정은 지금 자격증명의 것을 그대로 쓴다(빠뜨리면 계정 없는 자격증명이 된다).
     if ((kind === "rdp" || kind === "vnc") && secrets.password !== undefined) {
       secrets.username ??= saved?.username ?? undefined;
@@ -714,7 +693,7 @@ export class DataTools {
       draft as unknown as Record<string, unknown>,
       { keys, views: this.hostViews() },
     );
-    if (typeof credentialId === "string" && credentialId !== currentRef)
+    if (credentialId !== undefined && credentialId !== currentRef)
       changes.push({
         field: "credential",
         ...(currentCredential ? { before: currentCredential.label } : {}),
@@ -737,6 +716,41 @@ export class DataTools {
     return this.hostView(record);
   }
 
+  /**
+   * 바꿀 참조(점프·터널 호스트, tailnet, 시작 스니펫, AWS 프로필)가 그 볼트에 있는지 — 없는 id 로 저장하면 붙을 때에야
+   * 깨진다. 바꾸지 않는 참조는 보지 않는다(가리키는 것이 지워졌어도 다른 칸을 고칠 때 막지 않게).
+   */
+  private checkReferences(input: Record<string, unknown>, scope: VaultScope, current: HostRecord | null) {
+    const sshHost = (field: string, id: string) => {
+      const host = id === current?.id ? null : this.ctx.vaults.getHost(id);
+      if (host?.kind !== "ssh" || this.ctx.vaults.scopeOfHost(id).id !== scope.id)
+        badField(field, "must be the hostId of another ssh host in the same vault (from list_hosts).");
+    };
+    const known = (key: string, has: (id: string) => boolean, problem: string) => {
+      const id = input[key];
+      if (typeof id === "string" && !has(id)) badField("host." + key, problem);
+    };
+    // 홉을 더하거나 뺄 때, 전부터 있던 홉은 다시 보지 않는다.
+    const hopsBefore = current?.kind === "ssh" ? [...(current.jumpHostIds ?? []), current.jumpHostId] : [];
+    for (const [index, id] of ((input.jumpHostIds as string[] | undefined) ?? []).entries())
+      if (!hopsBefore.includes(id)) sshHost(`host.jumpHostIds[${index}]`, id);
+    for (const key of ["jumpHostId", "sshTunnelHostId"])
+      if (typeof input[key] === "string") sshHost("host." + key, input[key]);
+    known(
+      "tailnetId",
+      (id) => scope.tailnets.list().some((record) => record.id === id),
+      "is not a tailnet saved in this host's vault. Copy it from get_host of a host that uses the tailnet.",
+    );
+    known(
+      "awsProfileId",
+      (id) => !!scope.awsProfiles.getMetadataById(id),
+      "is not an AWS profile saved in this host's vault. Copy it from get_host of a similar host, or leave it out.",
+    );
+    const startup = input.startupCommand as { type?: string; snippetId?: string } | null | undefined;
+    if (startup?.type === "snippet" && !scope.snippets.getById(startup.snippetId!))
+      badField("host.startupCommand.snippetId", "is not a snippet in this host's vault (from list_snippets).");
+  }
+
   /** 호스트 칸을 보일 글로 — 점프 호스트는 이름, 환경 변수는 이름만(값은 비밀일 수 있다). */
   private hostViews(): Record<string, FieldView> {
     const label = (id: unknown) =>
@@ -751,12 +765,11 @@ export class DataTools {
 
   /** save_host 에 고른 저장된 자격증명: 그 호스트의 볼트에 있고, 호스트 폼이 고르게 하는 것이어야 한다. */
   private chosenCredential(draft: HostDraft, credentialId: string, scope: VaultScope | null | undefined) {
-    if (!credentialKinds.has(draft.kind))
-      invalid("host.credentialId is only for ssh, rdp and vnc hosts.");
     // 폼도 SSH agent 인증에는 저장된 자격증명을 고르게 하지 않는다.
     if (draft.kind === "ssh" && draft.authType === "agent")
-      invalid(
-        "authType agent uses the SSH agent on the Dolgate computer, not a saved credential. Omit host.credentialId.",
+      badField(
+        "host.credentialId",
+        "cannot be used with authType agent, which uses the SSH agent on the Dolgate computer. Leave it out.",
       );
     const entry = scope?.secretMetadata.getBySecretRef(credentialId);
     if (!entry)
@@ -765,10 +778,11 @@ export class DataTools {
         nextStep: "Call list_credentials with the host's vaultId.",
       });
     if (!canUseSavedCredential(draft, entry))
-      invalid(
+      badField(
+        "host.credentialId",
         draft.kind === "ssh"
-          ? `This saved credential does not fit authType ${draft.authType}: password needs a saved password, privateKey a saved private key, certificate a saved private key and certificate. rdp and vnc credentials are not for ssh.`
-          : `A ${draft.kind} host takes a ${draft.kind} credential with a saved password.`,
+          ? `does not fit authType ${draft.authType}: password needs a saved password, privateKey a saved private key, certificate a saved private key and certificate. rdp and vnc credentials are not for ssh.`
+          : `must be a ${draft.kind} credential with a saved password.`,
       );
     return entry;
   }
@@ -869,7 +883,7 @@ export class DataTools {
     const a = j.args;
     const vaultId = this.vaultFor(a.vaultId);
     const path = normalizeGroupPath(a.path);
-    if (!path) invalid("path must be a group path such as prod/web.");
+    if (!path) badField("path", "must be a group path such as prod/web.");
     const mode = (a.mode ?? "reparent-descendants") as GroupRemoveMode;
     const before = this.credentialSnapshot();
     const groupPaths = new Map(
@@ -879,12 +893,7 @@ export class DataTools {
     try {
       result = this.saving.removeGroup(path, mode, vaultId);
     } catch (error) {
-      if (error instanceof Error && error.message === "Group not found")
-        throw new Fault("not_found", {
-          message: "No group has this path in this vault.",
-          nextStep: "Call list_groups for current paths.",
-        });
-      throw error;
+      throw groupFailure(error);
     }
     const credentials = result.removedHostIds.length
       ? await this.removeUnusedCredentials(before, result.removedHostIds)
@@ -963,7 +972,7 @@ export class DataTools {
     const a = j.args;
     const vaultId = this.vaultFor(a.vaultId);
     const target = normalizeGroupPath(a.newPath);
-    if (!target) invalid("newPath must be a group path such as prod/web.");
+    if (!target) badField("newPath", "must be a group path such as prod/web.");
     const existing = () =>
       new Set(this.saving.groupVault(vaultId).groups.list().map((group) => group.path));
     // 새로 만든 그룹(로그와 활동에 보인다).
@@ -990,16 +999,22 @@ export class DataTools {
       return { vaultId, path: target };
     }
     const from = normalizeGroupPath(a.path);
-    if (!from) invalid("path must be a group path such as prod/web.");
+    if (!from) badField("path", "must be a group path such as prod/web.");
     let path = from;
     const parent = getParentGroupPath(target);
-    if (getParentGroupPath(from) !== parent) {
-      await ensure(parent);
-      path = (await this.saving.moveGroup(path, parent, vaultId)).nextPath;
+    try {
+      if (getParentGroupPath(from) !== parent) {
+        // 자기 안으로는 옮길 수 없다 — 위 그룹을 만들기 전에 거절한다(빈 그룹만 남지 않게).
+        if (isGroupWithinPath(target, from)) throw new Error("Group cannot be moved into itself or one of its descendants");
+        await ensure(parent);
+        path = (await this.saving.moveGroup(path, parent, vaultId)).nextPath;
+      }
+      const name = target.split("/").pop()!;
+      if (path.split("/").pop() !== name)
+        path = (await this.saving.renameGroup(path, name, vaultId)).nextPath;
+    } catch (error) {
+      throw groupFailure(error);
     }
-    const name = target.split("/").pop()!;
-    if (path.split("/").pop() !== name)
-      path = (await this.saving.renameGroup(path, name, vaultId)).nextPath;
     if (path !== from || created.length) {
       j.change = "update";
       j.changes = [
@@ -1011,8 +1026,17 @@ export class DataTools {
   }
 
   /** 저장·시작 함수가 던진 것을 에이전트가 읽을 실패로 바꾼다(원문은 가려서 싣는다). */
-  private failure(error: unknown) {
+  private failure(error: unknown, tool: string) {
     if (error instanceof Fault) return error;
+    // 엔진이 던진 것은 Dolgate 의 버그다. 원문은 에이전트에게 뜻이 없고 내부 모양만 드러낸다 — 개발자가 볼 로그에만 남긴다.
+    if ([TypeError, RangeError, ReferenceError, SyntaxError].some((kind) => error instanceof kind)) {
+      console.error(`[mcp] ${tool} hit an internal error`, redactSecrets(String((error as Error).stack)));
+      return new Fault("execution_failed", {
+        message: "Dolgate hit an internal error. This is a bug in Dolgate, not a mistake in your arguments.",
+        nextStep:
+          "Do not repeat the request. Check with the matching list or get tool whether anything was saved, and tell the user.",
+      });
+    }
     const message = redactSecrets(
       error instanceof Error ? error.message : String(error),
     ).slice(0, 512);
@@ -1066,14 +1090,37 @@ export class DataTools {
       .find((runtime) => runtime.ruleId === ruleId);
   }
 
+  /** 규칙의 호스트: 있어야 하고, 전송 방식에 맞는 종류여야 하고, 고칠 때는 규칙과 같은 볼트여야 한다. */
+  private checkForwardHost(draft: PortForwardDraft, current: PortForwardRuleRecord | null) {
+    if (current && current.hostId === draft.hostId && current.transport === draft.transport) return;
+    const vaults = this.ctx.vaults;
+    const host = vaults.getHost(draft.hostId);
+    if (!host) badField("rule.hostId", "is not a saved host (from list_hosts).");
+    if (!transportHosts[draft.transport].includes(host.kind)) {
+      const fits = transports.filter((transport) => transportHosts[transport].includes(host.kind));
+      badField(
+        "rule.transport",
+        `${draft.transport} does not work with this host (${host.kind}). ` +
+          (fits.length ? `It takes ${fits.join(" or ")}.` : "Port forwards need an ssh, aws-ec2, aws-ecs or warpgate-ssh host."),
+      );
+    }
+    if (current && vaults.scopeOfHost(host.id).id !== vaults.scopeOfPortForward(current.id).id)
+      badField("rule.hostId", "must stay in the rule's vault. Create a new rule for a host in another vault.");
+  }
+
   private async portForward(j: Job) {
     const a = j.args;
     if (a.action === "save") {
       const current = a.ruleId ? this.ctx.vaults.getPortForward(a.ruleId) : null;
       if (a.ruleId && !current) throw this.missing("rule");
-      const draft = forwardDraft(current, a.rule ?? {});
+      const draft = forwardDraft(
+        current,
+        a.rule ?? {},
+        current ? this.ctx.vaults.scopeOfPortForward(current.id).id : undefined,
+      );
       const problem = checkPortForwardDraft(draft);
-      if (problem) invalid(forwardProblems[problem]);
+      if (problem) refuseForward(problem, draft);
+      this.checkForwardHost(draft, current);
       const tidy = tidyPortForwardDraft(draft);
       const record = current
         ? await this.forward.update(current.id, tidy)

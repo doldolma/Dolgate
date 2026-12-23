@@ -1833,7 +1833,10 @@ export class DesktopBackend implements Backend {
           target: upload ? remote : local,
           items: [
             {
-              name: path.basename(upload ? a.remotePath : a.localPath),
+              // 원격 이름은 이 컴퓨터가 Windows 여도 / 로만 나눈다(이름에 \ 가 들 수 있다).
+              name: upload
+                ? path.posix.basename(a.remotePath)
+                : path.basename(a.localPath),
               path: upload ? a.localPath : a.remotePath,
               size: 0,
               isDirectory: false,
