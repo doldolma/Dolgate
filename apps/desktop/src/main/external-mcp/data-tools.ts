@@ -3,9 +3,11 @@
 
 import { setTimeout as wait } from "node:timers/promises";
 import {
+  MAX_NOTES_LENGTH,
   canUseSavedCredential,
   checkPortForwardDraft,
   deriveDefaultHostLabel,
+  editNotes,
   getParentGroupPath,
   isGroupWithinPath,
   getUnusedSavedCredentialsAfterHostDeletion,
@@ -18,6 +20,8 @@ import {
   type HostKind,
   type HostRecord,
   type HostSecretInput,
+  type McpHostAccessResolver,
+  type NotesRecord,
   type PortForwardDraft,
   type SecretMetadataRecord,
   type SnippetRecord,
@@ -58,6 +62,7 @@ import {
   type Transport,
 } from "./save-input";
 import type { McpChange } from "../../common/external-mcp";
+import { describeMcpAgent } from "../../common/mcp-name";
 
 /** 창에 맡기는 일(사람이 그 창에서 누른 것처럼). ipc/external-mcp.ts 가 준다. */
 export interface DataWindows {
@@ -362,7 +367,12 @@ export class DataTools {
     }
     if (name === "save_group")
       return at(this.vaultFor(a.vaultId), a.newPath ?? "", a.path);
-    if (name === "delete_group")
+    if (name === "save_notes" && a.hostId) {
+      const host = vaults.getHost(a.hostId);
+      if (!host) throw this.missingHost();
+      return at(vaults.scopeOfHost(host.id).id, host.label);
+    }
+    if (name === "delete_group" || name === "save_notes")
       return at(this.vaultFor(a.vaultId), normalizeGroupPath(a.path) ?? a.path ?? "");
     if (name === "snippet") {
       const snippet = a.snippetId ? this.snippetOf(a.snippetId) : null;
@@ -402,6 +412,12 @@ export class DataTools {
       const vaultId = current ? vaults.scopeOfHost(current.id).id : (a.vaultId ?? PERSONAL_VAULT_ID);
       for (const group of given.length ? given : [current?.groupName])
         if (typeof group === "string" && access.group(vaultId, group).access === "block") throw hostBlocked();
+      return;
+    }
+    if (name === "save_notes") {
+      // 매번 확인은 막지 않는다 — 메모를 고쳐도 되는지는 그 메모의 스위치가 정한다.
+      const { access: level } = a.hostId ? access.host(a.hostId) : access.group(a.vaultId ?? PERSONAL_VAULT_ID, a.path);
+      if (level === "block") throw hostBlocked();
       return;
     }
     if (name === "delete_host") {
@@ -450,9 +466,10 @@ export class DataTools {
     if (name === "get_host") {
       const host = this.ctx.vaults.getHost(a.hostId);
       if (!host) throw this.missingHost();
-      const access = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(host.id).access;
+      const rules = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list());
+      const { access } = rules.host(host.id);
       if (access === "block") throw hostBlocked();
-      return { ...this.hostView(host), ...(access === "ask" ? { access } : {}) };
+      return { ...this.hostView(host), ...(access === "ask" ? { access } : {}), notes: this.notesView(host, rules) };
     }
     if (name === "list_credentials") return this.listCredentials(a, account);
     if (name === "list_groups") return this.listGroups(a);
@@ -468,6 +485,7 @@ export class DataTools {
       if (j.name === "delete_host") return await this.deleteHosts(j);
       if (j.name === "save_group") return await this.saveGroup(j);
       if (j.name === "delete_group") return await this.deleteGroup(j);
+      if (j.name === "save_notes") return this.saveNotes(j);
       if (j.name === "snippet") return await this.snippet(j);
       throw new Fault("tool_unavailable");
     } catch (error) {
@@ -589,6 +607,61 @@ export class DataTools {
           }
         : {}),
     };
+  }
+
+  /** 그 호스트와 위 그룹들의 메모(가까운 그룹부터)와 고쳐도 되는지. 막은 그룹의 것은 뺀다. */
+  private notesView(host: HostRecord, access: McpHostAccessResolver) {
+    const view = (notes: NotesRecord | null | undefined) => ({
+      text: notes?.text ?? "",
+      canEdit: notes?.agentEdit === true,
+    });
+    const scope = this.ctx.vaults.scopeOfHost(host.id);
+    const records = new Map(scope.groups.list().map((group) => [group.path, group.notes]));
+    const groups: Array<{ path: string } & ReturnType<typeof view>> = [];
+    for (let path = normalizeGroupPath(host.groupName); path; path = getParentGroupPath(path)) {
+      const notes = view(records.get(path));
+      if ((notes.text || notes.canEdit) && access.group(scope.id, path).access !== "block")
+        groups.push({ path, ...notes });
+    }
+    return { host: view(host.notes), groups };
+  }
+
+  /** 메모 끝에 덧붙이거나 한 부분을 바꾼다. 그 메모의 '에이전트 수정 허용' 이 켜져 있을 때만이다. */
+  private saveNotes(j: Job) {
+    const a = j.args;
+    const change = (notes: NotesRecord | null) => {
+      if (!notes?.agentEdit)
+        throw new Fault("permission_denied", {
+          message: "The user lets agents read these notes but not edit them. Nothing was saved.",
+          nextStep:
+            'Carry on without saving. Only the user can change this, with "Allow agents to edit" in these notes in Dolgate.',
+        });
+      let text = a.append!;
+      if (a.oldText !== undefined) {
+        const parts = notes.text.split(a.oldText);
+        if (parts.length !== 2)
+          badField(
+            "oldText",
+            parts.length > 2 ? "occurs more than once in these notes. Give a longer part." : "is not in these notes.",
+            "Nothing was saved. Read the current notes with get_host and try again with a new requestId.",
+          );
+        text = parts.join(a.newText);
+      } else if (notes.text) text = `${notes.text}\n${text}`;
+      if (text.length > MAX_NOTES_LENGTH)
+        badField(
+          a.append === undefined ? "newText" : "append",
+          `would make these notes ${text.length} characters long; ${MAX_NOTES_LENGTH} is the most.`,
+          "Nothing was saved. Shorten what is outdated with oldText and newText first, or save less.",
+        );
+      return editNotes(notes, text, { agent: describeMcpAgent(j.caller.program).name }, new Date().toISOString());
+    };
+    const saved = a.hostId
+      ? this.saving.updateHostNotes(a.hostId, change)
+      : this.saving.updateGroupNotes(a.path!, change, this.vaultFor(a.vaultId));
+    if (!saved) throw a.hostId ? this.missingHost() : groupFailure(new Error("Group not found"));
+    j.change = "update";
+    j.changes = changesOf({ notes: a.oldText }, { notes: a.append ?? a.newText });
+    return { saved: true, length: saved.notes?.text.length ?? 0, maxLength: MAX_NOTES_LENGTH };
   }
 
   /**
@@ -933,17 +1006,21 @@ export class DataTools {
       ? [this.vaultFor(a.vaultId)]
       : this.ctx.vaults.listScopes().map((scope) => scope.id);
     const search = a.search?.toLowerCase();
-    const groups: { vaultId: string; path: string; hosts: number; access?: "ask" }[] = [];
+    const groups: { vaultId: string; path: string; hosts: number; hasNotes?: true; access?: "ask" }[] = [];
     // 막은 그룹과 호스트는 에이전트에게 없는 것처럼 뺀다 — 막은 그룹 안이라도 따로 허용한 것이 있으면 그 경로는 보인다.
     const access = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list());
     for (const vaultId of scopes) {
       const counts = new Map<string, number>();
+      const noted = new Set<string>();
       const add = (path: string | null) => {
         for (let at = path; at; at = getParentGroupPath(at))
           if (!counts.has(at)) counts.set(at, 0);
       };
       for (const group of this.saving.groupVault(vaultId).groups.list())
-        if (access.group(vaultId, group.path).access !== "block") add(group.path);
+        if (access.group(vaultId, group.path).access !== "block") {
+          add(group.path);
+          if (group.notes?.text) noted.add(group.path);
+        }
       for (const host of this.ctx.vaults.listHosts()) {
         const path = normalizeGroupPath(host.groupName);
         if (!path || this.ctx.vaults.scopeOfHost(host.id).id !== vaultId) continue;
@@ -957,6 +1034,7 @@ export class DataTools {
             vaultId,
             path,
             hosts,
+            ...(noted.has(path) ? { hasNotes: true as const } : {}),
             ...(access.group(vaultId, path).access === "ask" ? { access: "ask" as const } : {}),
           });
     }

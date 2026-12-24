@@ -1340,6 +1340,65 @@ describe('호스트 왕복(저장 → 수정용 입력 → 다시 저장 → 다
   });
 });
 
+describe('메모(Notes)', () => {
+  const draft = {
+    kind: 'ssh' as const,
+    label: 'Web',
+    hostname: 'web.example.com',
+    port: 22,
+    username: 'ubuntu',
+    authType: 'password' as const,
+    privateKeyPath: null,
+    secretRef: null,
+    groupName: 'Prod/Web',
+    tags: [],
+    terminalThemeId: null
+  };
+
+  it('호스트를 폼으로 고쳐도, 그룹 이름을 바꿔도 메모는 그대로 남는다', async () => {
+    const { HostRepository, GroupRepository } = await loadRepositories();
+    const hosts = new HostRepository();
+    const groups = new GroupRepository();
+    groups.create('g-prod', 'Prod');
+    const created = hosts.create('web', draft);
+    expect(hosts.updateNotes('web', () => ({ text: '호스트 메모', agentEdit: true }))?.notes?.text).toBe('호스트 메모');
+    groups.updateNotes('Prod', () => ({ text: '그룹 메모' }));
+
+    hosts.update('web', { ...draft, label: 'Renamed' });
+    groups.rename('Prod', 'Live');
+
+    expect(hosts.getById('web')).toMatchObject({
+      label: 'Renamed',
+      groupName: 'Live/Web',
+      notes: { text: '호스트 메모', agentEdit: true }
+    });
+    expect(groups.list().find((group) => group.path === 'Live')?.notes).toEqual({ text: '그룹 메모' });
+    expect(Date.parse(hosts.getById('web')!.updatedAt)).toBeGreaterThanOrEqual(Date.parse(created.updatedAt));
+  });
+
+  it('경로로만 있는 그룹에도 쓸 수 있고, 없는 그룹이나 그대로인 메모는 아무것도 바꾸지 않는다', async () => {
+    const { HostRepository, GroupRepository } = await loadRepositories();
+    const hosts = new HostRepository();
+    const groups = new GroupRepository();
+    hosts.create('web', draft);
+    expect(groups.list()).toEqual([]);
+
+    expect(groups.updateNotes('Prod/Web', () => ({ text: '메모' }))).toMatchObject({ path: 'Prod/Web', parentPath: 'Prod' });
+    expect(groups.list()).toMatchObject([{ path: 'Prod/Web', notes: { text: '메모' } }]);
+    expect(groups.updateNotes('Nowhere', () => ({ text: '메모' }))).toBeNull();
+    expect(hosts.updateNotes('gone', () => ({ text: '메모' }))).toBeNull();
+
+    const before = hosts.getById('web')!;
+    expect(hosts.updateNotes('web', (notes) => notes)).toEqual(before);
+    expect(() =>
+      hosts.updateNotes('web', () => {
+        throw new Error('거절');
+      })
+    ).toThrow('거절');
+    expect(hosts.getById('web')).toEqual(before);
+  });
+});
+
 describe('GroupRepository.remove', () => {
   it('reparents descendant groups and hosts while preserving existing target paths', async () => {
     const { HostRepository, GroupRepository } = await loadRepositories();

@@ -40,7 +40,8 @@ export const ipcChannels = {
     setFavorite: 'hosts:set-favorite',
     setLoginUsername: 'hosts:set-login-username',
     setTerminalTheme: 'hosts:set-terminal-theme',
-    setDetectedOs: 'hosts:set-detected-os'
+    setDetectedOs: 'hosts:set-detected-os',
+    saveNotes: 'hosts:save-notes'
   },
   groups: {
     list: 'groups:list',
@@ -48,7 +49,8 @@ export const ipcChannels = {
     remove: 'groups:remove',
     move: 'groups:move',
     rename: 'groups:rename',
-    setOrder: 'groups:set-order'
+    setOrder: 'groups:set-order',
+    saveNotes: 'groups:save-notes'
   },
   aws: {
     listProfiles: 'aws:list-profiles',

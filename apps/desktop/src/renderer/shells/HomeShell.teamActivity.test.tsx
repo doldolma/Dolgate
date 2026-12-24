@@ -42,7 +42,7 @@ function home(active: boolean, homeSection: 'logs' | 'hosts') {
   return (
     <HomeShell
       active={active}
-      authState={stub({ status: 'authenticated', session: {}, capabilities: {} })}
+      authState={stub({ status: 'authenticated', session: { user: { id: 'me', email: 'me@example.com' } }, capabilities: {} })}
       offlineLeaseExpiryLabel={null}
       desktopPlatform="darwin"
       homeViewModel={stub({

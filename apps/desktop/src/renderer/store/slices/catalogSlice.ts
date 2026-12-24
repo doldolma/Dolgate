@@ -816,6 +816,35 @@ export function createCatalogSlice(deps: SliceDeps): CatalogSlice {
       }));
       await syncOperationalData(set);
     },
+    saveHostNotes: async (hostId, input) => {
+      const next = await api.hosts.saveNotes(hostId, input);
+      if (!next) {
+        return;
+      }
+      set((state) => ({
+        hosts: sortHosts([
+          ...state.hosts.filter((host) => host.id !== next.id),
+          next,
+        ]),
+      }));
+    },
+    saveGroupNotes: async (path, input, vaultId = PERSONAL_VAULT_ID) => {
+      if (isTeamVaultId(vaultId)) {
+        await api.groups.saveNotes(path, input, vaultId);
+        await reloadAfterTeamGroupWrite();
+        return;
+      }
+      const next = await api.groups.saveNotes(path, input);
+      if (!next) {
+        return;
+      }
+      set((state) => ({
+        groups: sortGroups([
+          ...state.groups.filter((group) => group.id !== next.id),
+          next,
+        ]),
+      }));
+    },
     // 여러 개는 한 번에 지운다. 하나씩 지우면 지울 때마다 메인 왕복·목록 새로 읽기·다시 그리기가 한 바퀴씩 돈다.
     removeHosts: async (hostIds) => {
       await api.hosts.remove(hostIds);

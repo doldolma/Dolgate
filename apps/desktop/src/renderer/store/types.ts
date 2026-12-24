@@ -1,7 +1,7 @@
 import type { StoreApi } from "zustand/vanilla";
 import type { CommandFinishedInfo } from "../lib/command-notification";
 import type { SessionPanelSectionId } from "../lib/session-panel";
-import type { HostDetectedOs, TerminalThemeId } from "@shared";
+import type { HostDetectedOs, NotesInput, TerminalThemeId } from "@shared";
 import type {
   ActivityLogRecord,
   AuthType,
@@ -1045,6 +1045,9 @@ interface AppStateParts {
     hostId: string,
     detectedOs: HostDetectedOs | null,
   ) => Promise<void>;
+  /** 메모를 저장한다(글이나 에이전트 수정 허용, 준 것만). */
+  saveHostNotes: (hostId: string, input: NotesInput) => Promise<void>;
+  saveGroupNotes: (path: string, input: NotesInput, vaultId?: string) => Promise<void>;
   /** 한 번에 지운다(하나여도 배열로). */
   removeHosts: (hostIds: string[]) => Promise<void>;
   openLocalTerminal: (cols: number, rows: number) => Promise<void>;
@@ -1652,6 +1655,8 @@ export type CatalogSlice = Pick<
   | "setHostFavorite"
   | "setHostTerminalTheme"
   | "setHostDetectedOs"
+  | "saveHostNotes"
+  | "saveGroupNotes"
   | "removeHosts"
 >;
 

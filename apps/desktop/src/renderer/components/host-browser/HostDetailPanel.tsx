@@ -71,6 +71,8 @@ import { useTranslation } from 'react-i18next';
 import { getFormatLocale, t } from '../../i18n';
 import { resolveLogMessage } from '../../lib/activity-log-message';
 import { HostBadge } from './HostBadge';
+import { Notes } from './Notes';
+import { SectionCard } from './SectionCard';
 import { TeamNameTag } from '../teams/VaultMark';
 import { MobileMark } from '../teams/AuthorLine';
 import type { AssetTeam } from './AssetLocation';
@@ -88,7 +90,13 @@ interface HostDetailPanelProps {
   active?: boolean;
 }
 
-type DetailTab = 'overview' | 'connection';
+type DetailTab = 'overview' | 'connection' | 'notes';
+
+const DETAIL_TAB_LABELS: Readonly<Record<DetailTab, string>> = {
+  overview: 'Overview',
+  connection: 'Connection',
+  notes: 'Notes',
+};
 
 function formatRelativeTime(value: string): string {
   const timestamp = Date.parse(value);
@@ -1010,26 +1018,6 @@ function EnvVarsSection({ host }: { host: SshHostRecord }) {
   );
 }
 
-function SectionCard({
-  title,
-  action,
-  children,
-}: {
-  title: React.ReactNode;
-  action?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-elevated)] px-[0.9rem] py-[0.7rem]">
-      <div className="mb-[0.4rem] flex items-center justify-between gap-3">
-        <h3 className="text-[0.9rem] font-bold text-[var(--text)]">{title}</h3>
-        {action}
-      </div>
-      {children}
-    </div>
-  );
-}
-
 /**
  * 팀 호스트의 내 자격 증명(후보 C1·C1e) — Host Information 과 같은 카드·줄. 값은 안 보이고 무엇이 들어 있는지만.
  * 비어 있으면 팀 것으로 접속한다는 한 줄과 Add.
@@ -1194,6 +1182,36 @@ function HostStackArt({ className }: { className?: string }) {
   );
 }
 
+/** 지금 보고 있는 그룹(아래 최근 로그의 범위와 같다)의 이름과 메모. */
+function GroupNotes({ hb, path, hostCount }: { hb: HostBrowserModel; path: string; hostCount: number }) {
+  const { t: translate } = useTranslation();
+  const saveGroupNotes = useAppStore((state) => state.saveGroupNotes);
+  const vault = hb.currentVault;
+  const group = (vault?.groups ?? hb.groups).find((entry) => entry.path === path);
+  const id = `${vault?.id ?? ''}/${path}`;
+  return (
+    <div className="flex flex-col gap-[0.7rem] py-[0.9rem]">
+      <div className="flex items-center gap-[0.55rem]">
+        <span className="inline-grid h-[2rem] w-[2rem] shrink-0 place-items-center rounded-[10px] bg-[color-mix(in_srgb,var(--accent-strong)_12%,transparent_88%)] text-[var(--accent-strong)]">
+          <Folder className="h-[1.1rem] w-[1.1rem]" aria-hidden />
+        </span>
+        <h2 className="min-w-0 truncate text-[1rem] font-bold text-[var(--text)]">{getGroupLabel(path)}</h2>
+        <span className="shrink-0 text-[0.8rem] text-[var(--text-soft)]">
+          {translate('notes.hostCount', { count: hostCount })}
+        </span>
+      </div>
+      <Notes
+        key={id}
+        id={id}
+        notes={group?.notes}
+        teamUserId={vault?.kind === 'team' ? (hb.currentUserId ?? null) : undefined}
+        readOnly={hb.isReadOnlyVault(hb.currentVaultId)}
+        onSave={(input) => saveGroupNotes(path, input, vault?.id)}
+      />
+    </div>
+  );
+}
+
 function EmptyDetail({
   hb,
   tmuxPrefixKey,
@@ -1319,13 +1337,17 @@ function EmptyDetail({
 
   return (
     <div className="flex h-full flex-col divide-y divide-[var(--border)] overflow-y-auto px-[0.9rem] pb-[1.3rem]">
-      <div className="flex flex-col items-center gap-[0.7rem] pb-[2rem] pt-[3.2rem] text-center">
-        <HostStackArt className="mb-[0.55rem] w-[8.5rem]" />
-        <strong className="text-[1rem] text-[var(--text)]">{translate('hostDetail.empty.title')}</strong>
-        <p className="max-w-[16rem] text-[0.82rem] leading-[1.5] text-[var(--text-soft)]">
-          {translate('hostDetail.empty.description')}
-        </p>
-      </div>
+      {scope.kind === 'groups' && scope.groupPaths.length === 1 ? (
+        <GroupNotes hb={hb} path={scope.groupPaths[0]} hostCount={scopedHostIdSet?.size ?? 0} />
+      ) : (
+        <div className="flex flex-col items-center gap-[0.7rem] pb-[2rem] pt-[3.2rem] text-center">
+          <HostStackArt className="mb-[0.55rem] w-[8.5rem]" />
+          <strong className="text-[1rem] text-[var(--text)]">{translate('hostDetail.empty.title')}</strong>
+          <p className="max-w-[16rem] text-[0.82rem] leading-[1.5] text-[var(--text-soft)]">
+            {translate('hostDetail.empty.description')}
+          </p>
+        </div>
+      )}
 
       <div className="flex flex-col gap-[0.55rem] py-[1.3rem]">
         <span className="text-[0.76rem] font-bold uppercase tracking-[0.1em] text-[var(--text-soft)]">
@@ -1435,6 +1457,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelPr
   const localDrivesByHostId = useAppStore(
     (state) => state.settings?.rdpDrivesByHostId,
   );
+  const saveHostNotes = useAppStore((state) => state.saveHostNotes);
   const { t: translate } = useTranslation();
   const { selectedHostId, hosts, favoriteHostIdSet } = hb;
   const host = useMemo(
@@ -1580,8 +1603,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelPr
 
       {/* Tabs (underline style) */}
       <div className="flex items-center gap-[1.1rem] border-b border-[var(--border)] px-[0.9rem]">
-        {(['overview', 'connection'] as const).map((tab) => {
-          const label = tab === 'overview' ? 'Overview' : 'Connection';
+        {(['overview', 'connection', 'notes'] as const).map((tab) => {
           const active = activeTab === tab;
           return (
             <button
@@ -1595,7 +1617,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelPr
                   : 'border-transparent text-[var(--text-soft)] hover:text-[var(--text)]',
               )}
             >
-              {label}
+              {DETAIL_TAB_LABELS[tab]}
             </button>
           );
         })}
@@ -1745,6 +1767,16 @@ export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelPr
           </SectionCard>
         ) : null}
 
+        {activeTab === 'notes' ? (
+          <Notes
+            key={host.id}
+            id={host.id}
+            notes={host.notes}
+            teamUserId={hostTeamId ? (hb.currentUserId ?? null) : undefined}
+            readOnly={readOnly}
+            onSave={(input) => saveHostNotes(host.id, input)}
+          />
+        ) : null}
       </div>
       {keyInstallOpen &&
       (isSshHostRecord(host) || isAwsEc2HostRecord(host)) &&

@@ -61,6 +61,7 @@ const activityLogs: ActivityLogRecord[] = [
 function renderEmptyDetail(scope: Partial<HostBrowserModel>) {
   const hb = {
     hosts,
+    groups: [],
     activityLogs,
     selectedHostId: null,
     favoriteHostIdSet: new Set(['h-fav']),

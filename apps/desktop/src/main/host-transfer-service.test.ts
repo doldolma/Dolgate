@@ -374,6 +374,30 @@ describe("Saved Workspace transfer", () => {
     };
   }
 
+  it("carries the text of notes through a file, without who edited them or whether agents may", () => {
+    const notes = {
+      text: "# Web\n- logs: /var/log/app",
+      agentEdit: true,
+      history: [{ time: timestamp, at: 0, was: "old", length: 5, email: "me@example.com" }],
+    };
+    const state = stateWithHosts([{ ...host("host-app", "App"), groupName: "Prod", notes }]);
+    state.data.groups.push({
+      id: "group-prod",
+      name: "Prod",
+      path: "Prod",
+      parentPath: null,
+      notes,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+
+    const file = JSON.stringify(buildDolgateHostBundle(state, { hostIds: ["host-app"], workspaceIds: [] }));
+    expect(file).not.toContain("me@example.com");
+    const plan = buildHostTransferImportPlan(parseDolgateBundle(JSON.parse(file)).bundle, stateWithHosts([]));
+    expect(plan.hosts[0].notes).toEqual({ text: notes.text });
+    expect(plan.groups[0].notes).toEqual({ text: notes.text });
+  });
+
   it("exports a selected Workspace, its existing Host dependencies, and group ancestry", () => {
     const state = stateWithHosts([host("host-app", "App")]);
     state.data.savedWorkspaces.push(workspace("workspace-1"));

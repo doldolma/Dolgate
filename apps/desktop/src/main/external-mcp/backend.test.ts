@@ -31,6 +31,7 @@ it("lists every host kind with the tools it supports and binds the page cursor t
     vaults: {
       getHost: (id: string) => hosts.find((h) => h.id === id),
       listHosts: () => hosts,
+      listScopes: () => [],
       scopeOfHost: () => ({ id: "team" }),
     },
   } as unknown as MainIpcContext);
@@ -351,6 +352,7 @@ it("labels each host with its vault", () => {
     vaults: {
       getHost: (id: string) => hosts.find((h) => h.id === id),
       listHosts: () => hosts,
+      listScopes: () => [],
       scopeOfHost: (id: string) => ({ id: scopes[id] }),
     },
   } as unknown as MainIpcContext);
@@ -1895,6 +1897,7 @@ it("treats saved credentials as the same host but a new address or user as a cha
     authType: "password",
     secretRef: "secret:1",
     updatedAt: "now",
+    notes: { text: "메모" },
     label: "renamed",
   };
   hosts.jump = { ...hosts.jump, secretRef: "secret:2", privateKeyPath: "/k" };

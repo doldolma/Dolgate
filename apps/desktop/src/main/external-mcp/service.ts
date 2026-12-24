@@ -277,6 +277,7 @@ export function status(
       "list_groups",
       "save_group",
       "delete_group",
+      "save_notes",
       "list_snippets",
       "snippet",
     ],

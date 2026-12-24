@@ -3,9 +3,12 @@ import type {
   HostDetectedOs,
   HostDraft,
   HostSecretInput,
+  NotesInput,
+  NotesRecord,
   TerminalThemeId,
 } from "@shared";
 import {
+  editNotes,
   isRdpHostDraft,
   isRdpHostRecord,
   isSshHostDraft,
@@ -17,6 +20,7 @@ import { randomUUID } from "node:crypto";
 import { ipcMain, type WebContents } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import type { MainIpcContext } from "./context";
+import type { ChangeNotes } from "../database";
 import { t } from '../i18n';
 import { PERSONAL_VAULT_ID } from "../vault-catalog";
 import { findCrossVaultReference } from "../vault-references";
@@ -386,6 +390,24 @@ export function hostGroupActions(ctx: MainIpcContext) {
     ctx.emitWorkspaceChanged?.(sender);
     return result;
   };
+  // 메모(Notes). 화면과 MCP 가 같은 함수로 쓴다 — 무엇을 어떻게 바꿀지는 change 가 정한다.
+  const updateHostNotes = (id: string, change: ChangeNotes, sender?: WebContents) => {
+    const record = ctx.vaults.writeHost(id, (hosts) => hosts.updateNotes(id, change));
+    ctx.queueSync();
+    ctx.emitWorkspaceChanged?.(sender);
+    return record;
+  };
+  const updateGroupNotes = (
+    path: string,
+    change: ChangeNotes,
+    vaultId?: string | null,
+    sender?: WebContents,
+  ) => {
+    const record = groupVault(vaultId).groups.updateNotes(path, change);
+    ctx.queueSync();
+    ctx.emitWorkspaceChanged?.(sender);
+    return record;
+  };
   return {
     createHost,
     updateHost,
@@ -395,6 +417,8 @@ export function hostGroupActions(ctx: MainIpcContext) {
     moveGroup,
     renameGroup,
     removeGroup,
+    updateHostNotes,
+    updateGroupNotes,
   };
 }
 
@@ -456,6 +480,29 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
       ctx.emitWorkspaceChanged?.(event?.sender);
       return record;
     },
+  );
+
+  // 화면에서 고친 메모. 고친 사람은 지금 로그인한 계정이다(계정 없이 쓰는 중이면 비워 둔다).
+  const notesFromUser =
+    (input: NotesInput): ChangeNotes =>
+    (notes: NotesRecord | null) => {
+      const user = ctx.authService.getState().session?.user;
+      const by = user ? { userId: user.id, email: user.email } : {};
+      const edited =
+        input.text === undefined ? notes : editNotes(notes, input.text, by, new Date().toISOString());
+      return input.agentEdit === undefined
+        ? edited
+        : { ...(edited ?? { text: "" }), agentEdit: input.agentEdit };
+    };
+
+  ipcMain.handle(ipcChannels.hosts.saveNotes, async (event, id: string, input: NotesInput) =>
+    actions.updateHostNotes(id, notesFromUser(input), event?.sender),
+  );
+
+  ipcMain.handle(
+    ipcChannels.groups.saveNotes,
+    async (event, path: string, input: NotesInput, vaultId?: string | null) =>
+      actions.updateGroupNotes(path, notesFromUser(input), vaultId, event?.sender),
   );
 
   ipcMain.handle(ipcChannels.groups.list, async () => ctx.groups.list());

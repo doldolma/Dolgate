@@ -87,6 +87,42 @@ describe("registerHostsGroupsIpcHandlers", () => {
     expect(ctx.vaults.writeHost).not.toHaveBeenCalled();
   });
 
+  // 화면이 저장한 메모: 고친 사람은 로그인한 계정이고, 에이전트 수정 허용은 이력에 남지 않는다.
+  it("saves notes as the signed-in user, and the agent permission without touching the text", async () => {
+    const ctx = createContext();
+    let notes: any = { text: "a\nb" };
+    const updateNotes = vi.fn((_id: string, change: (current: unknown) => unknown) => {
+      notes = change(notes);
+      return { id: "host-1", notes };
+    });
+    ctx.vaults = { ...ctx.vaults, writeHost: vi.fn((_id: string, write: (hosts: unknown) => unknown) => write({ updateNotes })) };
+    ctx.authService = { getState: () => ({ session: { user: { id: "u1", email: "me@example.com" } } }) };
+    ctx.emitWorkspaceChanged = vi.fn();
+    registerHostsGroupsIpcHandlers(ctx);
+    const saveNotes = getRegisteredHandler(ipcChannels.hosts.saveNotes);
+
+    await saveNotes({ sender: "window" }, "host-1", { text: "a\nc" });
+    expect(notes).toEqual({
+      text: "a\nc",
+      history: [{ time: expect.any(String), at: 2, was: "b", length: 1, userId: "u1", email: "me@example.com" }],
+    });
+    expect(ctx.queueSync).toHaveBeenCalled();
+    expect(ctx.emitWorkspaceChanged).toHaveBeenCalledWith("window");
+
+    await saveNotes({}, "host-1", { agentEdit: true });
+    expect(notes).toMatchObject({ text: "a\nc", agentEdit: true });
+    expect(notes.history).toHaveLength(1);
+
+    // 계정 없이 쓰는 중이면 이름 없이 남긴다. 그룹은 볼트까지 고른다.
+    ctx.authService = { getState: () => ({ status: "local-only" }) };
+    const updateGroup = vi.fn((_path: string, change: (current: unknown) => unknown) => ({ path: "Prod", notes: change(null) }));
+    ctx.vaults = { ...ctx.vaults, getScope: vi.fn(() => ({ groups: { updateNotes: updateGroup } })) };
+    await expect(
+      getRegisteredHandler(ipcChannels.groups.saveNotes)({}, "Prod", { text: "x" }, "team-1"),
+    ).resolves.toEqual({ path: "Prod", notes: { text: "x", history: [{ time: expect.any(String), at: 0, was: "", length: 1 }] } });
+    expect(ctx.vaults.getScope).toHaveBeenCalledWith("team-1");
+  });
+
   it("creates a host in a team vault and keeps its password in that team", async () => {
     const ctx = createContext();
     const teamScope = {

@@ -1,5 +1,5 @@
 {
-  "instructions": "Dolgate runs non-interactive SSH commands and SFTP transfers on the user's saved hosts, and edits the hosts, groups, snippets and port forwards saved in it. Check get_status first; if not ready, do what nextStep says. Find the host with list_hosts (vault tells personal and team hosts apart) and use its hostId; ask the user if it is ambiguous. Commands do not share shell state. Give each intent a new requestId. After a lost response call get_operation with that requestId, and reuse it for any retry; never repeat an unknown or expired outcome on your own. Poll an operation that has not finished with get_operation, with backoff. In waiting_auth Dolgate is asking the user in its own window: tell them what nextStep says; it continues by itself. If a result says truncated, narrow the output with head, tail or grep and run again. When connecting fails, failure gives the cause (code), the stage and whether to retry (later, credentials, user, settings or no). Changes to saved data sync to the user's other devices and deletions cannot be undone, so be sure the user wants them. The user decides which hosts agents may use or change: host_blocked, connection_denied and host_restricted are their answers, so do not work around them.",
+  "instructions": "Dolgate runs non-interactive SSH commands and SFTP transfers on the user's saved hosts, and edits the hosts, groups, snippets and port forwards saved in it. Check get_status first; if not ready, do what nextStep says. Find the host with list_hosts (vault tells personal and team hosts apart) and use its hostId; ask the user if it is ambiguous. Before working on a host, read its notes with get_host and heed them. Commands do not share shell state. Give each intent a new requestId. After a lost response call get_operation with that requestId, and reuse it for any retry; never repeat an unknown or expired outcome on your own. Poll an operation that has not finished with get_operation, with backoff. In waiting_auth Dolgate is asking the user in its own window: tell them what nextStep says; it continues by itself. If a result says truncated, narrow the output with head, tail or grep and run again. When connecting fails, failure gives the cause (code), the stage and whether to retry (later, credentials, user, settings or no). Changes to saved data sync to the user's other devices and deletions cannot be undone, so be sure the user wants them. Notes are the exception: canEdit true means the user has already approved your edits. Keep them to the essentials: at the end of a task, without asking, use save_notes to correct what is wrong in them and to add only what the next agent would get wrong without knowing it. Most tasks need no edit. Never put passwords or logs in notes. The user decides which hosts agents may use or change: host_blocked, connection_denied and host_restricted are their answers, so do not work around them.",
   "tools": [
     {
       "name": "get_status",
@@ -19,7 +19,7 @@
     },
     {
       "name": "list_hosts",
-      "description": "Search hosts saved in Dolgate. capabilities lists the tools that work on each host. Hosts the user blocked for agents are not listed; access:\"ask\" means Dolgate asks the user each time an agent connects. address and group are called hostname and groupName in get_host and save_host.",
+      "description": "Search hosts saved in Dolgate. capabilities lists the tools that work on each host. Hosts the user blocked for agents are not listed; access:\"ask\" means Dolgate asks the user each time an agent connects. hasNotes:true means get_host has notes to read. address and group are called hostname and groupName in get_host and save_host.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -58,7 +58,7 @@
     },
     {
       "name": "get_host",
-      "description": "Read one saved host in the shape save_host takes. Secrets are never shown: credentials gives the credentialId in use and says only whether a password, private key, passphrase or certificate is saved.",
+      "description": "Read one saved host in the shape save_host takes, with the notes the user and agents keep on it and on the groups above it (nearest first). canEdit says whether save_notes may change them. Secrets are never shown: credentials gives the credentialId in use and says only whether a password, private key, passphrase or certificate is saved.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -757,7 +757,7 @@
     },
     {
       "name": "list_groups",
-      "description": "List host groups by path (for example prod/web) in each vault. Groups the user blocked for agents are not listed; access:\"ask\" marks groups whose hosts ask before each connection.",
+      "description": "List host groups by path (for example prod/web) in each vault. Groups the user blocked for agents are not listed; access:\"ask\" marks groups whose hosts ask before each connection. hasNotes:true marks groups with notes; get_host of a host inside returns them.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -852,6 +852,53 @@
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "save_notes",
+      "description": "Add to the notes of one host or group, or correct a part of them. Works only where get_host shows canEdit true, which is the user's approval: do not ask again. The user and other agents read them, so keep them short: correct what is wrong, and add only what someone would get wrong without knowing it, such as what must not be restarted, how it is deployed, or logs that are not where one would look. Leave out what is quick to look up, such as versions, sizes, running processes and settings, and what you did in this task. Put what holds for every host of a group in the group's notes. No passwords, keys, logs, momentary values or guesses. Syncs to the user's other devices. New requestId per intent, the same one to retry; poll get_operation until it ends.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hostId": {
+            "type": "string",
+            "description": "Host whose notes to change. Give this or path."
+          },
+          "vaultId": {
+            "type": "string",
+            "description": "Vault of path: personal (default), or a team's vaultId."
+          },
+          "path": {
+            "type": "string",
+            "description": "Group path whose notes to change, for example prod/web."
+          },
+          "append": {
+            "type": "string",
+            "description": "Markdown to add on a new line at the end. Give this, or oldText and newText."
+          },
+          "oldText": {
+            "type": "string",
+            "description": "Part to replace, exactly as get_host shows it. It must occur once."
+          },
+          "newText": {
+            "type": "string",
+            "description": "What replaces oldText; empty removes it."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "Your ID for this intent; the same one to retry."
+          }
+        },
+        "required": [
+          "requestId"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
         "idempotentHint": false,
         "openWorldHint": false
       }

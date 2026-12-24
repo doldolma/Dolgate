@@ -66,6 +66,7 @@ import {
   normalizeAiTokenLimit,
   normalizeHostEnvVars,
   normalizeJumpHostIds,
+  normalizeNotes,
   normalizeSavedWorkspaceRecord,
   normalizeSftpBrowserColumnWidths,
   normalizeTeamRole,
@@ -1135,6 +1136,13 @@ function normalizeStoredHostStartupCommand(value: unknown): HostStartupCommand |
 }
 
 export function normalizeHostRecord(value: unknown): HostRecord | null {
+  const record = normalizeHostFields(value);
+  // 메모는 종류를 가리지 않는다 — 종류마다의 필드 목록에 하나씩 넣지 않고 여기서 붙인다.
+  const notes = record && normalizeNotes((value as { notes?: unknown }).notes);
+  return record && notes ? { ...record, notes } : record;
+}
+
+function normalizeHostFields(value: unknown): HostRecord | null {
   if (!isObject(value) || typeof value.id !== 'string' || typeof value.label !== 'string') {
     return null;
   }

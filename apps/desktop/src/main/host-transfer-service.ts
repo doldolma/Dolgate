@@ -3,7 +3,9 @@ import {
   isKnownHostKind,
   normalizeGroupPath,
   normalizeJumpHostIds,
+  normalizeNotes,
   normalizeSavedWorkspaceRecord,
+  portableNotes,
   projectSecretMetadata,
   type AwsProfileMetadataRecord,
   type DnsOverrideRecord,
@@ -135,6 +137,7 @@ function parseGroup(value: unknown): GroupRecord {
     parentPath: normalizeGroupPath(
       typeof value.parentPath === "string" ? value.parentPath : null,
     ),
+    notes: normalizeNotes(value.notes),
     createdAt: requireString(value.createdAt, "transfer.field.groupCreatedAt"),
     updatedAt: requireString(value.updatedAt, "transfer.field.groupUpdatedAt"),
   };
@@ -918,8 +921,8 @@ export function buildDolgateHostBundle(
     exportedAt: new Date().toISOString(),
     rootHostIds,
     rootWorkspaceIds,
-    groups,
-    hosts,
+    groups: groups.map((group) => ({ ...group, notes: portableNotes(group.notes) })),
+    hosts: hosts.map((host) => ({ ...host, notes: portableNotes(host.notes) })),
     workspaces: selectedWorkspaces,
     secrets,
     knownHosts,

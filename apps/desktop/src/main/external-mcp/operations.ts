@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { MAX_NOTES_LENGTH } from "@shared";
 import { atomic } from "./registration";
 export const hash = (...parts: unknown[]) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -64,6 +65,10 @@ export interface Args {
   hostIds?: string[];
   /** delete_group: 안의 것을 위로 올릴지(reparent-descendants, 기본) 함께 지울지(delete-subtree). */
   mode?: string;
+  /** save_notes: 끝에 덧붙일 글, 또는 바꿀 부분(oldText)과 그 자리에 넣을 글(newText). */
+  append?: string;
+  oldText?: string;
+  newText?: string;
   /** 저장할 내용(포트포워딩 규칙·호스트·스니펫). 준 필드만 바꾼다. */
   rule?: Record<string, unknown>;
   host?: Record<string, unknown>;
@@ -165,6 +170,7 @@ const dataTools: Record<string, { keys: string[]; actions?: string[] }> = {
   delete_host: { keys: ["hostIds"] },
   save_group: { keys: ["vaultId", "path", "newPath"] },
   delete_group: { keys: ["vaultId", "path", "mode"] },
+  save_notes: { keys: ["hostId", "vaultId", "path", "append", "oldText", "newText"] },
   snippet: {
     keys: ["action", "snippetId", "vaultId", "snippet"],
     actions: ["save", "delete"],
@@ -219,7 +225,8 @@ function argumentProblem(k: string, v: unknown, actions?: readonly string[]) {
     return Array.isArray(v) && v.length >= 1 && v.length <= 100 && !v.some((id) => badText(id))
       ? undefined
       : "must be a list of 1 to 100 hostIds.";
-  const max = k === "command" ? 65536 : 4096;
+  if (k === "newText" && v === "") return undefined; // 그 부분을 지운다.
+  const max = k === "command" ? 65536 : ["append", "oldText", "newText"].includes(k) ? MAX_NOTES_LENGTH : 4096;
   return badText(v, max) ? `must be a non-empty string of at most ${max} characters.` : undefined;
 }
 export function validate(name: string, a: Args) {
@@ -268,6 +275,12 @@ export function validate(name: string, a: Args) {
     if (name === "delete_host") need("hostIds");
     if (name === "save_group") need("newPath");
     if (name === "delete_group") need("path");
+    if (name === "save_notes") {
+      if (!!a.hostId === !!a.path) throw badArgument("Give exactly one of hostId and path.");
+      const replaces = a.oldText !== undefined && a.newText !== undefined;
+      if (replaces === (a.append !== undefined) || (!replaces && (a.oldText ?? a.newText) !== undefined))
+        throw badArgument("Give either append, or oldText and newText.");
+    }
     if (name === "snippet") need(a.action === "save" ? "snippet" : "snippetId");
     return;
   }

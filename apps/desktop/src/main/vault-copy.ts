@@ -5,6 +5,7 @@ import {
   isGroupWithinPath,
   normalizeGroupPath,
   normalizeJumpHostIds,
+  portableNotes,
   projectSecretMetadata,
   type DnsOverrideRecord,
   type GroupRecord,
@@ -455,6 +456,7 @@ export function planVaultCopy(
       path,
       parentPath: getParentGroupPath(path),
       sortRank: sourceGroupByNewPath.get(path)?.sortRank ?? null,
+      notes: portableNotes(sourceGroupByNewPath.get(path)?.notes),
       createdAt: now,
       updatedAt: now,
     }));

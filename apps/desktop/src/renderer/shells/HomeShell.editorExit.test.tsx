@@ -89,7 +89,7 @@ function renderHome(openEditHostDrawer = vi.fn(), closeHostDrawer = vi.fn()) {
   render(
     <HomeShell
       active
-      authState={stub({ status: 'authenticated', session: {}, capabilities: {} })}
+      authState={stub({ status: 'authenticated', session: { user: { id: 'me', email: 'me@example.com' } }, capabilities: {} })}
       offlineLeaseExpiryLabel={null}
       desktopPlatform="darwin"
       homeViewModel={homeViewModel}

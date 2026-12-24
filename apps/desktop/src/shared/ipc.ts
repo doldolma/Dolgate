@@ -77,6 +77,7 @@ import type {
   HostContainerLogSearchResult,
   HostContainerStatsSample,
   HostDetectedOs,
+  NotesInput,
   HostRecord,
   TerminalThemeId,
   ContainerConnectionProgressEvent,
@@ -1820,6 +1821,8 @@ export interface DesktopApi {
       id: string,
       detectedOs: HostDetectedOs | null,
     ) => Promise<HostRecord | null>;
+    /** 메모를 저장한다(준 것만). 누가 언제 고쳤는지는 메인이 남긴다. */
+    saveNotes: (id: string, input: NotesInput) => Promise<HostRecord | null>;
   };
   /**
    * 개인 볼트의 그룹(list). 쓰기는 마지막 인자 vaultId 로 볼트를 고른다 — 없으면 개인, 팀 ID 면 그 팀 볼트
@@ -1844,6 +1847,8 @@ export interface DesktopApi {
       assignments: Array<{ id: string; sortRank: number }>,
       vaultId?: string | null,
     ) => Promise<GroupRecord[]>;
+    /** 그룹의 메모를 저장한다(준 것만). */
+    saveNotes: (path: string, input: NotesInput, vaultId?: string | null) => Promise<GroupRecord | null>;
   };
   aws: {
     /** vaultId 는 볼 볼트다. 없으면 개인, 팀 ID 면 그 팀 볼트(이 기기에 없는 팀이면 빈 목록). */

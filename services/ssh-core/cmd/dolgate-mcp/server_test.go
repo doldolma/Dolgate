@@ -133,7 +133,7 @@ func toolText(t *testing.T, message map[string]any) (map[string]any, bool) {
 func TestCatalog(t *testing.T) {
 	tools := testCatalog(t)
 	want := []string{"get_status", "list_hosts", "get_host", "run_command", "list_files", "upload_file", "download_file", "get_operation", "cancel_operation",
-		"list_port_forwards", "port_forward", "save_host", "delete_host", "list_credentials", "list_groups", "save_group", "delete_group", "list_snippets", "snippet"}
+		"list_port_forwards", "port_forward", "save_host", "delete_host", "list_credentials", "list_groups", "save_group", "delete_group", "save_notes", "list_snippets", "snippet"}
 	if !reflect.DeepEqual(tools.names, want) {
 		t.Fatalf("tools = %v", tools.names)
 	}
@@ -204,7 +204,8 @@ func TestAnnotations(t *testing.T) {
 	}
 	readOnly := []string{"get_status", "list_hosts", "get_host", "list_files", "get_operation", "list_port_forwards", "list_credentials", "list_groups", "list_snippets"}
 	// Tools that only add something: they never overwrite, delete or stop.
-	additive := []string{"upload_file", "download_file"}
+	// What save_notes replaces stays in the notes' history, where the user can restore it.
+	additive := []string{"upload_file", "download_file", "save_notes"}
 	// Tools that reach a remote host. The others stay in Dolgate's saved data.
 	remote := []string{"run_command", "list_files", "upload_file", "download_file", "cancel_operation", "port_forward"}
 	for _, tool := range list {
@@ -349,7 +350,7 @@ func TestMessages(t *testing.T) {
 			t.Errorf("id %s: %v", id, found[id])
 		}
 	}
-	if tools := found["7"]["result"].(map[string]any)["tools"].([]any); len(tools) != 19 {
+	if tools := found["7"]["result"].(map[string]any)["tools"].([]any); len(tools) != 20 {
 		t.Errorf("tools/list returned %d tools", len(tools))
 	}
 	if value, isError := toolText(t, found["8"]); isError || value["ready"] != true {

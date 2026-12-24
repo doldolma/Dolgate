@@ -32,6 +32,7 @@ import {
   isVncHostDraft,
   isVncHostRecord,
   isWarpgateSshHostDraft,
+  materializeImplicitHostGroups,
   moveGroupIn,
   normalizeAiBaseUrl,
   normalizeAiTokenLimit,
@@ -85,6 +86,7 @@ import type {
   KnownHostTrustInput,
   ManagedAwsProfileKind,
   ManagedAwsProfilePayload,
+  NotesRecord,
   PortForwardDraft,
   PortForwardRuleRecord,
   SecretMetadataRecord,
@@ -1055,6 +1057,15 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/** 지금 저장된 메모로 새 메모를 만든다(그대로 돌려주면 쓰지 않는다). */
+export type ChangeNotes = (notes: NotesRecord | null) => NotesRecord | null;
+
+function withNotes<T extends HostRecord | GroupRecord>(record: T, change: ChangeNotes): T {
+  const current = record.notes ?? null;
+  const notes = change(current);
+  return notes === current ? record : { ...record, notes, updatedAt: nowIso() };
+}
+
 export class HostRepository {
   constructor(private readonly root: VaultRoot = PERSONAL_VAULT_ROOT) {}
 
@@ -1082,6 +1093,8 @@ export class HostRepository {
     }
 
     const record = toHostRecord(id, draft, secretRef ?? null, nowIso(), current);
+    // 메모는 폼을 거치지 않는다 — 호스트를 고쳐도 그대로 둔다.
+    if (current.notes) record.notes = current.notes;
     stateStorage.updateState((state) => {
       this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => (entry.id === id ? record : entry));
     });
@@ -1155,6 +1168,22 @@ export class HostRepository {
           return entry;
         }
         nextRecord = { ...entry, favorite: favorite ? true : null, updatedAt: nowIso() };
+        return nextRecord;
+      });
+    });
+    return nextRecord;
+  }
+
+  /** 메모를 바꾼다. 호스트 폼을 거치지 않는 값이라 좁은 setter 로 둔다(setFavorite 과 같은 이유). */
+  updateNotes(id: string, change: ChangeNotes): HostRecord | null {
+    let nextRecord: HostRecord | null = null;
+    stateStorage.updateState((state) => {
+      const data = this.root.edit(state);
+      data.hosts = data.hosts.map((entry) => {
+        if (entry.id !== id) {
+          return entry;
+        }
+        nextRecord = withNotes(entry, change);
         return nextRecord;
       });
     });
@@ -1611,6 +1640,26 @@ export class GroupRepository {
       });
     });
     return this.root.data(nextState).groups;
+  }
+
+  /** 그룹의 메모를 바꾼다(HostRepository.updateNotes 와 같다). 그런 그룹이 없으면 null. */
+  updateNotes(targetPath: string, change: ChangeNotes): GroupRecord | null {
+    let nextRecord: GroupRecord | null = null;
+    stateStorage.updateState((state) => {
+      const data = this.root.edit(state);
+      // 호스트의 그룹 경로로만 있는 그룹이면 동기화가 만드는 것과 같은 id 의 레코드를 만든다.
+      const groups = data.groups.some((record) => record.path === targetPath)
+        ? data.groups
+        : materializeImplicitHostGroups(data.groups, data.hosts, targetPath);
+      data.groups = groups.map((record) => {
+        if (record.path !== targetPath) {
+          return record;
+        }
+        nextRecord = withNotes(record, change);
+        return nextRecord;
+      });
+    });
+    return nextRecord;
   }
 
   replaceAll(records: GroupRecord[]): void {

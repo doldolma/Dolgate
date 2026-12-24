@@ -116,9 +116,9 @@ export function HomeShell({
   const { t: translate } = useTranslation();
   const settingsViewModel = useSettingsViewModel();
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
-  const [detailTab, setDetailTab] = useState<"overview" | "connection">(
-    "overview",
-  );
+  const [detailTab, setDetailTab] = useState<
+    "overview" | "connection" | "notes"
+  >("overview");
   const [isAwsImportOpen, setIsAwsImportOpen] = useState(false);
   const [isDolgateImportOpen, setIsDolgateImportOpen] = useState(false);
   const [exportAssets, setExportAssets] = useState<HomeAssetRef[] | null>(null);
@@ -1223,6 +1223,7 @@ export function HomeShell({
             onSelectSection={homeViewModel.openHomeSection}
             detailTab={detailTab}
             onDetailTabChange={setDetailTab}
+            currentUserId={authState.session?.user.id ?? null}
             onOpenReplay={openSessionReplay}
             onGenerateAndInstallSshKey={handleGenerateAndInstallSshKey}
             onInstallSshPublicKey={settingsViewModel.installSshPublicKey}

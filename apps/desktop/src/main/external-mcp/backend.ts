@@ -3,9 +3,11 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import {
+  normalizeGroupPath,
   normalizeJumpHostIds,
   isAwsEc2WindowsPlatform,
   getAwsEc2HostSshPort,
+  getParentGroupPath,
   classifyReconnect,
   findTailnetTarget,
   getConnectionFailureReason,
@@ -717,7 +719,7 @@ function awsDiagnosticOf(error: unknown) {
 }
 /**
  * 호스트가 바뀌었는지 볼 때 쓰는 값: 어디에 누구로 붙는지(주소·포트·사용자·경유·전송 방식 등). 보이는 것(이름·태그·
- * 그룹 등)과 인증 방법·저장한 비밀은 뺀다 — 연결 화면은 사람이 넣은 비밀번호로 로그인하면 그것을 호스트에 저장하고
+ * 그룹·메모 등)과 인증 방법·저장한 비밀은 뺀다 — 연결 화면은 사람이 넣은 비밀번호로 로그인하면 그것을 호스트에 저장하고
  * 인증 방식을 바꾸는데, 그래도 같은 호스트다(넣으면 사람이 MCP 연결을 마치자마자 "호스트가 바뀜" 으로 끊긴다).
  */
 function routeOf(record: HostRecord) {
@@ -730,6 +732,7 @@ function routeOf(record: HostRecord) {
     "tags",
     "groupName",
     "label",
+    "notes",
     "terminalThemeId",
     "secretRef",
     "authType",
@@ -904,6 +907,18 @@ export class DesktopBackend implements Backend {
     );
     // 막은 호스트는 에이전트에게 없는 것처럼 뺀다. 매번 확인 호스트는 연결할 때 사용자에게 묻는다고 알린다.
     const access = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list());
+    // 읽을 메모가 있는 그룹 — 그 안의 호스트에도 메모가 있다고 알린다(get_host 가 함께 돌려준다).
+    const noted = new Set<string>();
+    for (const scope of this.ctx.vaults.listScopes())
+      for (const group of scope.groups.list())
+        if (group.notes?.text && access.group(scope.id, group.path).access !== "block")
+          noted.add(scope.id + "\0" + group.path);
+    const hasNotes = (host: HostRecord, vaultId: string) => {
+      if (host.notes?.text) return true;
+      for (let path = normalizeGroupPath(host.groupName); path; path = getParentGroupPath(path))
+        if (noted.has(vaultId + "\0" + path)) return true;
+      return false;
+    };
     const rows = this.ctx.vaults
       .listHosts()
       .filter((h) => access.host(h.id).access !== "block")
@@ -966,6 +981,7 @@ export class DesktopBackend implements Backend {
             "save_host",
           ],
           ...(access.host(h.id).access === "ask" ? { access: "ask" } : {}),
+          ...(hasNotes(h, scope) ? { hasNotes: true } : {}),
           ...info,
         };
       })

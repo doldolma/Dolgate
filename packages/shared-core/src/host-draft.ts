@@ -16,8 +16,8 @@ export function isHostAuthType(value: unknown): value is AuthType {
   return typeof value === 'string' && (HOST_AUTH_TYPES as readonly string[]).includes(value);
 }
 
-/** 레코드에만 있는 값 — 입력이 아니다(id·시각, 전용 설정 함수로만 바뀌는 즐겨찾기·감지한 OS). */
-const RECORD_ONLY_KEYS = ['id', 'createdAt', 'updatedAt', 'favorite', 'detectedOs'] as const;
+/** 레코드에만 있는 값 — 입력이 아니다(id·시각, 전용 설정 함수로만 바뀌는 즐겨찾기·감지한 OS·메모). */
+const RECORD_ONLY_KEYS = ['id', 'createdAt', 'updatedAt', 'favorite', 'detectedOs', 'notes'] as const;
 
 /**
  * 저장된 호스트를 수정용 입력으로 바꾼다. 레코드에만 있는 값만 빼고 나머지는 그대로 옮긴다.

@@ -353,6 +353,30 @@ describe("planVaultCopy", () => {
     });
   });
 
+  it("copies and exports only the current text of notes — no edit history, no agent permission", () => {
+    const notes = {
+      text: "now",
+      agentEdit: true,
+      history: [{ time: at, at: 0, was: "before", length: 3, email: "me@example.com" }],
+    };
+    const source = emptyVault();
+    source.data.groups.push({ ...group("Prod"), notes }, group("Prod/Web"));
+    source.data.hosts.push(sshHost("web", "Prod/Web", { notes }), sshHost("api", "Prod"));
+
+    const plan = planVaultCopy(source, emptyVault(), { kind: "groups", groupPaths: ["Prod"] }, {
+      targetGroupPath: null,
+      targetIsTeam: true,
+      now: NOW,
+      newId: () => `new-${Math.random()}`,
+    });
+
+    expect(plan.groups.map((record) => record.notes)).toEqual([{ text: "now" }, undefined]);
+    expect(plan.hosts.map((host) => [host.label, host.notes]).sort()).toEqual([
+      ["api", undefined],
+      ["web", { text: "now" }],
+    ]);
+  });
+
   it("copies several groups at once, each under its own name, and a group picked with its parent once", () => {
     const source = personalSource();
     source.data.groups.push(group("Lab"), group("Lab/Web"));

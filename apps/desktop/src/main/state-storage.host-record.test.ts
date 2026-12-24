@@ -66,6 +66,19 @@ const STORED_BY_KIND: Record<string, Record<string, unknown>> = {
   vnc: { ...BASE, kind: 'vnc', hostname: 'vnc.example.com' },
 };
 
+describe('normalizeHostRecord 의 메모 보존', () => {
+  const notes = {
+    text: '새 메모',
+    agentEdit: true,
+    history: [{ time: '2026-12-01T00:00:00.000Z', at: 0, was: '옛', length: 1, agent: 'Codex' }],
+  };
+
+  it.each(Object.keys(STORED_BY_KIND))('%s 레코드의 메모와 이력이 디스크 리로드에서 살아남는다', (kind) => {
+    expect(normalizeHostRecord({ ...STORED_BY_KIND[kind], notes })?.notes).toEqual(notes);
+    expect(normalizeHostRecord(STORED_BY_KIND[kind])).not.toHaveProperty('notes');
+  });
+});
+
 describe('normalizeHostRecord 의 detectedOs 보존', () => {
   it.each(Object.keys(STORED_BY_KIND))(
     '%s 레코드의 detectedOs 가 디스크 리로드에서 살아남는다',

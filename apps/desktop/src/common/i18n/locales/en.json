@@ -1992,6 +1992,18 @@
     },
     "switchAccount": "Sign in with a different account (sign out)"
   },
+  "notes": {
+    "edit": "Edit",
+    "empty": "No notes yet.",
+    "history": "History",
+    "restore": "Restore the version before this edit",
+    "agentEdit": "Allow agents to edit",
+    "agentEditHint": "When off, agents can only read.",
+    "tooLong": "Notes can be up to {{max}} characters. This one has {{length}}.",
+    "saveFailed": "Could not save the notes.",
+    "hostCount": "{{count}} host",
+    "hostCount_other": "{{count}} hosts"
+  },
   "hostDetail": {
     "missingHost": "Missing host",
     "ago": {
@@ -4607,6 +4619,7 @@
       "delete_host": "Delete host",
       "save_group": "Save group",
       "delete_group": "Delete group",
+      "save_notes": "Save notes",
       "snippet_save": "Save snippet",
       "snippet_delete": "Delete snippet"
     },
@@ -4864,7 +4877,8 @@
         "containerRuntime": "Container runtime",
         "networkName": "Network",
         "devicePath": "Device Path",
-        "baudRate": "Baud Rate"
+        "baudRate": "Baud Rate",
+        "notes": "Notes"
       }
     }
   }

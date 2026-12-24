@@ -4,6 +4,7 @@ import {
   isTransientConnectionFailure,
 } from './connection-failure';
 import type { HostDetectedOs } from './host-os';
+import type { NotesRecord } from './notes';
 
 export type AuthType =
   | 'password'
@@ -215,6 +216,8 @@ interface HostBaseRecord {
    * 호스트를 편집할 때마다 날아간다.
    */
   detectedOs?: HostDetectedOs | null;
+  /** 메모(Notes). favorite 처럼 폼을 거치지 않고 전용 setter 로만 바뀐다. */
+  notes?: NotesRecord | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1205,6 +1208,8 @@ export interface GroupRecord {
    * 섞여 들어와도 목록이 흐트러지지 않는다.
    */
   sortRank?: number | null;
+  /** 메모(Notes). 이름을 바꾸거나 옮겨도 따라간다. */
+  notes?: NotesRecord | null;
   createdAt: string;
   updatedAt: string;
 }

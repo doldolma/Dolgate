@@ -382,6 +382,7 @@ describe("호스트·그룹 도구", () => {
     };
     const scope = {
       id: "personal",
+      groups: { list: () => [] },
       secretMetadata: {
         getBySecretRef: (ref: string) => metadata[ref] ?? null,
         list: () => Object.values(metadata),

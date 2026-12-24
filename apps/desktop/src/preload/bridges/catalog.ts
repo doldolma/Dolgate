@@ -5,6 +5,7 @@ import type {
   HostDetectedOs,
   HostDraft,
   HostSecretInput,
+  NotesInput,
   TerminalThemeId,
 } from "@shared";
 import { ipcChannels } from "../../common/ipc-channels";
@@ -29,6 +30,8 @@ export function buildHostsBridge(
       ipcRenderer.invoke(ipcChannels.hosts.setTerminalTheme, id, terminalThemeId),
     setDetectedOs: (id: string, detectedOs: HostDetectedOs | null) =>
       ipcRenderer.invoke(ipcChannels.hosts.setDetectedOs, id, detectedOs),
+    saveNotes: (id: string, input: NotesInput) =>
+      ipcRenderer.invoke(ipcChannels.hosts.saveNotes, id, input),
   };
 }
 
@@ -58,6 +61,8 @@ export function buildGroupsBridge(
       vaultId
         ? ipcRenderer.invoke(ipcChannels.groups.setOrder, assignments, vaultId)
         : ipcRenderer.invoke(ipcChannels.groups.setOrder, assignments),
+    saveNotes: (path: string, input: NotesInput, vaultId?: string | null) =>
+      ipcRenderer.invoke(ipcChannels.groups.saveNotes, path, input, vaultId),
   };
 }
 
