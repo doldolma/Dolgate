@@ -49,6 +49,11 @@ interface HostEntry {
 
 const transfers = new Set(["upload_file", "download_file"]);
 
+// 모든 줄이 같은 칸을 쓴다: 상태 · 호스트 · 작업 · 에이전트 · 시간. 펼쳐 둔 줄도 첫 줄을 여기에 맞춰, 에이전트와 시간이
+// 접은 줄과 같은 자리(오른쪽)에 온다. 상태와 시간은 글자 폭이 줄마다 달라 최소 너비를 둔다 — 없으면 옆 칸이 밀린다.
+const columns =
+  "grid w-full grid-cols-[minmax(5rem,auto)_minmax(3rem,8rem)_minmax(0,1fr)_minmax(0,9rem)_minmax(4rem,auto)] items-center gap-3 text-xs text-[var(--text-soft)]";
+
 // 이유가 상태와 같은 말이면 두 번 쓰지 않는다(취소됨 · 취소됨).
 function showsReason(row: McpRow) {
   return (
@@ -265,7 +270,7 @@ export function McpTabs({ active = true }: { active?: boolean }) {
     !row.done ||
     ((row.state === "failed" || row.state === "unknown") && !!failureOf(row));
   const statusBadge = (row: McpRow) => (
-    <McpBadge tone={jobTone(row.state)}>
+    <McpBadge tone={jobTone(row.state)} className="justify-self-start">
       {translate("mcp.status." + row.state, { defaultValue: row.state })}
     </McpBadge>
   );
@@ -276,24 +281,31 @@ export function McpTabs({ active = true }: { active?: boolean }) {
     });
   const operation = (row: McpRow) =>
     translate("mcp.operation." + row.name, { defaultValue: row.name });
-  // 한 줄로 접힌 작업에 보이는 것: 명령(0 이 아닌 종료 코드) 또는 경로와 작업·크기.
-  const summaryText = (row: McpRow) => {
+  // 한 줄로 접힌 작업에 보이는 것: 명령(0 이 아닌 종료 코드) 또는 경로와 작업·크기. 명령과 경로만 고정폭 글꼴로 쓴다 —
+  // 작업 이름까지 고정폭이면 Windows 에서 한글이 거친 글꼴로 나온다.
+  const summary = (row: McpRow) => {
+    const code = (text: string) => <span className="font-mono">{text}</span>;
     if (row.command)
       return (
-        "$ " +
-        row.command +
-        (row.exitCode
-          ? " · " + translate("mcp.activity.exitCode", { code: row.exitCode })
-          : "")
+        <>
+          {code("$ " + row.command)}
+          {row.exitCode
+            ? " · " + translate("mcp.activity.exitCode", { code: row.exitCode })
+            : null}
+        </>
       );
     const size = row.total ?? row.bytes;
     return (
-      [row.subject ?? row.remotePath, operation(row)].filter(Boolean).join(" ") +
-      // 저장은 새로 만든 것인지 고친 것인지 붙인다(지우기는 작업 이름이 이미 말한다).
-      (row.change && row.change !== "delete"
-        ? " · " + translate("mcp.change.kind." + row.change)
-        : "") +
-      (size ? " · " + formatFileSize(size) : "")
+      <>
+        {row.subject ?? (row.remotePath ? code(row.remotePath) : null)}
+        {row.subject || row.remotePath ? " " : null}
+        {operation(row) +
+          // 저장은 새로 만든 것인지 고친 것인지 붙인다(지우기는 작업 이름이 이미 말한다).
+          (row.change && row.change !== "delete"
+            ? " · " + translate("mcp.change.kind." + row.change)
+            : "") +
+          (size ? " · " + formatFileSize(size) : "")}
+      </>
     );
   };
   // 바꾼 칸 하나의 값: 만들면 넣은 값, 지우면 있던 값, 고치면 전 → 후. 비밀값은 값 없이 넣음·바꿈만.
@@ -308,28 +320,29 @@ export function McpTabs({ active = true }: { active?: boolean }) {
     return (change.before ?? none) + " → " + (change.after ?? none);
   };
 
-  // 상태·호스트·에이전트·작업·시간과 이유·종료 코드·걸린 시간, 진행 중이면 중지. 한 줄로 접은 작업을 펼쳤을 때는
-  // 그 줄에 이미 있는 상태·호스트·에이전트·시간을 다시 적지 않는다(compact). 확인되지 않은 위치의 에이전트만 다시 적는다 —
-  // 접은 줄에는 주의 아이콘뿐이다.
-  const meta = (row: McpRow, compact = false) => (
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-soft)]">
-      {compact ? (
-        describeMcpAgent(row.program).unverified ? (
-          <McpAgentName agentKey={row.program} />
-        ) : null
-      ) : (
-        <>
-          {statusBadge(row)}
-          <strong className="text-[0.82rem] text-[var(--text)]">
-            {row.label}
-          </strong>
-          <span className="inline-flex min-w-0 items-center gap-1">
-            <McpAgentName agentKey={row.program} />
-          </span>
-        </>
-      )}
-      <span>{operation(row)}</span>
-      {compact ? null : <span>{time(row)}</span>}
+  // 줄의 다섯 칸(columns). 호스트 이름이 칸보다 길면 …로 줄이고 전체는 툴팁으로 보인다(에이전트 칸과 같다).
+  const cells = (row: McpRow, what: ReactNode) => (
+    <>
+      {statusBadge(row)}
+      <span
+        title={row.label}
+        className={cn(
+          "truncate text-[0.82rem] text-[var(--text)]",
+          opensByDefault(row) && "font-bold",
+        )}
+      >
+        {row.label}
+      </span>
+      {what}
+      <McpAgentName agentKey={row.program} compact />
+      <span className="text-right tabular-nums">{time(row)}</span>
+    </>
+  );
+
+  // 작업 이름 옆에 붙는 이유·종료 코드·걸린 시간. 에이전트 칸에는 주의 아이콘뿐이라, 확인되지 않은 위치의 에이전트는
+  // 여기에 글자로 다시 적는다.
+  const facts = (row: McpRow) => (
+    <>
       {showsReason(row) ? (
         <span>
           {translate("mcp.reason." + row.reason, {
@@ -344,18 +357,10 @@ export function McpTabs({ active = true }: { active?: boolean }) {
       ) : null}
       {/* 앱이 꺼져 끝을 모르는 지난 기록은 걸린 시간도 모른다. */}
       {row.reason === "interrupted" ? null : <span>{duration(row)}</span>}
-      {!row.done ? (
-        <Button
-          size="sm"
-          variant="secondary"
-          className="ml-auto"
-          disabled={row.state === "cancelling"}
-          onClick={() => void control({ type: "stop", id: row.id })}
-        >
-          {translate("mcp.activity.stop")}
-        </Button>
+      {describeMcpAgent(row.program).unverified ? (
+        <McpAgentName agentKey={row.program} />
       ) : null}
-    </div>
+    </>
   );
 
   // 진행 막대·경로·실패 이유·입력칸(접속 비밀번호·OTP)·명령·출력.
@@ -514,12 +519,33 @@ export function McpTabs({ active = true }: { active?: boolean }) {
       key={row.id}
       className="grid gap-[0.6rem] border-t border-[var(--border)] py-3"
     >
-      {meta(row)}
+      <div className={columns}>
+        {cells(
+          row,
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="text-[0.8rem] text-[var(--text)]">
+              {operation(row)}
+            </span>
+            {facts(row)}
+            {!row.done ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="ml-auto"
+                disabled={row.state === "cancelling"}
+                onClick={() => void control({ type: "stop", id: row.id })}
+              >
+                {translate("mcp.activity.stop")}
+              </Button>
+            ) : null}
+          </div>,
+        )}
+      </div>
       {detail(row)}
     </article>
   );
 
-  // 한 줄로 접은 끝난 작업. 누르면 펼친다.
+  // 한 줄로 접은 끝난 작업. 누르면 펼친다 — 그 줄에 이미 있는 상태·호스트·에이전트·시간은 다시 적지 않는다.
   const compact = (row: McpRow) => {
     const open = expanded[row.id] ?? false;
     return (
@@ -530,21 +556,24 @@ export function McpTabs({ active = true }: { active?: boolean }) {
           onClick={() =>
             setExpanded((current) => ({ ...current, [row.id]: !open }))
           }
-          className="grid w-full grid-cols-[auto_minmax(3rem,8rem)_minmax(0,1fr)_minmax(0,9rem)_auto] items-center gap-3 py-2 text-left text-xs text-[var(--text-soft)] hover:bg-[color-mix(in_srgb,var(--surface-muted)_70%,transparent_30%)]"
+          className={cn(
+            columns,
+            "py-2 text-left hover:bg-[color-mix(in_srgb,var(--surface-muted)_70%,transparent_30%)]",
+          )}
         >
-          {statusBadge(row)}
-          <span className="truncate text-[0.82rem] text-[var(--text)]">
-            {row.label}
-          </span>
-          <span className="truncate font-mono text-[0.8rem] text-[var(--text)]">
-            {summaryText(row)}
-          </span>
-          <McpAgentName agentKey={row.program} compact />
-          <span className="text-right tabular-nums">{time(row)}</span>
+          {cells(
+            row,
+            <span className="truncate text-[0.8rem] text-[var(--text)]">
+              {summary(row)}
+            </span>,
+          )}
         </button>
         {open ? (
           <div className="grid gap-[0.6rem] pb-3">
-            {meta(row, true)}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-soft)]">
+              <span>{operation(row)}</span>
+              {facts(row)}
+            </div>
             {detail(row)}
           </div>
         ) : null}

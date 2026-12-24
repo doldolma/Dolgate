@@ -384,6 +384,81 @@ it("확인되지 않은 위치는 접은 줄에서 잘리지 않게 아이콘으
   expect(screen.getAllByText("Codex")).toHaveLength(3);
 });
 
+// 접은 줄만 칸에 맞추면 펼쳐 둔 줄의 에이전트와 시간이 이름 뒤에 붙어 왼쪽에 몰린다.
+it("실패한 줄과 진행 중인 줄도 완료된 줄과 같은 칸을 쓴다(에이전트와 시간은 오른쪽 두 칸)", async () => {
+  const start = new Date(2026, 11, 24, 0, 12).getTime();
+  jobs.mockResolvedValue([
+    row({ id: "ok", name: "delete_group", start, done: true, state: "succeeded" }),
+    row({
+      id: "bad",
+      name: "snippet_save",
+      start,
+      done: true,
+      state: "failed",
+      reason: "invalid_arguments",
+      message: "snippet.command must not be empty.",
+    }),
+    row({ id: "live", command: "sleep 60", start }),
+  ]);
+  render(<McpTabs />);
+  await screen.findByText("snippet.command must not be empty.");
+  // 이름이 칸보다 길면 잘리므로 전체 이름을 툴팁으로 둔다.
+  const lines = screen.getAllByTitle("prod").map((name) => name.parentElement!);
+  expect(lines.map((line) => line.children[0].textContent)).toEqual([
+    "실행 중",
+    "실패",
+    "완료",
+  ]);
+  const columns = (line: Element) =>
+    [...line.classList].filter((name) => name.startsWith("grid-cols-"));
+  expect(columns(lines[0])).toHaveLength(1);
+  for (const line of lines) {
+    expect(columns(line)).toEqual(columns(lines[0]));
+    expect(line.children).toHaveLength(5);
+    expect(line.children[3].textContent).toBe("codex");
+    expect(line.children[4].textContent).toContain("12:12");
+  }
+  // 이유와 중지 단추는 가운데(작업) 칸에 있다.
+  expect(
+    within(lines[1].children[2] as HTMLElement).getByText("잘못된 요청"),
+  ).toBeInTheDocument();
+  expect(
+    within(lines[0].children[2] as HTMLElement).getByRole("button", {
+      name: "중지",
+    }),
+  ).toBeInTheDocument();
+});
+
+// 작업 이름까지 고정폭이면 Windows 에서 한글이 거친 글꼴로 나온다.
+it("접은 줄에서 명령과 경로만 고정폭 글꼴로 쓴다", async () => {
+  const done = { done: true, state: "succeeded" };
+  jobs.mockResolvedValue([
+    row({ ...done, id: "c", command: "false", state: "failed", exitCode: 1 }),
+    row({
+      ...done,
+      id: "d",
+      name: "download_file",
+      remotePath: "/srv/a.bin",
+      total: 2048,
+    }),
+    row({ ...done, id: "s", name: "save_host", change: "create" }),
+    row({ ...done, id: "p", name: "port_forward_start", subject: "db" }),
+  ]);
+  render(<McpTabs />);
+  expect(await screen.findByText("$ false")).toHaveClass("font-mono");
+  expect(screen.getByText("/srv/a.bin")).toHaveClass("font-mono");
+  for (const [line, text] of [
+    [/^실패/, "$ false · 종료 코드 1"],
+    [/다운로드/, "/srv/a.bin 다운로드 · 2.0 KB"],
+    [/호스트 저장/, "호스트 저장 · 새로 만듦"],
+    [/포트포워딩/, "db 포트포워딩 시작"],
+  ] as const) {
+    const what = screen.getByRole("button", { name: line }).children[2];
+    expect(what.textContent).toBe(text);
+    expect(what).not.toHaveClass("font-mono");
+  }
+});
+
 // 시계는 멈춰 두고 손으로만 흘린다. 저절로 흐르게 두면 느린 컴퓨터(CI)에서는 1초 타이머가 걸리기 전에 3초를 흘려보낸다.
 it("updates the duration of a running operation every second", async () => {
   vi.useFakeTimers();
