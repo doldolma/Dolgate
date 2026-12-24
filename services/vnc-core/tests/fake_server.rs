@@ -638,6 +638,31 @@ fn run_session_as(
     (joined, close_tx, handle_rx)
 }
 
+/// 화면 크기만 알리고 가만히 있는 서버.
+fn spawn_sized_server(width: u16, height: u16) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.write_all(b"RFB 003.008\n").unwrap();
+        socket.read_exact(&mut [0_u8; 12]).unwrap();
+        socket.write_all(&[1, 1]).unwrap();
+        socket.read_exact(&mut [0_u8; 1]).unwrap();
+        socket.write_all(&0_u32.to_be_bytes()).unwrap();
+        socket.read_exact(&mut [0_u8; 1]).unwrap();
+
+        let mut init = Vec::new();
+        init.extend_from_slice(&width.to_be_bytes());
+        init.extend_from_slice(&height.to_be_bytes());
+        init.extend_from_slice(&PixelFormat::rgba32().to_bytes());
+        init.extend_from_slice(&0_u32.to_be_bytes());
+        socket.write_all(&init).unwrap();
+        // 클라이언트가 끊을 때까지 받기만 한다.
+        std::io::copy(&mut socket, &mut std::io::sink()).ok();
+    });
+    port
+}
+
 /// 인사도 보내지 않는 서버. 클라이언트를 협상 첫 읽기에 붙잡아 둔다.
 ///
 /// 붙은 순간을 알려 준다 — 그 전에 닫으면 취소가 dial 단계에서 걸려 협상 중 취소를 시험하지
@@ -699,6 +724,41 @@ fn closing_during_the_handshake_cancels_the_session() {
     );
 
     server.join().expect("가짜 서버");
+}
+
+/// 맥은 모니터를 모두 합친 한 장을 알린다. 내장 화면과 2560x1440 두 대면 8144x2422 다. 폰 기준
+/// 한도가 데스크톱에도 걸려 이 맥에 붙지 못한 적이 있다.
+#[test]
+fn opens_a_mac_with_three_monitors() {
+    let collected = Collected::default();
+    let (session, close, _handles) =
+        run_session(spawn_sized_server(8144, 2422), "", collected.clone());
+
+    let first = metadata(&collected.frames(1)[0]);
+    assert_eq!(first["type"], "connected", "{first}");
+    assert_eq!(first["payload"]["desktopWidth"], 8144);
+    assert_eq!(first["payload"]["desktopHeight"], 2422);
+
+    let _ = close.send(());
+    session.join().unwrap();
+}
+
+/// 열 수 없는 크기는 붙었다고 알리기 전에 실패해야 한다. 알린 뒤에 실패하면 앱은 붙었다가 끊긴
+/// 것으로 보고, 시도 횟수를 처음부터 세며 끝없이 다시 붙는다.
+#[test]
+fn refuses_an_oversized_screen_before_announcing_the_connection() {
+    let collected = Collected::default();
+    let (session, _close, _handles) =
+        run_session(spawn_sized_server(20_000, 20_000), "", collected.clone());
+    session.join().unwrap();
+
+    let events: Vec<_> = collected.frames(1).iter().map(metadata).collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["type"], "error");
+    assert_eq!(
+        events[0]["payload"]["message"],
+        "원격 화면이 너무 커서 열 수 없습니다(20000x20000)"
+    );
 }
 
 #[test]

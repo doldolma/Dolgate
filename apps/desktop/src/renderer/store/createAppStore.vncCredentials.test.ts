@@ -370,6 +370,52 @@ describe("a VNC failure the core already showed", () => {
     expect(tab?.connectionProgress).toEqual(scheduled);
   });
 
+  // 붙자마자 끊기면 붙었다는 응답보다 실패 알림이 먼저 오기도 한다. 응답이 실패를 덮으면 탭은 붙은 모양인데 화면은 검은 채로
+  // 남는다(실제 앱: 모니터 세 대인 맥, 2026-12-24).
+  it("is not covered by a late connected reply", async () => {
+    const { api, store } = createStore();
+    api.vnc.connect = vi.fn(async (sessionId: string) => {
+      store.getState().handleVncEvent({ type: "error", sessionId, message: "connection reset", failure: "reset" });
+      return { desktopWidth: 8144, desktopHeight: 2422, name: "Mac" };
+    });
+    await store.getState().bootstrap();
+    await store.getState().connectHost("vnc-direct", 120, 32);
+
+    expect(tabOf(store, "vnc-direct")?.status).toBe("error");
+    expect(tabOf(store, "vnc-direct")?.errorMessage).toBe("connection reset");
+  });
+
+  it("keeps the reconnect it scheduled when the connected reply comes late", async () => {
+    const { api, store } = createStore();
+    const scheduled = createConnectionProgress("reconnecting", "reconnecting soon");
+    api.vnc.connect = vi.fn(async (sessionId: string) => {
+      store.setState((state) => ({
+        tabs: state.tabs.map((tab) =>
+          tab.sessionId === sessionId ? { ...tab, status: "connecting" as const, connectionProgress: scheduled } : tab,
+        ),
+      }));
+      return { desktopWidth: 8144, desktopHeight: 2422, name: "Mac" };
+    });
+    await store.getState().bootstrap();
+    await store.getState().connectHost("vnc-direct", 120, 32);
+
+    expect(tabOf(store, "vnc-direct")?.status).toBe("connecting");
+    expect(tabOf(store, "vnc-direct")?.connectionProgress).toEqual(scheduled);
+  });
+
+  it("does not reopen a tab closed with a reason when the connected reply comes late", async () => {
+    const { api, store } = createStore();
+    api.vnc.connect = vi.fn(async (sessionId: string) => {
+      store.getState().handleVncEvent({ type: "closed", sessionId, notice: "removed from the team" });
+      return { desktopWidth: 8144, desktopHeight: 2422, name: "Mac" };
+    });
+    await store.getState().bootstrap();
+    await store.getState().connectHost("vnc-direct", 120, 32);
+
+    expect(tabOf(store, "vnc-direct")?.status).toBe("error");
+    expect(tabOf(store, "vnc-direct")?.errorMessage).toBe("removed from the team");
+  });
+
   // 코어에 닿기 전의 실패(터널·호스트 사라짐)는 화면이 아직 모른다 — 지금처럼 오류로 그린다.
   it("still shows a failure from before the core", async () => {
     const { api, store } = createStore();

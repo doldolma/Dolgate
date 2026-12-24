@@ -306,6 +306,52 @@ describe("an RDP failure the core already showed", () => {
     expect(tab?.connectionProgress).toEqual(scheduled);
   });
 
+  // 붙자마자 끊기면 붙었다는 응답보다 실패 알림이 먼저 오기도 한다. 응답이 실패를 덮으면 탭은 붙은 모양인데 화면은 검은 채로
+  // 남는다(실제 앱: 모니터 세 대인 맥, 2026-12-24).
+  it("is not covered by a late connected reply", async () => {
+    const { api, store } = createStore();
+    api.rdp.connect = vi.fn(async (sessionId: string) => {
+      store.getState().handleRdpEvent({ type: "error", sessionId, message: "connection reset", failure: "reset" });
+      return connected;
+    });
+    await store.getState().bootstrap();
+    await store.getState().connectHost(HOST, 120, 32);
+
+    expect(tabOf(store)?.status).toBe("error");
+    expect(tabOf(store)?.errorMessage).toBe("connection reset");
+  });
+
+  it("keeps the reconnect it scheduled when the connected reply comes late", async () => {
+    const { api, store } = createStore();
+    const scheduled = createConnectionProgress("reconnecting", "reconnecting soon");
+    api.rdp.connect = vi.fn(async (sessionId: string) => {
+      store.setState((state) => ({
+        tabs: state.tabs.map((tab) =>
+          tab.sessionId === sessionId ? { ...tab, status: "connecting" as const, connectionProgress: scheduled } : tab,
+        ),
+      }));
+      return connected;
+    });
+    await store.getState().bootstrap();
+    await store.getState().connectHost(HOST, 120, 32);
+
+    expect(tabOf(store)?.status).toBe("connecting");
+    expect(tabOf(store)?.connectionProgress).toEqual(scheduled);
+  });
+
+  it("does not reopen a tab closed with a reason when the connected reply comes late", async () => {
+    const { api, store } = createStore();
+    api.rdp.connect = vi.fn(async (sessionId: string) => {
+      store.getState().handleRdpEvent({ type: "closed", sessionId, graceful: true, reason: "removed from the team", notice: "removed from the team" });
+      return connected;
+    });
+    await store.getState().bootstrap();
+    await store.getState().connectHost(HOST, 120, 32);
+
+    expect(tabOf(store)?.status).toBe("error");
+    expect(tabOf(store)?.errorMessage).toBe("removed from the team");
+  });
+
   // 코어에 닿기 전의 실패(호스트 사라짐·통로 못 엶)는 화면이 아직 모른다 — 지금처럼 오류로 그린다.
   it("still shows a failure from before the core", async () => {
     const { api, store } = createStore();

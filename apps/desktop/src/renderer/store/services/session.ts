@@ -75,6 +75,14 @@ function nextAnimationFrame(): Promise<void> {
   });
 }
 
+/**
+ * 붙었다는 응답을 받았는데 그 세션의 실패가 이미 그려져 있는지. 응답과 실패 알림은 도착 순서가 정해져 있지 않다. 실패를
+ * 연결됨으로 덮으면 재연결까지 취소돼, 탭은 붙은 모양인데 화면은 검은 채로 남는다.
+ */
+function failureAlreadyShown(tab: TerminalTab | undefined): boolean {
+  return tab?.status === "error" || tab?.connectionProgress?.stage === "reconnecting";
+}
+
 export function createSessionServices(deps: SliceDeps) {
   const { api } = deps;
   const {
@@ -1003,6 +1011,10 @@ export function createSessionServices(deps: SliceDeps) {
         // 넣은 값은 붙은 뒤 개인 호스트의 비밀값으로 들어간다 — 목록을 다시 읽는다(VNC 와 같다).
         await createBootstrapSyncServices(deps).refreshHostAndKeychainState(set);
       }
+      // 붙자마자 끊기면 이 응답보다 실패가 먼저 그려져 있을 수 있다(실패 카드·재연결 예약). 덮지 않는다.
+      if (failureAlreadyShown(get().tabs.find((tab) => tab.sessionId === sessionId))) {
+        return;
+      }
       // 탭 hover 의 "연결 경과"가 SSH 와 같은 레지스트리를 읽는다. 재연결이 sessionId 를
       // 재사용하므로, 끊길 때(runtimeEventSlice) 지워 두면 여기서 새 시각이 찍힌다.
       markSessionConnected(sessionId);
@@ -1165,6 +1177,10 @@ export function createSessionServices(deps: SliceDeps) {
       if (attempt) {
         // 넣은 사용자 이름은 붙은 뒤 개인 호스트 레코드에 들어간다 — 목록을 다시 읽는다(SFTP 와 같다).
         await createBootstrapSyncServices(deps).refreshHostAndKeychainState(set);
+      }
+      // 붙자마자 끊기면 이 응답보다 실패가 먼저 그려져 있을 수 있다(실패 카드·재연결 예약). 덮지 않는다.
+      if (failureAlreadyShown(get().tabs.find((tab) => tab.sessionId === sessionId))) {
+        return;
       }
       markSessionConnected(sessionId);
       // 붙었다 — 자동 재연결이 돌던 탭이면 그 재연결을 끝낸다(SSH 가 붙었다는 알림에서 끝내는 것과 같다). 두면 시도마다 거는

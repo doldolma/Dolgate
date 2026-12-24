@@ -2953,14 +2953,14 @@ mod layout_tests {
 
     #[test]
     fn framebuffer_budget_accepts_the_limit_and_rejects_above_it() {
-        assert!(validate_framebuffer_size(4096, 4096).is_ok());
-        assert!(validate_framebuffer_size(4097, 4096).is_err());
+        assert!(validate_framebuffer_size(8192, 8192).is_ok());
+        assert!(validate_framebuffer_size(8193, 8192).is_err());
         assert!(validate_framebuffer_size(0, 4096).is_err());
     }
 
     #[test]
     fn rejects_a_monitor_layout_above_the_framebuffer_budget() {
-        let error = match build_monitor_layout(&[monitor(4097, 4096, 0, 0, true)]) {
+        let error = match build_monitor_layout(&[monitor(8193, 8192, 0, 0, true)]) {
             Ok(_) => panic!("layout must be rejected before connection"),
             Err(error) => error,
         };

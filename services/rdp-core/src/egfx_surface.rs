@@ -508,9 +508,9 @@ mod tests {
         surface.resize(2, 2);
         surface.write(0, 0, 1, 1, &solid(1, 1, [1, 2, 3, 255]));
 
-        let error = surface.try_resize(4097, 4096).unwrap_err();
+        let error = surface.try_resize(8193, 8192).unwrap_err();
 
-        assert_eq!(error.width, 4097);
+        assert_eq!(error.width, 8193);
         assert_eq!(surface.size(), (2, 2));
         assert_eq!(pixel(&surface, 0, 0), [1, 2, 3, 255]);
     }

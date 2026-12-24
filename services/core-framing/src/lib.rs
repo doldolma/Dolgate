@@ -26,9 +26,6 @@ pub const HEADER_SIZE: usize = 9;
 pub const KIND_CONTROL: u8 = 1;
 pub const KIND_STREAM: u8 = 2;
 
-/// Maximum decoded RGBA surface accepted by either remote-desktop core.
-/// This mirrors the iOS and Android renderer budget.
-
 /// Private preface consumed by the Go mobile loopback tunnel before any VNC/RDP bytes.
 pub const RD_TUNNEL_AUTH_PREFIX: &[u8] = b"DOLGATE-RD-TUNNEL/1 ";
 pub const RD_TUNNEL_AUTH_TOKEN_LEN: usize = 64;
@@ -57,6 +54,16 @@ pub fn write_rd_tunnel_auth_preface(
     writer.write_all(b"\n")?;
     writer.flush()
 }
+
+/// Maximum decoded RGBA surface accepted by either remote-desktop core.
+///
+/// 데스크톱은 8192x8192 까지다. 맥은 모니터를 모두 합친 한 장을 보내서, 세 대면 4096x4096 을
+/// 넘는다(8144x2422). RDP 는 한 변이 8192 를 넘지 못하므로 이 값에 걸리지 않는다.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub const MAX_FRAMEBUFFER_PIXELS: usize = 67_108_864;
+/// 폰은 메모리 때문에 4096x4096 까지다. iOS·Android 렌더러(RemoteDesktopSessionManager)도 같은
+/// 값을 쓴다.
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub const MAX_FRAMEBUFFER_PIXELS: usize = 16_777_216;
 pub const RGBA_BYTES_PER_PIXEL: usize = 4;
 pub const MAX_FRAMEBUFFER_BYTES: usize = MAX_FRAMEBUFFER_PIXELS * RGBA_BYTES_PER_PIXEL;
@@ -158,10 +165,10 @@ mod tests {
     #[test]
     fn framebuffer_budget_checks_boundaries_and_overflow() {
         assert_eq!(
-            checked_rgba_framebuffer_len(4096, 4096),
+            checked_rgba_framebuffer_len(8192, 8192),
             Some(MAX_FRAMEBUFFER_BYTES)
         );
-        assert_eq!(checked_rgba_framebuffer_len(4097, 4096), None);
+        assert_eq!(checked_rgba_framebuffer_len(8193, 8192), None);
         assert_eq!(checked_rgba_framebuffer_len(0, 4096), None);
         assert_eq!(checked_rgba_framebuffer_len(usize::MAX, 2), None);
     }

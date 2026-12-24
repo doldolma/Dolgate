@@ -8,7 +8,7 @@
 //! 않은 패딩이다. 서버가 거기에 0 을 넣으면 알파 0 이 되어 화면이 통째로 투명해진다.
 
 use crate::rfb::PixelFormat;
-use core_framing::{checked_rgba_framebuffer_len, MAX_FRAMEBUFFER_PIXELS};
+use core_framing::checked_rgba_framebuffer_len;
 #[cfg(test)]
 use core_framing::RGBA_BYTES_PER_PIXEL;
 
@@ -327,10 +327,12 @@ impl std::fmt::Display for DecodeError {
                 "서버가 화면 밖의 사각형을 보냈습니다({},{} {}x{})",
                 rect.x, rect.y, rect.width, rect.height
             ),
-            Self::OversizedFramebuffer { width, height } => write!(
-                f,
-                "서버가 허용 범위를 넘는 화면 크기를 보냈습니다({width}x{height}, 최대 {MAX_FRAMEBUFFER_PIXELS} 픽셀)"
-            ),
+            Self::OversizedFramebuffer { width, height } if *width == 0 || *height == 0 => {
+                write!(f, "서버가 크기가 없는 화면을 보냈습니다({width}x{height})")
+            }
+            Self::OversizedFramebuffer { width, height } => {
+                write!(f, "원격 화면이 너무 커서 열 수 없습니다({width}x{height})")
+            }
             Self::ShortData { expected, got } => {
                 write!(f, "사각형 데이터 길이가 맞지 않습니다(기대 {expected}, 받음 {got})")
             }
@@ -354,6 +356,7 @@ impl std::error::Error for DecodeError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_framing::MAX_FRAMEBUFFER_PIXELS;
 
     fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
         Rect {
@@ -500,20 +503,23 @@ mod tests {
     #[test]
     fn framebuffer_budget_accepts_the_limit_and_rejects_above_it() {
         assert_eq!(
-            checked_framebuffer_len(4096, 4096),
+            checked_framebuffer_len(8192, 8192),
             Ok(MAX_FRAMEBUFFER_PIXELS * RGBA_BYTES_PER_PIXEL)
         );
         assert!(matches!(
-            checked_framebuffer_len(4097, 4096),
+            checked_framebuffer_len(8193, 8192),
             Err(DecodeError::OversizedFramebuffer {
-                width: 4097,
-                height: 4096
+                width: 8193,
+                height: 8192
             })
         ));
         assert!(matches!(
             checked_framebuffer_len(0, 4096),
             Err(DecodeError::OversizedFramebuffer { .. })
         ));
+        // 크기가 0 인 화면을 너무 크다고 하면 안 된다.
+        let empty = checked_framebuffer_len(0, 4096).unwrap_err().to_string();
+        assert!(empty.contains("크기가 없는"), "{empty}");
     }
 
     #[test]
@@ -523,7 +529,7 @@ mod tests {
             .apply_raw(rect(0, 0, 1, 1), PixelFormat::rgba32(), &[1, 2, 3, 0])
             .unwrap();
 
-        let error = framebuffer.try_resize(4097, 4096).unwrap_err();
+        let error = framebuffer.try_resize(8193, 8192).unwrap_err();
 
         assert!(matches!(error, DecodeError::OversizedFramebuffer { .. }));
         assert_eq!((framebuffer.width(), framebuffer.height()), (2, 2));

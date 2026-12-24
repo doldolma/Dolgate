@@ -623,6 +623,10 @@ fn connect_and_run(
     // 이 줄이 유일한 단서다.
     debug!(?init.pixel_format, width = init.width, height = init.height, name = %init.name, "ServerInit");
 
+    // 열 수 없는 크기면 붙었다고 알리기 전에 끝낸다. 알린 뒤에 실패하면 앱은 붙었다가 끊긴 것으로
+    // 보고 끝없이 다시 붙는다.
+    let mut framebuffer = Framebuffer::try_new(init.width, init.height)?;
+
     // 우리 캔버스와 같은 바이트 순서를 요구한다. 서버가 받아들이면 디코더가 변환 없이 지나간다.
     let format = PixelFormat::rgba32();
     rfb::write_set_pixel_format(&mut transport, format).context("SetPixelFormat")?;
@@ -649,8 +653,6 @@ fn connect_and_run(
         },
     )?;
 
-    let mut framebuffer = Framebuffer::try_new(init.width, init.height)
-        .context("서버가 알린 초기 화면 크기")?;
     // **세션당 하나다.** ZRLE 의 zlib 사전이 사각형을 넘어 이어지므로 여기서 살아 있어야 한다.
     let mut zlib = ZlibStream::new();
     // Tight 는 스트림이 **네 개**다. 사각형마다 어느 것을 쓸지 control 바이트가 정하고, 서버가
@@ -1792,11 +1794,11 @@ mod tests {
         let at_limit = Rect {
             x: 0,
             y: 0,
-            width: 4096,
-            height: 4096,
+            width: 8192,
+            height: 8192,
         };
         let above_limit = Rect {
-            width: 4097,
+            width: 8193,
             ..at_limit
         };
 

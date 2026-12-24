@@ -1206,7 +1206,7 @@ mod tests {
         let (mut handler, surface, unusable) = two_monitors_with_flag();
         let before = surface.lock().unwrap().size();
 
-        handler.on_reset_graphics(4097, 4096);
+        handler.on_reset_graphics(8193, 8192);
 
         assert!(unusable.load(Ordering::Relaxed));
         assert_eq!(surface.lock().unwrap().size(), before);
