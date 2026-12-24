@@ -75,6 +75,9 @@ jobs:
   #
   # npm ci 도 없앴다. 이 스크립트들은 Node 내장 모듈만 쓴다(외부 패키지 0개).
   #
+  # 맥은 여기서 보지 않는다. build-mac 이 같은 스크립트(build-ssh-core.cjs)로 사이드카를 만들고,
+  # 맥 러너가 모자랄 때는 맥 작업이 많을수록 기계를 못 받아 릴리즈가 멈추기 쉽다.
+  #
   # **주의:** test.yml 은 태그에서 돌지 않는다(pull_request·push main 만). 그래서 손으로 돌리는
   # workflow_dispatch 빌드는 유닛 테스트를 지나지 않은 커밋일 수 있다 — 그 경우의 안전망은 이
   # 잡이 아니라 "그 SHA 에서 test.yml 이 성공했는지" 를 보는 게이트여야 한다(아직 없음).
@@ -86,7 +89,6 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-latest
           - windows-latest
           - ubuntu-latest
     steps:
@@ -107,12 +109,6 @@ jobs:
       - name: Build desktop dev sidecar binaries
         working-directory: apps/desktop
         run: node ./scripts/build-ssh-core-dev.cjs
-
-      - name: Verify macOS desktop helper binaries
-        if: matrix.os == 'macos-latest'
-        run: |
-          test -f apps/desktop/release/resources/darwin/universal/bin/ssh-core
-          test -f apps/desktop/release/resources/darwin/universal/bin/dolgate-dns-helper
 
       - name: Verify Windows desktop helper binaries
         if: matrix.os == 'windows-latest'

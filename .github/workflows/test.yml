@@ -105,6 +105,99 @@ jobs:
         working-directory: services/sync-api
         run: go test -race ./internal/store ./internal/http -run 'Vault|Sync' -count=3
 
+  # 맥에서 할 일은 이 작업 하나에 모은다. GitHub 의 맥 러너가 모자라면 15분 안에 기계를 못 받은
+  # 작업이 취소되는데, 나눠 두면 하나만 못 받아도 전체가 실패한다(2026-12-22 부터 푸시 7번이 모두
+  # 그랬다). 맥에 할 일이 더 생기면 작업을 늘리지 말고 여기에 단계를 더한다.
+  #
+  # 앞 단계가 실패해도 뒤 단계는 돌린다 — 나눠 두었을 때처럼 결과를 한 번에 본다.
+  macos:
+    name: macOS (ssh-core test, sidecar layout, release caches)
+    timeout-minutes: 45
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: services/ssh-core/go.mod
+          cache-dependency-path: services/ssh-core/go.sum
+
+      - name: Run ssh-core tests
+        working-directory: services/ssh-core
+        run: go test ./... -cover
+
+      # Only here: GOOS=ios needs cgo, and cgo for an Apple target needs the
+      # Apple toolchain, so this cannot run on the Linux job that binds the
+      # Android ABIs.
+      - name: Verify the engine compiles for iOS
+        if: ${{ !cancelled() }}
+        working-directory: services/ssh-core
+        run: GOOS=ios GOARCH=arm64 CGO_ENABLED=1 go build $(go list ./... | grep -v '/cmd/')
+
+      - name: Set up Node.js
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24.15.0"
+
+      - name: Build desktop dev sidecar binaries
+        if: ${{ !cancelled() }}
+        working-directory: apps/desktop
+        run: node ./scripts/build-ssh-core-dev.cjs
+
+      - name: Verify macOS desktop helper binaries
+        if: ${{ !cancelled() }}
+        run: |
+          test -f apps/desktop/release/resources/darwin/universal/bin/ssh-core
+          test -f apps/desktop/release/resources/darwin/universal/bin/dolgate-dns-helper
+
+      # 여기부터는 build-mac(release.yml)이 되살리는 캐시다. 키와 경로가 그쪽과 같아야 한다.
+      - name: Set up Rust (rdp-core)
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        run: rustup show active-toolchain || rustup toolchain install
+        working-directory: services/rdp-core
+
+      - name: Cache rdp-core cargo build
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            services/rdp-core/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-rdp-v2-${{ hashFiles('services/rdp-core/Cargo.lock', 'services/rdp-core/Cargo.toml', 'services/rdp-core/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-rdp-v2-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-
+
+      - name: Warm macOS RDP release targets
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        run: node apps/desktop/scripts/build-rdp-core.cjs darwin universal
+
+      - name: Set up Rust (vnc-core)
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        run: rustup show active-toolchain || rustup toolchain install
+        working-directory: services/vnc-core
+
+      - name: Cache vnc-core cargo build
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            services/vnc-core/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-vnc-v2-${{ hashFiles('services/vnc-core/Cargo.lock', 'services/vnc-core/Cargo.toml', 'services/vnc-core/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-vnc-v2-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-vnc-
+
+      - name: Warm macOS VNC release targets
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        run: node apps/desktop/scripts/build-vnc-core.cjs darwin universal
+
   ssh-core-test:
     name: ssh-core test (${{ matrix.os }})
     timeout-minutes: 25
@@ -113,7 +206,6 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-latest
           - windows-latest
           - ubuntu-latest
     steps:
@@ -140,21 +232,14 @@ jobs:
         working-directory: services/ssh-core
         run: go test -race ./internal/sshsession ./internal/autocomplete -count=2
 
-      # Only here: GOOS=ios needs cgo, and cgo for an Apple target needs the
-      # Apple toolchain, so this cannot run on the Linux job that binds the
-      # Android ABIs. Riding the macOS matrix leg keeps it off a runner of its
-      # own.
-      - name: Verify the engine compiles for iOS
-        if: matrix.os == 'macos-latest'
-        working-directory: services/ssh-core
-        run: GOOS=ios GOARCH=arm64 CGO_ENABLED=1 go build $(go list ./... | grep -v '/cmd/')
-
   # 사이드카가 **앱이 찾는 경로에 놓이는지** 보는 검사다. Go 테스트와 성격이 다르고(테스트가
   # 아니라 패키징 레이아웃 회귀 검사) 필요한 도구도 달라서 잡을 나눴다 — 한 잡에 묶여 있을 때는
   # Go 테스트 잡이 모노레포 전체를 npm ci 하느라 macOS 에서 94초를 더 썼다.
   #
   # npm 은 쓰지 않는다. build-ssh-core-dev.cjs 와 그것이 부르는 build-ssh-core.cjs 는 Node 내장
   # 모듈만 쓰므로(외부 패키지 0개) 스크립트를 직접 부르면 설치가 필요 없다.
+  #
+  # 맥은 위의 macos 작업에서 함께 본다.
   desktop-sidecar-layout:
     name: desktop sidecar layout (${{ matrix.os }})
     timeout-minutes: 20
@@ -163,7 +248,6 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-latest
           - windows-latest
           - ubuntu-latest
     steps:
@@ -184,12 +268,6 @@ jobs:
       - name: Build desktop dev sidecar binaries
         working-directory: apps/desktop
         run: node ./scripts/build-ssh-core-dev.cjs
-
-      - name: Verify macOS desktop helper binaries
-        if: matrix.os == 'macos-latest'
-        run: |
-          test -f apps/desktop/release/resources/darwin/universal/bin/ssh-core
-          test -f apps/desktop/release/resources/darwin/universal/bin/dolgate-dns-helper
 
       - name: Verify Windows desktop helper binaries
         if: matrix.os == 'windows-latest'
@@ -439,19 +517,13 @@ jobs:
           node apps/desktop/scripts/build-vnc-core.cjs linux arm64
 
   # Rust 테스트는 Ubuntu 한 번이면 충분하지만, C 라이브러리를 링크하는 release 산출물은
-  # 플랫폼별 네이티브 러너에서 만들어야 한다. main push 에서만 macOS·Windows 캐시를 데우고,
-  # PR 에는 이 추가 비용을 부과하지 않는다.
+  # 플랫폼별 네이티브 러너에서 만들어야 한다. main push 에서만 캐시를 데우고(맥은 위의 macos
+  # 작업에서), PR 에는 이 추가 비용을 부과하지 않는다.
   rdp-core-release-cache:
-    name: rdp-core release cache (${{ matrix.os }})
+    name: rdp-core release cache (windows-latest)
     timeout-minutes: 30
     if: github.event_name == 'push'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - macos-latest
-          - windows-latest
+    runs-on: windows-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -472,25 +544,14 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-rdp-v2-
             ${{ runner.os }}-${{ runner.arch }}-cargo-
 
-      - name: Warm macOS RDP release targets
-        if: matrix.os == 'macos-latest'
-        run: node apps/desktop/scripts/build-rdp-core.cjs darwin universal
-
       - name: Warm Windows RDP release target
-        if: matrix.os == 'windows-latest'
         run: node apps/desktop/scripts/build-rdp-core.cjs win32 x64
 
   vnc-core-release-cache:
-    name: vnc-core release cache (${{ matrix.os }})
+    name: vnc-core release cache (windows-latest)
     timeout-minutes: 30
     if: github.event_name == 'push'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - macos-latest
-          - windows-latest
+    runs-on: windows-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -511,12 +572,7 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-vnc-v2-
             ${{ runner.os }}-${{ runner.arch }}-cargo-vnc-
 
-      - name: Warm macOS VNC release targets
-        if: matrix.os == 'macos-latest'
-        run: node apps/desktop/scripts/build-vnc-core.cjs darwin universal
-
       - name: Warm Windows VNC release target
-        if: matrix.os == 'windows-latest'
         run: node apps/desktop/scripts/build-vnc-core.cjs win32 x64
 
   desktop-test:
