@@ -106,6 +106,8 @@ type fakeLocalClient struct {
 	calls    int
 	err      error
 	editCall int
+	// registered 는 컨트롤 플레인이 이미 받아 준 노드인지다.
+	registered bool
 	// lastPrefs 는 마지막으로 요청한 prefs 다. 무엇을 켜 달라고 했는지까지 봐야 한다 — 호출
 	// 횟수만 세면 켜는 항목이 빠져도 테스트가 통과한다.
 	lastPrefs *ipn.MaskedPrefs
@@ -147,7 +149,7 @@ func (c *fakeLocalClient) Status(context.Context) (*ipnstate.Status, error) {
 		index = len(c.states) - 1
 	}
 	c.calls += 1
-	return &ipnstate.Status{BackendState: c.states[index]}, nil
+	return &ipnstate.Status{BackendState: c.states[index], HaveNodeKey: c.registered}, nil
 }
 
 func (c *fakeLocalClient) count() int {
@@ -211,12 +213,44 @@ func TestUpFailsIfTheBackendNeverReports(t *testing.T) {
 	}
 }
 
+// auth key 를 쓰는 노드는 컨트롤 플레인이 키에 답할 때까지 NoState 에 머문다. 답 없는 서버를 시도 한도(3 분)까지
+// 기다리지 않도록 여기에도 끝이 있다. 키가 없으면 사람의 로그인을 기다리는 길이라 예산을 그대로 쓴다.
+func TestUpGivesUpWhenTheAuthKeyIsNotAnswered(t *testing.T) {
+	original := AuthKeyAnswerGrace
+	AuthKeyAnswerGrace = 30 * time.Millisecond
+	t.Cleanup(func() { AuthKeyAnswerGrace = original })
+
+	const key = "tskey-auth-kQ1w2e3r4t5CNTRL-a1b2c3d4e5f6g7h8i9j0"
+	for _, testCase := range []struct {
+		name       string
+		key        string
+		registered bool
+		want       error
+	}{
+		{"처음 등록하는 노드", key, false, ErrAuthKeyUnanswered},
+		{"키 없이 로그인하는 노드", "", false, context.DeadlineExceeded},
+		// 이미 받아 준 노드는 키의 답을 기다리는 것이 아니다. 여기서 끊으면 느린 망에서 붙을 수 있던 것이 안 붙는다.
+		{"이미 등록된 노드", key, true, context.DeadlineExceeded},
+	} {
+		node := &tsnetNode{server: &tsnet.Server{AuthKey: testCase.key}}
+		client := &fakeLocalClient{states: []string{"NoState"}, registered: testCase.registered}
+		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		err := node.awaitBackendReady(ctx, client)
+		cancel()
+		if !errors.Is(err, testCase.want) {
+			t.Errorf("%s: err = %v, want %v", testCase.name, err, testCase.want)
+		}
+	}
+}
+
 // 실기기에서 잡은 것: 잘못된 auth key 로 연결하면 백엔드가 NoState 에 머문 채 로그인 실패만 버스로
 // 알려, 등록 단계는 ✗ 인데 연결은 "연결 중" 에서 멈췄다. 기다려도 풀리지 않으니 곧바로 거부로 끝낸다.
 func TestUpStopsWaitingWhenTheLoginIsRejected(t *testing.T) {
 	const key = "tskey-auth-kQ1w2e3r4t5CNTRL-a1b2c3d4e5f6g7h8i9j0"
+	// 서버는 키 전체가 아니라 그 일부만 돌려주기도 한다. 설정된 키를 알아야 가릴 수 있다.
+	const keyID = "kQ1w2e3r4t5CNTRL"
 	node := &tsnetNode{server: &tsnet.Server{AuthKey: key}}
-	node.setBusLoginError("invalid key: API key " + key + " does not exist")
+	node.setBusLoginError("invalid key: API key " + keyID + " not valid")
 	client := &fakeLocalClient{states: []string{"NoState"}}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -231,11 +265,75 @@ func TestUpStopsWaitingWhenTheLoginIsRejected(t *testing.T) {
 		t.Errorf("error = %q, want the reason the control plane gave", err)
 	}
 	// 키는 화면·로그로 올라가므로 가린다.
-	if strings.Contains(err.Error(), key) {
+	if strings.Contains(err.Error(), keyID) {
 		t.Errorf("error = %q, carries the auth key", err)
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Errorf("took %v, want it to stop at once", elapsed)
+	}
+}
+
+// 백엔드는 컨트롤 플레인이 거부한 것과 네트워크가 끊겨 닿지 못한 것을 같은 신호로 알린다. 앞엣것만 노드를 내릴
+// 이유가 되므로 갈라야 한다 — 컨트롤 플레인이 준 말은 ErrMessage 로도 온다.
+func TestLoginFailureTellsRefusalFromAnUnreachableServer(t *testing.T) {
+	const refused = "invalid key: API key does not exist"
+	const unreachable = "fetch control key: dial tcp: connection refused"
+	const rateLimited = "node registration rate limited; will retry after 30s"
+	for _, testCase := range []struct {
+		name                     string
+		loginError, backendError string
+		want                     bool
+	}{
+		{"서버가 거부함", refused, refused, true},
+		{"옛 Headscale 이 401 로 거부함", `register request: http 401: {"MachineAuthorized":false}`, "", true},
+		{"403 으로 거부함", "register request: http 403: forbidden", "", true},
+		{"서버에 닿지 못함", unreachable, "", false},
+		{"서버가 잠깐 고장남", "register request: http 500: oops", "", false},
+		{"요청이 잦으니 기다리라고 함", rateLimited, rateLimited, false},
+		{"전에 받은 다른 말이 남아 있음", unreachable, refused, false},
+		{"로그인은 실패하지 않음", "", refused, false},
+	} {
+		bus := busState{loginError: testCase.loginError, backendError: testCase.backendError}
+		if got := mergeBusState(Status{}, bus, "").LoginRefused; got != testCase.want {
+			t.Errorf("%s: LoginRefused = %v, want %v", testCase.name, got, testCase.want)
+		}
+
+		// 노드를 올리는 중에도 같은 판정이어야 한다.
+		if testCase.loginError == "" {
+			continue
+		}
+		node := &tsnetNode{}
+		node.setBusLoginError(testCase.loginError)
+		node.setBusErrMessage(testCase.backendError)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := node.awaitBackendReady(ctx, &fakeLocalClient{states: []string{"NoState"}})
+		cancel()
+		var failure *LoginFailure
+		if !errors.As(err, &failure) || !errors.Is(err, ErrLoginRejected) {
+			t.Fatalf("%s: err = %v, want LoginFailure", testCase.name, err)
+		}
+		if failure.Refused != testCase.want || failure.Reason != testCase.loginError {
+			t.Errorf("%s: %+v, want Refused=%v", testCase.name, failure, testCase.want)
+		}
+	}
+}
+
+// 거부했다는 말은 실패 신호 바로 뒤에 온다. 그 사이에 읽었다고 닿지 못한 것으로 정하면 안 된다.
+func TestUpWaitsForTheServersVerdictOnAFailedLogin(t *testing.T) {
+	const reason = "invalid key: API key does not exist"
+	node := &tsnetNode{}
+	node.setBusLoginError(reason)
+	go func() {
+		time.Sleep(nodeStatusPollInterval / 3)
+		node.setBusErrMessage(reason)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := node.awaitBackendReady(ctx, &fakeLocalClient{states: []string{"NoState"}})
+	var failure *LoginFailure
+	if !errors.As(err, &failure) || !failure.Refused {
+		t.Fatalf("err = %v, want 거부로 확정된 실패", err)
 	}
 }
 

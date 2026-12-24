@@ -45,6 +45,14 @@ function createStatus(overrides: Partial<TailnetStatus> = {}): TailnetStatus {
   } as TailnetStatus;
 }
 
+/** 실패한 연결에 남는 진행 단계. 어디서 멈췄든 'connecting' 이다(resolveErrorProgress). */
+const failedProgress: TerminalTab['connectionProgress'] = {
+  stage: 'connecting',
+  message: '',
+  blockingKind: 'none',
+  retryable: true,
+};
+
 function stateOf(stages: ReturnType<typeof resolveConnectionStages>, id: string) {
   return stages.find((stage) => stage.id === id)?.state;
 }
@@ -150,6 +158,74 @@ describe('resolveConnectionStages', () => {
     // 인증 단계는 진행 중이 아니다 — 기다려서 풀리는 것이 아니기 때문이다.
     expect(auth?.state).toBe('pending');
     expect(detailOf(auth)).toBeUndefined();
+  });
+
+  // 코어는 거부된 노드를 바로 내린다. 상태만 보면 노드가 뜨지도 못한 것으로 그려지지만, 실제로는 떠서 서버의 답을
+  // 받은 것이다 — 고칠 것은 키다.
+  it('거부돼 내려간 노드는 등록 단계만 실패로 그린다', () => {
+    const stages = resolveConnectionStages({
+      subject: stageSubjectFromTab(createTab({ status: 'error', connectionProgress: failedProgress })),
+      hasTailscale: true,
+      tailnetStatus: createStatus({
+        state: 'stopped',
+        ready: false,
+        online: false,
+        authorized: false,
+        error: 'tailnet: the control plane rejected this login: invalid key',
+        loginError: 'invalid key',
+      }),
+      failureLayer: null,
+    });
+
+    expect(stateOf(stages, 'tailscale-node')).toBe('done');
+    expect(stateOf(stages, 'tailscale-registration')).toBe('failed');
+    // 서버가 준 이유만 적는다. 거부됐다는 말과 할 일은 이 목록 위에 이미 있다.
+    expect(detailOf(stages.find((stage) => stage.id === 'tailscale-registration'))).toBe(
+      'invalid key',
+    );
+    // 이유는 등록 단계에 있다. 같은 말을 오류 줄로 한 번 더 하지 않는다.
+    expect(stages.some((stage) => stage.id === 'tailscale-error')).toBe(false);
+    // 그 뒤는 시작한 적이 없다. 동기화를 기다리는 중도 아니고, 호스트 키를 확인한 것도 아니다.
+    expect(stateOf(stages, 'tailscale-network')).toBe('pending');
+    expect(stateOf(stages, 'host-key')).toBe('pending');
+    expect(stateOf(stages, 'ssh')).toBe('pending');
+  });
+
+  // 실패한 연결의 진행 단계는 어디서 멈췄든 "connecting" 으로 남는다. 그것만 보고 키 확인까지 갔다고 하면 안 되지만,
+  // Tailscale 을 통과한 뒤의 실패라면 갔던 것이 맞다.
+  it('Tailscale 을 통과한 뒤 실패했으면 호스트 키는 확인한 것이다', () => {
+    const failedAt = (tailnetStatus: TailnetStatus) =>
+      stateOf(
+        resolveConnectionStages({
+          subject: stageSubjectFromTab(
+            createTab({ status: 'error', connectionProgress: failedProgress }),
+          ),
+          hasTailscale: true,
+          tailnetStatus,
+          failureLayer: null,
+        }),
+        'host-key',
+      );
+
+    expect(failedAt(createStatus({ ready: true }))).toBe('done');
+    expect(failedAt(createStatus({ ready: false, degraded: true }))).toBe('done');
+    expect(failedAt(createStatus({ state: 'stopped', ready: false, error: 'timed out' }))).toBe(
+      'pending',
+    );
+  });
+
+  // auth key 를 쓰면 로그인 링크는 오지 않는다. 기다리는 것은 키에 대한 서버의 답이다.
+  it('auth key 를 쓰면 키를 확인하는 중이라고 한다', () => {
+    const stages = resolveConnectionStages({
+      subject: stageSubjectFromTab(createTab()),
+      hasTailscale: true,
+      tailnetStatus: createStatus({ state: 'needsAuth', ready: false, usesAuthKey: true }),
+      failureLayer: null,
+    });
+
+    expect(detailOf(stages.find((stage) => stage.id === 'tailscale-auth'))).toBe(
+      t('connectStages.tailscaleAuthKeyDetail'),
+    );
   });
 
   // 링크가 오지 않으면 코어가 노드를 다시 세워 등록을 처음부터 밟는다. 재시작 전후의 상태는

@@ -150,6 +150,48 @@ func TestStaleLeaseReleaseIgnoredAfterDiscard(t *testing.T) {
 	}
 }
 
+// 로그인이 거부된 노드를 내릴 때 쓰는 해체는 그 노드만 닫는다. id 로 닫으면, 사용자가 키를 고쳐 새로 올린 노드를
+// 앞 시도의 뒤늦은 정리가 닫는다.
+func TestDiscardLeasedClosesOnlyItsOwnNode(t *testing.T) {
+	var nodes []*fakeNode
+	registry := NewRegistry(func(string) (Node, error) {
+		node := &fakeNode{}
+		nodes = append(nodes, node)
+		return node, nil
+	}, Options{})
+	t.Cleanup(func() { _ = registry.Close() })
+
+	stale, err := registry.Acquire("corp")
+	if err != nil {
+		t.Fatalf("Acquire() error = %v", err)
+	}
+	if err := registry.Discard("corp"); err != nil {
+		t.Fatalf("Discard() error = %v", err)
+	}
+	fresh, err := registry.Acquire("corp")
+	if err != nil {
+		t.Fatalf("두 번째 Acquire() error = %v", err)
+	}
+	defer fresh.Release()
+
+	if err := registry.DiscardLeased(stale); err != nil {
+		t.Fatalf("DiscardLeased(stale) error = %v", err)
+	}
+	if _, closes := nodes[1].counts(); closes != 0 {
+		t.Fatalf("closes = %d, want 0 — 새 노드를 닫았다", closes)
+	}
+
+	if err := registry.DiscardLeased(fresh); err != nil {
+		t.Fatalf("DiscardLeased(fresh) error = %v", err)
+	}
+	if _, closes := nodes[1].counts(); closes != 1 {
+		t.Errorf("closes = %d, want 1 — 쓰는 곳이 있어도 닫아야 한다", closes)
+	}
+	if _, ok := registry.StatusOf(context.Background(), "corp"); ok {
+		t.Error("내린 노드가 레지스트리에 남아 있다")
+	}
+}
+
 func (n *fakeNode) Reauth(context.Context) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -854,6 +896,63 @@ func TestSnapshotOnlyReportsLiveNodes(t *testing.T) {
 	}
 	if len(nodes) != 1 {
 		t.Errorf("snapshot built %d nodes, want 1", len(nodes))
+	}
+}
+
+// statusHookNode 는 상태를 읽는 도중에 일이 벌어지게 한다.
+type statusHookNode struct {
+	*fakeNode
+	whileReading func()
+}
+
+func (n *statusHookNode) Status(ctx context.Context) (Status, error) {
+	status, err := n.fakeNode.Status(ctx)
+	if n.whileReading != nil {
+		n.whileReading()
+	}
+	return status, err
+}
+
+// 상태를 읽는 사이에 내려간 노드를 살아 있던 때의 상태로 알리면, 그 뒤로는 읽을 노드가 없어 그 낡은 상태가 화면에
+// 그대로 남는다. 새 노드로 바뀌었으면 옛 노드의 말로 덮지 않는다.
+func TestSnapshotDoesNotReportANodeThatWentAwayWhileReading(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		replaced bool
+	}{{"내려감", false}, {"새 노드로 바뀜", true}} {
+		t.Run(testCase.name, func(t *testing.T) {
+			first := &statusHookNode{fakeNode: &fakeNode{status: Status{State: StateNeedsAuth}}}
+			built := 0
+			registry := NewRegistry(func(string) (Node, error) {
+				built += 1
+				if built == 1 {
+					return first, nil
+				}
+				return &fakeNode{status: Status{State: StateStarting}}, nil
+			}, Options{})
+			t.Cleanup(func() { _ = registry.Close() })
+			lease, err := registry.Acquire("corp")
+			if err != nil {
+				t.Fatalf("Acquire() error = %v", err)
+			}
+			first.whileReading = func() {
+				_ = registry.DiscardLeased(lease)
+				if testCase.replaced {
+					_, _ = registry.Acquire("corp")
+				}
+			}
+
+			status, ok := registry.Snapshot(context.Background())["corp"]
+			if testCase.replaced {
+				if ok {
+					t.Errorf("옛 노드의 상태를 알렸다: %+v", status)
+				}
+				return
+			}
+			if !ok || status.State != StateStopped {
+				t.Errorf("status = %+v (있음 %v), want stopped", status, ok)
+			}
+		})
 	}
 }
 

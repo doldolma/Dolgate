@@ -1643,7 +1643,7 @@
     },
     "tailnet": {
       "none": "Not used (regular network)",
-      "empty": "No Tailscale network is registered yet. Add one in Settings → Network first. Each device registers its own.",
+      "empty": "No Tailscale network is registered yet. Add one in Settings → Tailscale first. Each device registers its own.",
       "missingOption": "Tailscale network missing",
       "missing": "The Tailscale network selected by this host is missing. Select 'Not used' to clear it, or register the network again.",
       "emptyTeam": "This team has no Tailscale network yet. Use Add to create one in the team."
@@ -2679,7 +2679,7 @@
     "jumpChainTooDeep": "A jump host chain can be at most {{max}} levels deep.",
     "jumpChainSelf": "A jump host chain cannot include the host itself.",
     "jumpHostMissing": "The jump host was not found. Choose it again in the host settings.",
-    "tailnetMissing": "The tailnet connection failed. This host is set to connect through a tailnet, but that network is not registered on this device. Add it in Settings → Network and try again.",
+    "tailnetMissing": "The tailnet connection failed. This host is set to connect through a tailnet, but that network is not registered on this device. Add it in Settings → Tailscale and try again.",
     "jumpHostMustBeSsh": "The jump host must be a direct SSH host."
   },
   "hostsOverride": {
@@ -2862,7 +2862,8 @@
     "generic": "The connection could not be completed.",
     "tailnetExpired": "This tailnet's node registration has expired.",
     "tailnetLoginRejected": "The Tailscale login was rejected.",
-    "tailnetAuthKeyHint": "This tailnet registers with an auth key, so there is no login to redo. If the key has expired or been used up, a new one is needed.",
+    "tailnetAuthKeyRejected": "The Tailscale auth key was rejected.\nEnter a new one in Settings → Tailscale.",
+    "tailnetAuthKeyHint": "If retrying does not help, enter a new auth key in Settings → Tailscale.",
     "tailnetReauthHint": "Retrying starts over from authorization.",
     "tailnetAuthInFlight": "This tailnet is being authenticated. Finish the browser login and the connection will continue.",
     "tailscaleNeedsAuth": "Tailscale authentication has not finished. Finish the browser login and the connection will continue.",
@@ -3212,6 +3213,7 @@
   "connectProgress": {
     "tailnetVerifyingAuth": "Verifying the {{label}} login…",
     "tailnetPreparingAuth": "Getting the {{label}} login link…",
+    "tailnetCheckingAuthKey": "Checking the Tailscale auth key for {{label}}…",
     "tailnetNeedsAuth": "Finish the {{label}} login in your browser.",
     "tailnetNeedsApproval": "Waiting for an administrator to approve {{label}}.",
     "tailnetConnecting": "Connecting to the {{label}} tailnet…",
@@ -3643,7 +3645,7 @@
   "sessionSvc": {
     "tailnetAuthCancelled": "The {{label}} tailnet login was cancelled.",
     "tailnetConnectFailed": "Could not connect to the {{label}} tailnet.",
-    "tailnetMissing": "The tailnet this host uses is not registered on this device. Add it in Settings → Network.",
+    "tailnetMissing": "The tailnet this host uses is not registered on this device. Add it in Settings → Tailscale.",
     "connectFailed": "Could not start the host connection.",
     "localFailed": "Could not start the local terminal.",
     "ssmRetrying": "Retrying the SSM connection for {{label}}.",
@@ -4041,6 +4043,7 @@
       "failed": "Failed",
       "loginRejected": "Login rejected",
       "preparingAuth": "Getting sign-in link",
+      "checkingAuthKey": "Checking auth key",
       "reRegistering": "Re-registering node",
       "expired": "Sign-in expired",
       "syncStalled": "Sync stalled"
@@ -4082,6 +4085,7 @@
     "addTitle": "Add a tailnet"
   },
   "tailnetIpc": {
+    "authKeyUnanswered": "The server did not answer the Tailscale auth key check.\nTry again in a moment.",
     "nodeInUse": "Something is still connected through this tailnet. Close those sessions, SFTP tabs, or port forwards first.",
     "nodeInUseCount": "{{count}} connection(s) still run through this tailnet. Close those sessions, SFTP tabs, or port forwards first."
   },
@@ -4093,11 +4097,11 @@
     "tailscaleError": "Tailscale error",
     "tailscaleExpiredDetail": "The registration has expired. You need to log in again.",
     "tailscaleIdentityInvalidDetail": "This node was removed from the control plane and is being registered again automatically.",
-    "tailscaleLoginRejectedDetail": "The login was rejected. Check the credentials in settings.",
     "tailscaleKeyExpiryDetail": "Expires {{at}}",
     "tailscaleApprovalDetail": "Waiting for an administrator to approve this device.",
     "tailscaleBrowserDetail": "Finish the login in your browser.",
     "tailscaleLinkDetail": "Getting the login link.",
+    "tailscaleAuthKeyDetail": "Checking the Tailscale auth key.",
     "tailscaleRestartDetail": "Started registration over ({{count}}x)",
     "tailscalePeersDetail": "{{count}} devices visible.",
     "hostKey": "Host key check",

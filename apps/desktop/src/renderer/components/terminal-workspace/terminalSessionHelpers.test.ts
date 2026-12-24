@@ -140,9 +140,8 @@ describe("resolveTailnetFailureGuidance", () => {
     expect(guidance.message).toContain(t("connectFailure.tailnetReauthHint"));
   });
 
-  // auth key 는 다시 할 로그인이 없다. 눌러도 같은 키로 같은 결과이므로, 무엇을 확인해야
-  // 하는지를 말해야 한다.
-  it("auth key tailnet 에는 키를 확인하라고 말한다", () => {
+  // 만료는 키가 살아 있으면 다시 시도해서 풀린다. 안 풀릴 때 할 일이 새 키라는 것까지 말해야 한다.
+  it("auth key tailnet 에는 안 되면 새 키를 넣으라고 말한다", () => {
     const guidance = resolveTailnetFailureGuidance(true);
 
     expect(guidance.message).toContain(t("connectFailure.tailnetAuthKeyHint"));
@@ -160,20 +159,19 @@ describe("resolveTailnetFailureGuidance", () => {
 // 거부는 만료와 다른 사건이다 — 유효했던 등록이 수명을 다한 것이 아니라 애초에 받아들여지지
 // 않은 것이다(없는 auth key). 만료라고 말하면 사용자는 멀쩡한 키를 의심하러 간다.
 describe("resolveTailnetLoginRejectedGuidance", () => {
-  it("만료가 아니라 거부됐다고 말한다", () => {
-    const guidance = resolveTailnetLoginRejectedGuidance(true);
-
-    expect(guidance.message).toContain(t("connectFailure.tailnetLoginRejected"));
-    expect(guidance.message).not.toContain(t("connectFailure.tailnetExpired"));
+  // 키를 쓰는 네트워크에서 거부된 것은 로그인이 아니라 그 키다. 다시 시도해도 같은 답이라 새 키를 넣으라고만 한다.
+  it("auth key tailnet 에는 키가 거부됐으니 새 키를 넣으라고만 한다", () => {
+    expect(resolveTailnetLoginRejectedGuidance(true).message).toBe(
+      t("connectFailure.tailnetAuthKeyRejected"),
+    );
   });
 
-  // 뒤에 붙는 안내는 만료와 같다 — 어느 쪽이든 auth key 경로에는 다시 할 로그인이 없다.
-  it("auth key tailnet 에는 새 키가 필요하다고 말한다", () => {
-    expect(resolveTailnetLoginRejectedGuidance(true).message).toContain(
-      t("connectFailure.tailnetAuthKeyHint"),
-    );
-    expect(resolveTailnetLoginRejectedGuidance(false).message).toContain(
-      t("connectFailure.tailnetReauthHint"),
+  it("브라우저 로그인 tailnet 에는 로그인이 거부됐고 다시 시도하면 된다고 한다", () => {
+    expect(resolveTailnetLoginRejectedGuidance(false).message).toBe(
+      [
+        t("connectFailure.tailnetLoginRejected"),
+        t("connectFailure.tailnetReauthHint"),
+      ].join("\n"),
     );
   });
 });
@@ -202,6 +200,12 @@ describe("resolveTailnetPhaseMessage", () => {
     expect(resolveTailnetPhaseMessage("회사망", { state: "needsAuth" })).toBe(
       t("connectProgress.tailnetPreparingAuth", { label: "회사망" }),
     );
+  });
+
+  it("auth key 를 쓰면 키를 확인하는 중이라고 한다", () => {
+    expect(
+      resolveTailnetPhaseMessage("회사망", { state: "needsAuth", usesAuthKey: true }),
+    ).toBe(t("connectProgress.tailnetCheckingAuthKey", { label: "회사망" }));
   });
 
   // 붙어 있으면 tailnet 이 할 말이 없다. 여기서 문구를 내면 세션 자신의 진행을 덮어버린다.

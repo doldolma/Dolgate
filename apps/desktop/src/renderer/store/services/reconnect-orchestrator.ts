@@ -48,7 +48,16 @@ export interface ReconnectHandler {
   ): void;
   /** 대상(탭/pane/규칙)이 아직 존재하는지. false면 재연결을 취소. */
   isStillPresent?(key: string, meta: ReconnectMeta): boolean;
+  /**
+   * 사람이 설정을 고치기 전에는 몇 번을 시도해도 같은 답인지(로그인이 거부된 네트워크). true면 재연결을 끝낸다.
+   *
+   * 기다림(initReconnectHold)과 다르다 — 로그인 대기는 사람이 마치면 이어지지만, 거부는 기다려서 풀리지 않는다.
+   */
+  isRefused?(key: string, meta: ReconnectMeta): boolean;
 }
+
+/** renderGaveUp 에 넘기는 이유 — 횟수를 다 쓴 것이 아니라 거부돼서 끝냈다. */
+export const RECONNECT_REFUSED = "refused";
 
 interface AutoReconnectConfig {
   autoReconnectEnabled: boolean;
@@ -251,6 +260,10 @@ async function runExecute(key: string): Promise<void> {
     return;
   }
 
+  if (endIfRefused(state)) {
+    return;
+  }
+
   // 사람을 기다리는 중이면 시도 횟수를 소비하지 않고 재큐한다. 로그인을 마치면
   // resumeReconnectsAfterHold() 가 즉시 재발화한다.
   if (isHeldWaitingForPerson(state.meta)) {
@@ -283,20 +296,39 @@ async function runExecute(key: string): Promise<void> {
     scheduleReconnect({ kind: current.kind, key, meta: current.meta });
   }, WATCHDOG_MS);
 
+  let threw = false;
   try {
     await handler.perform(key, state.meta);
   } catch {
-    // perform 자체가 던지면 실패로 간주하고 다음 백오프 예약.
-    if (reconnectStates.has(key)) {
-      scheduleReconnect({ kind: state.kind, key, meta: state.meta });
-    }
+    threw = true;
   } finally {
     inFlightCount = Math.max(0, inFlightCount - 1);
-    const current = reconnectStates.get(key);
-    if (current) {
-      current.inFlight = false;
-    }
   }
+
+  const current = reconnectStates.get(key);
+  if (!current) {
+    return;
+  }
+  current.inFlight = false;
+  // perform 자체가 던지면 실패로 간주하고 다음 백오프 예약.
+  if (!endIfRefused(current) && threw) {
+    scheduleReconnect({ kind: state.kind, key, meta: state.meta });
+  }
+}
+
+/** 거부된 대상이면 재연결을 끝내고 그 이유를 보인다. 끝냈으면 true. */
+function endIfRefused(state: ReconnectState): boolean {
+  const handler = handlers.get(state.kind);
+  if (handler?.isRefused?.(state.key, state.meta) !== true) {
+    return false;
+  }
+  cancelReconnect(state.key, RECONNECT_REFUSED);
+  handler.renderGaveUp(
+    state.key,
+    { attempts: state.attempt, reason: RECONNECT_REFUSED },
+    state.meta,
+  );
+  return true;
 }
 
 /** 재연결 예약을 취소하고 정리한다(성공/사용자 종료/대상 소멸 시). */

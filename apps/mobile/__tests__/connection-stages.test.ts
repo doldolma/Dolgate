@@ -128,8 +128,9 @@ describe('모바일 연결 단계', () => {
     );
   });
 
-  // 백엔드가 준 원문은 번역하지 않는다 — 분류에 없는 문장을 키로 바꾸려 하면 그것이 사라진다.
-  it('백엔드 원문과 번역된 안내를 한 줄에 함께 싣는다', () => {
+  // 백엔드가 준 원문은 번역하지 않는다 — 분류에 없는 문장을 키로 바꾸려 하면 그것이 사라진다. 거부됐다는 말과 할 일은
+  // 이 목록 위의 문구가 하므로 여기는 이유만 싣는다.
+  it('로그인이 거부되면 서버가 준 이유만 싣는다', () => {
     const stages = resolveMobileConnectionStages({
       view: createView({
         hasTailnet: true,
@@ -145,8 +146,24 @@ describe('모바일 연결 단계', () => {
     const detail = describeConnectionStage(
       stageById(stages, 'tailscale-registration')!,
     ).detail;
-    expect(detail).toContain(t('connectStages.tailscaleLoginRejectedDetail'));
-    expect(detail).toContain('invalid key');
+    expect(detail).toBe('invalid key');
+  });
+
+  // 단계는 데스크톱과 같은 곳에서 정하지만 문구는 이 앱의 것이다. 키가 빠지면 화면에 문구 대신 키 이름이 뜬다.
+  it('auth key 를 쓰면 키를 확인하는 중이라고 한다', () => {
+    const stages = resolveMobileConnectionStages({
+      view: createView({
+        hasTailnet: true,
+        tailnetStatus: { id: 'corp', state: 'needsAuth', usesAuthKey: true },
+      }),
+      status: 'connecting',
+    });
+
+    const { detail } = describeConnectionStage(
+      stageById(stages, 'tailscale-auth')!,
+    );
+    expect(detail).toBe(t('connectStages.tailscaleAuthKeyDetail'));
+    expect(detail).not.toContain('tailscaleAuthKeyDetail');
   });
 
   // 점프 체인에서 어느 홉을 붙는 중인지. 이것이 없으면 여러 홉이 통째로 "SSH 연결" 한 줄이고,

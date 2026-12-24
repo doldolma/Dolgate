@@ -442,7 +442,11 @@ export function createTrustAuthServices({ api, get, set }: SliceDeps) {
           report('needsAuth');
           return;
         }
-        report(sawAuthUrl ? 'verifyingAuth' : 'preparingAuth');
+        if (sawAuthUrl) {
+          report('verifyingAuth');
+          return;
+        }
+        report(status.usesAuthKey ? 'checkingAuthKey' : 'preparingAuth');
         return;
       }
       if (status.state === 'needsApproval') {
@@ -470,6 +474,11 @@ export function createTrustAuthServices({ api, get, set }: SliceDeps) {
       if (final.ready === true || final.degraded === true) {
         return true;
       }
+      // 같은 상태가 알림으로도 오지만 이 결과보다 늦게 도착하곤 한다. 먼저 넣어 두지 않으면 이 시도를 맡긴
+      // 자동 재연결이 로그인이 거부된 줄 모르고 다음 시도를 잡는다.
+      set((state) => ({
+        tailnetStatuses: { ...state.tailnetStatuses, [tailnetId]: final },
+      }));
       // 실패를 예외로 알린다. false 로 돌려주면 호출부가 "호스트 키 신뢰 대기" 로 취급해서,
       // 누를 것도 없는 화면에 멈춘다 — 취소를 눌러도 아무 일이 없는 것으로 보였다.
       // 예외는 연결 실패 경로를 그대로 타서 이유와 Retry/Close 가 뜬다.

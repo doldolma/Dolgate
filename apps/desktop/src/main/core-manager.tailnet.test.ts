@@ -125,6 +125,53 @@ describe("tailnet status broadcast", () => {
     expect(statusCalls[0]?.[1]).toMatchObject({ id: "net-1", cancelled: true });
   });
 
+  // 거부된 노드는 코어가 바로 내린다. 이유와 auth key 여부가 여기서 빠지면 화면이 다시 알 길이 없다.
+  it("거부된 이유는 서버가 준 그대로, auth key 를 쓰는지와 함께 옮긴다", async () => {
+    const { manager, emitControl } = await startManager();
+    const send = vi.fn();
+    manager.registerWindow(fakeWindow(send, false));
+
+    const error = "tailnet: the control plane rejected this login: invalid key: API key does not exist";
+    emitControl({
+      type: "tailnetStatus",
+      payload: {
+        id: "net-1",
+        state: "stopped",
+        error,
+        loginError: "invalid key: API key does not exist",
+        usesAuthKey: true,
+      },
+    } as CoreEvent<Record<string, unknown>>);
+
+    const status = send.mock.calls.find(([channel]) => channel === "tailnet:status")?.[1];
+    expect(status).toMatchObject({
+      state: "stopped",
+      error,
+      loginError: "invalid key: API key does not exist",
+      usesAuthKey: true,
+    });
+  });
+
+  // 서버가 답하지 않은 것은 서버의 말이 아니라 우리 코어의 판단이라, 영어 원문을 그대로 보일 이유가 없다.
+  it("서버가 인증키에 답하지 않은 것은 화면 문장으로 알린다", async () => {
+    const { manager, emitControl } = await startManager();
+    const send = vi.fn();
+    manager.registerWindow(fakeWindow(send, false));
+
+    emitControl({
+      type: "tailnetStatus",
+      payload: {
+        id: "net-1",
+        state: "stopped",
+        error: "tailnet: the server did not answer the auth key check",
+      },
+    } as CoreEvent<Record<string, unknown>>);
+
+    const status = send.mock.calls.find(([channel]) => channel === "tailnet:status")?.[1];
+    expect(status.error).toContain("답하지 않았습니다");
+    expect(status.loginError).toBeUndefined();
+  });
+
   it("닫힌 창으로는 보내지 않는다", async () => {
     const { manager, emitControl } = await startManager();
     const send = vi.fn();

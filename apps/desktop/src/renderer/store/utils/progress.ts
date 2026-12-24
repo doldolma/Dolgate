@@ -146,11 +146,18 @@ export function resolveErrorProgress(
  */
 export function resolveTailnetProgress(
   tailnetLabel: string,
-  waiting: 'connecting' | 'preparingAuth' | 'needsAuth' | 'verifyingAuth' | 'needsApproval',
+  waiting:
+    | 'connecting'
+    | 'preparingAuth'
+    | 'checkingAuthKey'
+    | 'needsAuth'
+    | 'verifyingAuth'
+    | 'needsApproval',
 ): TerminalConnectionProgress {
   const messages = {
     connecting: 'connectProgress.tailnetConnecting',
     preparingAuth: 'connectProgress.tailnetPreparingAuth',
+    checkingAuthKey: 'connectProgress.tailnetCheckingAuthKey',
     needsAuth: 'connectProgress.tailnetNeedsAuth',
     verifyingAuth: 'connectProgress.tailnetVerifyingAuth',
     needsApproval: 'connectProgress.tailnetNeedsApproval',

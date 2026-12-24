@@ -83,7 +83,7 @@ export function ConnectionStatusOverlay({
           <strong className="block w-full text-center text-[0.9rem] uppercase tracking-[0.08em] text-[var(--text)]">
             {title}
           </strong>
-          <p className="mx-auto w-full max-w-[20rem] text-center text-[0.82rem] leading-[1.5]">
+          <p className="mx-auto w-full max-w-[20rem] whitespace-pre-line text-center text-[0.82rem] leading-[1.5]">
             {message}
           </p>
         </div>

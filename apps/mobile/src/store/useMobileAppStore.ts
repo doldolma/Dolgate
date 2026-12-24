@@ -1483,9 +1483,16 @@ async function cancelAllPendingTailnetConnections(): Promise<void> {
   activeTailnetAuthorization = null;
 }
 
+/** 로그인이 거부됐을 때의 문구. 키로 붙는 네트워크에서 거부된 것은 그 키이고, 키는 데스크톱에서만 넣을 수 있다. */
+function getTailnetRejectedMessage(status: EngineTailnetStatus): string {
+  return status.usesAuthKey
+    ? t('store.tailnetAuthKeyRejected')
+    : t('store.tailnetLoginRejected');
+}
+
 function getTailnetProgressMessage(status: EngineTailnetStatus): string {
   if (status.loginError) {
-    return t('store.tailnetLoginRejected');
+    return getTailnetRejectedMessage(status);
   }
   if (status.state === 'needsApproval') {
     return t('store.tailnetNeedsApproval');
@@ -1497,7 +1504,9 @@ function getTailnetProgressMessage(status: EngineTailnetStatus): string {
     return t('store.tailnetReauthenticating');
   }
   if (status.state === 'needsAuth') {
-    return t('store.tailnetPreparingAuthorization');
+    return status.usesAuthKey
+      ? t('store.tailnetCheckingAuthKey')
+      : t('store.tailnetPreparingAuthorization');
   }
   if (status.ready || status.degraded) {
     return t('store.tailnetReady');
@@ -1509,7 +1518,7 @@ function getTailnetFailureMessage(
   status: EngineTailnetStatus | undefined,
 ): string {
   if (status?.loginError) {
-    return t('store.tailnetLoginRejected');
+    return getTailnetRejectedMessage(status);
   }
   if (status?.state === 'needsApproval') {
     return t('store.tailnetNeedsApproval');

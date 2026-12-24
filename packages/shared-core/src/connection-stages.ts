@@ -49,6 +49,7 @@ export interface TailnetStageStatus {
   online?: boolean;
   keyExpiry?: string;
   loginError?: string;
+  usesAuthKey?: boolean;
   authUrl?: string;
   /** 링크를 기다리다 노드를 다시 세운 횟수. */
   restarts?: number;
@@ -233,8 +234,15 @@ export function resolveTailscaleStages(
   const state = status?.state;
   // 백엔드가 실제로 상태를 만들었는지. 'starting' 에는 아직 아무것도 없는 구간(NoState)이 섞여
   // 있어서, 그것까지 시작 완료로 쓰면 인터넷이 없는데도 ✓ 가 뜬다.
+  //
+  // 로그인이 거부된 노드도 떴던 것이다 — 서버의 답을 받았다. 코어는 거부되면 노드를 내리므로 상태만 보면 뜨지도
+  // 못한 것으로 그려지고, 고칠 것이 키라는 사실이 가려진다.
+  const loginError = status?.loginError?.trim();
   const started =
-    state === "running" || state === "needsAuth" || state === "needsApproval";
+    state === "running" ||
+    state === "needsAuth" ||
+    state === "needsApproval" ||
+    Boolean(loginError);
   // 등록·로그인이 끝났는지. 코어의 판정을 그대로 쓴다.
   //
   // ready(= 확실히 연결됨)를 쓰면 안 된다. 그 값에는 "지금 컨트롤 플레인과 동기화되는지" 가 섞여
@@ -256,9 +264,6 @@ export function resolveTailscaleStages(
     detail: details(status?.backendState),
   };
 
-  // 로그인이 거부됐는지. 이 신호가 있으면 기다려서 풀리는 상태가 아니다 — 설정을 고쳐야 한다.
-  const loginError = status?.loginError?.trim();
-
   // 2) 등록이 아직 유효한지. 만료는 상태로 드러나지 않을 때가 많아서, 드러났으면 그대로 말한다.
   const registrationStage: ConnectionStage = {
     id: "tailscale-registration",
@@ -275,8 +280,8 @@ export function resolveTailscaleStages(
               ? "active"
               : "pending",
     detail: loginError
-      ? // 백엔드가 준 이유를 그대로 붙인다. "실패했습니다" 만으로는 키를 고쳐야 하는지 알 수 없다.
-        details(text("connectStages.tailscaleLoginRejectedDetail"), loginError)
+      ? // 서버가 준 이유만 보인다. 거부됐다는 말과 할 일은 이 목록 위의 문구가 한다.
+        details(loginError)
       : expired
         ? details(text("connectStages.tailscaleExpiredDetail"))
         : identityInvalid
@@ -319,7 +324,12 @@ export function resolveTailscaleStages(
               // 여기서 말해야 한다 — 재시작 전후의 상태가 완전히 같아서, 말하지 않으면 화면은
               // 아무 일도 없는 것처럼 보이고 사용자는 멈춘 줄 안다.
               details(
-                text("connectStages.tailscaleLinkDetail"),
+                text(
+                  // auth key 를 쓰면 링크는 오지 않는다. 기다리는 것은 키에 대한 서버의 답이다.
+                  status?.usesAuthKey
+                    ? "connectStages.tailscaleAuthKeyDetail"
+                    : "connectStages.tailscaleLinkDetail",
+                ),
                 status?.restarts
                   ? text("connectStages.tailscaleRestartDetail", {
                       count: status.restarts,
@@ -347,7 +357,8 @@ export function resolveTailscaleStages(
         ? "done"
         : degraded
           ? "warn"
-          : started
+          : // 로그인이 거부됐으면 동기화할 것이 없다. "진행 중" 으로 그리면 기다리면 될 것처럼 보인다.
+            started && !loginError
             ? "active"
             : "pending",
     detail:
@@ -381,7 +392,8 @@ export function resolveTailscaleStages(
       detail: details(warning),
     });
   }
-  if (status?.error) {
+  // 거부는 등록 단계에 이유까지 붙어 있다. 같은 말을 두 번 하지 않는다.
+  if (status?.error && !loginError) {
     stages.push({
       id: "tailscale-error",
       group: "tailscale",
@@ -459,10 +471,13 @@ export function resolveConnectionStages(
 
   // SSH 가 실패했다는 것은 그 앞의 키 확인은 통과했다는 뜻이다. 아직 안 한 것처럼 두면 사용자는
   // 키 문제를 의심하러 간다.
+  //
+  // 실패한 연결의 진행 단계는 어디서 멈췄든 "connecting" 으로 남는다. Tailscale 을 통과하지 못하고 실패했으면
+  // 호스트에 닿은 적이 없으니 키도 확인하지 않은 것이다.
   const hostKeyDone =
     connected ||
     failureLayer === "ssh" ||
-    stage === "connecting" ||
+    (stage === "connecting" && (tailscaleReady || !failed)) ||
     stage === "waiting-shell" ||
     stage === "waiting-interactive-auth" ||
     stage === "ssh-tunnel-gateway" ||

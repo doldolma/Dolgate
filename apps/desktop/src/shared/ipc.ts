@@ -451,6 +451,8 @@ export interface TailnetStatus {
    * 기다리는 것과 구분되지 않아서, 이것 없이는 화면이 "링크를 받는 중" 을 계속 그린다.
    */
   loginError?: string;
+  /** auth key 로 로그인하는 tailnet 인지. 그때는 로그인 링크가 오지 않으므로 키를 확인하는 중이라고 말한다. */
+  usesAuthKey?: boolean;
   /**
    * 백엔드가 마지막으로 보고한 오류(IPN 버스의 ErrMessage).
    *

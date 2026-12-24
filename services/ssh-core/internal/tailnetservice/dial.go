@@ -53,6 +53,7 @@ func (runtime *Service) Dial(route TailnetRoute) (sshconn.DialFunc, error) {
 		// 못해 계속 떠 있는다.
 		conn, err := runtime.dialThroughLease(ctx, id, &lease, route.ExpectedName, network, address)
 		if err != nil {
+			runtime.dropFailedLogin("", id, lease, err)
 			lease.Release()
 			return nil, err
 		}
@@ -70,7 +71,7 @@ func (runtime *Service) tailnetDial(route TailnetRoute) (sshconn.DialFunc, error
 //
 // dial 이 연결마다 하는 준비와 같은 판단을 미리 한 번 한다. 포워드처럼 "붙을 곳"을 먼저
 // 만들어 주는 경로에서는, 준비를 뒤로 미루면 호출부가 붙은 뒤에 조용히 멈춘다.
-func (runtime *Service) prepareRoute(ctx context.Context, route TailnetRoute) error {
+func (runtime *Service) prepareRoute(ctx context.Context, route TailnetRoute) (err error) {
 	id := strings.TrimSpace(route.ID)
 	if id == "" {
 		return nil
@@ -84,7 +85,10 @@ func (runtime *Service) prepareRoute(ctx context.Context, route TailnetRoute) er
 		return err
 	}
 	// 신원을 갈아치우면 리스가 바뀐다. 변수를 캡처해 그때의 것을 놓는다.
-	defer func() { lease.Release() }()
+	defer func() {
+		runtime.dropFailedLogin("", id, lease, err)
+		lease.Release()
+	}()
 
 	if err := lease.Node.Up(ctx); err != nil {
 		return err
@@ -163,6 +167,9 @@ func (runtime *Service) dialThroughLease(
 // 그래서 이유를 함께 붙여 올린다. 노드를 올리는 중(Up)에 알게 되면 tailnet 이 같은 오류를 낸다.
 var ErrTailnetLoginRejected = tailnet.ErrLoginRejected
 
+// ErrTailnetAuthKeyUnanswered 는 두 번 물어도 컨트롤 플레인이 auth key 에 답하지 않았을 때다.
+var ErrTailnetAuthKeyUnanswered = tailnet.ErrAuthKeyUnanswered
+
 // ErrTailnetNeedsAuth 는 노드 등록이 끝나지 않았을 때다. 호스트 연결 경로에서는 기다리지 않고
 // 곧바로 안내한다 — 인증은 설정 화면에서 해야 한다.
 var ErrTailnetNeedsAuth = errors.New(
@@ -199,7 +206,7 @@ var ErrTailnetIdentityInvalid = errors.New(
 func assertTailnetNotBlocked(status tailnet.Status) error {
 	switch status.BlockedReason() {
 	case tailnet.BlockLoginFailed:
-		return fmt.Errorf("%w: %s", ErrTailnetLoginRejected, status.LoginError)
+		return &tailnet.LoginFailure{Reason: status.LoginError, Refused: status.LoginRefused}
 	case tailnet.BlockNeedsAuth:
 		return ErrTailnetNeedsAuth
 	case tailnet.BlockNeedsApproval:

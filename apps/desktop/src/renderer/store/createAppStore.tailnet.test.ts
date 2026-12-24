@@ -231,6 +231,29 @@ describe("tailnet readiness before connecting", () => {
     expect(messageNow()).toContain("관리자 승인");
   });
 
+  // auth key 를 쓰는 네트워크에는 로그인 링크가 오지 않는다. 링크를 받는 중이라고 하면 멈춘 것으로 보인다.
+  it("auth key 를 쓰면 키를 확인하는 중이라고 알린다", async () => {
+    const api = createTailnetApi();
+    let emitStatus: ((status: { id: string; state: string; usesAuthKey?: boolean }) => void) | undefined;
+    vi.mocked(api.tailnet.onStatus).mockImplementation((listener) => {
+      emitStatus = listener as never;
+      return () => undefined;
+    });
+    vi.mocked(api.tailnet.test).mockImplementation(() => new Promise(() => undefined) as never);
+
+    const store = createAppStore(api);
+    await store.getState().bootstrap();
+    void store.getState().connectHost("host-1", 120, 32);
+    await flushMicrotasks();
+
+    emitStatus?.({ id: "net-1", state: "needsAuth", usesAuthKey: true });
+    await flushMicrotasks();
+    const message = store.getState().tabs.find((item) => item.hostId === "host-1")
+      ?.connectionProgress?.message;
+    expect(message).toContain("회사망의 Tailscale 인증키를 확인");
+    expect(message).not.toContain("링크");
+  });
+
   // 인증 URL 은 한 번 쓰이면 상태에서 비워진다. 그때 링크를 기다리는 문구로 되돌아가면 순서가
   // 거꾸로 보인다 — 브라우저가 이미 열렸고 로그인까지 끝난 뒤에 "링크를 받는 중" 이 뜬다.
   it("does not fall back to the link-waiting message after the url was used", async () => {
@@ -276,6 +299,27 @@ describe("tailnet readiness before connecting", () => {
     expect(tab?.status).toBe("error");
     // 호스트 키를 신뢰하라는 안내로 새면 안 된다 — 여기엔 신뢰할 키가 없다.
     expect(tab?.connectionProgress?.stage).not.toBe("awaiting-host-trust");
+  });
+
+  // 같은 상태가 알림으로도 오지만 시험 결과가 먼저 도착하곤 한다. 그 순간 공유 상태에 없으면, 이 시도를 맡긴 자동
+  // 재연결이 거부된 줄 모르고 다음 시도를 잡는다.
+  it("거부 결과가 알림보다 먼저 와도 공유 상태에 남긴다", async () => {
+    const api = createTailnetApi();
+    const refused = {
+      id: "net-1",
+      state: "stopped" as const,
+      error: "tailnet: the control plane rejected this login: invalid key",
+      loginError: "invalid key",
+    };
+    vi.mocked(api.tailnet.test).mockResolvedValue(refused);
+
+    const store = createAppStore(api);
+    await store.getState().bootstrap();
+    await store.getState().connectHost("host-1", 120, 32);
+    await flushMicrotasks();
+
+    expect(store.getState().tabs.find((item) => item.hostId === "host-1")?.status).toBe("error");
+    expect(store.getState().tailnetStatuses["net-1"]).toEqual(refused);
   });
 
   // 코어가 동기화 없이 진행하기로 했으면(degraded) 관문을 통과시켜야 한다.

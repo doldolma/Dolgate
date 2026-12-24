@@ -98,6 +98,9 @@ type Status struct {
 	// 보고 노드를 다시 세우기까지 한다(같은 키라 무의미하다). 실측에서 정상 대기 중에는 이 신호가
 	// 아예 오지 않고, 키가 거부되면 2~3 초 안에 온다.
 	LoginError string
+	// LoginRefused 는 그 실패가 컨트롤 플레인의 거부인지다. 네트워크가 끊겨 닿지 못한 것이면 false 다
+	// (LoginFailure.Refused 참조).
+	LoginRefused bool
 
 	// Peers 는 이 tailnet 안에서 보이는 기기들과 지금 그 기기까지 가는 경로다.
 	Peers []Peer
@@ -673,6 +676,21 @@ func (r *Registry) Snapshot(ctx context.Context) map[string]Status {
 		}
 		statuses[id] = status
 	}
+
+	// 읽는 사이에 바뀐 노드를 바로잡는다. 다른 노드의 상태를 기다리느라 늦어지면, 이미 내려간 노드를 살아 있던
+	// 때의 상태로 알리게 된다 — 그 뒤로는 읽을 노드가 없어 그 낡은 상태가 화면에 그대로 남는다.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, node := range nodes {
+		existing := r.entries[id]
+		switch {
+		case existing == nil || existing.teardown != nil:
+			statuses[id] = Status{State: StateStopped}
+		case existing.node != node:
+			// 새 노드가 올라오는 중이다. 옛 노드의 말로 덮지 않는다 — 다음에 읽을 때 그 노드가 답한다.
+			delete(statuses, id)
+		}
+	}
 	return statuses
 }
 
@@ -744,8 +762,24 @@ func (r *Registry) Reset(id string) error {
 // 없이 등록과 노드 키를 보존한다. 다만 설정 삭제가 이미 RetireForForget 을 기록했다면 취소가 그
 // 강도를 약화시키지 않고 logout/close/purge 를 끝까지 수행한다.
 func (r *Registry) Discard(id string) error {
+	return r.discard(id, 0)
+}
+
+// DiscardLeased 는 이 리스가 가리키는 노드만 버린다. 그사이 다른 노드로 바뀌었으면 아무 일도 하지 않는다.
+//
+// 로그인이 거부된 노드를 내릴 때 쓴다. id 로만 버리면, 사용자가 키를 고쳐 새로 올린 노드를 앞 시도의
+// 뒤늦은 정리가 닫을 수 있다.
+func (r *Registry) DiscardLeased(lease *Lease) error {
+	if lease == nil {
+		return nil
+	}
+	return r.discard(lease.id, lease.generation)
+}
+
+// discard 는 노드를 닫고 항목을 버린다. generation 이 0 이 아니면 그 세대일 때만 버린다.
+func (r *Registry) discard(id string, generation uint64) error {
 	existing := r.lockEntrySettled(id)
-	if existing == nil {
+	if existing == nil || (generation != 0 && existing.generation != generation) {
 		r.mu.Unlock()
 		return nil
 	}

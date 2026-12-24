@@ -786,6 +786,9 @@ type TailnetStatusPayload struct {
 	// 이 값이 있으면 기다려서 풀리는 상태가 아니다 — 설정을 고쳐야 한다. 상태만으로는 링크를
 	// 기다리는 것과 구분되지 않아서, 이것 없이는 화면이 "링크를 받는 중" 을 계속 그린다.
 	LoginError string `json:"loginError,omitempty"`
+	// UsesAuthKey 는 이 tailnet 이 auth key 로 로그인하는지다. 화면은 이 값이 있으면 오지 않을 로그인 링크 대신
+	// "인증키를 확인하는 중" 이라고 말한다.
+	UsesAuthKey bool `json:"usesAuthKey,omitempty"`
 	// BackendError 는 백엔드가 마지막으로 보고한 오류다(IPN 버스의 ErrMessage). 컨트롤 플레인이
 	// 요청을 거부한 이유가 이 경로로만 오는 경우가 있어서, 없으면 화면이 이유를 말할 수 없다.
 	BackendError string `json:"backendError,omitempty"`

@@ -300,6 +300,10 @@ type authLinkKeeper struct {
 	reauthRequested bool
 	restarts        int
 	refused         bool
+	// askedAgain 은 답이 오지 않는 auth key 를 이미 한 번 더 물었는지다.
+	askedAgain bool
+	// loginFailureSeen 은 지난 주기에도 로그인이 실패해 있었는지다.
+	loginFailureSeen bool
 }
 
 // authLinkWanted 는 이 상태가 링크 확보 대상인지다.
@@ -357,8 +361,14 @@ func (k *authLinkKeeper) ensure(
 	// 잘못된 auth key 가 이 경우다 — 상태는 링크를 기다리는 것과 똑같지만 링크는 영원히 오지
 	// 않고, 노드를 새로 만들어도 같은 키를 다시 쓴다. 사람이 설정을 고쳐야 하는 일이므로 그
 	// 이유를 그대로 들고 끝낸다. 실측에서 이 신호는 2~3 초 안에 오고, 정상 대기 중에는 오지 않는다.
-	if status.LoginError != "" {
-		return false, fmt.Errorf("%w: %s", ErrTailnetLoginRejected, status.LoginError)
+	//
+	// 컨트롤 플레인이 거부했다는 말은 실패 신호 바로 뒤에 온다. 그것이 노드를 내릴지를 가르므로(isFailedLogin),
+	// 아직 없으면 한 번 더 보고 정한다.
+	if status.LoginRefused || (k.loginFailureSeen && status.LoginError != "") {
+		return false, &tailnet.LoginFailure{Reason: status.LoginError, Refused: status.LoginRefused}
+	}
+	if k.loginFailureSeen = status.LoginError != ""; k.loginFailureSeen {
+		return false, nil
 	}
 
 	if !authLinkWanted(status) {
@@ -381,10 +391,29 @@ func (k *authLinkKeeper) ensure(
 		k.waitingSince = now
 		return false, nil
 	}
-	if now.Sub(k.waitingSince) <= tailnetAuthURLGrace {
+	// auth key 를 쓰면 기다리는 것이 링크가 아니라 키에 대한 답이다. 답은 2 초쯤에 오고, 안 오면 다시 물어야
+	// 온다. 한 번 더 물어도 답이 없으면 끝낸다 — 사람이 할 일이 없는 구간이라 한도(3 분)까지 갈 이유가 없다.
+	grace := tailnetAuthURLGrace
+	usesAuthKey := k.runtime.usesAuthKey(k.id)
+	if usesAuthKey {
+		grace = tailnet.AuthKeyAnswerGrace
+	}
+	if now.Sub(k.waitingSince) <= grace {
 		return false, nil
 	}
+	if usesAuthKey && k.askedAgain {
+		return false, ErrTailnetAuthKeyUnanswered
+	}
+	return k.restart(ctx, lease, now)
+}
 
+// restart 는 노드를 다시 세워 처음부터 묻는다. 세웠으면 true 다.
+func (k *authLinkKeeper) restart(
+	ctx context.Context,
+	lease **tailnet.Lease,
+	now time.Time,
+) (bool, error) {
+	k.askedAgain = true
 	// 성공이든 거절이든 다음 유예를 새로 센다. 거절이 기회를 태우지 않는다.
 	k.waitingSince = now
 
@@ -512,6 +541,11 @@ func (runtime *Service) awaitTailnetAttempt(
 			Error: timeoutErr.Error(),
 		})
 		return timeoutErr
+	}
+
+	if attempt.failedLogin != nil {
+		emit(runtime.failedLoginPayload(id, attempt.failedLogin))
+		return attempt.failedLogin
 	}
 
 	// 선행 시도가 끝났다. 지금 상태가 곧 결과다 — 판정은 코어 한 곳(Connected)만 본다.
@@ -668,6 +702,9 @@ type tailnetAttempt struct {
 	// 읽는 것은 done 이 닫힌 **뒤**다. 채널 닫힘이 그 순서를 보장한다.
 	passed   bool
 	degraded bool
+	// failedLogin 은 로그인이 거부됐거나 서버가 답하지 않아 끝난 이유다. 그때는 노드를 내리므로, 합류한 요청이
+	// 상태를 다시 읽으면 노드가 없어 "취소됨" 으로 답하게 된다. 이유를 여기 남겨 그대로 전한다.
+	failedLogin error
 }
 
 func newTailnetTests() *tailnetTests {
@@ -964,6 +1001,7 @@ func (runtime *Service) tailnetStatusPayloadFor(
 	status tailnet.Status,
 ) coretypes.TailnetStatusPayload {
 	payload := tailnetStatusPayload(id, status)
+	payload.UsesAuthKey = runtime.usesAuthKey(id)
 	if runtime.tailnetTests != nil {
 		payload.Attempting = runtime.tailnetTests.active(id)
 	}
@@ -971,6 +1009,61 @@ func (runtime *Service) tailnetStatusPayloadFor(
 	// 어긋나지 않는다 — 어긋나면 1 초마다 오는 스냅샷이 그 결정을 지워 화면이 되돌아간다.
 	payload.Degraded = runtime.tailnetDegradedFor(id, status)
 	return payload
+}
+
+// usesAuthKey 는 이 tailnet 이 auth key 로 로그인하는지다. 그때는 브라우저 로그인 링크가 오지 않는다.
+func (runtime *Service) usesAuthKey(id string) bool {
+	if runtime.tailnetConfigs == nil {
+		return false
+	}
+	config, ok := runtime.tailnetConfigs.get(id)
+	return ok && strings.TrimSpace(config.AuthKey) != ""
+}
+
+// isFailedLogin 은 같은 노드로 더 기다리거나 다시 물어도 소용없는 로그인 실패인지다.
+//
+// 네트워크가 끊겨 컨트롤 플레인에 닿지 못한 것은 아니다. 노드를 살려 두면 네트워크가 돌아왔을 때 백엔드가 스스로
+// 붙는데, 내리면 다시 붙일 사람이 없다.
+func isFailedLogin(err error) bool {
+	var failure *tailnet.LoginFailure
+	return errors.Is(err, ErrTailnetAuthKeyUnanswered) || (errors.As(err, &failure) && failure.Refused)
+}
+
+// failedLoginPayload 는 그 실패를 화면에 알리는 마지막 상태다.
+//
+// 거부 이유를 LoginError 로 함께 싣는다. 노드를 내리고 나면 상태를 다시 읽을 곳이 없어서, 여기 없으면 화면은
+// 거부된 것인지 모른다.
+func (runtime *Service) failedLoginPayload(id string, err error) coretypes.TailnetStatusPayload {
+	payload := coretypes.TailnetStatusPayload{
+		ID:          id,
+		State:       string(tailnet.StateStopped),
+		Error:       err.Error(),
+		UsesAuthKey: runtime.usesAuthKey(id),
+	}
+	var failure *tailnet.LoginFailure
+	if errors.As(err, &failure) {
+		payload.LoginError = failure.Reason
+	}
+	return payload
+}
+
+// dropFailedLogin 은 로그인에 실패한 노드를 내리고 그 이유를 알린다. 로그인 실패가 아니면 아무 일도 하지 않는다.
+//
+// 남겨 두면 유휴 유예(30 분) 동안 백엔드가 같은 키로 계속 로그인을 시도한다. 틀린 키는 다시 보내도 맞아지지
+// 않고, 그 요청이 같은 키를 쓰는 다른 시도와 겹치면 컨트롤 플레인이 한쪽에 답하지 않아 그쪽이 멈춘다.
+//
+// requestID 가 비어 있으면 상태가 브로드캐스트로 나간다.
+func (runtime *Service) dropFailedLogin(requestID string, id string, lease *tailnet.Lease, err error) bool {
+	if !isFailedLogin(err) {
+		return false
+	}
+	_ = runtime.tailnets.DiscardLeased(lease)
+	runtime.emitEvent(coretypes.Event{
+		Type:      coretypes.EventTailnetStatus,
+		RequestID: requestID,
+		Payload:   runtime.failedLoginPayload(id, err),
+	})
+	return true
 }
 
 // markTailnetDegraded 는 동기화가 끊긴 채로 통과시켰다는 결정을 남긴다.
@@ -1141,9 +1234,35 @@ func (runtime *Service) runTailnetAttempt(requestID string, id string, timeout t
 		defer runtime.tailnetTests.end(id, attempt)
 	}
 
+	// 로그인에 실패했으면 노드를 내리고 끝낸다. 시도가 끝났다고 알리기 전에 내려야, 곧바로 다시 누른 요청이
+	// 내려가는 중인 노드에 붙지 않는다.
+	endFailedLogin := func(err error) bool {
+		if !isFailedLogin(err) {
+			return false
+		}
+		if attempt != nil {
+			attempt.failedLogin = err
+		}
+		return runtime.dropFailedLogin(requestID, id, lease, err)
+	}
+
+	// 인증이 필요한 흐름에서 링크를 확보하는 책임. 인증이 있는 흐름은 여기 들어오지 않는다.
+	keeper := &authLinkKeeper{runtime: runtime, id: id}
+
 	// 이미 있는 노드는 Down 된 상태일 수 있다(사용자가 끊었거나 유휴 유예가 지났거나).
 	// 올려 주지 않으면 Stopped 인 채로 타임아웃까지 폴링만 한다.
-	if err := lease.Node.Up(ctx); err != nil {
+	err = lease.Node.Up(ctx)
+	if errors.Is(err, ErrTailnetAuthKeyUnanswered) {
+		// 올리는 중에 답이 없었다. 여기서도 한 번만 더 묻는다. 쓰는 곳이 있어 다시 세우지 못하면 더 할 일이 없다.
+		var fresh bool
+		if fresh, err = keeper.restart(ctx, &lease, time.Now()); err == nil && !fresh {
+			err = ErrTailnetAuthKeyUnanswered
+		}
+	}
+	if err != nil {
+		if endFailedLogin(err) {
+			return err
+		}
 		runtime.emitEvent(coretypes.Event{
 			Type:      coretypes.EventTailnetStatus,
 			RequestID: requestID,
@@ -1175,8 +1294,6 @@ func (runtime *Service) runTailnetAttempt(requestID string, id string, timeout t
 		})
 	}
 
-	// 인증이 필요한 흐름에서 링크를 확보하는 책임. 인증이 있는 흐름은 여기 들어오지 않는다.
-	keeper := &authLinkKeeper{runtime: runtime, id: id}
 	// 컨트롤 플레인이 삭제했다고 확정한 identity 만 교체한다. SSH dial 결과나 Online 은 보지 않는다.
 	identity := &identityKeeper{runtime: runtime, id: id}
 	// 언제 다음 단계로 넘길지. 동기화가 끊긴 구간에 예산을 얼마나 쓸지가 이 안에 있다.
@@ -1217,6 +1334,9 @@ func (runtime *Service) runTailnetAttempt(requestID string, id string, timeout t
 				})
 				return nil
 			}
+			if endFailedLogin(replaceErr) {
+				return replaceErr
+			}
 			failed := runtime.tailnetStatusPayloadFor(id, status)
 			keeper.decorate(&failed)
 			identity.decorate(&failed)
@@ -1240,6 +1360,9 @@ func (runtime *Service) runTailnetAttempt(requestID string, id string, timeout t
 					Cancelled: true,
 				})
 				return nil
+			}
+			if endFailedLogin(keepErr) {
+				return keepErr
 			}
 			emit(coretypes.TailnetStatusPayload{
 				ID:    id,

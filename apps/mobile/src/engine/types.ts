@@ -451,6 +451,7 @@ export type EngineTailnetStatus = {
   restartRefused?: boolean;
   reRegistrations?: number;
   loginError?: string;
+  usesAuthKey?: boolean;
   backendError?: string;
   peers?: EngineTailnetPeer[];
 };

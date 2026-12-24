@@ -111,6 +111,59 @@ describe('TailnetSettingsPanel', () => {
     expect(mocks.cancelTailnet).toHaveBeenCalledWith('net-1');
   });
 
+  // auth key 를 넣었으면 로그인 링크는 오지 않는다. 링크를 받는 중이라고 하면 오지 않을 것을 기다리게 된다.
+  it('auth key 를 쓰면 링크가 아니라 키를 확인하는 중이라고 한다', async () => {
+    putStatus({ id: 'net-1', state: 'needsAuth', attempting: true, usesAuthKey: true });
+    const { unmount } = render(<TailnetSettingsPanel />);
+    expect(await screen.findByText('auth key 확인 중')).toBeInTheDocument();
+    expect(screen.queryByText('인증 링크 받는 중')).toBeNull();
+    unmount();
+
+    putStatus({ id: 'net-1', state: 'needsAuth', attempting: true });
+    render(<TailnetSettingsPanel />);
+    expect(await screen.findByText('인증 링크 받는 중')).toBeInTheDocument();
+  });
+
+  // 코어는 거부된 노드를 바로 내리고 그 이유를 마지막 상태에 실어 보낸다. 거기에는 오류 문장도 함께 온다 —
+  // "실패" 라고만 쓰면 고칠 것이 키라는 사실이 사라진다.
+  it('로그인이 거부돼 내려간 네트워크는 거부된 이유를 보여 준다', async () => {
+    const loginError = 'invalid key: API key does not exist';
+    putStatus({
+      id: 'net-1',
+      state: 'stopped',
+      error: `tailnet: the control plane rejected this login: ${loginError}`,
+      loginError,
+    });
+    render(<TailnetSettingsPanel />);
+
+    expect(await screen.findByText('로그인 거부됨')).toBeInTheDocument();
+    expect(screen.queryByText('실패')).toBeNull();
+    expect(screen.getByRole('alert')).toHaveTextContent(loginError);
+    expect(screen.getByRole('alert')).not.toHaveTextContent('control plane');
+    // 내려갔으니 다시 연결할 수 있다.
+    expect(screen.getByRole('button', { name: '연결' })).toBeEnabled();
+  });
+
+  // 요청이 오류로 끝나도 먼저 도착한 거부 이유를 덮지 않는다. 노드가 내려가 다시 읽을 곳이 없다.
+  it('시험이 오류로 끝나도 거부된 이유를 지우지 않는다', async () => {
+    const applied: TailnetStatus[] = [];
+    const original = watchMocks.applyTailnetStatus;
+    watchMocks.applyTailnetStatus = (status) => {
+      applied.push(status as TailnetStatus);
+    };
+    try {
+      putStatus({ id: 'net-1', state: 'stopped', loginError: 'invalid key' });
+      mocks.testTailnet.mockRejectedValue(new Error('끊겼습니다'));
+      render(<TailnetSettingsPanel />);
+      fireEvent.click(await screen.findByRole('button', { name: '연결' }));
+
+      await waitFor(() => expect(applied.some((status) => status.error)).toBe(true));
+      expect(applied.at(-1)).toMatchObject({ state: 'stopped', loginError: 'invalid key' });
+    } finally {
+      watchMocks.applyTailnetStatus = original;
+    }
+  });
+
   // 접은 뒤에도 버튼이 남으면 무엇을 기다리는지 알 수 없다.
   it('goes back to connect once the attempt ends', async () => {
     render(<TailnetSettingsPanel />);

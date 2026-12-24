@@ -150,10 +150,13 @@ export function useTailnetDraft({
         });
         applyTailnetStatus(status);
       } catch (cause) {
+        // 거부된 이유는 지우지 않는다. 코어는 거부된 노드를 바로 내리므로, 여기서 덮으면 다시 읽을 곳이 없다.
+        const loginError = statusRef.current[config.id]?.loginError;
         applyTailnetStatus({
           id: config.id,
           state: 'stopped',
           error: normalizeErrorMessage(cause, translate('tailnetSettings.unknownError')),
+          ...(loginError ? { loginError } : {}),
         });
       } finally {
         setTestingId(null);

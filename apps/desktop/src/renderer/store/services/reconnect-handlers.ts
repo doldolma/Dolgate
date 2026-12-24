@@ -9,10 +9,13 @@ import { appStore } from "../appStore";
 import { createConnectionProgress, getPane, updatePaneState } from "../utils";
 import { findPendingConnectionAttemptByHost } from "../utils/workspaces";
 import {
+  RECONNECT_REFUSED,
   registerReconnectHandler,
   type ReconnectAttemptInfo,
+  type ReconnectMeta,
 } from "./reconnect-orchestrator";
 import { t } from '../../i18n';
+import { resolveHostTailnetId } from "../../lib/host-tailnet";
 
 function reconnectSummary(info: ReconnectAttemptInfo): TerminalReconnectState {
   return {
@@ -29,6 +32,37 @@ function reconnectMessage(info: ReconnectAttemptInfo): string {
   }
   return t('reconnect.reconnecting', { attempt: info.attempt, max: info.maxAttempts });
 }
+
+/** 재연결을 그만둘 때의 문구. 로그인이 거부돼 끝낸 것이면 시도 횟수 대신 그 이유를 말한다. */
+function gaveUpMessage(reason: string, outOfAttempts: string): string {
+  return reason === RECONNECT_REFUSED
+    ? t('connectFailure.tailnetLoginRejected')
+    : outOfAttempts;
+}
+
+/**
+ * 이 호스트가 거치는 네트워크가 로그인을 거부당했는지.
+ *
+ * 코어는 거부된 노드만 내린다(stopped). 서버에 닿지 못해 로그인하지 못한 노드는 살아 있고 네트워크가 돌아오면 붙으므로,
+ * 그 재연결까지 끝내면 노트북을 깨운 뒤 세션이 돌아오지 않는다.
+ */
+function isLoginRefused(hostId: unknown): boolean {
+  const { hosts, tailnetStatuses } = appStore.getState();
+  const tailnetId = resolveHostTailnetId(
+    hosts.find((host) => host.id === hostId),
+    hosts,
+  );
+  const status = tailnetId ? tailnetStatuses[tailnetId] : undefined;
+  return status?.state === "stopped" && Boolean(status.loginError);
+}
+
+const isTabRefused = (stableId: string): boolean =>
+  isLoginRefused(
+    appStore.getState().tabs.find((tab) => tab.stableId === stableId)?.hostId,
+  );
+
+const isMetaHostRefused = (_key: string, meta: ReconnectMeta): boolean =>
+  isLoginRefused(meta.hostId);
 
 let registered = false;
 
@@ -72,7 +106,10 @@ export function registerReconnectHandlers(): void {
       await appStore.getState().retrySessionConnection(tab.sessionId);
     },
     renderGaveUp(stableId, info) {
-      const message = t('reconnect.failed', { attempts: info.attempts });
+      const message = gaveUpMessage(
+        info.reason,
+        t('reconnect.failed', { attempts: info.attempts }),
+      );
       appStore.setState((state) => ({
         tabs: state.tabs.map((tab) =>
           tab.stableId === stableId
@@ -97,6 +134,7 @@ export function registerReconnectHandlers(): void {
         .getState()
         .tabs.some((item) => item.stableId === stableId);
     },
+    isRefused: isTabRefused,
   });
 
   // --- RDP 세션 (key = stableId) ---
@@ -134,7 +172,10 @@ export function registerReconnectHandlers(): void {
       await appStore.getState().retryRdpConnection(tab.sessionId);
     },
     renderGaveUp(stableId, info) {
-      const message = t('reconnect.failed', { attempts: info.attempts });
+      const message = gaveUpMessage(
+        info.reason,
+        t('reconnect.failed', { attempts: info.attempts }),
+      );
       appStore.setState((state) => ({
         tabs: state.tabs.map((tab) =>
           tab.stableId === stableId
@@ -159,6 +200,7 @@ export function registerReconnectHandlers(): void {
         .getState()
         .tabs.some((item) => item.stableId === stableId);
     },
+    isRefused: isTabRefused,
   });
 
   // --- VNC 세션 (key = stableId) ---
@@ -196,7 +238,10 @@ export function registerReconnectHandlers(): void {
       await appStore.getState().retryVncConnection(tab.sessionId);
     },
     renderGaveUp(stableId, info) {
-      const message = t('reconnect.failed', { attempts: info.attempts });
+      const message = gaveUpMessage(
+        info.reason,
+        t('reconnect.failed', { attempts: info.attempts }),
+      );
       appStore.setState((state) => ({
         tabs: state.tabs.map((tab) =>
           tab.stableId === stableId
@@ -221,6 +266,7 @@ export function registerReconnectHandlers(): void {
         .getState()
         .tabs.some((item) => item.stableId === stableId);
     },
+    isRefused: isTabRefused,
   });
 
   // --- SFTP (key = paneId 'left'|'right', meta.hostId) ---
@@ -251,7 +297,10 @@ export function registerReconnectHandlers(): void {
     },
     renderGaveUp(paneId, info) {
       const id = paneId as SftpPaneId;
-      const message = t('reconnect.sftpFailed', { attempts: info.attempts });
+      const message = gaveUpMessage(
+        info.reason,
+        t('reconnect.sftpFailed', { attempts: info.attempts }),
+      );
       appStore.setState((state) => {
         const pane = getPane(state, id);
         if (!pane) {
@@ -269,6 +318,7 @@ export function registerReconnectHandlers(): void {
       const hostId = typeof meta.hostId === "string" ? meta.hostId : null;
       return Boolean(getPane(appStore.getState(), paneId as SftpPaneId) && hostId);
     },
+    isRefused: isMetaHostRefused,
   });
 
   // --- 포트포워딩 (key = ruleId) ---
@@ -307,7 +357,10 @@ export function registerReconnectHandlers(): void {
             ? {
                 ...item,
                 status: "error" as const,
-                message: t('reconnect.failedBadge', { attempts: info.attempts }),
+                message: gaveUpMessage(
+                  info.reason,
+                  t('reconnect.failedBadge', { attempts: info.attempts }),
+                ),
                 updatedAt: new Date().toISOString(),
               }
             : item,
@@ -319,6 +372,10 @@ export function registerReconnectHandlers(): void {
         .getState()
         .portForwards.some((rule) => rule.id === ruleId);
     },
+    isRefused: (ruleId) =>
+      isLoginRefused(
+        appStore.getState().portForwards.find((rule) => rule.id === ruleId)?.hostId,
+      ),
   });
 
   // --- tmux control 세션 (key = group.id, meta.hostId) ---
@@ -391,11 +448,15 @@ export function registerReconnectHandlers(): void {
       }));
     },
     renderGaveUp(groupId, info) {
-      const message = t('reconnect.tmuxFailed', { attempts: info.attempts });
+      const message = gaveUpMessage(
+        info.reason,
+        t('reconnect.tmuxFailed', { attempts: info.attempts }),
+      );
       appStore.getState().applyTmuxGroupReconnectGaveUp(groupId, message);
     },
     isStillPresent(groupId) {
       return appStore.getState().tmuxGroups.some((g) => g.id === groupId);
     },
+    isRefused: isMetaHostRefused,
   });
 }

@@ -284,6 +284,7 @@ func mergeBusState(status Status, bus busState, authKey string) Status {
 	// 키가 틀렸다는 오류에는 컨트롤 플레인이 **키를 실어** 보낸다. 이 값과 Health 는 그대로 화면까지
 	// 올라가고 로그·스크린샷에도 남으므로, 코어 밖으로 나가는 이 자리에서 가린다.
 	status.LoginError = redactAuthKey(bus.loginError, authKey)
+	status.LoginRefused = loginRefused(bus.loginError, bus.backendError)
 	status.BackendError = redactAuthKey(bus.backendError, authKey)
 	if status.BackendError == "" {
 		status.BackendError = redactAuthKey(bus.controlError, authKey)
@@ -298,6 +299,24 @@ func mergeBusState(status Status, bus busState, authKey string) Status {
 		status.Health = redacted
 	}
 	return status
+}
+
+// loginRefused 는 로그인 실패가 컨트롤 플레인이 이 키·계정을 받아 주지 않은 것인지다.
+//
+// 닿지 못했거나 서버가 잠깐 답을 못 주는 것이면 false 다 — 그때는 백엔드가 스스로 다시 묻는다. 구조화된 값이 없어
+// controlclient 의 doLogin 이 만드는 문구로 가린다. 거부는 두 모습으로 온다: 응답에 이유를 적어 주거나(그 말은
+// ErrMessage 로도 온다), 옛 Headscale 처럼 401·403 으로 끊는다. 요청이 잦으니 기다리라는 답(429)도 ErrMessage 로
+// 오지만 거부가 아니다.
+func loginRefused(loginError string, errMessage string) bool {
+	switch {
+	case loginError == "", strings.Contains(loginError, "registration rate limited"):
+		return false
+	case strings.Contains(loginError, "register request: http 401"),
+		strings.Contains(loginError, "register request: http 403"):
+		return true
+	default:
+		return errMessage != "" && strings.Contains(loginError, errMessage)
+	}
 }
 
 func (n *tsnetNode) setBusErrMessage(message string) {
@@ -479,6 +498,28 @@ func (n *tsnetNode) bringUp(ctx context.Context, client localClient) error {
 // 같은 오류로 올라가야 화면이 같은 안내를 한다.
 var ErrLoginRejected = errors.New("tailnet: the control plane rejected this login")
 
+// LoginFailure 는 로그인이 실패한 이유다. errors.Is(err, ErrLoginRejected) 로도 찾을 수 있다.
+//
+// Refused 는 컨트롤 플레인이 직접 거부했는지다. 네트워크가 끊겨 요청이 닿지 못한 것도 백엔드는 같은 신호로
+// 알리는데, 그것은 기다리면 풀린다 — 노드를 살려 두면 백엔드가 스스로 다시 붙는다. 거부만 노드를 내릴 이유가 된다.
+type LoginFailure struct {
+	Reason  string
+	Refused bool
+}
+
+func (e *LoginFailure) Error() string { return ErrLoginRejected.Error() + ": " + e.Reason }
+
+func (e *LoginFailure) Is(target error) bool { return target == ErrLoginRejected }
+
+// ErrAuthKeyUnanswered 는 auth key 를 보냈는데 컨트롤 플레인이 받아 주지도 거부하지도 않을 때다.
+var ErrAuthKeyUnanswered = errors.New("tailnet: the server did not answer the auth key check")
+
+// AuthKeyAnswerGrace 는 auth key 에 대한 답을 한 번에 기다리는 시간이다.
+//
+// 실측에서 답은 맞든 틀리든 2 초쯤에 왔다. 다만 같은 키의 요청이 겹치면 서버가 한쪽에 답하지 않는데, 그때는
+// 기다려도 오지 않고 다시 물으면 온다. 그래서 짧게 기다리고 한 번 더 묻는다(authLinkKeeper).
+var AuthKeyAnswerGrace = 10 * time.Second
+
 // awaitBackendReady 는 백엔드가 상태를 보고하기 시작할 때까지만 기다린다.
 //
 // 이것이 없으면 첫 dial 이 "tsnet: backend in state NoState" 로 즉시 실패한다. Start 는
@@ -497,7 +538,18 @@ var ErrLoginRejected = errors.New("tailnet: the control plane rejected this logi
 // 그대로 머물고 이유를 버스(health 의 login-state 경고)로만 알린다 — 그것을 보지 않으면 이 함수가
 // 예산이 다할 때까지 붙들고, 화면은 등록 단계에 ✗ 를 그린 채 "연결 중" 으로 멈춘다. 신호는 연결 직전
 // 검사(BlockedReason)·설정 화면이 이미 "거부" 로 확정해 쓰는 그것이다.
+//
+// auth key 를 쓰면 답을 기다리는 시간에도 끝이 있다. 상태 파일이 있는 노드는 컨트롤 플레인이 답할 때까지
+// NoState 에 머물러서, 답 없는 서버를 만나면 여기서 시도 한도(3 분)까지 갇힌다. 이미 받아 준 노드(HaveNodeKey)는
+// 뺀다 — 키의 답을 기다리는 것이 아니라 붙는 중이라, 느린 망에서 끊으면 붙을 수 있던 것이 영영 안 붙는다.
 func (n *tsnetNode) awaitBackendReady(ctx context.Context, client localClient) error {
+	var unanswered <-chan time.Time
+	if n.authKey() != "" {
+		timer := time.NewTimer(AuthKeyAnswerGrace)
+		defer timer.Stop()
+		unanswered = timer.C
+	}
+	failureSeen := false
 	for {
 		status, err := client.Status(ctx)
 		if err != nil {
@@ -506,14 +558,25 @@ func (n *tsnetNode) awaitBackendReady(ctx context.Context, client localClient) e
 		if backendHasReported(status.BackendState) {
 			return nil
 		}
-		if reason := n.busLoginErrorValue(); reason != "" {
-			// 키가 틀렸다는 오류에는 컨트롤 플레인이 키를 실어 보낸다 — 상태로 나갈 때처럼 가린다.
-			return fmt.Errorf("%w: %s", ErrLoginRejected, redactAuthKey(reason, n.authKey()))
+		if status.HaveNodeKey {
+			unanswered = nil
 		}
+		// 키가 틀렸다는 오류에는 컨트롤 플레인이 키를 실어 보낸다 — 상태로 나갈 때처럼 가린다.
+		login := mergeBusState(Status{}, busState{
+			loginError:   n.busLoginErrorValue(),
+			backendError: n.busErrMessageValue(),
+		}, n.authKey())
+		// 거부했다는 말은 실패 신호 바로 뒤에 온다. 아직 없으면 한 번 더 보고 정한다.
+		if login.LoginRefused || (failureSeen && login.LoginError != "") {
+			return &LoginFailure{Reason: login.LoginError, Refused: login.LoginRefused}
+		}
+		failureSeen = login.LoginError != ""
 
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("tailnet: backend did not start: %w", ctx.Err())
+		case <-unanswered:
+			return ErrAuthKeyUnanswered
 		case <-time.After(nodeStatusPollInterval):
 		}
 	}

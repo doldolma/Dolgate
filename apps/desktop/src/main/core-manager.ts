@@ -723,6 +723,19 @@ function toTailnetPeers(value: unknown): TailnetPeer[] | undefined {
   return peers.length > 0 ? peers : undefined;
 }
 
+/**
+ * 코어가 끝을 알리며 붙인 오류를 화면 문장으로 옮긴다.
+ *
+ * 서버가 준 이유(`invalid key: …`)는 원문 그대로 둔다. 서버가 아무 답도 하지 않은 경우만 우리가 만든 문장이라
+ * 여기서 번역한다(Go 의 tailnet.ErrAuthKeyUnanswered).
+ */
+function toTailnetErrorMessage(error: unknown): string | undefined {
+  const message = optionalText(error);
+  return message?.includes("did not answer the auth key check")
+    ? t("tailnetIpc.authKeyUnanswered")
+    : message;
+}
+
 function toTailnetStatus(payload: Record<string, unknown>): TailnetStatus {
   const state = String(payload.state ?? "starting");
   return {
@@ -766,16 +779,14 @@ function toTailnetStatus(payload: Record<string, unknown>): TailnetStatus {
         : undefined,
     // 로그인이 거부된 이유. 이것이 있으면 기다려서 풀리는 상태가 아니다.
     loginError: optionalText(payload.loginError),
+    usesAuthKey: payload.usesAuthKey === true,
     backendError: optionalText(payload.backendError),
     peers: toTailnetPeers(payload.peers),
     authUrl:
       typeof payload.authUrl === "string" && payload.authUrl.length > 0
         ? payload.authUrl
         : undefined,
-    error:
-      typeof payload.error === "string" && payload.error.length > 0
-        ? payload.error
-        : undefined,
+    error: toTailnetErrorMessage(payload.error),
   };
 }
 

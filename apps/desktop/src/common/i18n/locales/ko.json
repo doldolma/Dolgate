@@ -1643,7 +1643,7 @@
     },
     "tailnet": {
       "none": "사용하지 않음 (일반 네트워크)",
-      "empty": "등록된 Tailscale 네트워크가 없습니다. 설정 → 네트워크에서 먼저 추가하세요. 네트워크는 기기마다 따로 등록합니다.",
+      "empty": "등록된 Tailscale 네트워크가 없습니다. 설정 → Tailscale에서 먼저 추가하세요. 네트워크는 기기마다 따로 등록합니다.",
       "missingOption": "설정에 없는 Tailscale 네트워크",
       "missing": "이 호스트가 지정한 Tailscale 네트워크 설정이 없습니다. '사용하지 않음'을 선택해 해제하거나 네트워크를 다시 등록하세요.",
       "emptyTeam": "이 팀에 등록된 Tailscale 네트워크가 없습니다. 추가로 이 팀에 만드세요."
@@ -2679,7 +2679,7 @@
     "jumpChainTooDeep": "점프 호스트는 최대 {{max}}단까지 설정할 수 있습니다.",
     "jumpChainSelf": "점프 호스트 체인에 자기 자신을 포함할 수 없습니다.",
     "jumpHostMissing": "점프 호스트를 찾을 수 없습니다. 호스트 설정에서 점프 호스트를 다시 선택해 주세요.",
-    "tailnetMissing": "tailnet 연결에 실패했습니다. 이 호스트는 tailnet 을 경유하도록 설정돼 있지만 그 네트워크가 이 기기에 등록돼 있지 않습니다. 설정 → 네트워크에서 추가한 뒤 다시 연결해 주세요.",
+    "tailnetMissing": "tailnet 연결에 실패했습니다. 이 호스트는 tailnet 을 경유하도록 설정돼 있지만 그 네트워크가 이 기기에 등록돼 있지 않습니다. 설정 → Tailscale에서 추가한 뒤 다시 연결해 주세요.",
     "jumpHostMustBeSsh": "점프 호스트는 일반 SSH 호스트여야 합니다."
   },
   "hostsOverride": {
@@ -2862,7 +2862,8 @@
     "generic": "연결을 완료하지 못했습니다.",
     "tailnetExpired": "이 Tailnet 의 노드 등록이 만료됐습니다.",
     "tailnetLoginRejected": "Tailscale 로그인이 거부됐습니다.",
-    "tailnetAuthKeyHint": "auth key 로 등록된 Tailnet 이라 다시 로그인할 것이 없습니다. 키가 만료·소진됐다면 새 키가 필요합니다.",
+    "tailnetAuthKeyRejected": "Tailscale 인증키가 거부됐습니다.\n설정 → Tailscale에서 새 키를 넣어 주세요.",
+    "tailnetAuthKeyHint": "다시 시도해도 안 되면 설정 → Tailscale에서 새 인증키를 넣어 주세요.",
     "tailnetReauthHint": "다시 시도하면 인증부터 새로 진행합니다.",
     "tailnetAuthInFlight": "이 Tailnet 의 인증이 진행 중입니다. 브라우저에서 로그인을 마치면 연결이 이어집니다.",
     "tailscaleNeedsAuth": "Tailscale 인증이 끝나지 않았습니다. 브라우저에서 로그인을 마치면 연결이 이어집니다.",
@@ -3212,6 +3213,7 @@
   "connectProgress": {
     "tailnetVerifyingAuth": "{{label}} 로그인을 확인하는 중입니다.",
     "tailnetPreparingAuth": "{{label}} 인증 링크를 받는 중입니다.",
+    "tailnetCheckingAuthKey": "{{label}}의 Tailscale 인증키를 확인하는 중입니다.",
     "tailnetNeedsAuth": "{{label}} 브라우저에서 로그인을 마쳐 주세요.",
     "tailnetNeedsApproval": "{{label}} 관리자 승인을 기다리는 중입니다.",
     "tailnetConnecting": "{{label}} tailnet 에 연결하는 중입니다.",
@@ -3643,7 +3645,7 @@
   "sessionSvc": {
     "tailnetAuthCancelled": "{{label}} tailnet 인증을 취소했습니다.",
     "tailnetConnectFailed": "{{label}} tailnet 에 연결하지 못했습니다.",
-    "tailnetMissing": "이 호스트가 지정한 tailnet 이 이 기기에 없습니다. 설정 → 네트워크에서 추가해 주세요.",
+    "tailnetMissing": "이 호스트가 지정한 tailnet 이 이 기기에 없습니다. 설정 → Tailscale에서 추가해 주세요.",
     "connectFailed": "호스트 연결을 시작하지 못했습니다.",
     "localFailed": "로컬 터미널을 시작하지 못했습니다.",
     "ssmRetrying": "{{label}} SSM 연결을 다시 시도하는 중입니다.",
@@ -4041,6 +4043,7 @@
       "failed": "실패",
       "loginRejected": "로그인 거부됨",
       "preparingAuth": "인증 링크 받는 중",
+      "checkingAuthKey": "auth key 확인 중",
       "reRegistering": "노드 재등록 중",
       "expired": "인증 만료",
       "syncStalled": "동기화 끊김"
@@ -4082,6 +4085,7 @@
     "addTitle": "Tailnet 추가"
   },
   "tailnetIpc": {
+    "authKeyUnanswered": "서버가 Tailscale 인증키 확인에 답하지 않았습니다.\n잠시 뒤 다시 시도하세요.",
     "nodeInUse": "이 Tailnet 을 사용하는 연결이 있습니다. 해당 세션·SFTP·포트포워딩을 먼저 닫아 주세요.",
     "nodeInUseCount": "이 Tailnet 을 사용하는 연결이 {{count}}개 있습니다. 해당 세션·SFTP·포트포워딩을 먼저 닫아 주세요."
   },
@@ -4093,11 +4097,11 @@
     "tailscaleError": "Tailscale 오류",
     "tailscaleExpiredDetail": "등록이 만료됐습니다. 다시 로그인해야 합니다.",
     "tailscaleIdentityInvalidDetail": "관리자 페이지에서 삭제된 노드를 감지해 자동으로 다시 등록하고 있습니다.",
-    "tailscaleLoginRejectedDetail": "로그인이 거부됐습니다. 설정에서 인증 정보를 확인해 주세요.",
     "tailscaleKeyExpiryDetail": "만료 예정 {{at}}",
     "tailscaleApprovalDetail": "관리자 승인을 기다리는 중입니다.",
     "tailscaleBrowserDetail": "브라우저에서 로그인을 마쳐 주세요.",
     "tailscaleLinkDetail": "로그인 링크를 받는 중입니다.",
+    "tailscaleAuthKeyDetail": "Tailscale 인증키를 확인하는 중입니다.",
     "tailscaleRestartDetail": "등록을 다시 시작했습니다({{count}}회)",
     "tailscalePeersDetail": "기기 {{count}}대가 보입니다.",
     "hostKey": "호스트 키 확인",

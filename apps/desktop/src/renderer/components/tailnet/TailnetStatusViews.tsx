@@ -84,16 +84,14 @@ export function TailnetIdentity({
 export function TailnetStateBadge({ status }: { status: TailnetStatus }) {
   const { t: translate } = useTranslation();
 
-  if (status.error) {
-    return <Badge tone="error">{translate('tailnetSettings.state.failed')}</Badge>;
-  }
-
-  // 로그인이 거부됐으면 실패다.
-  //
-  // 상태는 needsAuth 로 남아서 "링크를 받는 중" 으로 보이지만, 링크는 오지 않는다 — 잘못된
-  // auth key 가 그렇다. 기다리면 될 것처럼 그리면 사용자는 3 분을 앉아 있게 된다.
+  // 로그인이 거부됐으면 실패다. 오류보다 먼저 본다 — 거부로 끝난 상태에는 오류도 함께 실려 오는데, "실패" 라고만
+  // 쓰면 키를 고쳐야 한다는 것을 알 수 없다.
   if (status.loginError) {
     return <Badge tone="error">{translate('tailnetSettings.state.loginRejected')}</Badge>;
+  }
+
+  if (status.error) {
+    return <Badge tone="error">{translate('tailnetSettings.state.failed')}</Badge>;
   }
 
   const tone = {
@@ -136,7 +134,12 @@ export function TailnetStateBadge({ status }: { status: TailnetStatus }) {
   return (
     <Badge tone={tone[status.state]}>
       {waitingForAuthUrl
-        ? translate('tailnetSettings.state.preparingAuth')
+        ? translate(
+            // auth key 를 쓰면 링크는 오지 않는다. 기다리는 것은 키에 대한 서버의 답이다.
+            status.usesAuthKey
+              ? 'tailnetSettings.state.checkingAuthKey'
+              : 'tailnetSettings.state.preparingAuth',
+          )
         : translate(`tailnetSettings.state.${status.state}`)}
     </Badge>
   );
@@ -161,10 +164,12 @@ export function TailnetStatusNotice({
   const { t: translate } = useTranslation();
   const openExternalUrl = useAppStore((state) => state.openExternalUrl);
 
-  if (status.error) {
+  // 거부는 서버가 준 이유를 그대로 보여 준다. 오류 문장은 그 앞에 코어의 말이 붙은 것이다.
+  const failure = status.loginError ?? status.error;
+  if (failure) {
     return (
       <NoticeCard tone="danger" role="alert">
-        {status.error}
+        {failure}
       </NoticeCard>
     );
   }

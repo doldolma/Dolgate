@@ -385,14 +385,15 @@ export function resolveTailnetFailureGuidance(
 /**
  * 컨트롤 플레인이 로그인을 거부해서 못 붙은 실패를 어떻게 말할지.
  *
- * 만료와 나눠 두는 이유는 사용자가 할 일이 아니라 **일어난 일**이 다르기 때문이다. 만료는
- * 유효했던 등록이 수명을 다한 것이고, 거부는 애초에 받아들여지지 않은 것이다(없는 auth key,
- * 취소된 키). 뒤이어 붙는 안내는 같다 — 어느 쪽이든 auth key 경로에는 다시 할 로그인이 없다.
+ * 만료와 나눠 두는 이유는 일어난 일도, 할 일도 다르기 때문이다. 만료는 유효했던 등록이 수명을 다한 것이라
+ * 키가 살아 있으면 다시 시도해서 풀린다. 거부는 그 키를 서버가 받지 않은 것이라 새 키를 넣는 것 말고는 없다.
  */
 export function resolveTailnetLoginRejectedGuidance(
   usesAuthKey: boolean | null,
 ): TailnetFailureGuidance {
-  return buildTailnetGuidance(t('connectFailure.tailnetLoginRejected'), usesAuthKey);
+  return usesAuthKey
+    ? { message: t('connectFailure.tailnetAuthKeyRejected') }
+    : buildTailnetGuidance(t('connectFailure.tailnetLoginRejected'), usesAuthKey);
 }
 
 function buildTailnetGuidance(
@@ -400,7 +401,7 @@ function buildTailnetGuidance(
   usesAuthKey: boolean | null,
 ): TailnetFailureGuidance {
   return {
-    message: `${lead} ${t(
+    message: `${lead}\n${t(
       usesAuthKey
         ? 'connectFailure.tailnetAuthKeyHint'
         : 'connectFailure.tailnetReauthHint',
@@ -420,7 +421,7 @@ function buildTailnetGuidance(
  */
 export function resolveTailnetPhaseMessage(
   label: string,
-  status: { state?: string; authUrl?: string } | undefined,
+  status: { state?: string; authUrl?: string; usesAuthKey?: boolean } | undefined,
 ): string | null {
   switch (status?.state) {
     case 'starting':
@@ -428,8 +429,11 @@ export function resolveTailnetPhaseMessage(
     case 'needsAuth':
       // 링크가 오기까지 몇 초에서 십여 초 걸린다. 그동안 "로그인하세요" 라고 하면 사용자는
       // 누를 것을 찾다가 없다는 것만 확인한다.
-      return status.authUrl
-        ? t('connectProgress.tailnetNeedsAuth', { label })
+      if (status.authUrl) {
+        return t('connectProgress.tailnetNeedsAuth', { label });
+      }
+      return status.usesAuthKey
+        ? t('connectProgress.tailnetCheckingAuthKey', { label })
         : t('connectProgress.tailnetPreparingAuth', { label });
     case 'needsApproval':
       return t('connectProgress.tailnetNeedsApproval', { label });

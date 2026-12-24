@@ -58,6 +58,19 @@ describe('ConnectionStatusOverlay', () => {
 // 실패 화면에도 사용자가 그 자리에서 할 수 있는 일이 있을 수 있다 — tailnet 재로그인처럼.
 // 다른 화면으로 보내지 않고 여기서 끝내야 한다.
 describe('ConnectionStatusOverlay on failure', () => {
+  // 일어난 일과 할 일을 줄을 나눠 보낸다. 한 줄로 이으면 카드 폭에 걸려 낱말 중간이 갈라진다("주/세요").
+  it('keeps the line break inside the message', () => {
+    render(
+      <ConnectionStatusOverlay
+        error
+        title="Connection Failed"
+        message={'키가 거부됐습니다.\n새 키를 넣어 주세요.'}
+      />,
+    );
+
+    expect(screen.getByText(/키가 거부됐습니다/).className).toContain('whitespace-pre-line');
+  });
+
   it('offers the recovery action next to retry and close', () => {
     const onSecondaryAction = vi.fn();
     const onRetry = vi.fn();

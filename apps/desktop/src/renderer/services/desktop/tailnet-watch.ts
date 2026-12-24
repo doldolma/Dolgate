@@ -20,6 +20,27 @@ let statusStreamStop: (() => void) | null = null;
 let watchers = 0;
 let timer: ReturnType<typeof setInterval> | null = null;
 
+/**
+ * 이미 아는 멈춘 이유를, 이유 없는 "멈춤" 이 지우려는 것인지.
+ *
+ * 코어는 로그인이 거부되면 노드를 내리면서 마지막 상태에 이유를 실어 보낸다. 그런데 내려가는 순간에 읽은
+ * 스냅샷은 그냥 멈춤이고, 그것이 늦게 도착하면 이유를 덮는다. 노드가 없어 다시 읽을 곳이 없으니, 화면에는
+ * 키를 고쳐야 한다는 말 대신 "중지됨" 만 남는다.
+ */
+function wouldEraseStopReason(
+  current: TailnetStatus | undefined,
+  next: TailnetStatus,
+): boolean {
+  return (
+    current?.state === 'stopped' &&
+    Boolean(current.loginError ?? current.error) &&
+    next.state === 'stopped' &&
+    next.cancelled !== true &&
+    !next.loginError &&
+    !next.error
+  );
+}
+
 function mergeStatuses(statuses: readonly TailnetStatus[]): void {
   if (statuses.length === 0) {
     return;
@@ -28,6 +49,9 @@ function mergeStatuses(statuses: readonly TailnetStatus[]): void {
   appStore.setState((state) => {
     const next = { ...state.tailnetStatuses };
     for (const status of statuses) {
+      if (wouldEraseStopReason(next[status.id], status)) {
+        continue;
+      }
       if (status.ready === true && next[status.id]?.ready !== true) {
         becameReady = true;
       }

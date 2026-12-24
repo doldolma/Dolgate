@@ -3893,6 +3893,106 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(inAppBrowserNative.closeBrowser).not.toHaveBeenCalled();
   });
 
+  // auth key 로 붙는 tailnet 에는 로그인 링크가 오지 않는다. 거부되면 코어가 노드를 내리면서 마지막 상태에 이유를 실어
+  // 보낸다 — 상태가 stopped 라고 그냥 실패로 말하면 키를 고쳐야 한다는 것을 알 수 없다.
+  //
+  // 팀 네트워크는 키가 공유되지 않아 이 폰의 브라우저로 로그인한다. 없는 키를 새로 넣으라고 하면 안 된다.
+  it.each([
+    {
+      login: "auth key",
+      authKey: "tskey-auth-wrong",
+      waiting: "Tailscale 인증키를 확인하는 중입니다.",
+      rejected:
+        "Tailscale 인증키가 거부됐습니다. 데스크톱의 설정 → Tailscale에서 새 키를 넣어 주세요.",
+    },
+    {
+      login: "browser",
+      authKey: undefined,
+      waiting: "Tailnet 인증을 준비하는 중입니다.",
+      rejected: "Tailscale 로그인이 거부됐습니다. 다시 연결해 주세요.",
+    },
+  ])("reports what it waits for and then the rejection ($login)", async ({
+    authKey,
+    waiting,
+    rejected,
+  }) => {
+    const { host, secret } = await createPasswordSshFixture(
+      "host-tailnet-auth-key",
+    );
+    host.tailnetId = "corp";
+    const tailnet: TailnetPayload = {
+      id: "corp",
+      label: "Corp",
+      ...(authKey ? { authKey } : {}),
+      createdAt: "2026-04-13T00:00:00.000Z",
+      updatedAt: "2026-04-13T00:00:00.000Z",
+    };
+    await configureSyncedTailnets({
+      serverUrl: "https://sync.example.com",
+      userId: "user-1",
+      tailnets: [tailnet],
+    });
+
+    const loginError = "invalid key: API key does not exist";
+    let refuse: (() => void) | undefined;
+    let endAttempt: (() => void) | undefined;
+    engineNative.startTailnet.mockImplementationOnce(
+      requestId =>
+        new Promise<void>((_resolve, reject) => {
+          const emit = (payload: Record<string, unknown>) =>
+            DeviceEventEmitter.emit("GoSshEngine:tailnet", {
+              eventJson: JSON.stringify({
+                type: "tailnetStatus",
+                requestId,
+                // 코어는 키를 쓸 때만 이 표시를 싣는다.
+                payload: {
+                  id: "corp",
+                  ...(authKey ? { usesAuthKey: true } : {}),
+                  ...payload,
+                },
+              }),
+            });
+          emit({ state: "needsAuth" });
+          refuse = () =>
+            emit({ state: "stopped", error: loginError, loginError });
+          endAttempt = () => reject(new Error(loginError));
+        }),
+    );
+
+    let sessionId: string | null = null;
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(),
+        hosts: [host],
+        tailnets: [tailnet],
+        knownHosts: [await trustedHostKey(host.hostname, host.port, "corp")],
+        secretsByRef: { [secret.secretRef]: secret },
+      });
+      sessionId = await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    const session = () =>
+      useMobileAppStore
+        .getState()
+        .sessions.find(record => record.id === sessionId);
+    expect(session()?.connectionStatusMessage).toBe(waiting);
+    expect(inAppBrowserNative.openBrowser).not.toHaveBeenCalled();
+
+    await act(async () => {
+      refuse?.();
+      await flushAsyncWorkDeep();
+    });
+    expect(session()?.connectionStatusMessage).toBe(rejected);
+
+    await act(async () => {
+      endAttempt?.();
+      await flushAsyncWorkDeep();
+    });
+    expect(engineNative.connect).not.toHaveBeenCalled();
+    expect(session()?.status).toBe("error");
+    expect(session()?.errorMessage).toBe(rejected);
+  });
+
   it("cancels Tailnet preparation when its SSH tab is closed", async () => {
     const { host, secret } = await createPasswordSshFixture(
       "host-tailnet-cancel",
