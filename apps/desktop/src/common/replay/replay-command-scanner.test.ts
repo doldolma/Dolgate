@@ -1,5 +1,5 @@
 import type { SessionReplayEntry } from '@shared';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { packReplaySegment, segmentReplayEntries } from '../../renderer/lib/replay-segments.test-support';
 import { ReplayCommandScanner, scanReplayCommands, type ReplayCommandBlock } from './replay-command-scan';
 
@@ -94,6 +94,22 @@ describe('ReplayCommandScanner (녹화하는 동안 이어 훑기)', () => {
     expect(quiet!.changed).toEqual([]);
     expect(scanner.detectedShellIntegration).toBe(true);
     scanner.dispose();
+  });
+
+  // xterm 은 모르는 글자마다 오류를 찍는다 — 바이너리가 담긴 녹화에서는 그 로그가 앱을 멈출 만큼 많다.
+  it('logs nothing for bytes the terminal cannot read, and still finds the commands after them', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const scanner = new ReplayCommandScanner({ initialCols: 80, initialRows: 24 });
+    await scanner.open(null);
+    const step = await scanner.feed(packReplaySegment([output(0, '\x7f\x1b(\u0534\x7f\r\n'), ...ENTRIES]), 0, {
+      startAtMs: null,
+      exists: true,
+    });
+    scanner.dispose();
+    const calls = logged.mock.calls.length;
+    logged.mockRestore();
+    expect(step!.changed.map((block) => block.command)).toEqual(['ls -la', 'sleep 9']);
+    expect(calls).toBe(0);
   });
 
   it('takes a snapshot once enough output has gone by', async () => {

@@ -190,6 +190,8 @@ export class ReplayCommandScanner {
       cols: this.options.initialCols > 0 ? this.options.initialCols : 80,
       rows: this.options.initialRows > 0 ? this.options.initialRows : 24,
       allowProposedApi: true,
+      // xterm 은 모르는 글자마다 오류를 콘솔에 찍는다. 바이너리가 담긴 녹화면 1MB 에 수천 개라, 앱이 그것을 내보내느라 멈춘다.
+      logLevel: 'off',
       scrollback: SCAN_SCROLLBACK_LINES,
     });
     this.terminal = terminal;

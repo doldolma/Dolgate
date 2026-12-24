@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -202,6 +202,52 @@ describe("TeamReplayUploads", () => {
     expect([...decoded.atMs]).toEqual(SESSION.map(([atMs]) => atMs));
     expect(mergeCommands(opened.commands)).toEqual(["ls -la", "uptime"]);
     expect(restarted.uploads.isPending("rec-3")).toBe(false);
+  });
+
+  // 끝내지 않으면 앱을 켤 때마다 이 녹화를 처음부터 다시 훑고, 예전 녹화 올리기도 여기서 막힌다.
+  it("finishes a recording even when the file lost a segment the server already has, and does not read it again", async () => {
+    const server = createServer();
+    const replayDir = tempDir("team-replay-local-");
+    const stateDir = tempDir("team-replay-state-");
+    const crashed = createUploads({ server, stateDir, active: () => true });
+    crashed.uploads.onRecordingStarted({ recordingId: "rec-3b", teamId: TEAM, replayDirectoryPath: replayDir, startMeta: START });
+    const { handed, segments } = await recordTeamSession(replayDir, "rec-3b", SESSION);
+    const last = segments.length - 1;
+    // 구간은 다 갔지만 마지막 구간의 명령을 보내기 전에 앱이 죽었고, 그 구간은 파일에 다 쓰이지 못했다.
+    server.setReject((call) => (call === `commands:${last}` ? new TypeError("fetch failed") : null));
+    for (const segment of handed) {
+      crashed.uploads.onSegment("rec-3b", segment.index, segment.record, segment.data);
+    }
+    await crashed.settle();
+    crashed.uploads.deactivate();
+    truncateSync(path.join(replayDir, "rec-3b.events.jsonl.gz"), segments[last].offset);
+    server.setReject(null);
+
+    const launch = async () => {
+      const real = createInProcessScanHost();
+      const read: number[] = [];
+      const scanHost: ReplayScanHost = {
+        open: (input) => {
+          const session = real.open(input);
+          return {
+            feed: (index, segment) => {
+              read.push(index);
+              return session.feed(index, segment);
+            },
+            close: () => session.close(),
+          };
+        },
+        dispose: () => real.dispose(),
+      };
+      const { uploads, settle } = createUploads({ server, stateDir, scanHost });
+      await settle();
+      const pending = uploads.isPending("rec-3b");
+      uploads.deactivate();
+      return { read, pending };
+    };
+    expect(await launch()).toEqual({ read: segments.slice(0, last).map((_segment, index) => index), pending: false });
+    expect(server.replays.get("rec-3b")!.complete).toMatchObject({ lastSegment: last });
+    expect(await launch()).toEqual({ read: [], pending: false });
   });
 
   it("waits while the team is not open and goes once it opens", async () => {

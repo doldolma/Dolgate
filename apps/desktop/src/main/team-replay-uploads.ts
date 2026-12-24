@@ -675,6 +675,13 @@ export class TeamReplayUploads {
     for (let index = scan.fedThrough + 1; index <= state.sentThrough; index += 1) {
       const decoded = await this.decodedSegment(state, index);
       if (!decoded) {
+        if (state.end) {
+          // 이미 보낸 구간인데 로컬 파일에서 읽을 수 없다(앱이 죽어 끝이 덜 써졌거나 깨졌다). 다시 해도 같으니 덧붙임만
+          // 멈춘다 — 기다리면 올리기가 끝나지 않아, 앱을 켤 때마다 이 녹화를 처음부터 다시 훑는다.
+          state.indexingStopped = true;
+          this.closeScan(state.recordingId);
+          this.writeStates();
+        }
         return "idle";
       }
       let result;
