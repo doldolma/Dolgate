@@ -4,7 +4,7 @@
 
 Dolgate에는 MCP 서버가 들어 있어서, Claude Code, Codex, Cursor 같은 AI 에이전트가 Dolgate에 저장된 호스트에서 작업할 수 있습니다. **에이전트에게 SSH 키나 비밀번호를 넘기지 않습니다.** 에이전트는 요청만 하고, 접속은 Dolgate가 합니다. 호스트를 직접 열 때와 같은 방식이라 점프 호스트, AWS SSM, Warpgate, tailnet을 거쳐야 하는 호스트에도 그대로 접속합니다.
 
-MCP는 **기본으로 꺼져 있습니다**. 데스크톱 앱(macOS, Windows, Linux) 1.10.0부터 쓸 수 있습니다.
+MCP는 **기본으로 꺼져 있습니다**. 데스크톱 앱(macOS, Windows, Linux) 1.10.1부터 쓸 수 있습니다.
 
 > 앱 안의 [AI 어시스턴트](./desktop.md#ai-assistant)와는 다른 기능입니다. AI 어시스턴트는 지금 보고 있는 세션에 대해 물어볼 수 있는 Dolgate 안의 패널이고, MCP는 Dolgate 밖에서 실행되는 에이전트를 위한 기능입니다.
 
@@ -80,6 +80,7 @@ MCP는 **기본으로 꺼져 있습니다**. 데스크톱 앱(macOS, Windows, Li
 | 파일 | 폴더 목록 보기, 업로드, 다운로드 | `list_files`, `upload_file`, `download_file` |
 | 포트 포워딩 | 규칙 보기, 시작, 중지, 만들기, 고치기, 지우기 | `list_port_forwards`, `port_forward` |
 | 호스트와 그룹 | 찾기, 설정 읽기, 만들기, 고치기, 지우기 | `list_hosts`, `get_host`, `save_host`, `delete_host`, `list_credentials`, `list_groups`, `save_group`, `delete_group` |
+| 메모 | 호스트와 그룹의 메모 읽기, **에이전트 수정 허용**을 켠 메모 고치기 | `get_host`, `save_notes` |
 | 스니펫 | 보기, 만들기, 고치기, 지우기 | `list_snippets`, `snippet` |
 | 상태 | Dolgate를 쓸 수 있는지 확인 | `get_status` |
 

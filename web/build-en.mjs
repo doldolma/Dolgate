@@ -120,7 +120,7 @@ for (const page of PAGES) {
 
   // 6) 한 단계 아래 디렉터리로 나가므로 상대 경로를 올린다.
   out = out.replaceAll('="./assets/', '="../assets/');
-  // 페이지 사이 이동(./tailscale.html 등)과 앵커(./#download)는 en/ 안에 같은 이름의
+  // 페이지 사이 이동(./tailscale.html 등)과 앵커(./#features)는 en/ 안에 같은 이름의
   // 생성물이 있으므로 그대로 둔다 — en 페이지끼리 연결된다.
 
   if (problems.length) {

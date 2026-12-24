@@ -4,7 +4,7 @@
 
 Dolgate includes an MCP server that lets AI agents such as Claude Code, Codex, and Cursor work on your saved hosts. **You never hand an SSH key or password to the agent.** The agent asks Dolgate, and Dolgate connects the same way it does when you click the host yourself, including jump hosts, AWS SSM, Warpgate, and tailnets.
 
-MCP is **off by default**. It is available in the desktop app (macOS, Windows, Linux) from version 1.10.0.
+MCP is **off by default**. It is available in the desktop app (macOS, Windows, Linux) from version 1.10.1.
 
 > This is separate from the [AI assistant](./desktop.md#ai-assistant), the panel inside Dolgate that answers questions about the session you are looking at. MCP is for agents that run outside Dolgate.
 
@@ -80,6 +80,7 @@ You can change this at any time under **Agent access** in the **Agent connection
 | Files | List folders, upload and download files | `list_files`, `upload_file`, `download_file` |
 | Port forwarding | List, start, stop, create, change, and delete rules | `list_port_forwards`, `port_forward` |
 | Hosts and groups | Search, read settings, create, change, and delete | `list_hosts`, `get_host`, `save_host`, `delete_host`, `list_credentials`, `list_groups`, `save_group`, `delete_group` |
+| Notes | Read the notes on hosts and groups, edit the ones where **Allow agents to edit** is on | `get_host`, `save_notes` |
 | Snippets | List, create, change, and delete | `list_snippets`, `snippet` |
 | Status | Check whether Dolgate is ready | `get_status` |
 

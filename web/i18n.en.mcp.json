@@ -13,7 +13,7 @@
     "foot.releases": "Releases",
     "mcp.h1": "Let AI agents work on your servers<br />without handing over your SSH keys",
     "mcp.lede": "AI agents such as Claude Code, Codex and Cursor run commands on the hosts saved in Dolgate and transfer files. Dolgate makes the connection, so agents never see your saved keys or passwords.",
-    "mcp.status": "Available in the desktop app (Windows · macOS · Linux) from version 1.10.0. Off by default.",
+    "mcp.status": "Available in the desktop app (Windows · macOS · Linux) from version 1.10.1. Off by default.",
     "mcp.why.h2": "Giving an agent a server usually starts with giving it a key",
     "mcp.why.p1": "For an agent to run <code>ssh</code> in a terminal, it needs access to the SSH keys on your computer. After that it is hard to limit which servers it can reach, and it gets stuck on any server that needs a one-time code or a browser sign-in.",
     "mcp.why.p2": "With Dolgate's MCP server, the agent only asks and Dolgate connects. It connects the same way it does when you click the host yourself, including jump hosts, AWS SSM, Warpgate and tailnets. When a person is needed, the Dolgate window comes forward to ask you, and the work carries on once you answer.",

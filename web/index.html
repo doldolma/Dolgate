@@ -188,6 +188,8 @@
       box-shadow: var(--shadow);
     }
     .theme-shot { display: block; }
+    /* 그림에 크기를 적어 둔다 — 늦게 떠도 아래가 밀리지 않아야 #download 로 온 사람이 제자리에 멈춘다. */
+    .shot-frame img { height: auto; }
 
     /* ── sections ── */
     section { padding: 84px 0; }
@@ -396,7 +398,7 @@
     <figure class="shot-frame">
       <picture class="theme-shot">
           <source data-theme-image="dark" srcset="./assets/hosts-workspace-dark.png" media="(prefers-color-scheme: dark)" />
-        <img src="./assets/hosts-workspace.png" data-i18n-alt="hero.shotAlt" alt="Dolgate 호스트/워크스페이스 화면" loading="eager" />
+        <img src="./assets/hosts-workspace.png" width="2880" height="1898" data-i18n-alt="hero.shotAlt" alt="Dolgate 호스트/워크스페이스 화면" loading="eager" />
       </picture>
     </figure>
   </div>
