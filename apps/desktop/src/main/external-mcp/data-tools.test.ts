@@ -399,6 +399,7 @@ describe("호스트·그룹 도구", () => {
         scopeOfHost: () => scope,
         getScope: (id: string) => (id === "personal" ? scope : null),
         listScopes: () => [scope],
+        canEditVault: () => true,
       },
       teams: { list: () => [] },
       emitWorkspaceChanged,

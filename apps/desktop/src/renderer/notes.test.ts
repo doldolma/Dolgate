@@ -70,11 +70,11 @@ describe('메모', () => {
   });
 
   it('에이전트 수정 허용은 글을 고쳐도 남고, 다른 곳으로 옮길 때는 글만 간다', () => {
-    const notes = { ...save(['글']), agentEdit: true };
+    const notes = { ...save(['글']), agentEdit: false };
 
-    expect(editNotes(notes, '고친 글', me, at(1))!.agentEdit).toBe(true);
+    expect(editNotes(notes, '고친 글', me, at(1))!.agentEdit).toBe(false);
     expect(portableNotes(notes)).toEqual({ text: '글' });
-    expect(portableNotes({ text: '', agentEdit: true })).toBeUndefined();
+    expect(portableNotes({ text: '', agentEdit: false })).toBeUndefined();
     expect(portableNotes(undefined)).toBeUndefined();
   });
 });

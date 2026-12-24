@@ -130,6 +130,7 @@ function setup(options: { rules?: McpHostRuleRecord[]; confirm?: ConnectConfirmA
       scopeOfHost: () => scope,
       getScope: (id: string) => (id === "personal" ? scope : null),
       listScopes: () => [scope],
+      canEditVault: () => true,
       getPortForward: (id: string) => forwardRules.find((r) => r.id === id) ?? null,
       scopeOfPortForward: () => scope,
     },

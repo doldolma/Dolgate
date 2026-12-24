@@ -109,8 +109,8 @@ describe("registerHostsGroupsIpcHandlers", () => {
     expect(ctx.queueSync).toHaveBeenCalled();
     expect(ctx.emitWorkspaceChanged).toHaveBeenCalledWith("window");
 
-    await saveNotes({}, "host-1", { agentEdit: true });
-    expect(notes).toMatchObject({ text: "a\nc", agentEdit: true });
+    await saveNotes({}, "host-1", { agentEdit: false });
+    expect(notes).toMatchObject({ text: "a\nc", agentEdit: false });
     expect(notes.history).toHaveLength(1);
 
     // 계정 없이 쓰는 중이면 이름 없이 남긴다. 그룹은 볼트까지 고른다.

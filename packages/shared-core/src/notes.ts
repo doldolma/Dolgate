@@ -25,7 +25,7 @@ export interface NotesChange extends NotesAuthor {
 
 export interface NotesRecord {
   text: string;
-  /** 에이전트가 고쳐도 되는가. 없으면 읽기만 한다. */
+  /** 사람이 켜거나 끈 에이전트 수정 허용. 읽을 때는 agentsMayEditNotes 로 본다. */
   agentEdit?: boolean;
   /** 최근 것부터. */
   history?: NotesChange[];
@@ -35,6 +35,11 @@ export interface NotesRecord {
 export interface NotesInput {
   text?: string;
   agentEdit?: boolean;
+}
+
+/** 에이전트가 고쳐도 되는가. 켜져 있는 것이 기본이다 — 사람이 끈 메모만 읽기만 하고, 메모가 아직 없으면 새로 써도 된다. */
+export function agentsMayEditNotes(notes: NotesRecord | null | undefined): boolean {
+  return notes?.agentEdit !== false;
 }
 
 /** 저장된 메모를 읽는다(모양이 틀리면 없는 것으로 본다). */

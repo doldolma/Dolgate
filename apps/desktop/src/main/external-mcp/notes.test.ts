@@ -44,7 +44,7 @@ let db: typeof import("../database");
 let storage: typeof import("../state-storage");
 const previous = process.env.DOLSSH_USER_DATA_DIR;
 
-/** prod(메모, 수정 허용) 안에 prod/web(메모, 읽기만). secret 은 막은 그룹, stage 는 매번 확인, path-only 는 기록이 없다. */
+/** prod(메모) 안에 prod/web(메모, 에이전트는 읽기만). secret 은 막은 그룹, stage 는 매번 확인, path-only 는 기록이 없다. */
 beforeEach(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-notes-"));
   process.env.DOLSSH_USER_DATA_DIR = dir;
@@ -65,17 +65,17 @@ beforeEach(async () => {
       },
       data: {
         groups: [
-          group("g-prod", "prod", { text: "배포는 금요일에 하지 않습니다.", agentEdit: true }),
-          group("g-web", "prod/web", { text: "nginx 뒤에 있습니다." }),
+          group("g-prod", "prod", { text: "배포는 금요일에 하지 않습니다." }),
+          group("g-web", "prod/web", { text: "nginx 뒤에 있습니다.", agentEdit: false }),
           group("g-secret", "secret", { text: "막은 그룹의 메모" }),
           group("g-stage", "stage"),
         ],
         hosts: [
-          ssh("web", "prod/web", { text: "- 로그: /var/log/app\n- 포트: 8080", agentEdit: true }),
-          ssh("api", "prod/web"),
+          ssh("web", "prod/web", { text: "- 로그: /var/log/app\n- 포트: 8080" }),
+          ssh("api", "prod/web", { text: "", agentEdit: false }),
           ssh("hidden", "secret", { text: "막은 호스트의 메모" }),
           ssh("shown", "secret"),
-          ssh("asked", "stage", { text: "", agentEdit: true }),
+          ssh("asked", "stage"),
           ssh("loose", "path-only"),
         ],
       },
@@ -154,7 +154,7 @@ async function save(args: Partial<Args>) {
 const refused = (args: Partial<Args>) => save(args).then(() => null, (error: unknown) => error);
 
 describe("읽기", () => {
-  it("get_host 는 호스트와 위 그룹의 메모를 가까운 것부터 주고, 고쳐도 되는지 알린다", () => {
+  it("get_host 는 호스트와 위 그룹의 메모를 가까운 것부터 주고, 고쳐도 되는지 알린다 — 끈 메모만 안 된다", () => {
     expect(notesOf("web")).toEqual({
       host: { text: "- 로그: /var/log/app\n- 포트: 8080", canEdit: true },
       groups: [
@@ -162,11 +162,26 @@ describe("읽기", () => {
         { path: "prod", text: "배포는 금요일에 하지 않습니다.", canEdit: true },
       ],
     });
-    expect(notesOf("loose")).toEqual({ host: { text: "", canEdit: false }, groups: [] });
+    expect(notesOf("api")).toMatchObject({ host: { text: "", canEdit: false } });
+    expect(notesOf("loose")).toEqual({
+      host: { text: "", canEdit: true },
+      groups: [{ path: "path-only", text: "", canEdit: true }],
+    });
+  });
+
+  it("보기만 하는 팀의 메모는 고칠 수 없다고 알린다", async () => {
+    storage.getDesktopStateStorage().updateState((state) => {
+      state.settings.developerMode = true;
+      const team = storage.createTeamState({ name: "Acme", role: "viewer", wrappedTeamDek: null, dataFloor: 0, updatedAt: at });
+      team.data.hosts.push(ssh("shared", null, { text: "팀 메모" }) as (typeof team.data.hosts)[number]);
+      state.teams["team-1"] = team;
+    });
+    expect(notesOf("shared")).toEqual({ host: { text: "팀 메모", canEdit: false }, groups: [] });
+    expect(await refused({ hostId: "shared", append: "x" })).toMatchObject({ message: "permission_denied" });
   });
 
   it("막은 그룹의 메모는 그 안에서 따로 허용한 호스트로도 보이지 않는다", () => {
-    expect(notesOf("shown")).toEqual({ host: { text: "", canEdit: false }, groups: [] });
+    expect(notesOf("shown")).toEqual({ host: { text: "", canEdit: true }, groups: [] });
     expect(() => read("get_host", { hostId: "hidden" })).toThrow("host_blocked");
   });
 
@@ -193,30 +208,32 @@ describe("쓰기", () => {
     expect(changed.job.changes).toEqual([{ field: "notes", before: "포트: 8080", after: "포트: 9090" }]);
     await save({ hostId: "web", oldText: "- 로그: /var/log/app\n", newText: "" });
     const { notes } = new db.HostRepository().getById("web")!;
-    expect(notes).toMatchObject({ text: "- 포트: 9090\n- 재시작: systemctl restart app", agentEdit: true });
+    expect(notes).toMatchObject({ text: "- 포트: 9090\n- 재시작: systemctl restart app" });
     expect(notes!.history!.map((change) => change.agent)).toEqual(["Codex", "Codex", "Codex"]);
   });
 
-  it("그룹 메모는 경로로 고치고, 첫 메모는 그대로 들어간다", async () => {
+  it("그룹 메모는 경로로 고치고, 메모가 없던 호스트와 그룹에는 첫 메모를 쓴다", async () => {
     await save({ path: "prod", append: "점검은 새벽 2시입니다." });
-    expect(new db.GroupRepository().list().find((entry) => entry.path === "prod")?.notes?.text).toBe(
-      "배포는 금요일에 하지 않습니다.\n점검은 새벽 2시입니다.",
-    );
+    await save({ path: "path-only", append: "첫 그룹 메모" });
+    const texts = Object.fromEntries(new db.GroupRepository().list().map((entry) => [entry.path, entry.notes?.text]));
+    expect(texts).toMatchObject({
+      prod: "배포는 금요일에 하지 않습니다.\n점검은 새벽 2시입니다.",
+      "path-only": "첫 그룹 메모",
+    });
     // 매번 확인 호스트도 메모는 그 메모의 스위치를 따른다.
     await save({ hostId: "asked", append: "첫 메모" });
     expect(notesOf("asked")).toMatchObject({ host: { text: "첫 메모", canEdit: true } });
   });
 
-  it("수정을 허용하지 않은 메모, 막은 대상, 없는 대상은 고치지 못한다", async () => {
+  it("수정 허용을 끈 메모, 막은 대상, 없는 대상은 고치지 못한다", async () => {
     expect(await refused({ hostId: "api", append: "x" })).toMatchObject({ message: "permission_denied" });
     expect(await refused({ path: "prod/web", append: "x" })).toMatchObject({ message: "permission_denied" });
-    expect(await refused({ path: "path-only", append: "x" })).toMatchObject({ message: "permission_denied" });
     expect(await refused({ hostId: "hidden", append: "x" })).toMatchObject({ message: "host_blocked" });
     expect(await refused({ path: "secret", append: "x" })).toMatchObject({ message: "host_blocked" });
     expect(await refused({ hostId: "gone", append: "x" })).toMatchObject({ message: "host_unavailable" });
     expect(await refused({ path: "gone", append: "x" })).toMatchObject({ message: "not_found" });
     expect(notesOf("api")).toMatchObject({ host: { text: "" } });
-    expect(new db.GroupRepository().list().map((entry) => entry.path)).not.toContain("path-only");
+    expect(notesOf("web")).toMatchObject({ groups: [{ text: "nginx 뒤에 있습니다." }, {}] });
   });
 
   it("바꿀 부분이 없거나 여럿이면, 또는 한도를 넘으면 저장하지 않고 이유를 알린다", async () => {

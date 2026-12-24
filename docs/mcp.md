@@ -80,7 +80,7 @@ You can change this at any time under **Agent access** in the **Agent connection
 | Files | List folders, upload and download files | `list_files`, `upload_file`, `download_file` |
 | Port forwarding | List, start, stop, create, change, and delete rules | `list_port_forwards`, `port_forward` |
 | Hosts and groups | Search, read settings, create, change, and delete | `list_hosts`, `get_host`, `save_host`, `delete_host`, `list_credentials`, `list_groups`, `save_group`, `delete_group` |
-| Notes | Read the notes on hosts and groups, edit the ones where **Allow agents to edit** is on | `get_host`, `save_notes` |
+| Notes | Read and edit the notes on hosts and groups (read only where **Allow agents to edit these notes** is off) | `get_host`, `save_notes` |
 | Snippets | List, create, change, and delete | `list_snippets`, `snippet` |
 | Status | Check whether Dolgate is ready | `get_status` |
 

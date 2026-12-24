@@ -46,6 +46,8 @@ describe('Notes', () => {
     expect(screen.queryByRole('button', { name: '이력' })).not.toBeInTheDocument();
 
     fireEvent.click(button('수정'));
+    // 스위치는 누르는 즉시 저장된다 — 저장 단추가 보이는 동안에는 숨긴다.
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
     fireEvent.change(screen.getByRole('textbox', { name: 'Notes' }), { target: { value: '버릴 글' } });
     fireEvent.click(button('취소'));
     expect(onSave).not.toHaveBeenCalled();
@@ -118,13 +120,19 @@ describe('Notes', () => {
     expect(screen.getByText(/^alice · /)).toBeInTheDocument();
   });
 
-  it('에이전트 수정 허용은 따로 저장하고, 읽기 전용이면 고치는 것을 모두 숨긴다', () => {
-    const { onSave, unmount } = renderNotes();
-    const toggle = screen.getByRole('switch', { name: /에이전트 수정 허용/ });
-    expect(toggle).not.toBeChecked();
-    fireEvent.click(toggle);
-    expect(onSave).toHaveBeenCalledExactlyOnceWith({ agentEdit: true });
-    unmount();
+  it('에이전트의 메모 수정 허용은 처음부터 켜져 있고 따로 저장한다. 읽기 전용이면 고치는 것을 모두 숨긴다', () => {
+    const toggle = () => screen.getByRole('switch', { name: /에이전트의 메모 수정 허용/ });
+    const fresh = renderNotes({ notes: null });
+    expect(toggle()).toBeChecked();
+    fireEvent.click(toggle());
+    expect(fresh.onSave).toHaveBeenCalledExactlyOnceWith({ agentEdit: false });
+    fresh.unmount();
+
+    const off = renderNotes({ notes: { ...edited(), agentEdit: false } });
+    expect(toggle()).not.toBeChecked();
+    fireEvent.click(toggle());
+    expect(off.onSave).toHaveBeenCalledExactlyOnceWith({ agentEdit: true });
+    off.unmount();
 
     renderNotes({ readOnly: true });
     expect(screen.queryByRole('switch')).not.toBeInTheDocument();
@@ -187,8 +195,8 @@ describe('HostDetailPanel 의 메모', () => {
     renderPanel({ selectedHostId: 'web' });
     expect(button('Notes')).toBeInTheDocument();
     expect(screen.getByText('web 메모')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('switch', { name: /에이전트 수정 허용/ }));
-    expect(saveHostNotes).toHaveBeenCalledWith('web', { agentEdit: true });
+    fireEvent.click(screen.getByRole('switch', { name: /에이전트의 메모 수정 허용/ }));
+    expect(saveHostNotes).toHaveBeenCalledWith('web', { agentEdit: false });
   });
 
   it('그룹을 열면 그 그룹의 이름과 메모가 빠른 시작 위에 보이고, 아니면 전처럼 안내가 보인다', async () => {
@@ -218,7 +226,7 @@ describe('HostDetailPanel 의 메모', () => {
       currentVault: { id: 'team-1', kind: 'team', groups: [group('prod', '팀 메모')] } as never,
     });
     expect(screen.getByText('팀 메모')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('switch', { name: /에이전트 수정 허용/ }));
-    expect(saveGroupNotes).toHaveBeenCalledWith('prod', { agentEdit: true }, 'team-1');
+    fireEvent.click(screen.getByRole('switch', { name: /에이전트의 메모 수정 허용/ }));
+    expect(saveGroupNotes).toHaveBeenCalledWith('prod', { agentEdit: false }, 'team-1');
   });
 });

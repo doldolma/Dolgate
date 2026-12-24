@@ -4,6 +4,7 @@
 import { setTimeout as wait } from "node:timers/promises";
 import {
   MAX_NOTES_LENGTH,
+  agentsMayEditNotes,
   canUseSavedCredential,
   checkPortForwardDraft,
   deriveDefaultHostLabel,
@@ -611,11 +612,13 @@ export class DataTools {
 
   /** 그 호스트와 위 그룹들의 메모(가까운 그룹부터)와 고쳐도 되는지. 막은 그룹의 것은 뺀다. */
   private notesView(host: HostRecord, access: McpHostAccessResolver) {
+    const scope = this.ctx.vaults.scopeOfHost(host.id);
+    // 보기만 하는 팀의 메모는 사용자도 고치지 못한다.
+    const editable = this.ctx.vaults.canEditVault(scope.id);
     const view = (notes: NotesRecord | null | undefined) => ({
       text: notes?.text ?? "",
-      canEdit: notes?.agentEdit === true,
+      canEdit: editable && agentsMayEditNotes(notes),
     });
-    const scope = this.ctx.vaults.scopeOfHost(host.id);
     const records = new Map(scope.groups.list().map((group) => [group.path, group.notes]));
     const groups: Array<{ path: string } & ReturnType<typeof view>> = [];
     for (let path = normalizeGroupPath(host.groupName); path; path = getParentGroupPath(path)) {
@@ -626,19 +629,20 @@ export class DataTools {
     return { host: view(host.notes), groups };
   }
 
-  /** 메모 끝에 덧붙이거나 한 부분을 바꾼다. 그 메모의 '에이전트 수정 허용' 이 켜져 있을 때만이다. */
+  /** 메모 끝에 덧붙이거나 한 부분을 바꾼다. 그 메모의 '에이전트의 메모 수정 허용' 을 꺼 두었으면 거절한다. */
   private saveNotes(j: Job) {
     const a = j.args;
     const change = (notes: NotesRecord | null) => {
-      if (!notes?.agentEdit)
+      if (!agentsMayEditNotes(notes))
         throw new Fault("permission_denied", {
           message: "The user lets agents read these notes but not edit them. Nothing was saved.",
           nextStep:
-            'Carry on without saving. Only the user can change this, with "Allow agents to edit" in these notes in Dolgate.',
+            'Carry on without saving. Only the user can change this, with "Allow agents to edit these notes" in Dolgate.',
         });
+      const was = notes?.text ?? "";
       let text = a.append!;
       if (a.oldText !== undefined) {
-        const parts = notes.text.split(a.oldText);
+        const parts = was.split(a.oldText);
         if (parts.length !== 2)
           badField(
             "oldText",
@@ -646,7 +650,7 @@ export class DataTools {
             "Nothing was saved. Read the current notes with get_host and try again with a new requestId.",
           );
         text = parts.join(a.newText);
-      } else if (notes.text) text = `${notes.text}\n${text}`;
+      } else if (was) text = `${was}\n${text}`;
       if (text.length > MAX_NOTES_LENGTH)
         badField(
           a.append === undefined ? "newText" : "append",

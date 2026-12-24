@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useTranslation } from 'react-i18next';
 import {
+  agentsMayEditNotes,
   MAX_NOTES_LENGTH,
   notesTextBefore,
   type NotesAuthor,
@@ -266,17 +267,17 @@ export function Notes({ id, notes, teamUserId, readOnly, onSave }: NotesProps) {
             </button>
           </div>
         ) : null}
+        {draft === null && !readOnly ? (
+          <div className="-mb-[0.35rem] mt-[0.55rem] border-t border-[var(--border)] pt-[0.3rem]">
+            <ToggleSwitch
+              checked={agentsMayEditNotes(notes)}
+              label={translate('notes.agentEdit')}
+              description={translate('notes.agentEditHint')}
+              onClick={() => void save({ agentEdit: !agentsMayEditNotes(notes) })}
+            />
+          </div>
+        ) : null}
       </SectionCard>
-      {readOnly ? null : (
-        <div className="rounded-[10px] border border-[var(--border)] bg-[var(--surface-elevated)] px-[0.9rem] py-[0.35rem]">
-          <ToggleSwitch
-            checked={notes?.agentEdit === true}
-            label={translate('notes.agentEdit')}
-            description={translate('notes.agentEditHint')}
-            onClick={() => void save({ agentEdit: notes?.agentEdit !== true })}
-          />
-        </div>
-      )}
     </>
   );
 }

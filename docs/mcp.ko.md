@@ -80,7 +80,7 @@ MCP는 **기본으로 꺼져 있습니다**. 데스크톱 앱(macOS, Windows, Li
 | 파일 | 폴더 목록 보기, 업로드, 다운로드 | `list_files`, `upload_file`, `download_file` |
 | 포트 포워딩 | 규칙 보기, 시작, 중지, 만들기, 고치기, 지우기 | `list_port_forwards`, `port_forward` |
 | 호스트와 그룹 | 찾기, 설정 읽기, 만들기, 고치기, 지우기 | `list_hosts`, `get_host`, `save_host`, `delete_host`, `list_credentials`, `list_groups`, `save_group`, `delete_group` |
-| 메모 | 호스트와 그룹의 메모 읽기, **에이전트 수정 허용**을 켠 메모 고치기 | `get_host`, `save_notes` |
+| 메모 | 호스트와 그룹의 메모 읽기, 고치기 (**에이전트의 메모 수정 허용**을 끈 메모는 읽기만) | `get_host`, `save_notes` |
 | 스니펫 | 보기, 만들기, 고치기, 지우기 | `list_snippets`, `snippet` |
 | 상태 | Dolgate를 쓸 수 있는지 확인 | `get_status` |
 

@@ -1361,7 +1361,7 @@ describe('메모(Notes)', () => {
     const groups = new GroupRepository();
     groups.create('g-prod', 'Prod');
     const created = hosts.create('web', draft);
-    expect(hosts.updateNotes('web', () => ({ text: '호스트 메모', agentEdit: true }))?.notes?.text).toBe('호스트 메모');
+    expect(hosts.updateNotes('web', () => ({ text: '호스트 메모', agentEdit: false }))?.notes?.text).toBe('호스트 메모');
     groups.updateNotes('Prod', () => ({ text: '그룹 메모' }));
 
     hosts.update('web', { ...draft, label: 'Renamed' });
@@ -1370,7 +1370,7 @@ describe('메모(Notes)', () => {
     expect(hosts.getById('web')).toMatchObject({
       label: 'Renamed',
       groupName: 'Live/Web',
-      notes: { text: '호스트 메모', agentEdit: true }
+      notes: { text: '호스트 메모', agentEdit: false }
     });
     expect(groups.list().find((group) => group.path === 'Live')?.notes).toEqual({ text: '그룹 메모' });
     expect(Date.parse(hosts.getById('web')!.updatedAt)).toBeGreaterThanOrEqual(Date.parse(created.updatedAt));

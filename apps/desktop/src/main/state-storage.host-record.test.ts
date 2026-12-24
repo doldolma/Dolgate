@@ -69,7 +69,7 @@ const STORED_BY_KIND: Record<string, Record<string, unknown>> = {
 describe('normalizeHostRecord 의 메모 보존', () => {
   const notes = {
     text: '새 메모',
-    agentEdit: true,
+    agentEdit: false,
     history: [{ time: '2026-12-01T00:00:00.000Z', at: 0, was: '옛', length: 1, agent: 'Codex' }],
   };
 
