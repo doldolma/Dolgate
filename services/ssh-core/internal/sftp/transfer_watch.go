@@ -25,6 +25,8 @@ type transferOutlet struct {
 	mu    sync.Mutex
 	ended bool
 	emit  EventEmitter
+	// left 는 지우지 못하고 남은 임시 파일이다. 실패·취소를 알릴 때 함께 알려, 앱이 그 서버에 다음에 붙을 때 지운다.
+	left func() string
 }
 
 func (o *transferOutlet) send(event protocol.Event) {
@@ -38,6 +40,10 @@ func (o *transferOutlet) send(event protocol.Event) {
 	}
 	o.ended = terminal
 	o.mu.Unlock()
+	if payload, ok := event.Payload.(protocol.SFTPTransferProgressPayload); ok && terminal && o.left != nil {
+		payload.PartialPath = o.left()
+		event.Payload = payload
+	}
 	o.emit(event)
 }
 

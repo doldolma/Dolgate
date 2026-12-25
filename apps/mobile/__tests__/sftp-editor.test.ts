@@ -31,8 +31,7 @@ function installRuntime(overrides: Record<string, unknown> = {}) {
   const writeTextFile = jest.fn(async () => undefined);
   const connection = {
     listDirectory: jest.fn(async () => ({ path: "/etc", entries: [] })),
-    readFileChunk: jest.fn(),
-    writeFileChunk: jest.fn(),
+    transfer: jest.fn(),
     mkdir: jest.fn(),
     rename: jest.fn(),
     chmod: jest.fn(),

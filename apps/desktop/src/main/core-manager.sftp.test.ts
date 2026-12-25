@@ -947,6 +947,73 @@ describe("CoreManager SFTP sessions", () => {
     );
   });
 
+  // 연결이 끊기면 코어도 임시 파일을 지우지 못한다. 그 이름만 적어 두었다가 그 호스트에 다음에 붙을 때 지운다.
+  it("removes the half-written file a lost connection left, the next time that host connects", async () => {
+    const fakeProcess = createFakeChildProcess();
+    spawnMock.mockReturnValue(fakeProcess.child);
+    const manager = new CoreManager();
+    const connect = async (endpointId: string) => {
+      const connecting = manager.sftpConnect({
+        endpointId,
+        host: "files.example.com",
+        port: 22,
+        username: "ubuntu",
+        authType: "password",
+        trustedHostKeyBase64: "AAAATEST",
+        hostId: "host-files",
+        title: "Files",
+      });
+      await resolveNextSftpRequest(fakeProcess, fakeProcess.writes.length, "sftpConnected", {
+        path: "/srv",
+      });
+      await connecting;
+    };
+    const transfer = async (last: Record<string, unknown>) => {
+      const job = await manager.startSftpTransfer({
+        source: { kind: "local", path: "/Users/tester" },
+        target: { kind: "remote", endpointId: "endpoint-1", path: "/srv" },
+        items: [{ name: "docs", path: "/Users/tester/docs", isDirectory: true, size: 0 }],
+        conflictResolution: "overwrite",
+      });
+      for (const partialPath of ["/srv/docs/.a.partial", "/srv/docs/.b.partial"]) {
+        fakeProcess.emitControl({
+          type: "sftpTransferProgress",
+          jobId: job.id,
+          payload: { status: "running", bytesTotal: 2, bytesCompleted: 1, partialPath },
+        });
+      }
+      fakeProcess.emitControl({ type: last.type as never, jobId: job.id, payload: last });
+    };
+
+    await connect("endpoint-1");
+    await transfer({ type: "sftpTransferCompleted", status: "completed" });
+    expect(getLatestPartialCleanupQueueWrite()).toEqual([]);
+
+    await transfer({
+      type: "sftpTransferFailed",
+      status: "failed",
+      errorCode: "connection_lost",
+      partialPath: "/srv/docs/.b.partial",
+    });
+    expect(getLatestPartialCleanupQueueWrite()).toMatchObject([
+      { hostId: "host-files", path: "/srv/docs/.b.partial" },
+    ]);
+
+    const connected = fakeProcess.writes.length + 1;
+    await connect("endpoint-2");
+    // 그 사이 없어졌어도 치운 것이다.
+    const request = await resolveNextSftpRequest(fakeProcess, connected, "sftpError", {
+      message: "file does not exist",
+      errorCode: "not_found",
+    });
+    expect(request).toMatchObject({
+      type: "sftpDelete",
+      endpointId: "endpoint-2",
+      payload: { paths: ["/srv/docs/.b.partial"] },
+    });
+    await vi.waitFor(() => expect(getLatestPartialCleanupQueueWrite()).toEqual([]));
+  });
+
   // 코어가 실은 점프 깊이를 Error 에 붙여 둔다 — 메인이 문구를 뜯지 않고 어느 홉이 거절했는지 안다.
   // 기다리기를 그만두는 것과 코어가 그만두는 것은 다르다. 알리지 않으면 뒤늦게 붙은 연결이 시도할 때마다 하나씩 남는다.
   it("tells the core to drop an SFTP connect the app stopped waiting for", async () => {

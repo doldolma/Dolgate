@@ -16,6 +16,9 @@ import (
 // closeWait 는 서버가 채널을 닫아 주기를 기다리는 시간이다. 멀쩡한 서버는 한 번 오가면 닫는다.
 const closeWait = 2 * time.Second
 
+// ConcurrentRequestsPerFile 은 한 파일에 답을 기다리지 않고 보내 두는 요청의 수다. 하나씩 묻고 답하면 멀리 있는 서버와는 느리다.
+const ConcurrentRequestsPerFile = 128
+
 // Client 는 서버가 마지막으로 답한 때를 아는 SFTP 클라이언트다.
 type Client struct {
 	*sftppkg.Client
@@ -23,12 +26,12 @@ type Client struct {
 }
 
 // Open 은 연결 위에 SFTP 채널을 연다. 서버가 답하지 않으면 끝나지 않으므로, 부르는 쪽이 상한을 건다(sshconn.WatchOpening).
-func Open(connection *ssh.Client, options ...sftppkg.ClientOption) (*Client, error) {
+func Open(connection *ssh.Client) (*Client, error) {
 	session, err := connection.NewSession()
 	if err != nil {
 		return nil, err
 	}
-	client, err := openOn(session, options...)
+	client, err := openOn(session)
 	if err != nil {
 		_ = session.Close()
 		return nil, err
@@ -36,7 +39,7 @@ func Open(connection *ssh.Client, options ...sftppkg.ClientOption) (*Client, err
 	return client, nil
 }
 
-func openOn(session *ssh.Session, options ...sftppkg.ClientOption) (*Client, error) {
+func openOn(session *ssh.Session) (*Client, error) {
 	stdin, err := session.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -57,7 +60,13 @@ func openOn(session *ssh.Session, options ...sftppkg.ClientOption) (*Client, err
 
 	heardAt := &atomic.Int64{}
 	heardAt.Store(time.Now().UnixNano())
-	client, err := sftppkg.NewClientPipe(&listeningReader{reader: stdout, heardAt: heardAt}, stdin, options...)
+	client, err := sftppkg.NewClientPipe(
+		&listeningReader{reader: stdout, heardAt: heardAt},
+		stdin,
+		sftppkg.UseConcurrentReads(true),
+		sftppkg.UseConcurrentWrites(true),
+		sftppkg.MaxConcurrentRequestsPerFile(ConcurrentRequestsPerFile),
+	)
 	if err != nil {
 		return nil, err
 	}

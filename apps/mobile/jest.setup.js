@@ -54,8 +54,10 @@ NativeModules.GoSshEngineModule = NativeModules.GoSshEngineModule ?? {
   unfollowOutput: jest.fn(async () => undefined),
   startSftp: jest.fn(async () => "test-sftp"),
   sftpList: jest.fn(async () => JSON.stringify({ path: ".", entries: [] })),
-  sftpReadChunk: jest.fn(async () => ({ dataBase64: "", eof: true })),
-  sftpWriteChunk: jest.fn(async () => undefined),
+  sftpTransfer: jest.fn(async () =>
+    JSON.stringify({ status: "completed", bytesCompleted: 0 }),
+  ),
+  sftpCancelTransfer: jest.fn(async () => undefined),
   sftpMkdir: jest.fn(async () => undefined),
   sftpRename: jest.fn(async () => undefined),
   sftpChmod: jest.fn(async () => undefined),

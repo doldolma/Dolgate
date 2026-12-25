@@ -21,6 +21,7 @@ final class GoSshEngineModule: RCTEventEmitter {
   private static let eventDisconnected = "GoSshEngine:disconnected"
   private static let eventTailnet = "GoSshEngine:tailnet"
   private static let eventConnection = "GoSshEngine:connection"
+  private static let eventTransfer = "GoSshEngine:transfer"
   private static let errorCode = "go_ssh_engine_error"
 
   private let engine = MobileNewEngine()
@@ -66,6 +67,7 @@ final class GoSshEngineModule: RCTEventEmitter {
       GoSshEngineModule.eventDisconnected,
       GoSshEngineModule.eventTailnet,
       GoSshEngineModule.eventConnection,
+      GoSshEngineModule.eventTransfer,
     ]
   }
 
@@ -873,41 +875,49 @@ final class GoSshEngineModule: RCTEventEmitter {
     }
   }
 
-  @objc(sftpReadChunk:path:offset:length:resolve:reject:)
-  func sftpReadChunk(
+  /// Moves a file or folder with the engine and resolves once that has ended,
+  /// with the engine's last word on it as JSON. It holds a worker for as long as
+  /// it runs.
+  @objc(sftpTransfer:transferId:requestJson:resolve:reject:)
+  func sftpTransfer(
     sftpId: String,
-    path: String,
-    offset: NSNumber,
-    length: NSNumber,
+    transferId: String,
+    requestJson: String,
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) {
     onWorker(resolve, reject) { [weak self] in
       guard let self else { return nil }
-      let result = try self.requireSftp(sftpId).readChunk(
-        path,
-        offset: offset.int64Value,
-        length: length.intValue
-      )
-      return [
-        "dataBase64": (result.data() ?? Data()).base64EncodedString(),
-        "eof": result.eof(),
-      ]
+      let sftp = try self.requireSftp(sftpId)
+      let relay = TransferRelay { [weak self] payloadJson in
+        self?.dispatch(GoSshEngineModule.eventTransfer, [
+          "transferId": transferId,
+          "payloadJson": payloadJson,
+        ])
+      }
+      return try callReturningString {
+        sftp.transfer(transferId, requestJSON: requestJson, listener: relay, error: $0)
+      }
     }
   }
 
-  @objc(sftpWriteChunk:path:offset:dataBase64:resolve:reject:)
-  func sftpWriteChunk(
+  @objc(sftpCancelTransfer:transferId:resolve:reject:)
+  func sftpCancelTransfer(
     sftpId: String,
-    path: String,
-    offset: NSNumber,
-    dataBase64: String,
+    transferId: String,
     resolve: @escaping RCTPromiseResolveBlock,
     reject: @escaping RCTPromiseRejectBlock
   ) {
     onWorker(resolve, reject) { [weak self] in
-      guard let data = Data(base64Encoded: dataBase64) else { throw EngineError.badPayload }
-      try self?.requireSftp(sftpId).writeChunk(path, offset: offset.int64Value, data: data)
+      guard let self else { return nil }
+
+      // The session is gone when the connection has dropped, and its transfers
+      // with it.
+      self.registryLock.lock()
+      let sftp = self.sftpSessions[sftpId]
+      self.registryLock.unlock()
+
+      sftp?.cancelTransfer(transferId)
       return nil
     }
   }
@@ -1294,4 +1304,12 @@ private final class ConnectionEventRelay: NSObject, MobileConnectionEventListene
   init(_ handler: @escaping (String) -> Void) { self.handler = handler }
 
   func onConnectionEvent(_ eventJSON: String?) { handler(eventJSON ?? "") }
+}
+
+private final class TransferRelay: NSObject, MobileTransferListenerProtocol {
+  private let handler: (String) -> Void
+
+  init(_ handler: @escaping (String) -> Void) { self.handler = handler }
+
+  func onTransferProgress(_ payloadJSON: String?) { handler(payloadJSON ?? "") }
 }

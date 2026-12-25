@@ -201,6 +201,10 @@ export interface MobileRemoteDesktopSessionRecord {
   lastDisconnectedAt?: string | null;
 }
 
+/**
+ * "error" 는 연결이 없다는 뜻이다 — 붙지 못했거나 끊겼다. 탭은 남아 그 자리에서 다시 붙을 수 있다. 폴더 하나를 열지 못한 것은 연결이
+ * 살아 있으므로 "connected" 이고 errorMessage 만 남는다.
+ */
 export type MobileSftpSessionStatus =
   | "connecting"
   | "connected"
@@ -223,6 +227,8 @@ export interface MobileSftpSessionRecord {
   /** Ephemeral connection progress shown while the SFTP session is opening. */
   connectionStatusMessage?: string | null;
   errorMessage?: string | null;
+  /** 밖에서 끊긴 탭이다. MobileSessionRecord.disconnectReason 참고. */
+  disconnectReason?: MobileSessionRecord["disconnectReason"];
   /** 터미널 탭과 같은 기준으로 섞어 정렬하기 위한 값. MobileSessionRecord.openedAt 참고. */
   openedAt?: string;
   lastEventAt: string;

@@ -9,8 +9,8 @@ const mockNative = {
   disconnect: jest.fn(),
   startSftp: jest.fn(),
   sftpList: jest.fn(),
-  sftpReadChunk: jest.fn(),
-  sftpWriteChunk: jest.fn(),
+  sftpTransfer: jest.fn(),
+  sftpCancelTransfer: jest.fn(),
   sftpMkdir: jest.fn(),
   sftpRename: jest.fn(),
   sftpChmod: jest.fn(),
@@ -157,32 +157,42 @@ describe('file operations', () => {
     );
   });
 
-  it('decodes a read and carries the eof flag through', async () => {
+  const request = {
+    source: { kind: 'local' as const, path: '/tmp/stage' },
+    target: { kind: 'remote' as const, path: '/home/u' },
+    items: [{ name: 'a.bin', path: '/tmp/stage/upload', isDirectory: false, size: 0 }],
+    conflictResolution: 'overwrite' as const,
+    preserveMetadata: { mtime: false },
+  };
+
+  it('hands a transfer to the engine and tells only that transfer about its progress', async () => {
     const sftp = await openSftp();
-    mockNative.sftpReadChunk.mockResolvedValue({
-      dataBase64: fromByteArray(new Uint8Array([1, 2, 3])),
-      eof: true,
+    const emit = (transferId: string, bytesCompleted: number) =>
+      DeviceEventEmitter.emit('GoSshEngine:transfer', {
+        transferId,
+        payloadJson: JSON.stringify({ status: 'running', bytesCompleted }),
+      });
+    mockNative.sftpTransfer.mockImplementation(async () => {
+      emit('t1', 100);
+      emit('t2', 5);
+      return JSON.stringify({ status: 'completed', bytesCompleted: 300 });
     });
 
-    const chunk = await sftp.readChunk('/f.bin', 128, 64);
+    const progress = jest.fn();
+    const end = await sftp.transfer('t1', request, progress);
+    emit('t1', 300);
 
-    expect(mockNative.sftpReadChunk).toHaveBeenCalledWith('sftp-conn-1~sftp1', '/f.bin', 128, 64);
-    expect(Array.from(chunk.bytes)).toEqual([1, 2, 3]);
-    expect(chunk.eof).toBe(true);
-  });
-
-  it('encodes a write as base64 at the requested offset', async () => {
-    const sftp = await openSftp();
-    const bytes = new Uint8Array([9, 8, 7]);
-
-    await sftp.writeChunk('/f.bin', 256, bytes);
-
-    expect(mockNative.sftpWriteChunk).toHaveBeenCalledWith(
+    expect(mockNative.sftpTransfer).toHaveBeenCalledWith(
       'sftp-conn-1~sftp1',
-      '/f.bin',
-      256,
-      fromByteArray(bytes),
+      't1',
+      JSON.stringify(request),
     );
+    expect(end).toEqual({ status: 'completed', bytesCompleted: 300 });
+    // 끝난 뒤에 온 것은 전하지 않는다.
+    expect(progress.mock.calls).toEqual([[{ status: 'running', bytesCompleted: 100 }]]);
+
+    await sftp.cancelTransfer('t1');
+    expect(mockNative.sftpCancelTransfer).toHaveBeenCalledWith('sftp-conn-1~sftp1', 't1');
   });
 
   it('forwards the mutating operations', async () => {

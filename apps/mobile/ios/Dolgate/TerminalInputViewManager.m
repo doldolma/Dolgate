@@ -16,40 +16,45 @@ RCT_EXTERN_METHOD(setBuffer:(nonnull NSNumber *)reactTag value:(NSString *)value
 
 @interface RCT_EXTERN_MODULE(DolsshFileTransferModule, NSObject)
 
-RCT_EXTERN_METHOD(pickDownloadDestination:(NSString *)fileName
+RCT_EXTERN_METHOD(createTransferFolder:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(deleteTransferFolder:(NSString *)path
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(pickDownloadDirectory:(NSString *)directoryName
+RCT_EXTERN_METHOD(stageUpload:(NSString *)sourceUri
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(createDownloadDirectory:(NSString *)parentUri
-                  directoryName:(NSString *)directoryName
+RCT_EXTERN_METHOD(pickDownloadFile:(NSString *)fileName
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(createDownloadFile:(NSString *)parentUri
-                  fileName:(NSString *)fileName
+RCT_EXTERN_METHOD(pickDownloadFolder:(NSString *)folderName
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(writeDownloadChunk:(NSString *)destinationUri
+RCT_EXTERN_METHOD(saveDownload:(NSString *)path
+                  destinationUri:(nullable NSString *)destinationUri
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(discardDownload:(NSString *)destinationUri
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(createLocalFolder:(NSString *)path
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+
+RCT_EXTERN_METHOD(writeLocalChunk:(NSString *)path
+                  offset:(nonnull NSNumber *)offset
                   base64Chunk:(NSString *)base64Chunk
-                  append:(BOOL)append
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(finalizeDownloadDestination:(NSString *)destinationUri
-                  name:(NSString *)name
-                  resolver:(RCTPromiseResolveBlock)resolve
-                  rejecter:(RCTPromiseRejectBlock)reject)
-
-RCT_EXTERN_METHOD(deleteDocument:(NSString *)destinationUri
-                  resolver:(RCTPromiseResolveBlock)resolve
-                  rejecter:(RCTPromiseRejectBlock)reject)
-
-RCT_EXTERN_METHOD(readLocalFileChunk:(NSString *)sourceUri
+RCT_EXTERN_METHOD(readLocalChunk:(NSString *)path
                   offset:(nonnull NSNumber *)offset
                   length:(nonnull NSNumber *)length
                   resolver:(RCTPromiseResolveBlock)resolve

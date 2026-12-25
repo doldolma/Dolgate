@@ -1,141 +1,102 @@
 import { NativeModules } from 'react-native';
 import { t } from '../i18n';
-import {
-  documentPickerTypes,
-  pickLocalDocument,
-} from './document-picker';
+import { documentPickerTypes, pickDocument } from './document-picker';
 
-export interface PickedUploadFile {
-  uri: string;
+// 기기의 파일을 앱으로 들이고 내보내는 길이다. 서버와는 앱 안의 임시 폴더를 사이에 두고 주고받는다 — 사용자가 고른 파일은 경로가
+// 아니라 URI 로만 열려서 엔진이 바로 읽고 쓸 수 없다. 임시 폴더는 받은 쪽이 다 쓰고 지운다(deleteTransferFolder).
+
+/** 올리려고 고른 파일을 임시 폴더에 복사해 둔 것. */
+export interface StagedUpload {
+  folder: string;
+  path: string;
   name: string;
-  size?: number | null;
+  size: number;
 }
 
-export interface DownloadDestination {
-  uri: string;
+/** 받은 것을 저장할 자리. */
+export interface DownloadPlace {
   name: string;
-  requiresExport?: boolean;
-}
-
-export interface DownloadDirectory {
-  uri: string;
-  name: string;
-  requiresExport?: boolean;
+  /** 없으면 다 받은 뒤 저장할 때 고른다(iOS). */
+  uri?: string;
 }
 
 interface NativeFileTransferModule {
-  pickDownloadDestination(fileName: string): Promise<DownloadDestination>;
-  pickDownloadDirectory(directoryName: string): Promise<DownloadDirectory>;
-  createDownloadDirectory(
-    parentUri: string,
-    directoryName: string,
-  ): Promise<DownloadDirectory>;
-  createDownloadFile(
-    parentUri: string,
-    fileName: string,
-  ): Promise<DownloadDestination>;
-  writeDownloadChunk(
-    destinationUri: string,
-    base64Chunk: string,
-    append: boolean,
-  ): Promise<void>;
-  finalizeDownloadDestination(
-    destinationUri: string,
-    name: string,
-  ): Promise<DownloadDestination>;
-  deleteDocument(destinationUri: string): Promise<void>;
-  readLocalFileChunk(
+  createTransferFolder(): Promise<string>;
+  deleteTransferFolder(path: string): Promise<void>;
+  stageUpload(
     sourceUri: string,
+  ): Promise<{ folder: string; path: string; size: number }>;
+  pickDownloadFile(fileName: string): Promise<DownloadPlace>;
+  pickDownloadFolder(folderName: string): Promise<DownloadPlace>;
+  saveDownload(path: string, destinationUri: string | null): Promise<string>;
+  discardDownload(destinationUri: string): Promise<void>;
+  createLocalFolder(path: string): Promise<void>;
+  writeLocalChunk(
+    path: string,
+    offset: number,
+    base64Chunk: string,
+  ): Promise<void>;
+  readLocalChunk(
+    path: string,
     offset: number,
     length: number,
-  ): Promise<{
-    base64: string;
-    bytesRead: number;
-  }>;
+  ): Promise<{ base64: string; bytesRead: number }>;
 }
 
-const nativeFileTransfer = NativeModules.DolsshFileTransferModule as
-  | NativeFileTransferModule
-  | undefined;
-
-function getNativeFileTransfer(): NativeFileTransferModule {
-  if (!nativeFileTransfer) {
+function native(): NativeFileTransferModule {
+  const module = NativeModules.DolsshFileTransferModule as
+    | NativeFileTransferModule
+    | undefined;
+  if (!module) {
     throw new Error(t('fileTransfer.nativeModuleMissing'));
   }
-  return nativeFileTransfer;
+  return module;
 }
 
-export async function pickUploadFile(): Promise<PickedUploadFile | null> {
-  return pickLocalDocument({
+export async function pickUploadFile(): Promise<StagedUpload | null> {
+  const picked = await pickDocument({
     type: [documentPickerTypes.allFiles],
     fallbackName: 'upload',
   });
-}
-
-export async function pickDownloadDestination(
-  fileName: string,
-): Promise<DownloadDestination | null> {
-  try {
-    return await getNativeFileTransfer().pickDownloadDestination(fileName);
-  } catch (error) {
-    if (isNativeCancelError(error)) {
-      return null;
-    }
-    throw error;
+  if (!picked) {
+    return null;
   }
+  return {
+    ...(await native().stageUpload(picked.uri)),
+    // 아이폰은 한글 이름을 자모로 풀어서 준다. 그대로 올리면 서버와 윈도우에서 "ㅅㅏㅈㅣㄴ" 으로 보인다.
+    name: picked.name.normalize('NFC'),
+  };
 }
 
-export async function pickDownloadDirectory(
-  directoryName: string,
-): Promise<DownloadDirectory | null> {
-  try {
-    return await getNativeFileTransfer().pickDownloadDirectory(directoryName);
-  } catch (error) {
-    if (isNativeCancelError(error)) {
-      return null;
-    }
-    throw error;
-  }
+export async function createTransferFolder(): Promise<string> {
+  return native().createTransferFolder();
 }
 
-export async function createDownloadDirectory(
-  parentUri: string,
-  directoryName: string,
-): Promise<DownloadDirectory> {
-  return getNativeFileTransfer().createDownloadDirectory(
-    parentUri,
-    directoryName,
-  );
+export async function deleteTransferFolder(path: string): Promise<void> {
+  await native().deleteTransferFolder(path);
 }
 
-export async function createDownloadFile(
-  parentUri: string,
+/** 파일 하나를 저장할 자리를 고르게 한다. 그만두면 null. */
+export async function pickDownloadFile(
   fileName: string,
-): Promise<DownloadDestination> {
-  return getNativeFileTransfer().createDownloadFile(parentUri, fileName);
+): Promise<DownloadPlace | null> {
+  return orNullWhenCancelled(native().pickDownloadFile(fileName));
 }
 
-export async function writeDownloadChunk(
-  destinationUri: string,
-  base64Chunk: string,
-  append: boolean,
-): Promise<void> {
-  await getNativeFileTransfer().writeDownloadChunk(
-    destinationUri,
-    base64Chunk,
-    append,
-  );
+/** 여러 개나 폴더를 넣을 폴더를 고르게 한다. 그만두면 null. */
+export async function pickDownloadFolder(
+  folderName: string,
+): Promise<DownloadPlace | null> {
+  return orNullWhenCancelled(native().pickDownloadFolder(folderName));
 }
 
-export async function finalizeDownloadDestination(
-  destinationUri: string,
-  name: string,
-): Promise<DownloadDestination> {
+/** 임시 폴더에 받아 둔 파일이나 폴더를 고른 자리에 저장하고, 저장된 이름을 돌려준다. */
+export async function saveDownload(
+  path: string,
+  place: DownloadPlace,
+): Promise<string> {
   try {
-    return await getNativeFileTransfer().finalizeDownloadDestination(
-      destinationUri,
-      name,
-    );
+    return await native().saveDownload(path, place.uri ?? null);
   } catch (error) {
     if (isNativeCancelError(error)) {
       throw new Error(t('fileTransfer.saveCancelled'));
@@ -144,21 +105,46 @@ export async function finalizeDownloadDestination(
   }
 }
 
-export async function deleteDownloadDestination(
-  destinationUri: string,
-): Promise<void> {
-  await getNativeFileTransfer().deleteDocument(destinationUri);
+/** 저장하지 않기로 했을 때, 자리를 고르면서 생긴 빈 파일을 치운다. */
+export async function discardDownload(place: DownloadPlace): Promise<void> {
+  if (place.uri) {
+    await native().discardDownload(place.uri);
+  }
 }
 
-export async function readLocalFileChunk(
-  sourceUri: string,
+// 아래 셋은 조각으로 주고받는 길(aws-sftp-transfer)만 쓴다.
+
+export async function createLocalFolder(path: string): Promise<void> {
+  await native().createLocalFolder(path);
+}
+
+export async function writeLocalChunk(
+  path: string,
+  offset: number,
+  base64Chunk: string,
+): Promise<void> {
+  await native().writeLocalChunk(path, offset, base64Chunk);
+}
+
+export async function readLocalChunk(
+  path: string,
   offset: number,
   length: number,
-): Promise<{
-  base64: string;
-  bytesRead: number;
-}> {
-  return getNativeFileTransfer().readLocalFileChunk(sourceUri, offset, length);
+): Promise<{ base64: string; bytesRead: number }> {
+  return native().readLocalChunk(path, offset, length);
+}
+
+async function orNullWhenCancelled(
+  picking: Promise<DownloadPlace>,
+): Promise<DownloadPlace | null> {
+  try {
+    return await picking;
+  } catch (error) {
+    if (isNativeCancelError(error)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 function isNativeCancelError(error: unknown): boolean {
@@ -170,7 +156,6 @@ function isNativeCancelError(error: unknown): boolean {
   return (
     code === 'DOCUMENT_PICKER_CANCELED' ||
     code === 'download_destination_busy' ||
-    code === 'download_directory_busy' ||
     /cancel/i.test(message)
   );
 }

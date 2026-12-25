@@ -40,6 +40,8 @@ type endpointHandle struct {
 	// borrowed 는 이 SFTP 가 터미널 세션의 연결을 빌려 쓴다는 뜻이다(Attach). 연결은 세션의 것이라 닫을 때
 	// SFTP 만 닫는다.
 	borrowed bool
+	// adopted 는 SFTP 까지 밖에서 연 것이라는 뜻이다(Adopt). 여기서는 아무것도 닫지 않는다.
+	adopted bool
 	// done 은 이 SFTP 가 닫힐 때 닫힌다. 빌린 연결의 세션이 닫히기를 기다리는 고루틴이 함께 끝난다.
 	done chan struct{}
 }
@@ -355,14 +357,17 @@ func (s *Service) Attach(endpointID, requestID string, client *ssh.Client, close
 	return nil
 }
 
+// Adopt 는 밖에서 이미 연 SFTP 를 끝점으로 들인다. 폰은 탭 하나가 연결 하나와 SFTP 하나를 갖고 목록·편집·전송에 같이 쓴다 — 전송을 위해
+// 하나를 더 열면 한 연결에 세션 하나만 받는 서버에서 막힌다. 닫는 것은 언제나 연 쪽이다. 연결이 죽어 전송이 실패해도 여기서 닫지 않는다.
+func (s *Service) Adopt(endpointID string, client *ssh.Client, wire *sftpclient.Client) {
+	s.mu.Lock()
+	s.endpoints[endpointID] = &endpointHandle{client: client, sftp: wire.Client, wire: wire, adopted: true}
+	s.mu.Unlock()
+}
+
 // openSFTP 는 연결 위에 SFTP 를 열고 시작 폴더를 묻는다. 상한은 부르는 쪽이 건다.
 func openSFTP(client *ssh.Client) (*sftpclient.Client, string, bool, error) {
-	wire, err := sftpclient.Open(
-		client,
-		sftppkg.UseConcurrentReads(true),
-		sftppkg.UseConcurrentWrites(true),
-		sftppkg.MaxConcurrentRequestsPerFile(transferConcurrentRequestsPerFile),
-	)
+	wire, err := sftpclient.Open(client)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("sftp client creation failed: %w", err)
 	}
@@ -718,8 +723,9 @@ func (s *Service) Delete(endpointID, requestID string, payload protocol.SFTPDele
 		return err
 	}
 
+	remote := remoteFilesystemAccessor{client: handle.sftp}
 	for _, targetPath := range payload.Paths {
-		if err := removeRemotePath(handle.sftp, targetPath); err != nil {
+		if err := removePath(remote, targetPath); err != nil {
 			return err
 		}
 	}
@@ -897,7 +903,14 @@ func buildSudoInstallCommand(prefix, mode, stagePath, targetPath string) string 
 
 func (s *Service) StartTransfer(jobID string, payload protocol.SFTPTransferStartPayload) error {
 	ctx, cancel := context.WithCancel(context.Background())
-	outlet := &transferOutlet{emit: s.emit}
+	cleanupTracker := newTransferCleanupTracker(func(targetPath string) error {
+		targetFS, err := s.resolveAccessor(payload.Target)
+		if err != nil {
+			return err
+		}
+		return targetFS.Remove(targetPath)
+	})
+	outlet := &transferOutlet{emit: s.emit, left: cleanupTracker.Left}
 	progress := newTransferProgress(time.Now())
 	pauseController := newTransferPauseController()
 	reporter := newTransferProgressReporter(
@@ -906,13 +919,6 @@ func (s *Service) StartTransfer(jobID string, payload protocol.SFTPTransferStart
 		outlet.send,
 		time.Now,
 	)
-	cleanupTracker := newTransferCleanupTracker(func(targetPath string) {
-		targetFS, err := s.resolveAccessor(payload.Target)
-		if err != nil {
-			return
-		}
-		_ = targetFS.Remove(targetPath)
-	})
 
 	handle := &transferHandle{
 		cancel:          cancel,
@@ -985,6 +991,11 @@ func (s *Service) runTransfer(
 	pauseController, progress, reporter, cleanupTracker, ledger := handle.pauseController, handle.progress, handle.reporter, handle.cleanup, handle.ledger
 	defer s.removeTransfer(jobID)
 	defer cleanupTracker.CleanupAll()
+	// 임시 파일을 지운 뒤에 알린다 — 지우지 못했으면 그 이름도 함께 나간다(transferOutlet).
+	cancelled := func(itemName string) {
+		cleanupTracker.CleanupAll()
+		reporter.emitTerminal(protocol.EventSFTPTransferCancelled, "cancelled", itemName, "")
+	}
 
 	sourceFS, err := s.resolveAccessor(payload.Source)
 	if err != nil {
@@ -999,6 +1010,7 @@ func (s *Service) runTransfer(
 	}
 
 	metadataOptions := resolveTransferMetadataOptions(payload.PreserveMetadata)
+	metadataOptions.writeInPlace = payload.Source.Kind != payload.Target.Kind
 	for index, item := range payload.Items {
 		if payload.ConflictResolution == "exclusive" {
 			// 원인을 버리지 않는다 — 없는 파일과 권한 없음, 디렉터리를 에이전트가 구분해야 다음 수를 둔다.
@@ -1016,12 +1028,7 @@ func (s *Service) runTransfer(
 		size, sizeErr := calculateTotalSize(ctx, sourceFS, item.Path)
 		if sizeErr != nil {
 			if errors.Is(sizeErr, context.Canceled) || errors.Is(sizeErr, context.DeadlineExceeded) {
-				reporter.emitTerminal(
-					protocol.EventSFTPTransferCancelled,
-					"cancelled",
-					item.Name,
-					"",
-				)
+				cancelled(item.Name)
 				return
 			}
 			ledger.fail(index, sizeErr)
@@ -1032,21 +1039,26 @@ func (s *Service) runTransfer(
 
 	reporter.emitRunning("", "", true)
 
+	sameFilesystem := payload.Source.Kind == payload.Target.Kind && payload.Source.EndpointID == payload.Target.EndpointID
 	for index, item := range payload.Items {
 		if ledger.isSettled(index) {
 			continue
 		}
 		if err := pauseController.Wait(ctx); err != nil {
-			reporter.emitTerminal(
-				protocol.EventSFTPTransferCancelled,
-				"cancelled",
-				item.Name,
-				"",
-			)
+			cancelled(item.Name)
 			return
 		}
 		reporter.emitRunning(item.Name, "", true)
 		targetPath := targetFS.Join(payload.Target.Path, item.Name)
+		if sameFilesystem && isInside(targetFS, item.Path, targetPath) {
+			ledger.fail(index, &transferError{
+				Code:      transferErrorIntoItself,
+				Operation: "target_mkdir",
+				Path:      targetPath,
+				Detail:    "a folder cannot be copied into itself",
+			})
+			continue
+		}
 		if err := s.copyPath(
 			ctx,
 			sourceFS,
@@ -1061,12 +1073,7 @@ func (s *Service) runTransfer(
 			reporter,
 		); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				reporter.emitTerminal(
-					protocol.EventSFTPTransferCancelled,
-					"cancelled",
-					item.Name,
-					"",
-				)
+				cancelled(item.Name)
 				return
 			}
 			ledger.fail(index, err)
@@ -1116,7 +1123,7 @@ func (s *Service) copyPath(
 		}
 		metadataOptions.exclusive = true
 	}
-	nextTargetPath, skip, mergeIntoExistingDir, replaceExisting, err := prepareDestination(targetFS, sourceInfo, targetPath, conflictResolution)
+	nextTargetPath, skip, mergeIntoExistingDir, replaced, err := prepareDestination(targetFS, sourceInfo, targetPath, conflictResolution)
 	if err != nil {
 		return err
 	}
@@ -1166,7 +1173,7 @@ func (s *Service) copyPath(
 		pauseController,
 		metadataOptions,
 		sourceInfo,
-		replaceExisting,
+		replaced,
 		cleanupTracker,
 		reporter,
 	)
@@ -1319,6 +1326,9 @@ func (s *Service) removeTransfer(jobID string) {
 }
 
 func (handle *endpointHandle) close() {
+	if handle.adopted {
+		return
+	}
 	handle.closer.Do(func() {
 		// 내 연결이면 연결부터 닫는다. SFTP 부터 닫으면 서버가 채널을 닫아 주기를 기다리는데, 멈춘 서버라면 연결이 남는다.
 		if !handle.borrowed {
@@ -1694,25 +1704,4 @@ func parsePrincipalLine(kind string, line string) (protocol.SFTPPrincipal, bool)
 		ID:          id,
 		DisplayName: displayName,
 	}, true
-}
-
-func removeRemotePath(client *sftppkg.Client, targetPath string) error {
-	info, err := client.Stat(targetPath)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return client.Remove(targetPath)
-	}
-
-	entries, err := client.ReadDir(targetPath)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if err := removeRemotePath(client, path.Join(targetPath, entry.Name())); err != nil {
-			return err
-		}
-	}
-	return client.RemoveDirectory(targetPath)
 }

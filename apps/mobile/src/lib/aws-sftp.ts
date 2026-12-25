@@ -7,7 +7,13 @@ import type {
   AwsSftpSessionResponse,
 } from "@dolssh/shared-core";
 import { normalizeServerUrl } from "@dolssh/shared-core";
+import { startChunkedTransfer } from "./aws-sftp-transfer";
 import { ApiError, type MobileServerPublicKeyInfo } from "./mobile";
+import type {
+  SftpTransfer,
+  SftpTransferListener,
+  SftpTransferRequest,
+} from "./sftp-transfer";
 
 export class AwsSftpHostKeyChallengeError extends Error {
   constructor(
@@ -202,6 +208,13 @@ export class AwsSftpApiConnection {
 
   async delete(path: string): Promise<void> {
     await this.postPath("delete", path);
+  }
+
+  transfer(
+    request: SftpTransferRequest,
+    listener: SftpTransferListener,
+  ): SftpTransfer {
+    return startChunkedTransfer(this, request, listener);
   }
 
   async close(): Promise<void> {

@@ -27,6 +27,7 @@ import mobile.Shell
 import mobile.ShellClosedCallback
 import mobile.SsmForward
 import mobile.TailnetEventListener
+import mobile.TransferListener
 
 /**
  * Bridges the Go SSH engine (services/ssh-core/mobile, bound with gomobile) to JS.
@@ -604,34 +605,35 @@ class GoSshEngineModule(
     onWorker(promise) { requireSftp(sftpId).listJSON(path) }
   }
 
+  /**
+   * Moves a file or folder with the engine and resolves once that has ended, with the engine's last
+   * word on it as JSON. It holds a worker for as long as it runs.
+   */
   @ReactMethod
-  fun sftpReadChunk(
-    sftpId: String,
-    path: String,
-    offset: Double,
-    length: Double,
-    promise: Promise,
-  ) {
+  fun sftpTransfer(sftpId: String, transferId: String, requestJson: String, promise: Promise) {
     onWorker(promise) {
-      val result = requireSftp(sftpId).readChunk(path, offset.toLong(), length.toLong())
-      Arguments.createMap().apply {
-        putString("dataBase64", encodeBytes(result.data()))
-        putBoolean("eof", result.eof())
-      }
+      requireSftp(sftpId)
+        .transfer(
+          transferId,
+          requestJson,
+          TransferListener { payloadJson ->
+            emit(
+              EVENT_TRANSFER,
+              Arguments.createMap().apply {
+                putString("transferId", transferId)
+                putString("payloadJson", payloadJson)
+              },
+            )
+          },
+        )
     }
   }
 
   @ReactMethod
-  fun sftpWriteChunk(
-    sftpId: String,
-    path: String,
-    offset: Double,
-    dataBase64: String,
-    promise: Promise,
-  ) {
+  fun sftpCancelTransfer(sftpId: String, transferId: String, promise: Promise) {
     onWorker(promise) {
-      requireSftp(sftpId)
-        .writeChunk(path, offset.toLong(), Base64.decode(dataBase64, Base64.NO_WRAP))
+      // The session is gone when the connection has dropped, and its transfers with it.
+      sftpSessions[sftpId]?.cancelTransfer(transferId)
       null
     }
   }
@@ -803,10 +805,7 @@ class GoSshEngineModule(
     }
   }
 
-  /**
-   * Go hands an empty byte slice over as null. Reading an empty file, the end of a file, or a shell that has
-   * printed nothing yet all return one.
-   */
+  /** Go hands an empty byte slice over as null, which is what a shell that has printed nothing yet gives. */
   private fun encodeBytes(bytes: ByteArray?): String =
     Base64.encodeToString(bytes ?: ByteArray(0), Base64.NO_WRAP)
 
@@ -910,5 +909,6 @@ class GoSshEngineModule(
     private const val EVENT_DISCONNECTED = "GoSshEngine:disconnected"
     private const val EVENT_TAILNET = "GoSshEngine:tailnet"
     private const val EVENT_CONNECTION = "GoSshEngine:connection"
+    private const val EVENT_TRANSFER = "GoSshEngine:transfer"
   }
 }

@@ -1452,11 +1452,12 @@ export class CoreManager {
     this.persistSftpPartialCleanupRecords();
   }
 
-  private clearSftpPartialRecordsForJob(jobId: string): void {
+  /** 전송이 끝나면 적어 둔 임시 파일을 잊는다. 끊겨서 치우지 못한 것(left)은 남겨 두고 그 호스트에 다음에 붙을 때 지운다. */
+  private clearSftpPartialRecordsForJob(jobId: string, left?: unknown): void {
     this.ensureSftpPartialCleanupLoaded();
     let changed = false;
     for (const [id, record] of this.sftpPartialCleanupRecords) {
-      if (record.jobId !== jobId) {
+      if (record.jobId !== jobId || record.path === left) {
         continue;
       }
       this.sftpPartialCleanupRecords.delete(id);
@@ -1472,33 +1473,38 @@ export class CoreManager {
     endpointId: string,
   ): Promise<void> {
     this.ensureSftpPartialCleanupLoaded();
+    const isOver = (jobId: string) => {
+      const status = this.transferJobs.get(jobId)?.status;
+      return !status || status === "completed" || status === "failed" || status === "cancelled";
+    };
     const records = Array.from(this.sftpPartialCleanupRecords.values()).filter(
-      (record) => record.hostId === hostId && !this.transferJobs.has(record.jobId),
+      (record) => record.hostId === hostId && isOver(record.jobId),
     );
     if (records.length === 0) {
       return;
     }
-    try {
-      await this.sftpDelete({
-        endpointId,
-        paths: records.map((record) => record.path),
-      });
-      for (const record of records) {
-        this.sftpPartialCleanupRecords.delete(record.id);
+    for (const record of records) {
+      try {
+        await this.requestSftpDelete({ endpointId, paths: [record.path] });
+      } catch (error) {
+        // 이미 없으면 치울 것도 없다. 그 밖에는 적어 두고 다음에 붙을 때 다시 해 본다.
+        if (coreErrorCodesOf(error).errorCode !== "not_found") {
+          this.log({
+            level: "warn",
+            category: "session",
+            ...logMessage("core.partialCleanupFailed"),
+            metadata: {
+              endpointId,
+              hostId,
+              message: error instanceof Error ? error.message : "unknown error",
+            },
+          });
+          continue;
+        }
       }
-      this.persistSftpPartialCleanupRecords();
-    } catch (error) {
-      this.log({
-        level: "warn",
-        category: "session",
-        ...logMessage("core.partialCleanupFailed"),
-        metadata: {
-          endpointId,
-          hostId,
-          message: error instanceof Error ? error.message : "unknown error",
-        },
-      });
+      this.sftpPartialCleanupRecords.delete(record.id);
     }
+    this.persistSftpPartialCleanupRecords();
   }
 
   setTerminalEventHandler(
@@ -4128,18 +4134,22 @@ export class CoreManager {
     return toSftpPrincipals(response);
   }
 
-  async sftpDelete(input: SftpDeleteInput): Promise<void> {
+  private async requestSftpDelete(input: SftpDeleteInput): Promise<void> {
     await this.start();
+    await this.requestResponse(
+      {
+        id: randomUUID(),
+        type: "sftpDelete",
+        endpointId: input.endpointId,
+        payload: input,
+      },
+      ["sftpAck"],
+    );
+  }
+
+  async sftpDelete(input: SftpDeleteInput): Promise<void> {
     try {
-      await this.requestResponse(
-        {
-          id: randomUUID(),
-          type: "sftpDelete",
-          endpointId: input.endpointId,
-          payload: input,
-        },
-        ["sftpAck"],
-      );
+      await this.requestSftpDelete(input);
       this.incrementSftpLifecycle(
         input.endpointId,
         { deleteCount: input.paths.length },
@@ -5555,7 +5565,7 @@ export class CoreManager {
       ) {
         this.transferJobs.set(next.job.id, next.job);
         if (!this.privateTransfers.has(next.job.id)) this.recordSftpTransferLifecycle(next.job);
-        this.clearSftpPartialRecordsForJob(next.job.id);
+        this.clearSftpPartialRecordsForJob(next.job.id, event.payload.partialPath);
         const ownerWebContentsId = this.transferOwnerById.get(next.job.id);
         if (
           ownerWebContentsId !== undefined &&

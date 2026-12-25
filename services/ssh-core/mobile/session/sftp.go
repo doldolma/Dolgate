@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"os"
 	"path"
 	"strings"
@@ -13,6 +13,7 @@ import (
 
 	sftppkg "github.com/pkg/sftp"
 
+	coresftp "dolssh/services/ssh-core/internal/sftp"
 	"dolssh/services/ssh-core/internal/sftpclient"
 	"dolssh/services/ssh-core/internal/sftpedit"
 	"dolssh/services/ssh-core/internal/sshconn"
@@ -22,22 +23,25 @@ import (
 // ErrSFTPClosed is returned once an SFTP session has been closed.
 var ErrSFTPClosed = errors.New("sftp session is closed")
 
-// SFTP is a file-transfer session riding on an established connection.
+// SFTP is a file session riding on an established connection.
 //
-// The desktop engine's internal/sftp is not reused here: it is built around
-// pushing progress events out over the stdio protocol, while the app drives
-// transfers itself and only needs request/response. What is shared is the wire
-// vocabulary — entries are coretypes.SFTPFileEntry, the same records the desktop
-// sends — and the way those entries are filled in, so a directory looks
-// identical on both platforms.
+// Files are moved by the desktop's engine (see Transfer). Listing, renaming and
+// the like are answered here as plain request and response, which is all the app
+// needs, in the desktop's vocabulary — entries are coretypes.SFTPFileEntry,
+// filled in the same way, so a directory looks identical on both platforms.
 type SFTP struct {
 	client *sftpclient.Client
+	engine *coresftp.Service
 
 	mu     sync.Mutex
 	closed bool
 	// closing is closed by Close so that a request still waiting for the server
 	// returns to the app at once.
 	closing chan struct{}
+	// transfers are the ones that have not ended; cancelled are the ones the app
+	// gave up on, possibly before they had started.
+	transfers map[string]*transferJob
+	cancelled map[string]struct{}
 }
 
 // silenceTimeout is how long a request waits while the server sends nothing at
@@ -64,11 +68,15 @@ func (c *Conn) StartSFTP(ctx context.Context) (*SFTP, error) {
 		}
 		return nil, fmt.Errorf("open sftp session: %w", err)
 	}
-	return wrapSFTP(client), nil
-}
-
-func wrapSFTP(client *sftpclient.Client) *SFTP {
-	return &SFTP{client: client, closing: make(chan struct{})}
+	sftp := &SFTP{
+		client:    client,
+		closing:   make(chan struct{}),
+		transfers: make(map[string]*transferJob),
+		cancelled: make(map[string]struct{}),
+	}
+	sftp.engine = coresftp.New(sftp.onTransferEvent)
+	sftp.engine.Adopt(transferEndpoint, c.client, client)
+	return sftp, nil
 }
 
 // ask runs one request and returns when it does — or when the server has gone
@@ -135,84 +143,6 @@ func list(client *sftppkg.Client, dir string) (coretypes.SFTPListedPayload, erro
 	return coretypes.SFTPListedPayload{Path: dir, Entries: entries}, nil
 }
 
-// ReadChunk reads up to length bytes at offset. The returned eof reports that
-// the read reached the end of the file, which is how the app knows to stop
-// without a separate stat call.
-func (s *SFTP) ReadChunk(remotePath string, offset int64, length int) (data []byte, eof bool, err error) {
-	if length <= 0 {
-		return nil, false, fmt.Errorf("read length must be positive, got %d", length)
-	}
-	type chunk struct {
-		data []byte
-		eof  bool
-	}
-	read, err := ask(s, silenceTimeout, func(client *sftppkg.Client) (chunk, error) {
-		data, eof, err := readChunk(client, remotePath, offset, length)
-		return chunk{data, eof}, err
-	})
-	return read.data, read.eof, err
-}
-
-func readChunk(client *sftppkg.Client, remotePath string, offset int64, length int) (data []byte, eof bool, err error) {
-	file, err := client.Open(remotePath)
-	if err != nil {
-		return nil, false, fmt.Errorf("open %s: %w", remotePath, err)
-	}
-	defer file.Close()
-
-	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return nil, false, fmt.Errorf("seek %s: %w", remotePath, err)
-	}
-
-	buf := make([]byte, length)
-	// ReadFull rather than Read: a short read mid-file is normal for SFTP and
-	// would otherwise look like the end of the file to the caller.
-	read, err := io.ReadFull(file, buf)
-	switch {
-	case err == nil:
-		return buf[:read], false, nil
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return buf[:read], true, nil
-	default:
-		return nil, false, fmt.Errorf("read %s: %w", remotePath, err)
-	}
-}
-
-// WriteChunk writes data at offset, creating the file when it does not exist.
-// The first chunk of an upload (offset 0) replaces what the file held before.
-func (s *SFTP) WriteChunk(remotePath string, offset int64, data []byte) error {
-	// The app's buffer is only valid until this call returns, and a request the
-	// server never answered outlives it.
-	owned := append([]byte(nil), data...)
-	return s.run(func(client *sftppkg.Client) error { return writeChunk(client, remotePath, offset, owned) })
-}
-
-func writeChunk(client *sftppkg.Client, remotePath string, offset int64, data []byte) error {
-	// Only the first chunk truncates: the ones after it append to the same file.
-	// Without it, uploading over a longer file of the same name left the end of
-	// the old file behind the new content.
-	flags := os.O_WRONLY | os.O_CREATE
-	if offset == 0 {
-		flags |= os.O_TRUNC
-	}
-	file, err := client.OpenFile(remotePath, flags)
-	if err != nil {
-		return fmt.Errorf("open %s for writing: %w", remotePath, err)
-	}
-	defer file.Close()
-
-	if len(data) == 0 {
-		return nil
-	}
-	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return fmt.Errorf("seek %s: %w", remotePath, err)
-	}
-	if _, err := file.Write(data); err != nil {
-		return fmt.Errorf("write %s: %w", remotePath, err)
-	}
-	return nil
-}
-
 // Mkdir creates a directory.
 func (s *SFTP) Mkdir(dir string) error {
 	return s.run(func(client *sftppkg.Client) error {
@@ -252,7 +182,9 @@ func (s *SFTP) Remove(remotePath string) error {
 }
 
 func remove(client *sftppkg.Client, remotePath string) error {
-	info, statErr := client.Stat(remotePath)
+	// A link to a folder is removed as the link it is: servers refuse to remove it
+	// as a folder.
+	info, statErr := client.Lstat(remotePath)
 	if statErr == nil && info.IsDir() {
 		if err := client.RemoveDirectory(remotePath); err != nil {
 			return fmt.Errorf("remove directory %s: %w", remotePath, err)
@@ -343,7 +275,9 @@ func (s *SFTP) Close() error {
 	}
 	s.closed = true
 	close(s.closing)
+	running := maps.Clone(s.transfers)
 	s.mu.Unlock()
+	s.stopTransfers(running)
 
 	if err := s.client.Close(); err != nil && !isClosedErr(err) {
 		return fmt.Errorf("close sftp session: %w", err)

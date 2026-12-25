@@ -1112,399 +1112,311 @@ final class AwsSsoBridgeModule: NSObject, SFSafariViewControllerDelegate {
   }
 }
 
+/// 파일을 기기와 앱 사이에서 넣고 뺀다. 서버와 주고받는 일은 하지 않는다 — 그 일은 엔진이 앱 안의 임시 폴더를 두고 한다. 안드로이드의 같은
+/// 이름 모듈과 하는 일이 같다. 다만 iOS 는 저장할 곳을 다 받은 뒤에 고른다(saveDownload).
 @objc(DolsshFileTransferModule)
 final class DolsshFileTransferModule: NSObject, UIDocumentPickerDelegate {
-  private var pendingExportResolve: RCTPromiseResolveBlock?
-  private var pendingExportReject: RCTPromiseRejectBlock?
-  private var pendingExportUrl: URL?
-  private var pendingExportName: String?
+  private var pendingSaveResolve: RCTPromiseResolveBlock?
+  private var pendingSaveReject: RCTPromiseRejectBlock?
+  private var pendingSaveName = ""
+  private weak var pendingSave: UIDocumentPickerViewController?
 
-  @objc static func requiresMainQueueSetup() -> Bool {
-    true
+  private let worker = DispatchQueue(
+    label: "com.dolgate.filetransfer",
+    qos: .userInitiated,
+    attributes: .concurrent
+  )
+
+  /// 임시 폴더들을 두는 곳. 앱이 꺼지며 남은 것을 처음 쓸 때 한 번 비운다 — 그 전에는 아무도 여기에 새로 만들지 못한다(static let).
+  private static let transferRoot: URL = {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("dolgate-transfers", isDirectory: true)
+    try? FileManager.default.removeItem(at: root)
+    return root
+  }()
+
+  override init() {
+    super.init()
+    worker.async { _ = Self.transferRoot }
   }
 
-  @objc(pickDownloadDestination:resolver:rejecter:)
-  func pickDownloadDestination(
+  @objc static func requiresMainQueueSetup() -> Bool {
+    false
+  }
+
+  // MARK: - 임시 폴더
+
+  @objc(createTransferFolder:rejecter:)
+  func createTransferFolder(
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    onWorker(resolve, reject, "transfer_folder_failed") {
+      try Self.newTransferFolder().path
+    }
+  }
+
+  @objc(deleteTransferFolder:resolver:rejecter:)
+  func deleteTransferFolder(
+    path: String,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    onWorker(resolve, reject, "transfer_folder_failed") {
+      let folder = URL(fileURLWithPath: path).standardizedFileURL
+      if folder.path.hasPrefix(Self.transferRoot.standardizedFileURL.path + "/") {
+        try? FileManager.default.removeItem(at: folder)
+      }
+      return nil
+    }
+  }
+
+  // MARK: - 올리기
+
+  /// 고른 파일을 임시 폴더로 가져온다.
+  @objc(stageUpload:resolver:rejecter:)
+  func stageUpload(
+    sourceUri: String,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    onWorker(resolve, reject, "upload_read_failed") {
+      guard let source = URL(string: sourceUri) else {
+        throw Self.failure("업로드 파일 경로가 올바르지 않습니다.")
+      }
+      let folder = try Self.newTransferFolder()
+      let staged = folder.appendingPathComponent("upload")
+      do {
+        // 고른 파일은 시스템이 앱의 임시 폴더에 복사해 준 것이라 옮기면 된다. 그 밖의 것은 남의 파일이니 복사한다.
+        let ourTemporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+        if source.resolvingSymlinksInPath().path.hasPrefix(ourTemporary + "/") {
+          try FileManager.default.moveItem(at: source, to: staged)
+        } else {
+          let accessing = source.startAccessingSecurityScopedResource()
+          defer {
+            if accessing { source.stopAccessingSecurityScopedResource() }
+          }
+          try FileManager.default.copyItem(at: source, to: staged)
+        }
+        let size = try staged.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        return ["folder": folder.path, "path": staged.path, "size": size]
+      } catch {
+        try? FileManager.default.removeItem(at: folder)
+        throw error
+      }
+    }
+  }
+
+  // MARK: - 받기
+
+  @objc(pickDownloadFile:resolver:rejecter:)
+  func pickDownloadFile(
     fileName: String,
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    DispatchQueue.main.async {
-      do {
-        let stagedUrl = try self.createStagedDownloadTarget(
-          requestedName: fileName,
-          isDirectory: false
-        )
-        resolve([
-          "uri": stagedUrl.absoluteString,
-          "name": stagedUrl.lastPathComponent,
-          "requiresExport": true,
-        ])
-      } catch {
-        reject("download_destination_failed", error.localizedDescription, error)
-      }
-    }
+    resolve(["name": fileName])
   }
 
-  @objc(pickDownloadDirectory:resolver:rejecter:)
-  func pickDownloadDirectory(
-    directoryName: String,
+  @objc(pickDownloadFolder:resolver:rejecter:)
+  func pickDownloadFolder(
+    folderName: String,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    resolve(["name": folderName])
+  }
+
+  /// 임시 폴더에 받아 둔 파일이나 폴더를 저장할 곳을 고르게 하고 거기에 넣는다. 저장된 이름을 돌려준다.
+  @objc(saveDownload:destinationUri:resolver:rejecter:)
+  func saveDownload(
+    path: String,
+    destinationUri: String?,
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
     DispatchQueue.main.async {
-      do {
-        let stagedUrl = try self.createStagedDownloadTarget(
-          requestedName: directoryName,
-          isDirectory: true
-        )
-        resolve([
-          "uri": stagedUrl.absoluteString,
-          "name": stagedUrl.lastPathComponent,
-          "requiresExport": true,
-        ])
-      } catch {
-        reject("download_directory_failed", error.localizedDescription, error)
-      }
-    }
-  }
-
-  @objc(finalizeDownloadDestination:name:resolver:rejecter:)
-  func finalizeDownloadDestination(
-    destinationUri: String,
-    name: String,
-    resolver resolve: @escaping RCTPromiseResolveBlock,
-    rejecter reject: @escaping RCTPromiseRejectBlock
-  ) {
-    DispatchQueue.main.async {
-      guard self.pendingExportResolve == nil else {
+      guard self.pendingSaveResolve == nil else {
         reject("download_export_busy", "이미 저장 위치를 선택하는 중입니다.", nil)
         return
       }
-      guard let exportUrl = URL(string: destinationUri) else {
-        reject("download_export_failed", "저장 파일 경로가 올바르지 않습니다.", nil)
-        return
-      }
-      guard FileManager.default.fileExists(atPath: exportUrl.path) else {
+      guard FileManager.default.fileExists(atPath: path) else {
         reject("download_export_failed", "저장할 파일을 찾지 못했습니다.", nil)
         return
       }
-      guard let presenter = DolsshFileTransferModule.topViewController() else {
-        reject("download_export_unavailable", "저장 위치를 열 화면을 찾지 못했습니다.", nil)
-        return
-      }
 
-      self.pendingExportResolve = resolve
-      self.pendingExportReject = reject
-      self.pendingExportUrl = exportUrl
-      self.pendingExportName = name.isEmpty ? exportUrl.lastPathComponent : name
+      let received = URL(fileURLWithPath: path)
+      self.pendingSaveResolve = resolve
+      self.pendingSaveReject = reject
+      self.pendingSaveName = received.lastPathComponent
 
-      let controller = UIDocumentPickerViewController(
-        forExporting: [exportUrl],
-        asCopy: true
-      )
+      let controller = UIDocumentPickerViewController(forExporting: [received], asCopy: true)
       controller.delegate = self
       controller.allowsMultipleSelection = false
-      presenter.present(controller, animated: true)
-      self.clearPendingExportIfPickerDidNotPresent(controller)
+      self.pendingSave = controller
+      self.presentWhenSettled(controller)
     }
   }
 
-  @objc(createDownloadDirectory:directoryName:resolver:rejecter:)
-  func createDownloadDirectory(
-    parentUri: String,
-    directoryName: String,
-    resolver resolve: RCTPromiseResolveBlock,
-    rejecter reject: RCTPromiseRejectBlock
-  ) {
-    do {
-      let directoryUrl = try createChildDocument(
-        parentUri: parentUri,
-        requestedName: directoryName,
-        isDirectory: true
-      )
-      resolve([
-        "uri": directoryUrl.absoluteString,
-        "name": directoryUrl.lastPathComponent,
-      ])
-    } catch {
-      reject("download_directory_create_failed", error.localizedDescription, error)
-    }
-  }
-
-  @objc(createDownloadFile:fileName:resolver:rejecter:)
-  func createDownloadFile(
-    parentUri: String,
-    fileName: String,
-    resolver resolve: RCTPromiseResolveBlock,
-    rejecter reject: RCTPromiseRejectBlock
-  ) {
-    do {
-      let fileUrl = try createChildDocument(
-        parentUri: parentUri,
-        requestedName: fileName,
-        isDirectory: false
-      )
-      resolve([
-        "uri": fileUrl.absoluteString,
-        "name": fileUrl.lastPathComponent,
-      ])
-    } catch {
-      reject("download_file_create_failed", error.localizedDescription, error)
-    }
-  }
-
-  @objc(writeDownloadChunk:base64Chunk:append:resolver:rejecter:)
-  func writeDownloadChunk(
+  /// 안드로이드는 자리를 고르면서 빈 파일이 생긴다. iOS 는 다 받은 뒤에 고르므로 치울 것이 없다.
+  @objc(discardDownload:resolver:rejecter:)
+  func discardDownload(
     destinationUri: String,
-    base64Chunk: String,
-    append: Bool,
-    resolver resolve: RCTPromiseResolveBlock,
-    rejecter reject: RCTPromiseRejectBlock
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    do {
-      guard let url = URL(string: destinationUri) else {
-        reject("download_write_failed", "저장 파일 경로가 올바르지 않습니다.", nil)
-        return
-      }
-      let bytes = Data(base64Encoded: base64Chunk) ?? Data()
-      let didStartAccess = url.startAccessingSecurityScopedResource()
-      defer {
-        if didStartAccess {
-          url.stopAccessingSecurityScopedResource()
-        }
-      }
-
-      if append, FileManager.default.fileExists(atPath: url.path) {
-        let handle = try FileHandle(forWritingTo: url)
-        defer {
-          try? handle.close()
-        }
-        try handle.seekToEnd()
-        try handle.write(contentsOf: bytes)
-      } else {
-        try bytes.write(to: url, options: [.atomic])
-      }
-      resolve(nil)
-    } catch {
-      reject("download_write_failed", error.localizedDescription, error)
-    }
-  }
-
-  @objc(deleteDocument:resolver:rejecter:)
-  func deleteDocument(
-    destinationUri: String,
-    resolver resolve: RCTPromiseResolveBlock,
-    rejecter reject: RCTPromiseRejectBlock
-  ) {
-    do {
-      guard let url = URL(string: destinationUri) else {
-        resolve(false)
-        return
-      }
-      if FileManager.default.fileExists(atPath: url.path) {
-        try FileManager.default.removeItem(at: url)
-      }
-      resolve(true)
-    } catch {
-      reject("document_delete_failed", error.localizedDescription, error)
-    }
-  }
-
-  @objc(readLocalFileChunk:offset:length:resolver:rejecter:)
-  func readLocalFileChunk(
-    sourceUri: String,
-    offset: NSNumber,
-    length: NSNumber,
-    resolver resolve: RCTPromiseResolveBlock,
-    rejecter reject: RCTPromiseRejectBlock
-  ) {
-    do {
-      guard let url = URL(string: sourceUri) else {
-        reject("upload_read_failed", "업로드 파일 경로가 올바르지 않습니다.", nil)
-        return
-      }
-      let handle = try FileHandle(forReadingFrom: url)
-      defer {
-        try? handle.close()
-      }
-      try handle.seek(toOffset: offset.uint64Value)
-      let data = try handle.read(upToCount: length.intValue) ?? Data()
-      resolve([
-        "base64": data.base64EncodedString(),
-        "bytesRead": data.count,
-      ])
-    } catch {
-      reject("upload_read_failed", error.localizedDescription, error)
-    }
+    resolve(nil)
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-    pendingExportReject?(
-      "DOCUMENT_PICKER_CANCELED",
-      "저장이 취소되었습니다.",
-      nil
-    )
-    cleanupPendingExport()
+    failPendingSave("DOCUMENT_PICKER_CANCELED", "저장이 취소되었습니다.")
   }
 
   func documentPicker(
     _ controller: UIDocumentPickerViewController,
     didPickDocumentsAt urls: [URL]
   ) {
-    guard let exportedUrl = urls.first else {
-      pendingExportReject?(
-        "DOCUMENT_PICKER_CANCELED",
-        "저장이 취소되었습니다.",
-        nil
-      )
-      cleanupPendingExport()
+    guard let saved = urls.first else {
+      failPendingSave("DOCUMENT_PICKER_CANCELED", "저장이 취소되었습니다.")
       return
     }
-
-    let exportedName =
-      exportedUrl.lastPathComponent.isEmpty
-        ? (pendingExportName ?? "download")
-        : exportedUrl.lastPathComponent
-    pendingExportResolve?([
-      "uri": exportedUrl.absoluteString,
-      "name": exportedName,
-    ])
-    cleanupPendingExport()
+    let resolve = pendingSaveResolve
+    let name = saved.lastPathComponent.isEmpty ? pendingSaveName : saved.lastPathComponent
+    clearPendingSave()
+    resolve?(name)
   }
 
-  private func clearPendingExport() {
-    pendingExportResolve = nil
-    pendingExportReject = nil
-    pendingExportUrl = nil
-    pendingExportName = nil
+  private func failPendingSave(_ code: String, _ message: String) {
+    let reject = pendingSaveReject
+    clearPendingSave()
+    reject?(code, message, nil)
   }
 
-  private func cleanupPendingExport() {
-    let stagedUrl = pendingExportUrl
-    clearPendingExport()
-    if let stagedUrl = stagedUrl {
-      try? FileManager.default.removeItem(at: stagedUrl)
-      let parentUrl = stagedUrl.deletingLastPathComponent()
-      if parentUrl.lastPathComponent.hasPrefix("dolgate-download-") {
-        try? FileManager.default.removeItem(at: parentUrl)
-      }
-    }
+  private func clearPendingSave() {
+    pendingSaveResolve = nil
+    pendingSaveReject = nil
+    pendingSaveName = ""
+    pendingSave = nil
   }
 
-  private func clearPendingExportIfPickerDidNotPresent(
-    _ controller: UIDocumentPickerViewController
+  /// 저장 화면을 띄운다. 작은 파일은 "다운로드"를 누른 메뉴 창이 닫히기도 전에 다 받는다. 닫히는 창 위에 띄우면 늦게 뜨거나 함께 사라지므로,
+  /// 맨 앞 화면이 잠시 그대로인 것을 보고 띄운다.
+  private func presentWhenSettled(
+    _ controller: UIDocumentPickerViewController,
+    over previous: UIViewController? = nil,
+    settledChecks: Int = 0,
+    checksLeft: Int = 60
   ) {
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self, weak controller] in
-      guard let self = self else {
-        return
-      }
-      guard self.pendingExportResolve != nil else {
-        return
-      }
-      guard let controller = controller else {
-        self.pendingExportReject?(
-          "download_picker_failed",
-          "저장 위치 선택기를 열지 못했습니다.",
-          nil
+    let top = Self.topViewController()
+    let isSettled = top != nil && top === previous
+      && top?.isBeingDismissed == false && top?.isBeingPresented == false
+      && top?.transitionCoordinator == nil
+    let settledChecks = isSettled ? settledChecks + 1 : 0
+    if settledChecks < 4 && checksLeft > 0 {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        self?.presentWhenSettled(
+          controller,
+          over: top,
+          settledChecks: settledChecks,
+          checksLeft: checksLeft - 1
         )
-        self.cleanupPendingExport()
-        return
       }
-      if controller.presentingViewController == nil && controller.view.window == nil {
-        self.pendingExportReject?(
-          "download_picker_failed",
-          "저장 위치 선택기를 열지 못했습니다.",
-          nil
-        )
-        self.cleanupPendingExport()
+      return
+    }
+    guard let top else {
+      failPendingSave("download_export_unavailable", "저장 위치를 열 화면을 찾지 못했습니다.")
+      return
+    }
+    top.present(controller, animated: true)
+    // 띄우지 못하면 답이 오지 않는다. 끝없이 기다리지 않게 한 번 살핀다.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+      if self?.pendingSave === controller && controller.presentingViewController == nil {
+        self?.failPendingSave("download_picker_failed", "저장 위치 선택기를 열지 못했습니다.")
       }
     }
   }
 
-  private func createStagedDownloadTarget(
-    requestedName: String,
-    isDirectory: Bool
-  ) throws -> URL {
-    let safeName = sanitizedDownloadName(requestedName, fallback: "download")
-    let containerUrl = FileManager.default.temporaryDirectory
-      .appendingPathComponent("dolgate-download-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(
-      at: containerUrl,
-      withIntermediateDirectories: true
+  // MARK: - 조각으로 읽고 쓰기 — Dolgate 서버를 거치는 AWS 호스트만 쓴다
+
+  @objc(createLocalFolder:resolver:rejecter:)
+  func createLocalFolder(
+    path: String,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    onWorker(resolve, reject, "download_write_failed") {
+      try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+      return nil
+    }
+  }
+
+  @objc(writeLocalChunk:offset:base64Chunk:resolver:rejecter:)
+  func writeLocalChunk(
+    path: String,
+    offset: NSNumber,
+    base64Chunk: String,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    onWorker(resolve, reject, "download_write_failed") {
+      if !FileManager.default.fileExists(atPath: path) {
+        guard FileManager.default.createFile(atPath: path, contents: nil) else {
+          throw Self.failure("다운로드 파일을 만들지 못했습니다.")
+        }
+      }
+      let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+      defer { try? handle.close() }
+      try handle.seek(toOffset: offset.uint64Value)
+      try handle.write(contentsOf: Data(base64Encoded: base64Chunk) ?? Data())
+      return nil
+    }
+  }
+
+  @objc(readLocalChunk:offset:length:resolver:rejecter:)
+  func readLocalChunk(
+    path: String,
+    offset: NSNumber,
+    length: NSNumber,
+    resolver resolve: @escaping RCTPromiseResolveBlock,
+    rejecter reject: @escaping RCTPromiseRejectBlock
+  ) {
+    onWorker(resolve, reject, "upload_read_failed") {
+      let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+      defer { try? handle.close() }
+      try handle.seek(toOffset: offset.uint64Value)
+      let chunk = try handle.read(upToCount: length.intValue) ?? Data()
+      return ["base64": chunk.base64EncodedString(), "bytesRead": chunk.count]
+    }
+  }
+
+  // MARK: - 도우미
+
+  private static func newTransferFolder() throws -> URL {
+    let folder = transferRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder
+  }
+
+  private static func failure(_ message: String) -> NSError {
+    NSError(
+      domain: "DolsshFileTransferModule",
+      code: 1,
+      userInfo: [NSLocalizedDescriptionKey: message]
     )
-    let targetUrl = containerUrl.appendingPathComponent(safeName, isDirectory: isDirectory)
-    if isDirectory {
-      try FileManager.default.createDirectory(
-        at: targetUrl,
-        withIntermediateDirectories: false
-      )
-    } else {
-      FileManager.default.createFile(atPath: targetUrl.path, contents: nil)
-    }
-    return targetUrl
   }
 
-  private func sanitizedDownloadName(_ input: String, fallback: String) -> String {
-    let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-    let candidate = trimmed.isEmpty ? fallback : trimmed
-    let fileName = URL(fileURLWithPath: candidate).lastPathComponent
-    return fileName.isEmpty ? fallback : fileName
-  }
-
-  private func createChildDocument(
-    parentUri: String,
-    requestedName: String,
-    isDirectory: Bool
-  ) throws -> URL {
-    guard let parentUrl = URL(string: parentUri) else {
-      throw NSError(
-        domain: "DolsshFileTransferModule",
-        code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "저장 폴더 경로가 올바르지 않습니다."]
-      )
-    }
-
-    let didStartAccess = parentUrl.startAccessingSecurityScopedResource()
-    defer {
-      if didStartAccess {
-        parentUrl.stopAccessingSecurityScopedResource()
+  private func onWorker(
+    _ resolve: @escaping RCTPromiseResolveBlock,
+    _ reject: @escaping RCTPromiseRejectBlock,
+    _ code: String,
+    _ work: @escaping () throws -> Any?
+  ) {
+    worker.async {
+      do {
+        resolve(try work())
+      } catch {
+        reject(code, error.localizedDescription, error)
       }
-    }
-
-    let safeName = requestedName.isEmpty ? "download" : requestedName
-    let targetName = uniqueChildName(parentUrl: parentUrl, requestedName: safeName)
-    let targetUrl = parentUrl.appendingPathComponent(targetName)
-    if isDirectory {
-      try FileManager.default.createDirectory(
-        at: targetUrl,
-        withIntermediateDirectories: false
-      )
-    } else {
-      FileManager.default.createFile(atPath: targetUrl.path, contents: nil)
-    }
-    return targetUrl
-  }
-
-  private func uniqueChildName(parentUrl: URL, requestedName: String) -> String {
-    let existingNames =
-      (try? FileManager.default.contentsOfDirectory(atPath: parentUrl.path))
-      .map { Set($0) } ?? Set<String>()
-    if !existingNames.contains(requestedName) {
-      return requestedName
-    }
-
-    let url = URL(fileURLWithPath: requestedName)
-    let stem = url.deletingPathExtension().lastPathComponent
-    let ext = url.pathExtension.isEmpty ? "" : ".\(url.pathExtension)"
-    var index = 1
-    while true {
-      let suffix = index == 1 ? " copy" : " copy \(index)"
-      let candidate = "\(stem)\(suffix)\(ext)"
-      if !existingNames.contains(candidate) {
-        return candidate
-      }
-      index += 1
     }
   }
 

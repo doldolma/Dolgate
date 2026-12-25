@@ -571,20 +571,44 @@ func (s *SFTPSession) ListJSON(dir string) (string, error) {
 	return string(encoded), nil
 }
 
-// ReadChunk reads up to length bytes at offset.
-func (s *SFTPSession) ReadChunk(remotePath string, offset int64, length int) (*ChunkResult, error) {
-	data, eof, err := s.sftp.ReadChunk(remotePath, offset, length)
-	if err != nil {
-		return nil, err
-	}
-	return &ChunkResult{data: data, eof: eof}, nil
+// TransferListener receives the progress of one transfer. The host implements it.
+//
+// The payload is coretypes.SFTPTransferProgressPayload as JSON, what the desktop
+// sends its own screen.
+type TransferListener interface {
+	OnTransferProgress(payloadJSON string)
 }
 
-// WriteChunk writes data at offset, creating the file if needed. Successive
-// chunks of one upload seek rather than truncate.
-func (s *SFTPSession) WriteChunk(remotePath string, offset int64, data []byte) error {
-	return s.sftp.WriteChunk(remotePath, offset, data)
+// Transfer copies files between the device and the server, or within the
+// server, and returns once that has ended, with the final payload as JSON. Its
+// status is "completed", "failed" or "cancelled".
+//
+// requestJSON is coretypes.SFTPTransferStartPayload, the desktop's request; a
+// "remote" endpoint means this session, and a "local" path is one the app can
+// reach directly — both platforms keep the files a person picks behind URIs, so
+// the app copies those in and out of a folder of its own.
+func (s *SFTPSession) Transfer(jobID, requestJSON string, listener TransferListener) (string, error) {
+	var request coretypes.SFTPTransferStartPayload
+	if err := json.Unmarshal([]byte(requestJSON), &request); err != nil {
+		return "", fmt.Errorf("parse transfer request: %w", err)
+	}
+	result, err := s.sftp.Transfer(jobID, request, func(progress coretypes.SFTPTransferProgressPayload) {
+		if encoded, err := json.Marshal(progress); err == nil && listener != nil {
+			listener.OnTransferProgress(string(encoded))
+		}
+	})
+	if err != nil {
+		return "", err
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return "", fmt.Errorf("encode transfer result: %w", err)
+	}
+	return string(encoded), nil
 }
+
+// CancelTransfer stops a transfer. It may arrive before Transfer has got going.
+func (s *SFTPSession) CancelTransfer(jobID string) { s.sftp.CancelTransfer(jobID) }
 
 // ReadTextFileJSON loads a file for the built-in editor as
 // {"content","size","mtime","mode"}. The identity fields come back so a later
@@ -669,20 +693,6 @@ func (s *SFTPSession) StatJSON(remotePath string) (string, error) {
 
 // Close ends the SFTP session.
 func (s *SFTPSession) Close() error { return s.sftp.Close() }
-
-// ChunkResult carries a read's bytes and whether it reached the end of the
-// file. It is an object because gomobile allows only (value, error).
-type ChunkResult struct {
-	data []byte
-	eof  bool
-}
-
-// Data is the bytes read.
-func (r *ChunkResult) Data() []byte { return r.data }
-
-// EOF reports that the read reached the end of the file, which is how a
-// transfer loop knows to stop without a separate stat.
-func (r *ChunkResult) EOF() bool { return r.eof }
 
 // DeriveArgon2idKey derives the sync vault's key-encryption key.
 //

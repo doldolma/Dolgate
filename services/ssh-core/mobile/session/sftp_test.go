@@ -1,13 +1,15 @@
 package session
 
 import (
-	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	sftppkg "github.com/pkg/sftp"
 
 	"dolssh/services/ssh-core/internal/sshconn"
 )
@@ -254,134 +256,6 @@ func TestSFTPListRejectsMissingDirectory(t *testing.T) {
 	}
 }
 
-// A chunked download must reassemble byte-exactly and report the end of the
-// file, which is how the transfer loop knows to stop.
-func TestSFTPReadChunkWalksAFileToEOF(t *testing.T) {
-	sftp, dir := newSFTP(t)
-
-	content := bytes.Repeat([]byte("abcdefghij"), 50) // 500 bytes
-	remote := filepath.Join(dir, "payload.bin")
-	if err := os.WriteFile(remote, content, 0o644); err != nil {
-		t.Fatalf("seed file: %v", err)
-	}
-
-	const chunk = 128
-	var got []byte
-	offset := int64(0)
-	for {
-		data, eof, err := sftp.ReadChunk(remote, offset, chunk)
-		if err != nil {
-			t.Fatalf("read at %d: %v", offset, err)
-		}
-		got = append(got, data...)
-		offset += int64(len(data))
-		if eof {
-			break
-		}
-		if offset > int64(len(content)) {
-			t.Fatal("read past the end without reporting eof")
-		}
-	}
-
-	if !bytes.Equal(got, content) {
-		t.Errorf("reassembled %d bytes, want %d", len(got), len(content))
-	}
-}
-
-func TestSFTPReadChunkAtOffset(t *testing.T) {
-	sftp, dir := newSFTP(t)
-
-	remote := filepath.Join(dir, "offset.txt")
-	if err := os.WriteFile(remote, []byte("0123456789"), 0o644); err != nil {
-		t.Fatalf("seed file: %v", err)
-	}
-
-	data, eof, err := sftp.ReadChunk(remote, 4, 3)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if string(data) != "456" {
-		t.Errorf("read %q, want %q", data, "456")
-	}
-	// A full read that stopped short of the end is not eof.
-	if eof {
-		t.Error("eof reported mid-file")
-	}
-}
-
-func TestSFTPReadChunkRejectsBadInput(t *testing.T) {
-	sftp, dir := newSFTP(t)
-
-	if _, _, err := sftp.ReadChunk(filepath.Join(dir, "missing"), 0, 16); err == nil {
-		t.Error("expected an error reading a missing file")
-	}
-	remote := filepath.Join(dir, "x.txt")
-	if err := os.WriteFile(remote, []byte("x"), 0o644); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-	if _, _, err := sftp.ReadChunk(remote, 0, 0); err == nil {
-		t.Error("expected an error for a non-positive read length")
-	}
-}
-
-// A chunked upload must land as one contiguous file: each chunk seeks rather
-// than truncating, which is the bug a naive implementation has.
-func TestSFTPWriteChunkAssemblesAnUpload(t *testing.T) {
-	sftp, dir := newSFTP(t)
-
-	remote := filepath.Join(dir, "upload.bin")
-	content := bytes.Repeat([]byte("XYZ"), 100) // 300 bytes
-
-	const chunk = 64
-	for offset := 0; offset < len(content); offset += chunk {
-		end := offset + chunk
-		if end > len(content) {
-			end = len(content)
-		}
-		if err := sftp.WriteChunk(remote, int64(offset), content[offset:end]); err != nil {
-			t.Fatalf("write at %d: %v", offset, err)
-		}
-	}
-
-	written, err := os.ReadFile(remote)
-	if err != nil {
-		t.Fatalf("read back: %v", err)
-	}
-	if !bytes.Equal(written, content) {
-		t.Errorf("uploaded %d bytes, want %d", len(written), len(content))
-	}
-}
-
-// 같은 이름의 더 긴 파일 위에 올리면 뒤쪽에 옛 내용이 남아, 새것과 옛것이 섞인 파일이 됐다.
-func TestSFTPUploadReplacesALongerFile(t *testing.T) {
-	sftp, dir := newSFTP(t)
-
-	for _, upload := range [][]string{{"new"}, {"first,", "second"}, {""}} {
-		remote := filepath.Join(dir, "config.txt")
-		if err := os.WriteFile(remote, []byte("OLD-OLD-OLD-OLD-OLD"), 0o640); err != nil {
-			t.Fatal(err)
-		}
-		offset := 0
-		for _, chunk := range upload {
-			if err := sftp.WriteChunk(remote, int64(offset), []byte(chunk)); err != nil {
-				t.Fatalf("write chunk %q: %v", chunk, err)
-			}
-			offset += len(chunk)
-		}
-		got, err := os.ReadFile(remote)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := strings.Join(upload, ""); string(got) != want {
-			t.Errorf("uploading %q left %q", want, got)
-		}
-		// 파일을 새로 만드는 것이 아니라 내용만 바꾼다 — 권한은 그대로다.
-		if info, err := os.Stat(remote); err != nil || info.Mode().Perm() != 0o640 {
-			t.Errorf("mode after the upload: %v (%v)", info.Mode().Perm(), err)
-		}
-	}
-}
-
 func TestSFTPMkdirRenameRemove(t *testing.T) {
 	sftp, dir := newSFTP(t)
 
@@ -418,6 +292,39 @@ func TestSFTPMkdirRenameRemove(t *testing.T) {
 	}
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
 		t.Error("the file still exists after remove")
+	}
+}
+
+// A link to a folder is a link. OpenSSH refuses to remove it as a folder, so a
+// folder that holds one could not be deleted from the phone at all. The in-memory
+// server is as strict about it as OpenSSH; the fixture above is not.
+func TestSFTPRemovesALinkToAFolder(t *testing.T) {
+	near, far := net.Pipe()
+	server := sftppkg.NewRequestServer(far, sftppkg.InMemHandler())
+	go func() { _ = server.Serve() }()
+	client, err := sftppkg.NewClientPipe(near, near)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	if err := client.MkdirAll("/mnt/data"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Symlink("/mnt/data", "/link"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := remove(client, "/link"); err != nil {
+		t.Fatalf("remove a link to a folder: %v", err)
+	}
+	if _, err := client.Lstat("/link"); err == nil {
+		t.Error("the link is still there")
+	}
+	if _, err := client.Stat("/mnt/data"); err != nil {
+		t.Errorf("the folder it pointed to is gone: %v", err)
 	}
 }
 

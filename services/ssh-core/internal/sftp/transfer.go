@@ -15,14 +15,16 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	sftppkg "github.com/pkg/sftp"
 
 	"dolssh/services/ssh-core/internal/protocol"
+	"dolssh/services/ssh-core/internal/sftpclient"
 )
 
 const (
-	transferConcurrentRequestsPerFile = 128
+	transferConcurrentRequestsPerFile = sftpclient.ConcurrentRequestsPerFile
 	transferFallbackBufferSize        = 1024 * 1024
 	transferProgressEmitInterval      = 250 * time.Millisecond
 )
@@ -43,6 +45,7 @@ const (
 	transferErrorReadOnly          = "read_only"
 	transferErrorNoSpace           = "no_space"
 	transferErrorTimeout           = "timeout"
+	transferErrorIntoItself        = "into_itself"
 )
 
 type filesystemAccessor interface {
@@ -50,6 +53,8 @@ type filesystemAccessor interface {
 	Dir(targetPath string) string
 	Base(targetPath string) string
 	Stat(targetPath string) (os.FileInfo, error)
+	// Lstat 은 링크면 가리키는 것이 아니라 링크 자신을 본다.
+	Lstat(targetPath string) (os.FileInfo, error)
 	ReadDir(targetPath string) ([]os.FileInfo, error)
 	Open(targetPath string) (io.ReadCloser, error)
 	Create(targetPath string) (io.WriteCloser, error)
@@ -57,6 +62,9 @@ type filesystemAccessor interface {
 	Remove(targetPath string) error
 	RemoveDirectory(targetPath string) error
 	Rename(oldPath string, newPath string) error
+	// Replace 는 이미 있는 newPath 를 oldPath 로 한 번에 바꾼다.
+	Replace(oldPath string, newPath string) error
+	Chown(targetPath string, uid int, gid int) error
 	Chtimes(targetPath string, atime time.Time, mtime time.Time) error
 	Chmod(targetPath string, mode os.FileMode) error
 }
@@ -78,6 +86,10 @@ func (localFilesystemAccessor) Base(targetPath string) string {
 
 func (localFilesystemAccessor) Stat(targetPath string) (os.FileInfo, error) {
 	return os.Stat(targetPath)
+}
+
+func (localFilesystemAccessor) Lstat(targetPath string) (os.FileInfo, error) {
+	return os.Lstat(targetPath)
 }
 
 func (localFilesystemAccessor) ReadDir(targetPath string) ([]os.FileInfo, error) {
@@ -120,6 +132,14 @@ func (localFilesystemAccessor) Rename(oldPath string, newPath string) error {
 	return os.Rename(oldPath, newPath)
 }
 
+func (localFilesystemAccessor) Replace(oldPath string, newPath string) error {
+	return os.Rename(oldPath, newPath)
+}
+
+func (localFilesystemAccessor) Chown(targetPath string, uid int, gid int) error {
+	return os.Chown(targetPath, uid, gid)
+}
+
 func (localFilesystemAccessor) Chtimes(targetPath string, atime time.Time, mtime time.Time) error {
 	return os.Chtimes(targetPath, atime, mtime)
 }
@@ -147,6 +167,10 @@ func (accessor remoteFilesystemAccessor) Base(targetPath string) string {
 
 func (accessor remoteFilesystemAccessor) Stat(targetPath string) (os.FileInfo, error) {
 	return accessor.client.Stat(targetPath)
+}
+
+func (accessor remoteFilesystemAccessor) Lstat(targetPath string) (os.FileInfo, error) {
+	return accessor.client.Lstat(targetPath)
 }
 
 func (accessor remoteFilesystemAccessor) ReadDir(targetPath string) ([]os.FileInfo, error) {
@@ -177,6 +201,14 @@ func (accessor remoteFilesystemAccessor) Rename(oldPath string, newPath string) 
 	return accessor.client.Rename(oldPath, newPath)
 }
 
+func (accessor remoteFilesystemAccessor) Replace(oldPath string, newPath string) error {
+	return accessor.client.PosixRename(oldPath, newPath)
+}
+
+func (accessor remoteFilesystemAccessor) Chown(targetPath string, uid int, gid int) error {
+	return accessor.client.Chown(targetPath, uid, gid)
+}
+
 func (accessor remoteFilesystemAccessor) Chtimes(targetPath string, atime time.Time, mtime time.Time) error {
 	return accessor.client.Chtimes(targetPath, atime, mtime)
 }
@@ -197,7 +229,10 @@ type transferProgress struct {
 }
 
 type transferMetadataOptions struct {
-	exclusive           bool
+	exclusive bool
+	// writeInPlace 는 바꿔치기할 수 없는 파일에 바로 써도 되는지다. 올리기·받기만 된다 — 같은 쪽끼리 복사할 때는 대상이 원본과 같은
+	// 파일일 수 있고, 그러면 쓰려고 비우는 순간 원본이 사라진다.
+	writeInPlace        bool
 	preserveMtime       bool
 	preservePermissions bool
 }
@@ -257,15 +292,16 @@ func (controller *transferPauseController) Wait(ctx context.Context) error {
 	}
 }
 
+// transferCleanupTracker 는 아직 이름을 바꾸지 않은 임시 파일이다. 전송이 끝날 때 지운다.
 type transferCleanupTracker struct {
 	mu      sync.Mutex
-	paths   map[string]string
-	cleanup func(string)
+	paths   map[string]struct{}
+	cleanup func(string) error
 }
 
-func newTransferCleanupTracker(cleanup func(string)) *transferCleanupTracker {
+func newTransferCleanupTracker(cleanup func(string) error) *transferCleanupTracker {
 	return &transferCleanupTracker{
-		paths:   make(map[string]string),
+		paths:   make(map[string]struct{}),
 		cleanup: cleanup,
 	}
 }
@@ -275,14 +311,22 @@ func (tracker *transferCleanupTracker) Add(targetPath string) {
 		return
 	}
 	tracker.mu.Lock()
-	tracker.paths[targetPath] = targetPath
+	tracker.paths[targetPath] = struct{}{}
 	tracker.mu.Unlock()
 }
 
-func (tracker *transferCleanupTracker) Remove(targetPath string) {
+// Forget 은 이제 임시 파일이 아닌 것을 뺀다.
+func (tracker *transferCleanupTracker) Forget(targetPath string) {
 	tracker.mu.Lock()
 	delete(tracker.paths, targetPath)
 	tracker.mu.Unlock()
+}
+
+// Clean 은 임시 파일 하나를 지운다. 연결이 끊겨 지우지 못한 것은 남겨 두고 Left 가 알려 준다.
+func (tracker *transferCleanupTracker) Clean(targetPath string) {
+	if err := tracker.cleanup(targetPath); err == nil || isNotExist(err) {
+		tracker.Forget(targetPath)
+	}
 }
 
 func (tracker *transferCleanupTracker) CleanupAll() {
@@ -291,12 +335,21 @@ func (tracker *transferCleanupTracker) CleanupAll() {
 	for targetPath := range tracker.paths {
 		paths = append(paths, targetPath)
 	}
-	tracker.paths = make(map[string]string)
 	tracker.mu.Unlock()
 
 	for _, targetPath := range paths {
-		tracker.cleanup(targetPath)
+		tracker.Clean(targetPath)
 	}
+}
+
+// Left 는 지우지 못하고 남은 임시 파일이다. 한 번에 한 파일씩 옮기므로 많아야 하나다.
+func (tracker *transferCleanupTracker) Left() string {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	for targetPath := range tracker.paths {
+		return targetPath
+	}
+	return ""
 }
 
 type transferError struct {
@@ -598,10 +651,16 @@ type annotatedCloser struct {
 	io.Closer
 	operation string
 	path      string
+	// failed 가 있으면 닫다가 난 오류를 거기에도 적는다.
+	failed *error
 }
 
 func (closer annotatedCloser) Close() error {
-	return annotateTransferError(closer.operation, closer.path, closer.Closer.Close())
+	err := annotateTransferError(closer.operation, closer.path, closer.Closer.Close())
+	if closer.failed != nil {
+		*closer.failed = err
+	}
+	return err
 }
 
 func newTransferProgress(now time.Time) *transferProgress {
@@ -676,9 +735,43 @@ func (progress *transferProgress) nextSnapshot(
 	}, true
 }
 
+const (
+	transferSmallestStep = 128 * 1024
+	transferLargestStep  = 1024 * 1024
+)
+
+// transferPace 는 한 번에 옮기는 양이다. 진행률은 그만큼 옮길 때마다 오른다 — 느린 연결에서 크게 옮기면 몇 초씩 멈춘 것처럼 보이고, 먼
+// 서버와 작게 옮기면 답을 기다리느라 느리다. 옮기는 데 걸린 시간을 보고 맞추며, 전송 하나의 파일들이 함께 쓴다.
+type transferPace struct {
+	step   int
+	buffer []byte
+}
+
+func newTransferPace() *transferPace {
+	return &transferPace{step: transferSmallestStep}
+}
+
+func (pace *transferPace) next() []byte {
+	if len(pace.buffer) < pace.step {
+		pace.buffer = make([]byte, pace.step)
+	}
+	return pace.buffer[:pace.step]
+}
+
+// took 은 한 번 옮기는 데 걸린 시간으로 다음 양을 정한다.
+func (pace *transferPace) took(elapsed time.Duration) {
+	switch {
+	case elapsed < time.Second:
+		pace.step = min(pace.step*2, transferLargestStep)
+	case elapsed > 2*time.Second:
+		pace.step = max(pace.step/2, transferSmallestStep)
+	}
+}
+
 type transferProgressReporter struct {
 	jobID    string
 	progress *transferProgress
+	pace     *transferPace
 	emit     func(protocol.Event)
 	now      func() time.Time
 }
@@ -692,6 +785,7 @@ func newTransferProgressReporter(
 	return &transferProgressReporter{
 		jobID:    jobID,
 		progress: progress,
+		pace:     newTransferPace(),
 		emit:     emit,
 		now:      now,
 	}
@@ -901,44 +995,60 @@ func prepareDestination(
 	sourceInfo os.FileInfo,
 	targetPath string,
 	conflictResolution string,
-) (string, bool, bool, bool, error) {
+) (nextPath string, skip bool, mergeIntoExistingDir bool, replaced os.FileInfo, err error) {
 	existing, err := targetFS.Stat(targetPath)
 	if err != nil {
 		if isNotExist(err) {
-			return targetPath, false, false, false, nil
+			return targetPath, false, false, nil, nil
 		}
-		return "", false, false, false, annotateTransferError("target_stat", targetPath, err)
+		return "", false, false, nil, annotateTransferError("target_stat", targetPath, err)
 	}
 
 	switch conflictResolution {
 	case "exclusive":
-		return "", false, false, false, &transferError{
+		return "", false, false, nil, &transferError{
 			Code:      transferErrorDestinationExists,
 			Operation: "target_stat",
 			Path:      targetPath,
 			Detail:    "destination already exists",
 		}
 	case "skip":
-		return targetPath, true, false, false, nil
+		return targetPath, true, false, nil, nil
 	case "keepBoth":
 		uniquePath, err := nextUniquePath(targetFS, targetPath)
 		if err != nil {
-			return "", false, false, false, annotateTransferError("target_stat", targetPath, err)
+			return "", false, false, nil, annotateTransferError("target_stat", targetPath, err)
 		}
-		return uniquePath, false, false, false, nil
+		return uniquePath, false, false, nil, nil
 	case "overwrite", "":
 		if sourceInfo.IsDir() && existing.IsDir() {
-			return targetPath, false, true, false, nil
+			return targetPath, false, true, nil, nil
 		}
 		if !sourceInfo.IsDir() {
-			return targetPath, false, false, true, nil
+			return targetPath, false, false, existing, nil
 		}
-		if err := removePath(targetFS, targetPath); err != nil {
-			return "", false, false, false, annotateTransferError("target_remove", targetPath, err)
+		if err := removePath(targetFS, targetPath); err != nil && !isNotExist(err) {
+			return "", false, false, nil, annotateTransferError("target_remove", targetPath, err)
 		}
-		return targetPath, false, false, false, nil
+		return targetPath, false, false, nil, nil
 	default:
-		return "", false, false, false, fmt.Errorf("unsupported conflict resolution: %s", conflictResolution)
+		return "", false, false, nil, fmt.Errorf("unsupported conflict resolution: %s", conflictResolution)
+	}
+}
+
+// isInside 는 targetPath 가 folder 안에 있는지다. 폴더를 자기 안에 복사하면 방금 만든 것까지 다시 복사해 끝나지 않는다.
+func isInside(fs filesystemAccessor, folder string, targetPath string) bool {
+	folder = fs.Join(folder)
+	current := fs.Join(targetPath)
+	for {
+		parent := fs.Dir(current)
+		if parent == current {
+			return false
+		}
+		if parent == folder {
+			return true
+		}
+		current = parent
 	}
 }
 
@@ -969,12 +1079,16 @@ func nextUniquePath(targetFS filesystemAccessor, targetPath string) (string, err
 	return "", fmt.Errorf("failed to derive a unique name for %s", targetPath)
 }
 
+func isLink(accessor filesystemAccessor, targetPath string) bool {
+	info, err := accessor.Lstat(targetPath)
+	return err == nil && info.Mode()&os.ModeSymlink != 0
+}
+
+// removePath 는 파일이나 폴더를 안에 든 것까지 지운다. 링크는 링크만 지운다 — 링크가 가리키는 폴더로 들어가면 지우라고 한 적 없는
+// 파일까지 지운다.
 func removePath(accessor filesystemAccessor, targetPath string) error {
-	info, err := accessor.Stat(targetPath)
+	info, err := accessor.Lstat(targetPath)
 	if err != nil {
-		if isNotExist(err) {
-			return nil
-		}
 		return err
 	}
 	if !info.IsDir() {
@@ -1003,7 +1117,7 @@ func copyFileWithProgress(
 	pauseController *transferPauseController,
 	metadata transferMetadataOptions,
 	sourceInfo os.FileInfo,
-	replaceExisting bool,
+	replaced os.FileInfo,
 	cleanupTracker *transferCleanupTracker,
 	reporter *transferProgressReporter,
 ) error {
@@ -1019,8 +1133,11 @@ func copyFileWithProgress(
 		return annotateTransferError("source_open", sourcePath, err)
 	}
 
+	replacesFile := replaced != nil && !replaced.IsDir()
+	writeInPlace := replacesFile && metadata.writeInPlace
 	partialPath := buildPartialTransferPath(targetFS, targetPath, jobID)
-	if partialPath == "" || partialPath == targetPath {
+	// 링크를 바꿔치기하면 링크가 사라지고 가리키던 파일은 옛 내용으로 남는다. 링크를 따라 그 파일에 바로 쓴다.
+	if partialPath == "" || writeInPlace && isLink(targetFS, targetPath) {
 		partialPath = targetPath
 	}
 	if !metadata.exclusive && partialPath != targetPath {
@@ -1062,19 +1179,29 @@ func copyFileWithProgress(
 		if err == nil {
 			cleanupTracker.Add(partialPath)
 			reporter.emitPartialPath(sourceFS.Base(sourcePath), partialPath)
-			defer func() { _ = targetFS.Remove(partialPath); cleanupTracker.Remove(partialPath) }()
+			defer func() { _ = targetFS.Remove(partialPath); cleanupTracker.Forget(partialPath) }()
 		}
 	} else {
 		targetFile, err = targetFS.Create(partialPath)
+		if err != nil && writeInPlace && classifyTransferError(err) == transferErrorPermissionDenied {
+			// 파일은 고칠 수 있지만 그 폴더에 새 파일을 만들 수는 없다. 바꿔치기할 자리가 없으니 그 파일에 바로 쓴다.
+			cleanupTracker.Forget(partialPath)
+			partialPath = targetPath
+			targetFile, err = targetFS.Create(partialPath)
+		}
 	}
 	if err != nil {
 		_ = sourceFile.Close()
 		return annotateTransferError("target_create", partialPath, err)
 	}
+	if replacesFile && partialPath != targetPath {
+		keepReplacedAttributes(targetFS, partialPath, replaced)
+	}
 
+	var targetCloseErr error
 	closer := newTransferStreamCloser(
 		annotatedCloser{Closer: sourceFile, operation: "source_close", path: sourcePath},
-		annotatedCloser{Closer: targetFile, operation: "target_close", path: partialPath},
+		annotatedCloser{Closer: targetFile, operation: "target_close", path: partialPath, failed: &targetCloseErr},
 	)
 	defer closer.Close()
 
@@ -1094,21 +1221,26 @@ func copyFileWithProgress(
 			return ctx.Err()
 		}
 		if !metadata.exclusive && partialPath != targetPath {
-			_ = targetFS.Remove(partialPath)
-			cleanupTracker.Remove(partialPath)
+			cleanupTracker.Clean(partialPath)
 		}
 		return annotateTransferError("target_write", partialPath, err)
 	}
 	if ctx.Err() != nil {
 		if !metadata.exclusive && partialPath != targetPath {
-			_ = targetFS.Remove(partialPath)
-			cleanupTracker.Remove(partialPath)
+			cleanupTracker.Clean(partialPath)
 		}
 		return ctx.Err()
 	}
 	closer.Close()
 	if metadata.exclusive && closer.err != nil {
 		return closer.err
+	}
+	// 닫을 때에야 디스크가 찼다고 알리는 서버가 있다. 다 쓰지 못한 파일로 원래 파일을 바꾸지 않는다.
+	if targetCloseErr != nil {
+		if partialPath != targetPath {
+			cleanupTracker.Clean(partialPath)
+		}
+		return targetCloseErr
 	}
 
 	metadataErr := applyTransferMetadata(targetFS, partialPath, sourceInfo, metadata)
@@ -1127,18 +1259,21 @@ func copyFileWithProgress(
 		}
 		return publishExclusive(targetFS, partialPath, targetPath)
 	}
-	if replaceExisting {
-		if err := removePath(targetFS, targetPath); err != nil {
-			return annotateTransferError("target_remove", targetPath, err)
+	if replaced != nil {
+		if err := replaceWithPartial(targetFS, cleanupTracker, partialPath, targetPath, replaced); err != nil {
+			return err
 		}
-	}
-	if err := targetFS.Rename(partialPath, targetPath); err != nil {
+	} else if err := targetFS.Rename(partialPath, targetPath); err != nil {
 		return annotateTransferError("target_rename", targetPath, err)
 	}
-	cleanupTracker.Remove(partialPath)
+	cleanupTracker.Forget(partialPath)
 	return nil
 }
 
+// maxPartialNameBytes 는 임시 이름의 상한이다. 대개는 255바이트까지지만 암호화한 폴더(eCryptfs — 시놀로지 등)는 143바이트다.
+const maxPartialNameBytes = 143
+
+// buildPartialTransferPath 는 받는 동안 쓰는 임시 이름이다. 원래 이름보다 길어지므로, 원래 이름이 길면 앞부분만 쓴다.
 func buildPartialTransferPath(targetFS filesystemAccessor, targetPath string, jobID string) string {
 	baseName := targetFS.Base(targetPath)
 	if baseName == "" || baseName == "." || baseName == "/" {
@@ -1148,7 +1283,14 @@ func buildPartialTransferPath(targetFS filesystemAccessor, targetPath string, jo
 	if suffix == "" {
 		suffix = "unknown"
 	}
-	return targetFS.Join(targetFS.Dir(targetPath), "."+baseName+".dolgate-partial."+suffix)
+	suffix = ".dolgate-partial." + suffix
+	if keep := max(maxPartialNameBytes-len(".")-len(suffix), 0); keep < len(baseName) {
+		for keep > 0 && !utf8.RuneStart(baseName[keep]) {
+			keep--
+		}
+		baseName = baseName[:keep]
+	}
+	return targetFS.Join(targetFS.Dir(targetPath), "."+baseName+suffix)
 }
 
 func sanitizePartialTransferID(value string) string {
@@ -1190,11 +1332,11 @@ func transferFileContentsWithControl(
 	sourcePath string,
 	targetPath string,
 ) error {
-	buffer := make([]byte, transferFallbackBufferSize)
 	for {
 		if err := pauseController.Wait(ctx); err != nil {
 			return err
 		}
+		buffer, started := reporter.pace.next(), time.Now()
 		readBytes, readErr := sourceFile.Read(buffer)
 		if readBytes > 0 {
 			if err := pauseController.Wait(ctx); err != nil {
@@ -1209,6 +1351,9 @@ func transferFileContentsWithControl(
 			}
 			if writtenBytes != readBytes {
 				return annotateTransferError("target_write", targetPath, io.ErrShortWrite)
+			}
+			if readBytes == len(buffer) {
+				reporter.pace.took(time.Since(started))
 			}
 		}
 		if readErr != nil {

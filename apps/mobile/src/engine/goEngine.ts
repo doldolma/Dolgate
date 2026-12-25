@@ -12,8 +12,9 @@ import {
   type EngineSftpConnection,
   type EngineSftpEntry,
   type EngineSftpTextFile,
+  type EngineSftpTransferRequest,
+  type EngineSftpTransferState,
   type EngineSftpWriteTextFile,
-  type EngineSftpReadChunk,
   type EngineConnection,
   type EngineConnectionHop,
   type EngineCredential,
@@ -56,6 +57,7 @@ const EVENT_SHELL_CLOSED = 'GoSshEngine:shellClosed';
 const EVENT_DISCONNECTED = 'GoSshEngine:disconnected';
 const EVENT_TAILNET = 'GoSshEngine:tailnet';
 const EVENT_CONNECTION = 'GoSshEngine:connection';
+const EVENT_TRANSFER = 'GoSshEngine:transfer';
 
 const DEFAULT_TERM = 'xterm-256color';
 
@@ -156,18 +158,12 @@ type GoSshEngineNativeModule = NativeModule & {
   unfollowOutput(shellId: string, listenerId: number): Promise<void>;
   startSftp(connectionId: string): Promise<string>;
   sftpList(sftpId: string, path: string): Promise<string>;
-  sftpReadChunk(
+  sftpTransfer(
     sftpId: string,
-    path: string,
-    offset: number,
-    length: number,
-  ): Promise<{ dataBase64: string; eof: boolean }>;
-  sftpWriteChunk(
-    sftpId: string,
-    path: string,
-    offset: number,
-    dataBase64: string,
-  ): Promise<void>;
+    transferId: string,
+    requestJson: string,
+  ): Promise<string>;
+  sftpCancelTransfer(sftpId: string, transferId: string): Promise<void>;
   sftpMkdir(sftpId: string, path: string): Promise<void>;
   sftpRename(
     sftpId: string,
@@ -488,6 +484,10 @@ class GoEngineEvents {
   // Keyed by connection id: a prompt has to reach the connect call that raised
   // it, and several connections can be opening at once.
   private connectionHandlers = new Map<string, ConnectionEventHandler>();
+  private transferHandlers = new Map<
+    string,
+    (state: EngineSftpTransferState) => void
+  >();
   private pendingShellClosedIds = new Set<string>();
 
   /**
@@ -535,6 +535,11 @@ class GoEngineEvents {
       this.emitter.addListener(EVENT_CONNECTION, payload =>
         this.handleConnectionEvent(payload),
       ),
+      this.emitter.addListener(EVENT_TRANSFER, payload => {
+        this.transferHandlers.get(String(payload?.transferId))?.(
+          JSON.parse(String(payload?.payloadJson)) as EngineSftpTransferState,
+        );
+      }),
       this.emitter.addListener(EVENT_TAILNET, payload => {
         if (!this.tailnetHandler) {
           return;
@@ -662,6 +667,18 @@ class GoEngineEvents {
     this.connectionHandlers.delete(connectionId);
   }
 
+  registerTransfer(
+    transferId: string,
+    handler: (state: EngineSftpTransferState) => void,
+  ): void {
+    this.ensureAttached();
+    this.transferHandlers.set(transferId, handler);
+  }
+
+  forgetTransfer(transferId: string): void {
+    this.transferHandlers.delete(transferId);
+  }
+
   registerTailnet(handler: (event: EngineTailnetEvent) => void): void {
     this.ensureAttached();
     this.tailnetHandler = handler;
@@ -682,6 +699,7 @@ class GoEngineEvents {
     this.shellClosedHandlers.clear();
     this.disconnectHandlers.clear();
     this.connectionHandlers.clear();
+    this.transferHandlers.clear();
     this.tailnetHandler = null;
     this.pendingShellClosedIds.clear();
   }
@@ -927,34 +945,26 @@ class GoSftp implements EngineSftpConnection {
     return JSON.parse(raw) as EngineDirectoryListing;
   }
 
-  async readChunk(
-    path: string,
-    offset: number,
-    length: number,
-  ): Promise<EngineSftpReadChunk> {
-    const result = await requireNative().sftpReadChunk(
-      this.id,
-      path,
-      offset,
-      length,
-    );
-    return {
-      bytes: toByteArray(result.dataBase64 ?? ''),
-      eof: Boolean(result.eof),
-    };
+  async transfer(
+    transferId: string,
+    request: EngineSftpTransferRequest,
+    onProgress: (state: EngineSftpTransferState) => void,
+  ): Promise<EngineSftpTransferState> {
+    events.registerTransfer(transferId, onProgress);
+    try {
+      const raw = await requireNative().sftpTransfer(
+        this.id,
+        transferId,
+        JSON.stringify(request),
+      );
+      return JSON.parse(raw) as EngineSftpTransferState;
+    } finally {
+      events.forgetTransfer(transferId);
+    }
   }
 
-  async writeChunk(
-    path: string,
-    offset: number,
-    bytes: Uint8Array,
-  ): Promise<void> {
-    await requireNative().sftpWriteChunk(
-      this.id,
-      path,
-      offset,
-      fromByteArray(bytes),
-    );
+  async cancelTransfer(transferId: string): Promise<void> {
+    await requireNative().sftpCancelTransfer(this.id, transferId);
   }
 
   async mkdir(path: string): Promise<void> {

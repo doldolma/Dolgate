@@ -16,6 +16,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"dolssh/services/ssh-core/internal/protocol"
+	"dolssh/services/ssh-core/internal/sftpclient"
 )
 
 // gate 는 닫혀 있는 동안 지나가려는 쪽을 세워 둔다.
@@ -75,6 +76,8 @@ type stallable struct {
 	wire    *gate
 	answers *gate
 	root    string
+	client  *ssh.Client
+	sftp    *sftpclient.Client
 }
 
 func newStallable(t *testing.T, timing transferWatchTiming) *stallable {
@@ -125,13 +128,14 @@ func newStallable(t *testing.T, timing transferWatchTiming) *stallable {
 		t.Fatalf("handshake: %v", err)
 	}
 	client := ssh.NewClient(conn, chans, reqs)
-	wire, rootPath, _, err := openSFTP(client)
+	wire, _, _, err := openSFTP(client)
 	if err != nil {
 		t.Fatalf("open sftp: %v", err)
 	}
 
 	fixture.service = New(func(event protocol.Event) { fixture.events <- event })
-	fixture.service.endpoints["remote"] = &endpointHandle{client: client, sftp: wire.Client, wire: wire, rootPath: rootPath}
+	fixture.client, fixture.sftp = client, wire
+	fixture.service.endpoints["remote"] = &endpointHandle{client: client, sftp: wire.Client, wire: wire}
 	t.Cleanup(func() {
 		fixture.wire.lift()
 		fixture.answers.lift()
@@ -344,5 +348,18 @@ func TestDisconnectReleasesARequestTheServerNeverAnswered(t *testing.T) {
 	case <-listed:
 	case <-time.After(4 * time.Second):
 		t.Fatal("the unanswered request is still waiting after the disconnect")
+	}
+}
+
+// 밖에서 연 SFTP(폰의 탭)는 전송이 끊김으로 실패해도 닫지 않는다. 잠깐 멈췄던 연결이 돌아오면 그 탭에서 이어 쓴다.
+func TestAFailedTransferLeavesAnAdoptedSessionOpen(t *testing.T) {
+	fixture := newStallable(t, quickWatch)
+	fixture.service.Adopt("remote", fixture.client, fixture.sftp)
+	fixture.startUpload(t, bigUpload)
+	fixture.wire.shut()
+	fixture.expect(t, "failure", 5*time.Second, ofType(protocol.EventSFTPTransferFailed))
+	fixture.wire.lift()
+	if _, err := fixture.sftp.ReadDir(fixture.root); err != nil {
+		t.Errorf("the session no longer works: %v", err)
 	}
 }

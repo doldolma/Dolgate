@@ -353,14 +353,46 @@ export type EngineDirectoryListing = {
   entries: EngineSftpEntry[];
 };
 
-export type EngineSftpReadChunk = {
-  bytes: Uint8Array;
-  /** The read reached the end of the file; a transfer loop stops here. */
-  eof: boolean;
+/** One end of a transfer: a path the app itself can open, or one on this session's server. */
+export type EngineSftpTransferEndpoint = {
+  kind: 'local' | 'remote';
+  path: string;
 };
 
 /**
- * A file-transfer session.
+ * What to move, in the words the desktop sends its core: each item lands in the
+ * target folder under its name. An item that is a folder brings everything in it.
+ */
+export type EngineSftpTransferRequest = {
+  source: EngineSftpTransferEndpoint;
+  target: EngineSftpTransferEndpoint;
+  items: {
+    name: string;
+    path: string;
+    isDirectory: boolean;
+    size: number;
+  }[];
+  /** What to do about a file of the same name. */
+  conflictResolution: 'overwrite' | 'keepBoth';
+  preserveMetadata: { mtime: boolean };
+};
+
+/** How a transfer is doing, and — once it has ended — how it went. */
+export type EngineSftpTransferState = {
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  bytesCompleted: number;
+  /**
+   * The temporary file being written. On a transfer that has ended, one the
+   * engine could not remove because the connection was gone.
+   */
+  partialPath?: string;
+  /** Why it failed. The code is the desktop's (internal/sftp, transferError…). */
+  errorCode?: string;
+  message?: string;
+};
+
+/**
+ * A file session.
  *
  * Recursive deletion is not offered: the caller already walks the tree to report
  * progress, so doing it here would duplicate the walk with no way to report.
@@ -368,12 +400,17 @@ export type EngineSftpReadChunk = {
 export interface EngineSftpConnection {
   readonly id: string;
   list(path: string): Promise<EngineDirectoryListing>;
-  readChunk(
-    path: string,
-    offset: number,
-    length: number,
-  ): Promise<EngineSftpReadChunk>;
-  writeChunk(path: string, offset: number, bytes: Uint8Array): Promise<void>;
+  /**
+   * Moves files with the desktop's transfer engine and resolves once that has
+   * ended, whichever way it ended. It rejects only when it could not be started.
+   */
+  transfer(
+    transferId: string,
+    request: EngineSftpTransferRequest,
+    onProgress: (state: EngineSftpTransferState) => void,
+  ): Promise<EngineSftpTransferState>;
+  /** Stops a transfer, or keeps one that has not got going from starting. */
+  cancelTransfer(transferId: string): Promise<void>;
   mkdir(path: string): Promise<void>;
   rename(sourcePath: string, targetPath: string): Promise<void>;
   chmod(path: string, mode: number): Promise<void>;

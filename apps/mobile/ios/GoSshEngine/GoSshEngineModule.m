@@ -216,19 +216,16 @@ RCT_EXTERN_METHOD(sftpList
                   : (RCTPromiseResolveBlock)resolve reject
                   : (RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(sftpReadChunk
-                  : (NSString *)sftpId path
-                  : (NSString *)path offset
-                  : (nonnull NSNumber *)offset length
-                  : (nonnull NSNumber *)length resolve
+RCT_EXTERN_METHOD(sftpTransfer
+                  : (NSString *)sftpId transferId
+                  : (NSString *)transferId requestJson
+                  : (NSString *)requestJson resolve
                   : (RCTPromiseResolveBlock)resolve reject
                   : (RCTPromiseRejectBlock)reject)
 
-RCT_EXTERN_METHOD(sftpWriteChunk
-                  : (NSString *)sftpId path
-                  : (NSString *)path offset
-                  : (nonnull NSNumber *)offset dataBase64
-                  : (NSString *)dataBase64 resolve
+RCT_EXTERN_METHOD(sftpCancelTransfer
+                  : (NSString *)sftpId transferId
+                  : (NSString *)transferId resolve
                   : (RCTPromiseResolveBlock)resolve reject
                   : (RCTPromiseRejectBlock)reject)
 

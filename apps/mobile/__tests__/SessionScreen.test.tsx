@@ -2569,6 +2569,115 @@ describe('SessionScreen', () => {
   });
 
   // 전송이 도는 동안 다른 버튼은 모두 잠긴다. 취소만은 눌려야 한다.
+  describe('an SFTP tab with something wrong', () => {
+    const now = new Date().toISOString();
+    const files = (patch: Partial<MobileSftpSessionRecord>) => ({
+      id: 'sftp-1',
+      hostId: 'host-1',
+      title: 'Files',
+      status: 'error' as const,
+      currentPath: '/home/docs',
+      listing: {
+        path: '/home/docs',
+        entries: [
+          {
+            name: 'notes.txt',
+            path: '/home/docs/notes.txt',
+            isDirectory: false,
+            size: 120,
+            mtime: '',
+            kind: 'file' as const,
+          },
+        ],
+      },
+      lastEventAt: now,
+      lastConnectedAt: now,
+      lastDisconnectedAt: now,
+      ...patch,
+    });
+    const dropped = files({
+      disconnectReason: 'dropped',
+      errorMessage: '연결이 끊겼습니다.',
+    });
+
+    async function show(record: MobileSftpSessionRecord) {
+      const reconnectSftpSession = jest.fn();
+      act(() => {
+        useMobileAppStore.setState({
+          sessions: [],
+          sftpSessions: [record],
+          activeConnectionTab: { kind: 'sftp', id: record.id },
+          reconnectSftpSession,
+        });
+      });
+      let tree!: renderer.ReactTestRenderer;
+      await act(async () => {
+        tree = renderer.create(<SessionScreen />);
+      });
+      const find = (label: string) =>
+        tree.root.findAll(
+          node =>
+            node.props.accessibilityLabel === label &&
+            typeof node.props.onPress === 'function',
+          { deep: false },
+        );
+      return { tree, find, reconnectSftpSession };
+    }
+
+    it('says that it was disconnected, and connects again from the button or the tab', async () => {
+      const { tree, find, reconnectSftpSession } = await show(dropped);
+      const text = collectText(tree.toJSON());
+      expect(text).toContain('연결이 끊겼습니다.');
+      expect(text).toContain('notes.txt');
+
+      await act(async () => find('Files 세션 재연결')[0].props.onPress());
+      expect(reconnectSftpSession).toHaveBeenLastCalledWith('sftp-1');
+      await act(async () =>
+        find('Files Disconnected 세션 탭')[0].props.onPress(),
+      );
+      expect(reconnectSftpSession).toHaveBeenCalledTimes(2);
+      act(() => tree.unmount());
+    });
+
+    // 보이는 목록은 끊기기 전의 것이다. 눌러도 되는 것처럼 두면 아무 일도 일어나지 않는다.
+    it('does nothing with the old list until it is connected', async () => {
+      const { tree, find } = await show(dropped);
+      for (const label of ['상위 폴더', '새로고침', '업로드', '새 폴더']) {
+        expect(find(label)[0].props.disabled).toBe(true);
+      }
+      expect(find('notes.txt 파일')[0].props.disabled).toBe(true);
+      await act(async () => {
+        await tree.root.findByType(RefreshControl).props.onRefresh();
+      });
+      expect(
+        useMobileAppStore.getState().listSftpDirectory,
+      ).not.toHaveBeenCalled();
+      act(() => tree.unmount());
+    });
+
+    it('lets the screen turn off when nothing else is open', async () => {
+      const { tree } = await show(dropped);
+      expect(mockSetKeepAwake).toHaveBeenLastCalledWith(false);
+      act(() => tree.unmount());
+    });
+
+    it('offers no reconnect when its host is gone', async () => {
+      const { tree, find } = await show({ ...dropped, hostId: 'gone' });
+      expect(find('Files 세션 재연결')).toHaveLength(0);
+      act(() => tree.unmount());
+    });
+
+    it('offers no reconnect when only a folder could not be opened', async () => {
+      const { tree, find } = await show(
+        files({ status: 'connected', errorMessage: 'permission denied' }),
+      );
+      expect(collectText(tree.toJSON())).toContain('permission denied');
+      expect(find('Files 세션 재연결')).toHaveLength(0);
+      expect(find('업로드')[0].props.disabled).toBe(false);
+      act(() => tree.unmount());
+    });
+  });
+
   it('cancels a running transfer from its row, and offers nothing on a failed one', async () => {
     const cancelSftpTransfer = jest.fn();
     const now = new Date().toISOString();

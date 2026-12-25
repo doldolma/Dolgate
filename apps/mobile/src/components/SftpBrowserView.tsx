@@ -49,6 +49,8 @@ interface SftpBrowserViewProps {
   onPaste: () => Promise<void>;
   onClearCopy: () => void;
   onCancelTransfer: (transferId: string) => void;
+  /** 연결이 없어진 탭을 다시 붙인다. 붙을 호스트가 이 기기에 없으면 넘기지 않아 단추가 숨는다. */
+  onReconnect?: () => void;
 }
 
 export function SftpBrowserView({
@@ -70,6 +72,7 @@ export function SftpBrowserView({
   onPaste,
   onClearCopy,
   onCancelTransfer,
+  onReconnect,
 }: SftpBrowserViewProps): React.JSX.Element {
   const { t: translate } = useTranslation();
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -93,6 +96,8 @@ export function SftpBrowserView({
       transfer.sftpSessionId === session.id &&
       (transfer.status === 'running' || transfer.status === 'error'),
   );
+  // 연결이 없으면 목록은 끊기기 전의 것이다. 보이기만 하고 눌리지 않는다.
+  const connected = session.status === 'connected';
   const currentPath = session.currentPath || '.';
   const canGoUp = currentPath !== '.' && currentPath !== '/';
   const selectedPathSet = useMemo(
@@ -121,7 +126,7 @@ export function SftpBrowserView({
 
   const refreshing = useRef(false);
   const refresh = async () => {
-    if (busyAction !== null || refreshing.current) return;
+    if (!connected || busyAction !== null || refreshing.current) return;
     refreshing.current = true;
     try {
       await runAction('refresh', onRefresh);
@@ -228,7 +233,7 @@ export function SftpBrowserView({
               palette={palette}
               icon="cloud-download-outline"
               label={translate("sftp.download")}
-              disabled={session.status !== 'connected' || busyAction !== null}
+              disabled={!connected || busyAction !== null}
               onPress={() =>
                 void runSelectedAction('download-selected', onDownloadEntries)
               }
@@ -237,7 +242,7 @@ export function SftpBrowserView({
               palette={palette}
               icon="copy-outline"
               label={translate("sftp.copy")}
-              disabled={session.status !== 'connected' || busyAction !== null}
+              disabled={!connected || busyAction !== null}
               onPress={() => {
                 onCopy(selectedPaths);
                 clearSelection();
@@ -247,7 +252,7 @@ export function SftpBrowserView({
               palette={palette}
               icon="trash-outline"
               label={translate("sftp.delete")}
-              disabled={session.status !== 'connected' || busyAction !== null}
+              disabled={!connected || busyAction !== null}
               destructive
               onPress={() => {
                 const paths = [...selectedPaths];
@@ -271,7 +276,7 @@ export function SftpBrowserView({
               palette={palette}
               icon="arrow-up"
               label={translate("sftp.parentFolder")}
-              disabled={!canGoUp || busyAction !== null}
+              disabled={!connected || !canGoUp || busyAction !== null}
               onPress={() =>
                 runAction('up', () => onNavigate(parentPath(currentPath)))
               }
@@ -280,21 +285,21 @@ export function SftpBrowserView({
               palette={palette}
               icon="refresh"
               label={translate("sftp.refresh")}
-              disabled={busyAction !== null}
+              disabled={!connected || busyAction !== null}
               onPress={refresh}
             />
             <IconButton
               palette={palette}
               icon="cloud-upload-outline"
               label={translate("sftp.upload")}
-              disabled={session.status !== 'connected' || busyAction !== null}
+              disabled={!connected || busyAction !== null}
               onPress={() => runAction('upload', onUpload)}
             />
             <IconButton
               palette={palette}
               icon="folder-outline"
               label={translate("sftp.newFolder")}
-              disabled={session.status !== 'connected' || busyAction !== null}
+              disabled={!connected || busyAction !== null}
               onPress={() => setPrompt({ kind: 'mkdir', value: '' })}
             />
           </View>
@@ -314,6 +319,26 @@ export function SftpBrowserView({
           <Text style={[styles.bannerText, { color: palette.mutedText }]}>
             {session.errorMessage}
           </Text>
+          {session.status === 'error' && onReconnect ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={translate('session.reconnectAria', {
+                title: session.title,
+              })}
+              onPress={onReconnect}
+              style={[
+                styles.bannerButton,
+                {
+                  backgroundColor: palette.surface,
+                  borderColor: palette.sessionSurfaceBorder,
+                },
+              ]}
+            >
+              <Text style={[styles.bannerButtonText, { color: palette.text }]}>
+                {translate('session.reconnect')}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
 
@@ -376,7 +401,7 @@ export function SftpBrowserView({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={translate("sftp.paste")}
-            disabled={busyAction !== null}
+            disabled={!connected || busyAction !== null}
             onPress={() => void runAction('paste', onPaste)}
             style={[styles.pasteButton, { backgroundColor: palette.accent }]}
           >
@@ -409,7 +434,9 @@ export function SftpBrowserView({
             <RefreshControl
               refreshing={busyAction === 'refresh'}
               onRefresh={refresh}
-              enabled={busyAction === null || busyAction === 'refresh'}
+              enabled={
+                connected && (busyAction === null || busyAction === 'refresh')
+              }
               tintColor={palette.accent}
               colors={[palette.accent]}
             />
@@ -427,6 +454,7 @@ export function SftpBrowserView({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`${item.name} ${translate(item.isDirectory ? "sftp.folder" : "sftp.file")}`}
+              disabled={!connected}
               onLongPress={() => toggleSelection(item.path)}
               onPress={() => {
                 if (isSelectionMode) {
@@ -959,10 +987,25 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     paddingHorizontal: 10,
     paddingVertical: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
   bannerText: {
+    flex: 1,
     fontSize: 12,
     lineHeight: 17,
+  },
+  // 터미널 탭의 재연결 단추와 같은 모양(SessionScreen 의 inlineBannerButton).
+  bannerButton: {
+    borderWidth: 1,
+    borderRadius: 11,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  bannerButtonText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   transferStrip: {
     marginHorizontal: 10,

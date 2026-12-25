@@ -4,16 +4,19 @@
  * 실제로 겪은 것: 처음 보는 서버 여러 곳에 함께 붙으면 마지막 하나만 묻고 나머지는 끝없이 "연결 중"이었고, 붙는 중인 탭을 닫아도
  * 연결은 뒤에서 이어졌고, 서버가 멈추면 전송을 멈출 길이 없었다. 엔진은 jest.setup.js 의 가짜 네이티브 모듈이다.
  */
-import { Buffer } from "buffer";
 import { DeviceEventEmitter, NativeModules } from "react-native";
 import { act } from "react-test-renderer";
 import type {
   AuthState,
   FileEntry,
   LoadedManagedSecretPayload,
-  MobileSftpTransferRecord,
+  MobileSessionRecord,
   SshHostRecord,
 } from "@dolssh/shared-core";
+import type {
+  EngineSftpTransferRequest,
+  EngineSftpTransferState,
+} from "../src/engine";
 import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
@@ -43,14 +46,12 @@ jest.mock("react-native-keychain", () => ({
 }));
 jest.mock("../src/lib/mobile-file-transfer", () => ({
   pickUploadFile: jest.fn(),
-  pickDownloadDestination: jest.fn(),
-  pickDownloadDirectory: jest.fn(),
-  createDownloadDirectory: jest.fn(),
-  createDownloadFile: jest.fn(),
-  writeDownloadChunk: jest.fn(),
-  finalizeDownloadDestination: jest.fn(),
-  deleteDownloadDestination: jest.fn(),
-  readLocalFileChunk: jest.fn(),
+  pickDownloadFile: jest.fn(),
+  pickDownloadFolder: jest.fn(),
+  createTransferFolder: jest.fn(),
+  deleteTransferFolder: jest.fn(),
+  saveDownload: jest.fn(),
+  discardDownload: jest.fn(),
 }));
 
 const engine = NativeModules.GoSshEngineModule as Record<string, jest.Mock>;
@@ -60,8 +61,6 @@ const files = jest.requireMock("../src/lib/mobile-file-transfer") as Record<
 >;
 
 const AT = "2026-12-25T00:00:00.000Z";
-const CHUNK = 256 * 1024;
-
 const store = () => useMobileAppStore.getState();
 
 async function flush(rounds = 60): Promise<void> {
@@ -145,6 +144,7 @@ function resetStore(hosts: SshHostRecord[] = []): void {
     sftpSessions: [],
     sftpTransfers: [],
     sftpCopyBuffer: null,
+    sftpPartialFiles: [],
     remoteDesktopSessions: [],
     activeSessionTabId: null,
     activeConnectionTab: null,
@@ -173,9 +173,10 @@ beforeEach(async () => {
     "respondHostKeyTrust",
     "startShell",
     "startSftp",
+    "closeSftp",
     "sftpList",
-    "sftpReadChunk",
-    "sftpWriteChunk",
+    "sftpTransfer",
+    "sftpCancelTransfer",
     "sftpMkdir",
     "sftpRemove",
   ]) {
@@ -188,15 +189,19 @@ beforeEach(async () => {
   engine.respondHostKeyTrust.mockResolvedValue(undefined);
   engine.startShell.mockResolvedValue({ shellId: "shell", info: "{}" });
   engine.startSftp.mockResolvedValue("sftp");
+  engine.closeSftp.mockResolvedValue(undefined);
   engine.sftpList.mockResolvedValue(
     JSON.stringify({ path: "/home", entries: [] }),
   );
-  engine.sftpWriteChunk.mockResolvedValue(undefined);
   engine.sftpMkdir.mockResolvedValue(undefined);
   engine.sftpRemove.mockResolvedValue(undefined);
   Object.values(files).forEach(mock => mock.mockReset());
-  files.writeDownloadChunk.mockResolvedValue(undefined);
-  files.deleteDownloadDestination.mockResolvedValue(undefined);
+  files.createTransferFolder.mockResolvedValue("/tmp/stage");
+  files.deleteTransferFolder.mockResolvedValue(undefined);
+  files.discardDownload.mockResolvedValue(undefined);
+  files.saveDownload.mockImplementation(
+    async (path: string) => path.split("/").pop() ?? "",
+  );
   await act(async () => resetStore());
 });
 
@@ -405,23 +410,55 @@ describe("closing a tab that is still connecting", () => {
 // ── 파일 전송 ──────────────────────────────────────────────────────────────────
 
 describe("transfers", () => {
+  interface EngineTransfer {
+    id: string;
+    request: EngineSftpTransferRequest;
+    progress: (state: Partial<EngineSftpTransferState>) => void;
+    end: (state: Partial<EngineSftpTransferState>) => void;
+  }
+  let engineTransfers: EngineTransfer[] = [];
+
+  /** 엔진이 옮기는 척한다. 시험이 진행률을 보내고 끝내며, 취소하면 엔진처럼 "cancelled" 로 끝난다. */
+  beforeEach(() => {
+    engineTransfers = [];
+    engine.sftpTransfer.mockImplementation(
+      (_sftp: string, id: string, requestJson: string) =>
+        new Promise<string>((resolve) => {
+          engineTransfers.push({
+            id,
+            request: JSON.parse(requestJson) as EngineSftpTransferRequest,
+            progress: (state) =>
+              DeviceEventEmitter.emit("GoSshEngine:transfer", {
+                transferId: id,
+                payloadJson: JSON.stringify({ status: "running", ...state }),
+              }),
+            end: (state) =>
+              resolve(JSON.stringify({ bytesCompleted: 0, ...state })),
+          });
+        }),
+    );
+    engine.sftpCancelTransfer.mockImplementation(
+      async (_sftp: string, id: string) =>
+        engineTransfers
+          .find((transfer) => transfer.id === id)
+          ?.end({ status: "cancelled" }),
+    );
+  });
+
   const entry = (name: string, extra: Partial<FileEntry> = {}): FileEntry => ({
     name,
     path: `/home/${name}`,
     isDirectory: false,
-    size: CHUNK * 4,
+    size: 1000,
     mtime: AT,
     kind: "file",
     ...extra,
   });
+  const folder = (name: string) =>
+    entry(name, { isDirectory: true, kind: "folder" });
 
-  const rows = (): Array<
-    Pick<MobileSftpTransferRecord, "localName" | "status">
-  > =>
-    store().sftpTransfers.map(({ localName, status }) => ({
-      localName,
-      status,
-    }));
+  const rows = () =>
+    store().sftpTransfers.map(({ localName, status }) => [localName, status]);
 
   async function openFiles(entries: FileEntry[]): Promise<string> {
     engine.sftpList.mockResolvedValue(
@@ -437,10 +474,31 @@ describe("transfers", () => {
     return id;
   }
 
+  async function start(work: () => Promise<void>): Promise<() => boolean> {
+    let finished = false;
+    await act(async () => {
+      void work().then(() => {
+        finished = true;
+      });
+      await flush();
+    });
+    return () => finished;
+  }
+
+  /** 지금 도는 전송이 끝난다. */
+  async function end(state: Partial<EngineSftpTransferState>): Promise<void> {
+    await act(async () => {
+      engineTransfers[engineTransfers.length - 1].end(state);
+      await flush();
+    });
+  }
+  const complete = (bytesCompleted = 1000) =>
+    end({ status: "completed", bytesCompleted });
+
   /** 보이는 전송의 취소를 누른다. */
   async function cancelRunning(): Promise<void> {
     const running = store().sftpTransfers.filter(
-      transfer => transfer.status === "running",
+      (transfer) => transfer.status === "running",
     );
     await act(async () => {
       store().cancelSftpTransfer(running[running.length - 1].id);
@@ -448,251 +506,720 @@ describe("transfers", () => {
     });
   }
 
-  const silent = () => new Promise<never>(() => undefined);
+  describe("downloading", () => {
+    const ANDROID = { uri: "content://chosen", name: "chosen" };
+    const IOS = { name: "a SFTP" };
 
-  it("cancels a download at once even though the server never answers, and leaves no half file", async () => {
-    const id = await openFiles([entry("big.iso")]);
-    files.pickDownloadDestination.mockResolvedValue({
-      uri: "file:///big.iso",
-      name: "big.iso",
-    });
-    engine.sftpReadChunk.mockImplementation(silent);
-    let finished = false;
-    await act(async () => {
-      void store()
-        .downloadSftpFile(id, "/home/big.iso")
-        .then(() => {
-          finished = true;
-        });
-      await flush();
-    });
-    expect(rows()).toEqual([{ localName: "big.iso", status: "running" }]);
+    it("receives into the app's own folder first and saves the whole file from there", async () => {
+      const id = await openFiles([entry("보고서.pdf")]);
+      files.pickDownloadFile.mockResolvedValue(ANDROID);
+      const finished = await start(() =>
+        store().downloadSftpFile(id, "/home/보고서.pdf"),
+      );
+      expect(files.pickDownloadFile).toHaveBeenCalledWith("보고서.pdf");
+      expect(engineTransfers[0].request).toEqual({
+        source: { kind: "remote", path: "/home" },
+        target: { kind: "local", path: "/tmp/stage" },
+        items: [
+          {
+            name: "보고서.pdf",
+            path: "/home/보고서.pdf",
+            isDirectory: false,
+            size: 0,
+          },
+        ],
+        conflictResolution: "keepBoth",
+        preserveMetadata: { mtime: false },
+      });
+      await act(async () => engineTransfers[0].progress({ bytesCompleted: 400 }));
+      expect(store().sftpTransfers[0].bytesTransferred).toBe(400);
+      expect(files.saveDownload).not.toHaveBeenCalled();
 
-    await cancelRunning();
+      files.saveDownload.mockResolvedValue("보고서 copy.pdf");
+      await complete();
 
-    expect(finished).toBe(true);
-    expect(rows()).toEqual([{ localName: "big.iso", status: "cancelled" }]);
-    expect(files.deleteDownloadDestination).toHaveBeenCalledWith(
-      "file:///big.iso",
-    );
-    // 취소는 사용자가 한 일이다. 오류로 알리지 않는다.
-    expect(store().sftpSessions[0].errorMessage).toBeNull();
-  });
-
-  it("does not start the rest of the chosen files after a cancel, and keeps the ones already done", async () => {
-    const id = await openFiles([entry("1"), entry("2"), entry("3")]);
-    files.pickDownloadDirectory.mockResolvedValue({
-      uri: "tree://down",
-      name: "down",
-    });
-    files.createDownloadFile.mockImplementation(
-      async (parent: string, name: string) => ({
-        uri: `${parent}/${name}`,
-        name,
-      }),
-    );
-    engine.sftpReadChunk.mockImplementation(
-      async (_sftp: string, path: string) =>
-        path === "/home/1" ? { dataBase64: "QUFB", eof: true } : silent(),
-    );
-    await act(async () => {
-      void store().downloadSftpEntries(id, ["/home/1", "/home/2", "/home/3"]);
-      await flush();
+      expect(files.saveDownload).toHaveBeenCalledWith(
+        "/tmp/stage/보고서.pdf",
+        ANDROID,
+      );
+      expect(store().sftpTransfers[0]).toMatchObject({
+        status: "completed",
+        bytesTransferred: 1000,
+        localName: "보고서 copy.pdf",
+      });
+      expect(files.discardDownload).not.toHaveBeenCalled();
+      expect(files.deleteTransferFolder).toHaveBeenCalledWith("/tmp/stage");
+      expect(finished()).toBe(true);
     });
 
-    await cancelRunning();
+    it("saves nothing when it is cancelled", async () => {
+      const id = await openFiles([entry("big.iso")]);
+      files.pickDownloadFile.mockResolvedValue(ANDROID);
+      const finished = await start(() =>
+        store().downloadSftpFile(id, "/home/big.iso"),
+      );
 
-    expect(rows()).toEqual([
-      { localName: "1", status: "completed" },
-      { localName: "2", status: "cancelled" },
-    ]);
-    expect(files.deleteDownloadDestination.mock.calls).toEqual([
-      ["tree://down/2"],
-    ]);
-  });
+      await cancelRunning();
 
-  // iOS 는 다 받은 뒤에 저장할 곳을 고른다. 그 전에 취소하면 아무것도 저장하지 않는다.
-  it("drops everything not saved yet where the place to save is chosen last", async () => {
-    const id = await openFiles([entry("1"), entry("2")]);
-    files.pickDownloadDirectory.mockResolvedValue({
-      uri: "file:///stage",
-      name: "stage",
-      requiresExport: true,
-    });
-    files.createDownloadFile.mockImplementation(
-      async (parent: string, name: string) => ({
-        uri: `${parent}/${name}`,
-        name,
-      }),
-    );
-    engine.sftpReadChunk.mockImplementation(
-      async (_sftp: string, path: string) =>
-        path === "/home/1" ? { dataBase64: "QUFB", eof: true } : silent(),
-    );
-    await act(async () => {
-      void store().downloadSftpEntries(id, ["/home/1", "/home/2"]);
-      await flush();
+      expect(finished()).toBe(true);
+      expect(rows()).toEqual([["big.iso", "cancelled"]]);
+      expect(files.saveDownload).not.toHaveBeenCalled();
+      // 자리를 고르면서 생긴 빈 파일을 치운다.
+      expect(files.discardDownload).toHaveBeenCalledWith(ANDROID);
+      expect(files.deleteTransferFolder).toHaveBeenCalledWith("/tmp/stage");
+      // 취소는 사용자가 한 일이다. 오류로 알리지 않는다.
+      expect(store().sftpSessions[0].errorMessage).toBeNull();
     });
 
-    await cancelRunning();
+    it("saves each of several files as it arrives, and stops at a cancel", async () => {
+      const id = await openFiles([entry("1"), folder("2"), entry("3")]);
+      files.pickDownloadFolder.mockResolvedValue(ANDROID);
+      await start(() =>
+        store().downloadSftpEntries(id, ["/home/1", "/home/2", "/home/3"]),
+      );
+      await complete();
+      expect(files.saveDownload.mock.calls).toEqual([
+        ["/tmp/stage/1", ANDROID],
+      ]);
+      expect(engineTransfers[1].request.items[0]).toMatchObject({
+        name: "2",
+        isDirectory: true,
+      });
 
-    expect(rows()).toEqual([
-      { localName: "1", status: "cancelled" },
-      { localName: "2", status: "cancelled" },
-    ]);
-    expect(files.finalizeDownloadDestination).not.toHaveBeenCalled();
-    expect(files.deleteDownloadDestination).toHaveBeenLastCalledWith(
-      "file:///stage",
-    );
+      await cancelRunning();
+
+      expect(rows()).toEqual([
+        ["1", "completed"],
+        ["2", "cancelled"],
+      ]);
+      expect(engineTransfers).toHaveLength(2);
+      expect(files.saveDownload).toHaveBeenCalledTimes(1);
+    });
+
+    // iOS 는 다 받은 뒤에 저장할 곳을 고른다. 하나하나 묻지 않고 한 폴더로 묶어 한 번만 묻는다.
+    it("gathers several files into one folder where the place is chosen last", async () => {
+      const id = await openFiles([entry("1"), entry("2")]);
+      files.pickDownloadFolder.mockResolvedValue({ name: "운영/a SFTP" });
+      await start(() =>
+        store().downloadSftpEntries(id, ["/home/1", "/home/2"]),
+      );
+      expect(engineTransfers[0].request.target.path).toBe(
+        "/tmp/stage/운영-a SFTP",
+      );
+      await complete(10);
+      // 저장하기 전에는 끝난 것이 아니다.
+      expect(rows()).toEqual([
+        ["1", "running"],
+        ["2", "running"],
+      ]);
+      await complete(20);
+      expect(files.saveDownload.mock.calls).toEqual([
+        ["/tmp/stage/운영-a SFTP", { name: "운영/a SFTP" }],
+      ]);
+      expect(
+        store().sftpTransfers.map((transfer) => [
+          transfer.localName,
+          transfer.status,
+          transfer.bytesTransferred,
+        ]),
+      ).toEqual([
+        ["1", "completed", 10],
+        ["2", "completed", 20],
+      ]);
+    });
+
+    it("drops everything not saved yet where the place is chosen last", async () => {
+      const id = await openFiles([entry("1"), entry("2")]);
+      files.pickDownloadFolder.mockResolvedValue(IOS);
+      await start(() =>
+        store().downloadSftpEntries(id, ["/home/1", "/home/2"]),
+      );
+      await complete();
+      await cancelRunning();
+      expect(rows()).toEqual([
+        ["1", "cancelled"],
+        ["2", "cancelled"],
+      ]);
+      expect(files.saveDownload).not.toHaveBeenCalled();
+      expect(files.deleteTransferFolder).toHaveBeenCalledWith("/tmp/stage");
+    });
+
+    it("goes on with the others when one fails, and says when saving failed", async () => {
+      const id = await openFiles([entry("1"), entry("2")]);
+      files.pickDownloadFolder.mockResolvedValue(ANDROID);
+      await start(() =>
+        store().downloadSftpEntries(id, ["/home/1", "/home/2"]),
+      );
+      await end({
+        status: "failed",
+        errorCode: "permission_denied",
+        message: "permission denied",
+      });
+      files.saveDownload.mockRejectedValue(new Error("저장 공간이 없습니다."));
+      await complete();
+      expect(
+        store().sftpTransfers.map((transfer) => [
+          transfer.status,
+          transfer.errorMessage,
+        ]),
+      ).toEqual([
+        ["error", "permission denied"],
+        ["error", "저장 공간이 없습니다."],
+      ]);
+    });
   });
 
   describe("uploading", () => {
-    const chunk = Buffer.alloc(CHUNK, 1).toString("base64");
+    const PARTIAL = "/home/.new.bin.dolgate-partial.x";
 
-    async function startUpload(id: string, name: string) {
+    async function startUpload(id: string, name = "new.bin") {
       files.pickUploadFile.mockResolvedValue({
-        uri: "file:///local",
+        folder: "/tmp/up",
+        path: "/tmp/up/upload",
         name,
-        size: CHUNK * 4,
+        size: 1000,
       });
-      files.readLocalFileChunk.mockResolvedValue({
-        base64: chunk,
-        bytesRead: CHUNK,
-      });
-      await act(async () => {
-        void store().uploadSftpFile(id);
-        await flush();
-      });
+      return start(() => store().uploadSftpFile(id));
     }
 
-    // 먼저 지우면 늦게 닿은 쓰기가 파일을 다시 만든다.
-    it("removes the unfinished file only after the write on its way has ended", async () => {
+    it("hands the engine the picked copy, and removes the copy afterwards", async () => {
+      const id = await openFiles([entry("new.bin")]);
+      const finished = await startUpload(id);
+      expect(engineTransfers[0].request).toEqual({
+        source: { kind: "local", path: "/tmp/up" },
+        target: { kind: "remote", path: "/home" },
+        items: [
+          {
+            name: "new.bin",
+            path: "/tmp/up/upload",
+            isDirectory: false,
+            size: 0,
+          },
+        ],
+        conflictResolution: "overwrite",
+        preserveMetadata: { mtime: false },
+      });
+      expect(files.deleteTransferFolder).not.toHaveBeenCalled();
+      engine.sftpList.mockClear();
+      await complete();
+      expect(rows()).toEqual([["new.bin", "completed"]]);
+      expect(files.deleteTransferFolder).toHaveBeenCalledWith("/tmp/up");
+      expect(engine.sftpList).toHaveBeenCalledWith("sftp", "/home");
+      expect(finished()).toBe(true);
+    });
+
+    // 아이폰이 예전에 자모로 풀어 올린 이름은 눈에는 똑같다. 같은 파일로 보고 덮어쓴다.
+    it("replaces the file it once uploaded under a decomposed Korean name", async () => {
+      const decomposed = "사진.jpg".normalize("NFD");
+      const id = await openFiles([entry(decomposed)]);
+      await startUpload(id, "사진.jpg");
+      expect(engineTransfers[0].request.items[0].name).toBe(decomposed);
+    });
+
+    it("leaves the server to the engine when it is cancelled", async () => {
       const id = await openFiles([]);
-      const write = deferred<void>();
-      engine.sftpWriteChunk
-        .mockResolvedValueOnce(undefined)
-        .mockImplementation(() => write.promise);
-      await startUpload(id, "new.bin");
-
+      const finished = await startUpload(id);
       await cancelRunning();
-      expect(rows()).toEqual([{ localName: "new.bin", status: "cancelled" }]);
+      expect(finished()).toBe(true);
+      expect(rows()).toEqual([["new.bin", "cancelled"]]);
       expect(engine.sftpRemove).not.toHaveBeenCalled();
-
-      await act(async () => {
-        write.resolve();
-        await flush();
-      });
-      expect(engine.sftpRemove).toHaveBeenCalledWith("sftp", "/home/new.bin");
-      expect(engine.sftpWriteChunk).toHaveBeenCalledTimes(2);
+      expect(files.deleteTransferFolder).toHaveBeenCalledWith("/tmp/up");
     });
 
-    it("leaves a file that was there before the upload", async () => {
-      const id = await openFiles([entry("mine.bin")]);
-      engine.sftpWriteChunk.mockImplementation(silent);
-      await startUpload(id, "mine.bin");
-      await cancelRunning();
-      await act(async () => flush());
-      expect(rows()).toEqual([{ localName: "mine.bin", status: "cancelled" }]);
-      expect(engine.sftpRemove).not.toHaveBeenCalled();
-    });
-
-    // 보내지 않으면 서버에 있던 같은 이름의 파일이 옛 내용 그대로 남는데 "완료"로 보인다.
-    it("sends an empty file, too, so that it replaces the one on the server", async () => {
-      const id = await openFiles([entry("mine.txt")]);
-      files.pickUploadFile.mockResolvedValue({
-        uri: "file:///empty",
-        name: "mine.txt",
-        size: 0,
-      });
-      files.readLocalFileChunk.mockResolvedValue({ base64: "", bytesRead: 0 });
-      await act(async () => {
-        await store().uploadSftpFile(id);
-      });
-      expect(engine.sftpWriteChunk.mock.calls).toEqual([
-        ["sftp", "/home/mine.txt", 0, ""],
-      ]);
-      expect(rows()).toEqual([{ localName: "mine.txt", status: "completed" }]);
-    });
-
-    it("says in words that the server stopped responding", async () => {
+    it.each([
+      [
+        {
+          errorCode: "connection_lost",
+          message: "the server stopped answering during the transfer",
+        },
+        "서버가 응답하지 않습니다.",
+      ],
+      [
+        { errorCode: "connection_lost", message: "connection lost" },
+        "서버와 연결이 끊겼습니다.",
+      ],
+      [
+        { errorCode: "is_a_directory", message: "/home/new.bin is a folder" },
+        "같은 이름의 폴더가 있어 업로드할 수 없습니다.",
+      ],
+      [
+        { errorCode: "no_space", message: "no space left on device" },
+        "no space left on device",
+      ],
+      [{ errorCode: "unknown" }, "파일 업로드에 실패했습니다."],
+    ])("says why it failed: %j", async (failure, shown) => {
       const id = await openFiles([]);
-      engine.sftpWriteChunk.mockRejectedValue(
+      await startUpload(id);
+      await end({ status: "failed", ...failure });
+      expect(store().sftpTransfers[0]).toMatchObject({
+        status: "error",
+        errorMessage: shown,
+      });
+      expect(store().sftpSessions[0].errorMessage).toBe(shown);
+    });
+
+    // 엔진은 옮기기 전에 서버에 같은 이름의 폴더가 있는지 묻는다. 그때 이미 서버가 멈춰 있으면 전송은 시작도 하지 못한다.
+    it("says that the server is not answering when it cannot even start", async () => {
+      const id = await openFiles([]);
+      engine.sftpTransfer.mockRejectedValue(
         new Error("the server stopped answering: i/o timeout"),
       );
-      await startUpload(id, "new.bin");
+      await startUpload(id);
       expect(store().sftpTransfers[0]).toMatchObject({
         status: "error",
         errorMessage: "서버가 응답하지 않습니다.",
       });
-      expect(store().sftpSessions[0].errorMessage).toBe(
-        "서버가 응답하지 않습니다.",
+      expect(files.deleteTransferFolder).toHaveBeenCalledWith("/tmp/up");
+    });
+
+    // 앱은 예고 없이 꺼진다. 쓰는 동안 적어 두어야 다음에 치울 수 있다.
+    it("remembers the half-written file while it is being written, and forgets it once it is whole", async () => {
+      const id = await openFiles([]);
+      await startUpload(id);
+      await act(async () =>
+        engineTransfers[0].progress({ bytesCompleted: 1, partialPath: PARTIAL }),
       );
+      expect(store().sftpPartialFiles).toEqual([{ hostId: "a", path: PARTIAL }]);
+      await complete();
+      expect(store().sftpPartialFiles).toEqual([]);
+    });
+
+    it("removes what a lost connection left behind the next time it connects to that host", async () => {
+      const id = await openFiles([]);
+      await startUpload(id);
+      await end({
+        status: "failed",
+        errorCode: "connection_lost",
+        partialPath: PARTIAL,
+      });
+      expect(store().sftpPartialFiles).toEqual([{ hostId: "a", path: PARTIAL }]);
+      await act(async () => store().disconnectSftpSession(id));
+
+      const left = [
+        { hostId: "a", path: PARTIAL },
+        { hostId: "a", path: "/home/.gone" },
+        { hostId: "a", path: "/home/.busy" },
+        { hostId: "b", path: "/srv/.other" },
+      ];
+      engine.sftpRemove.mockImplementation(
+        async (_sftp: string, path: string) => {
+          if (path === "/home/.gone") {
+            throw new Error("remove /home/.gone: file does not exist");
+          }
+          if (path === "/home/.busy") {
+            throw new Error("remove /home/.busy: permission denied");
+          }
+        },
+      );
+      await act(async () => {
+        useMobileAppStore.setState({ sftpPartialFiles: left });
+        await store().openSftpForHost("a");
+        await flush();
+      });
+      expect(
+        engine.sftpRemove.mock.calls.map(([, path]) => path),
+      ).toEqual([PARTIAL, "/home/.gone", "/home/.busy"]);
+      expect(store().sftpPartialFiles).toEqual([left[2], left[3]]);
+      expect(store().sftpSessions.pop()?.status).toBe("connected");
+    });
+
+    it("keeps that list when the app restarts", () => {
+      const { partialize } = useMobileAppStore.persist.getOptions();
+      const kept = partialize?.({
+        ...store(),
+        sftpPartialFiles: [{ hostId: "a", path: PARTIAL }],
+      }) as { sftpPartialFiles?: unknown };
+      expect(kept.sftpPartialFiles).toEqual([{ hostId: "a", path: PARTIAL }]);
     });
   });
 
-  // 쓸 것이 없다고 건너뛰면 "완료"로 보이는데 파일은 생기지 않는다(.gitkeep, __init__.py).
-  it("creates the empty files, too, when it copies a folder", async () => {
-    const folder = entry("src", { isDirectory: true, kind: "folder" });
-    const id = await openFiles([folder]);
-    const listings: Record<string, FileEntry[]> = {
-      "/home": [folder],
-      "/home/src": [
-        entry("empty", { path: "/home/src/empty", size: 0 }),
-        entry("full", { path: "/home/src/full", size: 3 }),
-      ],
-    };
-    engine.sftpList.mockImplementation(async (_sftp: string, path: string) =>
-      JSON.stringify({ path, entries: listings[path] ?? [] }),
-    );
-    engine.sftpReadChunk.mockImplementation(
-      async (_sftp: string, path: string) => ({
-        dataBase64: path === "/home/src/full" ? "QUFB" : "",
-        eof: true,
-      }),
-    );
-    await act(async () => {
-      store().copySftpEntries(id, ["/home/src"]);
-      await store().pasteSftpEntries(id);
+  describe("copying", () => {
+    async function startPaste(id: string, paths: string[]) {
+      await act(async () => store().copySftpEntries(id, paths));
+      return start(() => store().pasteSftpEntries(id));
+    }
+
+    it("copies under a name that is not taken", async () => {
+      const id = await openFiles([folder("src")]);
+      const finished = await startPaste(id, ["/home/src"]);
+      expect(engineTransfers[0].request).toMatchObject({
+        source: { kind: "remote", path: "/home" },
+        target: { kind: "remote", path: "/home" },
+        items: [{ name: "src copy", path: "/home/src", isDirectory: true }],
+        conflictResolution: "keepBoth",
+      });
+      await complete();
+      expect(rows()).toEqual([["src copy", "completed"]]);
+      expect(finished()).toBe(true);
     });
-    expect(engine.sftpWriteChunk.mock.calls).toEqual([
-      ["sftp", "/home/src copy/empty", 0, ""],
-      ["sftp", "/home/src copy/full", 0, "QUFB"],
-    ]);
-    expect(rows()).toEqual([{ localName: "src copy", status: "completed" }]);
+
+    it("removes the folder it was copying into, and nothing else", async () => {
+      const id = await openFiles([folder("src"), entry("z")]);
+      const listings: Record<string, FileEntry[]> = {
+        "/home": [folder("src"), entry("z")],
+        "/home/src copy": [entry("x", { path: "/home/src copy/x" })],
+      };
+      engine.sftpList.mockImplementation(async (_sftp: string, path: string) =>
+        JSON.stringify({ path, entries: listings[path] ?? [] }),
+      );
+      const finished = await startPaste(id, ["/home/src", "/home/z"]);
+      await cancelRunning();
+      await act(async () => flush());
+
+      expect(finished()).toBe(true);
+      expect(rows()).toEqual([["src copy", "cancelled"]]);
+      expect(engine.sftpRemove.mock.calls).toEqual([
+        ["sftp", "/home/src copy/x"],
+        ["sftp", "/home/src copy"],
+      ]);
+    });
+
+    it("says that a folder cannot be copied into itself", async () => {
+      const id = await openFiles([folder("src")]);
+      await startPaste(id, ["/home/src"]);
+      await end({ status: "failed", errorCode: "into_itself" });
+      expect(store().sftpTransfers[0].errorMessage).toBe(
+        "폴더를 자기 자신 안에 복사할 수 없습니다.",
+      );
+      expect(engine.sftpRemove).not.toHaveBeenCalled();
+    });
   });
 
-  it("removes the folder it was copying into, and nothing else", async () => {
-    const folder = entry("src", { isDirectory: true, kind: "folder" });
-    const id = await openFiles([folder]);
-    const listings: Record<string, FileEntry[]> = {
-      "/home": [folder],
-      "/home/src": [
-        entry("x", { path: "/home/src/x" }),
-        entry("y", { path: "/home/src/y" }),
-      ],
-      "/home/src copy": [entry("x", { path: "/home/src copy/x" })],
-    };
-    engine.sftpList.mockImplementation(async (_sftp: string, path: string) =>
-      JSON.stringify({ path, entries: listings[path] ?? [] }),
-    );
-    engine.sftpReadChunk.mockImplementation(
-      async (_sftp: string, path: string) =>
-        path === "/home/src/x" ? { dataBase64: "QUFB", eof: true } : silent(),
-    );
+  it("ends as cancelled when the tab is closed while a file is on its way", async () => {
+    const id = await openFiles([]);
+    files.pickUploadFile.mockResolvedValue({
+      folder: "/tmp/up",
+      path: "/tmp/up/upload",
+      name: "new.bin",
+      size: 1000,
+    });
+    await start(() => store().uploadSftpFile(id));
+    // 엔진은 닫기 전에 도는 전송을 멈추고 쓰던 것을 치운다.
+    engine.closeSftp.mockImplementationOnce(async () => {
+      engineTransfers[0].end({ status: "cancelled" });
+    });
     await act(async () => {
-      store().copySftpEntries(id, ["/home/src"]);
-      void store().pasteSftpEntries(id);
+      await store().disconnectSftpSession(id);
       await flush();
     });
-    expect(rows()).toEqual([{ localName: "src copy", status: "running" }]);
+    expect(rows()).toEqual([["new.bin", "cancelled"]]);
+  });
+});
 
-    await cancelRunning();
-    await act(async () => flush());
+// ── 끊긴 파일 탭 ─────────────────────────────────────────────────────────────
 
-    expect(rows()).toEqual([{ localName: "src copy", status: "cancelled" }]);
-    expect(engine.sftpRemove.mock.calls).toEqual([
-      ["sftp", "/home/src copy/x"],
-      ["sftp", "/home/src copy"],
+// 예전에는 서버가 끊으면 파일 탭이 아무 말 없이 사라졌다. 올리던 파일이 어떻게 됐는지도 알 수 없었다.
+describe("a file tab that lost its connection", () => {
+  const DROPPED = "연결이 끊겼습니다. 다시 연결하려면 탭하세요.";
+  const listing = (path: string, names: string[] = []) =>
+    JSON.stringify({
+      path,
+      entries: names.map((name) => ({
+        name,
+        path: `${path}/${name}`,
+        isDirectory: false,
+        size: 1,
+        mtime: AT,
+        kind: "file",
+      })),
+    });
+  const tab = () => store().sftpSessions[0];
+
+  /** /home/docs 를 보고 있는 파일 탭. */
+  async function openDocs(): Promise<string> {
+    engine.sftpList.mockImplementation(async (_sftp: string, path: string) =>
+      listing(path === "." ? "/home" : path, ["a.txt"]),
+    );
+    let id = "";
+    await act(async () => {
+      resetStore([sshHost("a")]);
+      id = (await store().openSftpForHost("a")) ?? "";
+      await flush();
+      await store().listSftpDirectory(id, "/home/docs");
+    });
+    expect(tab()).toMatchObject({
+      status: "connected",
+      currentPath: "/home/docs",
+    });
+    return id;
+  }
+
+  async function drop(id: string): Promise<void> {
+    await act(async () => {
+      DeviceEventEmitter.emit("GoSshEngine:disconnected", { connectionId: id });
+      await flush();
+    });
+  }
+
+  async function reconnect(id: string): Promise<void> {
+    await act(async () => {
+      store().reconnectSftpSession(id);
+      await flush();
+    });
+  }
+
+  it("stays open, says so, and goes on in the same folder once it is connected again", async () => {
+    const id = await openDocs();
+    await drop(id);
+    expect(tab()).toMatchObject({
+      status: "error",
+      disconnectReason: "dropped",
+      errorMessage: DROPPED,
+      currentPath: "/home/docs",
+    });
+    expect(store().activeConnectionTab).toEqual({ kind: "sftp", id });
+
+    engine.sftpList.mockClear();
+    await reconnect(id);
+    expect(engine.connect).toHaveBeenCalledTimes(2);
+    expect(engine.sftpList.mock.calls.map(([, path]) => path)).toEqual([
+      "/home/docs",
     ]);
+    expect(tab()).toMatchObject({
+      id,
+      status: "connected",
+      errorMessage: null,
+      currentPath: "/home/docs",
+    });
+    expect(tab().disconnectReason).toBeUndefined();
+    expect(store().sftpSessions).toHaveLength(1);
+  });
+
+  it("can be tried again when connecting again fails", async () => {
+    const id = await openDocs();
+    await drop(id);
+    engine.connect.mockRejectedValueOnce(new Error("no route to host"));
+    await reconnect(id);
+    expect(tab().status).toBe("error");
+    expect(tab().errorMessage).not.toBe(DROPPED);
+
+    await reconnect(id);
+    expect(tab().status).toBe("connected");
+  });
+
+  it("starts from the first folder when the one it was in is gone", async () => {
+    const id = await openDocs();
+    await drop(id);
+    engine.sftpList.mockImplementation(async (_sftp: string, path: string) => {
+      if (path === "/home/docs") {
+        throw new Error("file does not exist");
+      }
+      return listing("/home");
+    });
+    await reconnect(id);
+    expect(tab()).toMatchObject({ status: "connected", currentPath: "/home" });
+  });
+
+  // 끊긴 연결을 닫는 일이 끝나기 전에 다시 붙으면, 뒤늦은 닫기가 새 연결을 끊는다 — 둘은 같은 이름을 쓴다.
+  it("waits for the old connection to be closed before it connects again", async () => {
+    const id = await openDocs();
+    const closing = deferred<void>();
+    engine.closeSftp.mockReturnValueOnce(closing.promise);
+    await drop(id);
+    expect(tab().status).toBe("error");
+    await reconnect(id);
+    expect(tab().status).toBe("connecting");
+    expect(engine.connect).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      closing.resolve();
+      await flush();
+    });
+    expect(engine.connect).toHaveBeenCalledTimes(2);
+    expect(tab().status).toBe("connected");
+  });
+
+  // 와이파이가 바뀌면 끊겼다는 소식도 오지 않는다. 답이 없는 연결을 붙들고 있으면 탭을 닫았다 다시 여는 수밖에 없다.
+  it("treats a server that stopped answering the same way", async () => {
+    const id = await openDocs();
+    engine.sftpList.mockRejectedValueOnce(
+      new Error("the server stopped answering: i/o timeout"),
+    );
+    await act(async () => {
+      await store().listSftpDirectory(id, "/home");
+    });
+    expect(tab()).toMatchObject({
+      status: "error",
+      disconnectReason: "dropped",
+      errorMessage: "서버가 응답하지 않습니다.",
+    });
+    expect(engine.closeSftp).toHaveBeenCalled();
+    await reconnect(id);
+    expect(tab().status).toBe("connected");
+  });
+
+  it("notices it while a file is on its way, too", async () => {
+    const id = await openDocs();
+    engine.sftpTransfer.mockResolvedValue(
+      JSON.stringify({
+        status: "failed",
+        bytesCompleted: 0,
+        errorCode: "connection_lost",
+        message: "the connection was lost during the transfer",
+      }),
+    );
+    files.pickUploadFile.mockResolvedValue({
+      folder: "/tmp/up",
+      path: "/tmp/up/upload",
+      name: "new.bin",
+      size: 1000,
+    });
+    await act(async () => {
+      await store().uploadSftpFile(id);
+    });
+    expect(tab()).toMatchObject({
+      status: "error",
+      disconnectReason: "dropped",
+      errorMessage: "서버와 연결이 끊겼습니다.",
+    });
+    await reconnect(id);
+    expect(tab().status).toBe("connected");
+  });
+
+  it("stays connected when only one folder could not be opened", async () => {
+    const id = await openDocs();
+    engine.sftpList.mockRejectedValueOnce(new Error("permission denied"));
+    await act(async () => {
+      await store().listSftpDirectory(id, "/root");
+    });
+    expect(tab()).toMatchObject({
+      status: "connected",
+      errorMessage: "permission denied",
+      currentPath: "/home/docs",
+    });
+    expect(engine.closeSftp).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: "failed", errorCode: "connection_lost", message: "connection lost" },
+    // 끊긴 연결을 닫으면서 엔진이 도는 전송을 멈추면, 취소로 끝나기도 한다. 사용자가 취소한 것이 아니다.
+    { status: "cancelled" },
+  ])("shows that the file on its way did not arrive: %j", async (end) => {
+    const id = await openDocs();
+    let finish = (_state: object) => {};
+    engine.sftpTransfer.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          finish = (state) =>
+            resolve(JSON.stringify({ bytesCompleted: 0, ...state }));
+        }),
+    );
+    files.pickUploadFile.mockResolvedValue({
+      folder: "/tmp/up",
+      path: "/tmp/up/upload",
+      name: "new.bin",
+      size: 1000,
+    });
+    await act(async () => {
+      void store().uploadSftpFile(id);
+      await flush();
+    });
+    engine.closeSftp.mockImplementationOnce(async () => finish(end));
+    await drop(id);
+    expect(store().sftpTransfers).toMatchObject([
+      {
+        localName: "new.bin",
+        status: "error",
+        errorMessage: "서버와 연결이 끊겼습니다.",
+      },
+    ]);
+    expect(tab().errorMessage).toBe(DROPPED);
+  });
+
+  it("does not start the files that were still waiting", async () => {
+    const id = await openDocs();
+    files.pickDownloadFolder.mockResolvedValue({ name: "a", uri: "tree" });
+    engine.sftpTransfer.mockImplementationOnce(async () => {
+      DeviceEventEmitter.emit("GoSshEngine:disconnected", { connectionId: id });
+      await flush();
+      return JSON.stringify({
+        status: "failed",
+        bytesCompleted: 0,
+        errorCode: "connection_lost",
+      });
+    });
+    await act(async () => {
+      await store().downloadSftpEntries(id, [
+        "/home/docs/a.txt",
+        "/home/docs/b.txt",
+      ]);
+      await flush();
+    });
+    expect(store().sftpTransfers.map(({ localName }) => localName)).toEqual([
+      "a.txt",
+    ]);
+  });
+
+  it("tells an open editor why it cannot save", async () => {
+    const id = await openDocs();
+    engine.sftpReadTextFile = jest.fn(async () =>
+      JSON.stringify({ content: "a", size: 1, mtime: AT, mode: 0o644 }),
+    );
+    await act(async () => {
+      await store().openSftpEditor(id, "/home/docs/a.txt");
+      store().setSftpEditorContent("b");
+    });
+    await drop(id);
+    await act(async () => {
+      await store().saveSftpEditor();
+    });
+    expect(store().sftpEditor).toMatchObject({
+      content: "b",
+      errorMessage: "서버와 연결이 끊겼습니다.",
+    });
+  });
+});
+
+// ── 저절로 다시 붙기 ───────────────────────────────────────────────────────────
+
+describe("resuming a dropped terminal", () => {
+  const terminal = (): MobileSessionRecord => ({
+    id: "terminal-1",
+    sessionId: "terminal-1",
+    hostId: "a",
+    title: "a",
+    status: "error",
+    disconnectReason: "dropped",
+    hasReceivedOutput: true,
+    isRestorable: true,
+    lastViewportSnapshot: "",
+    lastEventAt: AT,
+  });
+
+  async function withFilesInFront(): Promise<string> {
+    let id = "";
+    await act(async () => {
+      resetStore([sshHost("a")]);
+      useMobileAppStore.setState({
+        sessions: [terminal()],
+        activeSessionTabId: "terminal-1",
+      });
+      id = (await store().openSftpForHost("a")) ?? "";
+      await flush();
+    });
+    expect(store().activeConnectionTab).toEqual({ kind: "sftp", id });
+    return id;
+  }
+
+  // 파일 탭을 보다가 다른 앱에 다녀오면 뒤의 터미널이 다시 붙으면서 화면이 터미널로 넘어갔다.
+  it("stays on the tab in front when it happens by itself", async () => {
+    const id = await withFilesInFront();
+    await act(async () => {
+      await store().resumeSession("terminal-1", { auto: true });
+      await flush();
+    });
+    expect(engine.startShell).toHaveBeenCalled();
+    expect(store().activeConnectionTab).toEqual({ kind: "sftp", id });
+  });
+
+  it("goes to the terminal when the person asks for it", async () => {
+    await withFilesInFront();
+    await act(async () => {
+      await store().resumeSession("terminal-1");
+      await flush();
+    });
+    expect(store().activeConnectionTab).toEqual({
+      kind: "terminal",
+      id: "terminal-1",
+    });
   });
 });

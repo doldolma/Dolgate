@@ -324,6 +324,9 @@ export function SessionScreen(): React.JSX.Element {
   const openSftpForSession = useMobileAppStore(
     state => state.openSftpForSession,
   );
+  const reconnectSftpSession = useMobileAppStore(
+    state => state.reconnectSftpSession,
+  );
   const disconnectSftpSession = useMobileAppStore(
     state => state.disconnectSftpSession,
   );
@@ -501,6 +504,9 @@ export function SessionScreen(): React.JSX.Element {
   const activeSessionHostGone = useMobileAppStore(
     state => activeSession !== null && findHost(state, activeSession.hostId) === undefined,
   );
+  const activeSftpHostGone = useMobileAppStore(
+    state => activeSftpSession !== null && findHost(state, activeSftpSession.hostId) === undefined,
+  );
   const activeRdHostGone = useMobileAppStore(
     state => activeRdSession !== null && findHost(state, activeRdSession.hostId) === undefined,
   );
@@ -581,7 +587,7 @@ export function SessionScreen(): React.JSX.Element {
    */
   const hasLiveSession =
     liveSessions.length > 0 ||
-    liveSftpSessions.length > 0 ||
+    liveSftpSessions.some(session => session.status !== 'error') ||
     liveRdSessions.length > 0;
   // 생략된 설정은 켜짐이다 — 예전 설치본에도 기본 동작이 그대로 적용된다.
   const keepScreenAwakeEnabled = useMobileAppStore(
@@ -1533,9 +1539,11 @@ export function SessionScreen(): React.JSX.Element {
               const isRd = tab.kind === 'rdp' || tab.kind === 'vnc';
               const session = tab.session;
               const droppedReason =
-                tab.kind === 'terminal'
+                tab.kind === 'terminal' || tab.kind === 'sftp'
                   ? tab.session.disconnectReason
                   : undefined;
+              const isDropped =
+                droppedReason === 'dropped' && session.status === 'error';
               const tabStatus = getSessionStatusMeta(
                 session.status,
                 palette,
@@ -1555,14 +1563,13 @@ export function SessionScreen(): React.JSX.Element {
                   accessibilityState={{ selected: isActive }}
                   onPress={() => {
                     if (isTerminal) {
-                      if (
-                        droppedReason === 'dropped' &&
-                        session.status === 'error'
-                      ) {
+                      if (isDropped) {
                         void resumeSession(session.id);
                       } else {
                         setActiveSessionTab(session.id);
                       }
+                    } else if (isSftp && isDropped) {
+                      reconnectSftpSession(session.id);
                     } else {
                       setActiveConnectionTab({
                         kind: tab.kind,
@@ -2069,6 +2076,11 @@ export function SessionScreen(): React.JSX.Element {
                   onPaste={() => pasteSftpEntries(activeSftpSession.id)}
                   onClearCopy={clearSftpCopyBuffer}
                   onCancelTransfer={cancelSftpTransfer}
+                  onReconnect={
+                    activeSftpHostGone
+                      ? undefined
+                      : () => reconnectSftpSession(activeSftpSession.id)
+                  }
                 />
               </View>
             ) : null}

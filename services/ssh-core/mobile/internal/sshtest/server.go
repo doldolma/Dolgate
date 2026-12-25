@@ -59,6 +59,9 @@ type Options struct {
 	// AllowDirectTCPIP lets integration tests exercise SSH local forwarding.
 	// It is opt-in so ordinary shell/SFTP fixtures keep rejecting other channels.
 	AllowDirectTCPIP bool
+	// MaxSessions refuses further session channels on a connection that already has
+	// this many, the way sshd's setting of the same name does. Zero is no limit.
+	MaxSessions int
 	// ShellIntegrationShell makes the interactive fixture behave like this
 	// supported login shell. The fixture still rejects exec requests, so tests
 	// exercise the mobile PTY fallback instead of DetectRemoteShell's fast path.
@@ -120,6 +123,7 @@ type Server struct {
 	listener              net.Listener
 	hostKeyBase64         string
 	allowDirectTCPIP      bool
+	maxSessions           int
 	shellIntegrationShell string
 
 	mu       sync.Mutex
@@ -209,6 +213,7 @@ func NewServerWithOptions(options Options) (*Server, error) {
 		listener:              listener,
 		hostKeyBase64:         base64.StdEncoding.EncodeToString(hostSigner.PublicKey().Marshal()),
 		allowDirectTCPIP:      options.AllowDirectTCPIP,
+		maxSessions:           options.MaxSessions,
 		shellIntegrationShell: options.ShellIntegrationShell,
 	}
 
@@ -306,6 +311,7 @@ func (s *Server) handle(raw net.Conn, config *ssh.ServerConfig) {
 	defer conn.Close()
 	go ssh.DiscardRequests(reqs)
 
+	var sessions atomic.Int32
 	for newChannel := range chans {
 		if newChannel.ChannelType() == "direct-tcpip" && s.allowDirectTCPIP {
 			go s.serveDirectTCPIP(newChannel)
@@ -315,11 +321,19 @@ func (s *Server) handle(raw net.Conn, config *ssh.ServerConfig) {
 			_ = newChannel.Reject(ssh.UnknownChannelType, "only session channels")
 			continue
 		}
+		if s.maxSessions > 0 && int(sessions.Load()) >= s.maxSessions {
+			_ = newChannel.Reject(ssh.Prohibited, "no more sessions")
+			continue
+		}
 		channel, requests, err := newChannel.Accept()
 		if err != nil {
 			return
 		}
-		go s.serveSession(channel, requests)
+		sessions.Add(1)
+		go func() {
+			defer sessions.Add(-1)
+			s.serveSession(channel, requests)
+		}()
 	}
 }
 

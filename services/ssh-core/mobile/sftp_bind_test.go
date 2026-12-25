@@ -1,7 +1,6 @@
 package mobile
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -81,61 +80,87 @@ func TestBoundListJSONShape(t *testing.T) {
 	}
 }
 
-func TestBoundReadChunkReportsEOF(t *testing.T) {
-	sftp, dir := newBoundSFTP(t)
-
-	remote := filepath.Join(dir, "payload.bin")
-	content := bytes.Repeat([]byte("ab"), 100) // 200 bytes
-	if err := os.WriteFile(remote, content, 0o644); err != nil {
-		t.Fatalf("seed: %v", err)
-	}
-
-	first, err := sftp.ReadChunk(remote, 0, 128)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if len(first.Data()) != 128 {
-		t.Errorf("first read returned %d bytes, want 128", len(first.Data()))
-	}
-	if first.EOF() {
-		t.Error("eof reported mid-file")
-	}
-
-	second, err := sftp.ReadChunk(remote, 128, 128)
-	if err != nil {
-		t.Fatalf("read tail: %v", err)
-	}
-	if len(second.Data()) != 72 {
-		t.Errorf("tail read returned %d bytes, want 72", len(second.Data()))
-	}
-	if !second.EOF() {
-		t.Error("eof was not reported at the end of the file")
-	}
-
-	if !bytes.Equal(append(first.Data(), second.Data()...), content) {
-		t.Error("the two reads did not reassemble the file")
-	}
+// transferRecorder keeps the reports and cancels at the first.
+type transferRecorder struct {
+	payloads []string
+	cancel   func()
 }
 
-func TestBoundWriteChunkAssemblesUpload(t *testing.T) {
+func (r *transferRecorder) OnTransferProgress(payloadJSON string) {
+	r.payloads = append(r.payloads, payloadJSON)
+	r.cancel()
+}
+
+// The app sends the desktop's transfer request and reads the desktop's payload,
+// so the JSON keys are the contract. A failed transfer is an answer, not an error.
+func TestBoundTransferJSONShape(t *testing.T) {
 	sftp, dir := newBoundSFTP(t)
 
-	remote := filepath.Join(dir, "upload.bin")
-	content := bytes.Repeat([]byte("Z"), 300)
+	local := filepath.Join(t.TempDir(), "upload.bin")
+	if err := os.WriteFile(local, []byte("hello"), 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	request := func(source string) string {
+		return `{"source":{"kind":"local","path":"` + filepath.Dir(source) + `"},` +
+			`"target":{"kind":"remote","path":"` + dir + `"},` +
+			`"items":[{"name":"uploaded.bin","path":"` + source + `","isDirectory":false,"size":5}],` +
+			`"conflictResolution":"overwrite","preserveMetadata":{"mtime":false}}`
+	}
+	type payload struct {
+		Status         string `json:"status"`
+		BytesCompleted int64  `json:"bytesCompleted"`
+		ErrorCode      string `json:"errorCode"`
+		Message        string `json:"message"`
+	}
+	run := func(jobID, source string, listener TransferListener) payload {
+		raw, err := sftp.Transfer(jobID, request(source), listener)
+		if err != nil {
+			t.Fatalf("transfer: %v", err)
+		}
+		var result payload
+		if err := json.Unmarshal([]byte(raw), &result); err != nil {
+			t.Fatalf("decode result: %v", err)
+		}
+		return result
+	}
 
-	for offset := 0; offset < len(content); offset += 100 {
-		if err := sftp.WriteChunk(remote, int64(offset), content[offset:offset+100]); err != nil {
-			t.Fatalf("write at %d: %v", offset, err)
+	if result := run("job-1", local, nil); result.Status != "completed" || result.BytesCompleted != 5 {
+		t.Errorf("result = %+v", result)
+	}
+	if content, err := os.ReadFile(filepath.Join(dir, "uploaded.bin")); err != nil || string(content) != "hello" {
+		t.Errorf("uploaded %q, %v", content, err)
+	}
+	// Large enough to still be running when the first report is due.
+	big := filepath.Join(t.TempDir(), "big.bin")
+	if err := os.WriteFile(big, nil, 0o644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := os.Truncate(big, 1<<30); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	progress := &transferRecorder{cancel: func() { sftp.CancelTransfer("job-big") }}
+	if result := run("job-big", big, progress); result.Status != "cancelled" {
+		t.Errorf("cancelled transfer gave %+v", result)
+	}
+	if len(progress.payloads) == 0 {
+		t.Error("no progress was reported")
+	}
+	for _, raw := range progress.payloads {
+		var step payload
+		if err := json.Unmarshal([]byte(raw), &step); err != nil || step.Status != "running" {
+			t.Errorf("progress = %s, %v", raw, err)
 		}
 	}
 
-	written, err := os.ReadFile(remote)
-	if err != nil {
-		t.Fatalf("read back: %v", err)
+	if result := run("job-2", filepath.Join(filepath.Dir(local), "missing"), nil); result.Status != "failed" ||
+		result.ErrorCode != "not_found" || result.Message == "" {
+		t.Errorf("a missing source gave %+v", result)
 	}
-	if !bytes.Equal(written, content) {
-		t.Errorf("uploaded %d bytes, want %d", len(written), len(content))
+	if _, err := sftp.Transfer("job-3", "not json", nil); err == nil {
+		t.Error("expected an error for a malformed request")
 	}
+	// Cancelling a transfer that is not running is not a problem.
+	sftp.CancelTransfer("job-1")
 }
 
 func TestBoundSFTPMutations(t *testing.T) {

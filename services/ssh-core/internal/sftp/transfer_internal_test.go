@@ -250,8 +250,8 @@ func TestCopyFileWithProgressCancelsBlockedTransfer(t *testing.T) {
 			newTransferPauseController(),
 			transferMetadataOptions{},
 			fakeFileInfo{name: "source.bin", size: 1024},
-			false,
-			newTransferCleanupTracker(func(string) {}),
+			nil,
+			newTransferCleanupTracker(func(string) error { return nil }),
 			reporter,
 		)
 	}()
@@ -300,8 +300,8 @@ func TestCopyFileWithProgressAnnotatesRemoteTargetPermissionDenied(t *testing.T)
 		newTransferPauseController(),
 		transferMetadataOptions{},
 		fakeFileInfo{name: "payload.txt", size: int64(len("payload"))},
-		false,
-		newTransferCleanupTracker(func(string) {}),
+		nil,
+		newTransferCleanupTracker(func(string) error { return nil }),
 		reporter,
 	)
 	if err == nil {
@@ -345,8 +345,8 @@ func TestCopyFileWithProgressAnnotatesLocalSourcePermissionDenied(t *testing.T) 
 		newTransferPauseController(),
 		transferMetadataOptions{},
 		fakeFileInfo{name: "source.txt", size: 0},
-		false,
-		newTransferCleanupTracker(func(string) {}),
+		nil,
+		newTransferCleanupTracker(func(string) error { return nil }),
 		reporter,
 	)
 	if err == nil {
@@ -388,6 +388,10 @@ func TestCopyFileWithProgressUsesPartialFileThenRenames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat source: %v", err)
 	}
+	replaced, err := os.Stat(targetPath)
+	if err != nil {
+		t.Fatalf("stat existing target: %v", err)
+	}
 
 	reporter := newTransferProgressReporter(
 		"job-1",
@@ -395,9 +399,7 @@ func TestCopyFileWithProgressUsesPartialFileThenRenames(t *testing.T) {
 		func(protocol.Event) {},
 		time.Now,
 	)
-	cleanup := newTransferCleanupTracker(func(targetPath string) {
-		_ = os.Remove(targetPath)
-	})
+	cleanup := newTransferCleanupTracker(os.Remove)
 
 	if err := copyFileWithProgress(
 		context.Background(),
@@ -409,7 +411,7 @@ func TestCopyFileWithProgressUsesPartialFileThenRenames(t *testing.T) {
 		newTransferPauseController(),
 		transferMetadataOptions{preserveMtime: true, preservePermissions: true},
 		sourceInfo,
-		true,
+		replaced,
 		cleanup,
 		reporter,
 	); err != nil {
@@ -489,6 +491,10 @@ func TestCopyFileWithProgressKeepsFinalPathUntouchedUntilPartialRenameForEdgeNam
 			if err != nil {
 				t.Fatalf("stat source: %v", err)
 			}
+			replaced, err := os.Stat(targetPath)
+			if err != nil {
+				t.Fatalf("stat existing target: %v", err)
+			}
 
 			beforeRenameCalled := false
 			targetFS := recordingFilesystemAccessor{
@@ -497,12 +503,8 @@ func TestCopyFileWithProgressKeepsFinalPathUntouchedUntilPartialRenameForEdgeNam
 					if finalPath != targetPath {
 						t.Fatalf("rename final path = %q, want %q", finalPath, targetPath)
 					}
-					content, err := os.ReadFile(targetPath)
-					if err != nil && !os.IsNotExist(err) {
-						t.Fatalf("read target before rename: %v", err)
-					}
-					if err == nil && string(content) != "old payload" {
-						t.Fatalf("final path changed before rename: %q", content)
+					if content, err := os.ReadFile(targetPath); err != nil || string(content) != "old payload" {
+						t.Fatalf("final path changed before rename: %q (%v)", content, err)
 					}
 					if _, err := os.Stat(partialPath); err != nil {
 						t.Fatalf("partial path should exist before rename: %v", err)
@@ -520,9 +522,7 @@ func TestCopyFileWithProgressKeepsFinalPathUntouchedUntilPartialRenameForEdgeNam
 				func(protocol.Event) {},
 				time.Now,
 			)
-			cleanup := newTransferCleanupTracker(func(targetPath string) {
-				_ = os.Remove(targetPath)
-			})
+			cleanup := newTransferCleanupTracker(os.Remove)
 
 			if err := copyFileWithProgress(
 				context.Background(),
@@ -534,7 +534,7 @@ func TestCopyFileWithProgressKeepsFinalPathUntouchedUntilPartialRenameForEdgeNam
 				newTransferPauseController(),
 				transferMetadataOptions{preserveMtime: true},
 				sourceInfo,
-				true,
+				replaced,
 				cleanup,
 				reporter,
 			); err != nil {
@@ -555,6 +555,30 @@ func TestCopyFileWithProgressKeepsFinalPathUntouchedUntilPartialRenameForEdgeNam
 				t.Fatalf("expected partial file to be removed, stat err=%v", err)
 			}
 		})
+	}
+}
+
+func TestTransferPaceFollowsTheConnection(t *testing.T) {
+	pace := newTransferPace()
+	steps := func(elapsed time.Duration, times int) int {
+		for range times {
+			pace.took(elapsed)
+		}
+		return len(pace.next())
+	}
+	if got := len(pace.next()); got != transferSmallestStep {
+		t.Errorf("starts at %d", got)
+	}
+	// 멀지만 빠른 서버(왕복 0.6초)는 크게 옮겨야 빠르다.
+	if got := steps(600*time.Millisecond, 10); got != transferLargestStep {
+		t.Errorf("a distant server settles at %d", got)
+	}
+	if got := steps(1500*time.Millisecond, 10); got != transferLargestStep {
+		t.Errorf("a comfortable pace changed to %d", got)
+	}
+	// 느린 연결은 작게 옮겨야 진행률이 움직인다.
+	if got := steps(8*time.Second, 10); got != transferSmallestStep {
+		t.Errorf("a slow connection settles at %d", got)
 	}
 }
 
@@ -879,6 +903,18 @@ func (accessor fakeFilesystemAccessor) Rename(string, string) error {
 	return accessor.renameErr
 }
 
+func (accessor fakeFilesystemAccessor) Replace(string, string) error {
+	return accessor.renameErr
+}
+
+func (accessor fakeFilesystemAccessor) Lstat(targetPath string) (os.FileInfo, error) {
+	return accessor.Stat(targetPath)
+}
+
+func (accessor fakeFilesystemAccessor) Chown(string, int, int) error {
+	return nil
+}
+
 func (accessor fakeFilesystemAccessor) Chtimes(string, time.Time, time.Time) error {
 	return accessor.chtimeErr
 }
@@ -892,11 +928,11 @@ type recordingFilesystemAccessor struct {
 	beforeRename func(oldPath string, newPath string)
 }
 
-func (accessor recordingFilesystemAccessor) Rename(oldPath string, newPath string) error {
+func (accessor recordingFilesystemAccessor) Replace(oldPath string, newPath string) error {
 	if accessor.beforeRename != nil {
 		accessor.beforeRename(oldPath, newPath)
 	}
-	return accessor.localFilesystemAccessor.Rename(oldPath, newPath)
+	return accessor.localFilesystemAccessor.Replace(oldPath, newPath)
 }
 
 type fakeFileInfo struct {
