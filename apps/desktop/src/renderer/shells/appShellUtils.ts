@@ -16,7 +16,7 @@ export function findHost(hosts: HostRecord[], hostId: string | null): HostRecord
 
 /**
  * 요청 창이 보일 것 — 묻는 호스트의 이름과 저장된 비밀값. 점프 홉에서 막혔으면 대상이 아니라 그 점프 호스트다
- * (promptHostId).
+ * (promptHostId). 다시 할 일에 딸린 것(세션 id·미리 받은 비밀값 등)은 창이 쓰지 않으므로 넘기지 않는다.
  */
 export function credentialRetryDialogRequest(
   hosts: HostRecord[],
@@ -38,7 +38,15 @@ export function credentialRetryDialogRequest(
     return null;
   }
   return {
-    ...pending,
+    requestId: pending.requestId,
+    hostId: pending.hostId,
+    source: pending.source,
+    authType: pending.authType,
+    message: pending.message,
+    initialUsername: pending.initialUsername,
+    vncFailure: pending.vncFailure,
+    rdpFailure: pending.rdpFailure,
+    initialDomain: pending.initialDomain,
     hostLabel: host.label,
     hasStoredSecret: Boolean(host.secretRef),
     secretRef: host.secretRef ?? null,

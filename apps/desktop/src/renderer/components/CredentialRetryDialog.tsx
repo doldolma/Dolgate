@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import type { RdpCredentialFailure, SshCertificateInfo, VncCredentialFailure } from "@shared";
 import type { CredentialRetryInput } from "../store/types";
 import { vncFailureAsksAccount } from "../store/utils";
@@ -40,6 +40,8 @@ function shouldHideRetryMessageForCertificate(
 }
 
 export interface CredentialRetryDialogRequest {
+  /** 요청의 표식. 같은 호스트를 같은 말로 다시 물어도 새 요청이다. */
+  requestId?: string;
   hostId: string;
   hostLabel: string;
   /** 머리말만 가른다 — SFTP 가 아니면 모두 SSH 접속이다(포트 포워딩·컨테이너·VNC 터널도). */
@@ -88,7 +90,8 @@ export function CredentialRetryDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  // 새 요청이면 칸을 처음 값으로 되돌린다. 화면에 그리기 전에 한다 — 그린 뒤에 하면 그사이 친 것이 지워진다.
+  useLayoutEffect(() => {
     setUsername(request?.initialUsername ?? "");
     setPassword("");
     setDomain(request?.initialDomain ?? "");

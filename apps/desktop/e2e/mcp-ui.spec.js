@@ -17,17 +17,17 @@ const {
 } = require("./helpers");
 
 /**
- * MCP 화면을 **앱을 띄워** 확인한다. MCP 는 macOS·Linux 에서 켜지지만 이 시험은 맥 개발 빌드에서만 돈다 —
+ * MCP 화면을 **앱을 띄워** 확인한다. MCP 는 macOS·Linux·Windows 에서 켜지지만 이 시험은 맥 개발 빌드에서만 돈다 —
  * Linux 화면은 렌더러만 Linux 로 보이게 해서 본다(진짜 Linux 의 식별·소켓은 여기서 보지 않는다).
  *
  * 바깥 에이전트는 진짜 브리지(.tmp/mcp/dolgate-mcp)를 이 테스트 프로세스가 띄워 흉내 낸다. 브리지의 부모가 서명된
  * node 라 Dolgate 에는 "처음 보는 프로그램" 으로 보인다. SSH 는 브리지 테스트용 서버(사용자 test, 비밀번호 fixture,
  * 명령을 그대로 돌려준다)를 쓴다.
  *
- * 승인 창은 네이티브라 찍을 수 없다 — 메인의 dialog.showMessageBox 를 바꿔 끼워 무엇을 물었는지 남기고 답한다.
- * 알림도 같은 방식으로 "보냈다" 와 "OS 가 보여 줬다(show 이벤트)·실패했다" 를 따로 남긴다.
+ * 스모크(test:desktop:smoke)는 패키지 앱을 띄우므로 이 파일을 건너뛴다. 앱은 스모크 패키징이 남긴 .vite/build 를 쓴다:
+ *   node scripts/build-mcp.cjs && npm run ensure:smoke-package && npx playwright test e2e/mcp-ui.spec.js
  *
- * DOLGATE_MCP_SCREENS_DIR 를 주면 탭과 제목 표시줄 표시를 라이트·다크로 찍어 둔다.
+ * DOLGATE_MCP_SCREENS_DIR 를 주면 요청 창과 탭을 라이트·다크로 찍어 둔다.
  */
 const desktopRoot = path.resolve(__dirname, "..");
 const bridge = path.join(desktopRoot, ".tmp", "mcp", "dolgate-mcp");
@@ -129,44 +129,6 @@ async function boot({
     await app.close();
     await removeFixtureDir(userDataDir);
   });
-  // 네이티브 창·알림을 바꿔 끼운다. focused: 창이 앞에 있다고 볼지(null 이면 실제 값).
-  await app.evaluate(({ dialog, Notification, BrowserWindow }) => {
-    const record = { dialogs: [], notices: [], response: 0, focused: null };
-    globalThis.__mcpE2E = record;
-    dialog.showMessageBox = async (...args) => {
-      const options = args.length > 1 ? args[1] : args[0];
-      record.dialogs.push({
-        message: options.message,
-        detail: options.detail,
-        buttons: options.buttons,
-      });
-      return { response: record.response, checkboxChecked: false };
-    };
-    const focused = BrowserWindow.getFocusedWindow;
-    BrowserWindow.getFocusedWindow = () =>
-      record.focused === null
-        ? focused.call(BrowserWindow)
-        : record.focused
-          ? BrowserWindow.getAllWindows()[0]
-          : null;
-    const show = Notification.prototype.show;
-    Notification.prototype.show = function () {
-      const notice = {
-        title: this.title,
-        body: this.body,
-        shown: false,
-        failed: null,
-      };
-      record.notices.push(notice);
-      this.on("show", () => {
-        notice.shown = true;
-      });
-      this.on("failed", (_event, error) => {
-        notice.failed = String(error);
-      });
-      return show.call(this);
-    };
-  });
   const page = await app.firstWindow();
   await expect(
     page.getByRole("button", { name: "New Host", exact: true }),
@@ -178,22 +140,7 @@ async function boot({
     window.dolssh.settings.mcp({ type: "read" }),
   );
   const socket = mcp.bridge.args[1];
-  const record = () => app.evaluate(() => globalThis.__mcpE2E);
-  const configure = (values) =>
-    app.evaluate(
-      (_electron, next) => Object.assign(globalThis.__mcpE2E, next),
-      values,
-    );
-  // 승인 창은 창이 앞으로 올 때 묻는다 — 그 이벤트를 다시 일으킨다.
-  const focus = () =>
-    app.evaluate(({ app: electronApp, BrowserWindow }) =>
-      electronApp.emit(
-        "browser-window-focus",
-        {},
-        BrowserWindow.getAllWindows()[0],
-      ),
-    );
-  return { app, page, socket, record, configure, focus };
+  return { app, page, socket };
 }
 
 /**
@@ -266,6 +213,16 @@ function startAgent(socket, launcher = []) {
       const reply = await request("tools/call", { name, arguments: args });
       return JSON.parse(reply.result.content[0].text);
     },
+    /** 명령을 돌려 끝난 결과를 받는다. 오래 걸리면 "진행 중" 이 먼저 오므로, 에이전트가 하는 대로 다시 묻는다. */
+    async run(hostId, command) {
+      const requestId = randomUUID();
+      let reply = await this.tool("run_command", { hostId, requestId, command });
+      while (reply.retryAfterMs) {
+        await new Promise((resolve) => setTimeout(resolve, reply.retryAfterMs));
+        reply = await this.tool("get_operation", { requestId });
+      }
+      return reply;
+    },
   };
 }
 
@@ -290,35 +247,28 @@ async function createFixtureHost(page, port, label) {
   );
 }
 
-/** 처음 보는 프로그램(이 테스트의 node)을 승인 창에서 허용한다. */
-async function approveAgent(socket, configure, record) {
-  await configure({ focused: true, response: 2 });
-  const agent = startAgent(socket);
-  await agent.init();
-  expect((await agent.tool("get_status")).reason).toBe("approval_required");
-  await expect
-    .poll(async () => (await record()).dialogs.length)
-    .toBeGreaterThan(0);
-  await expect
-    .poll(async () => (await agent.tool("get_status")).ready)
-    .toBe(true);
-  await configure({ focused: null, response: 0 });
-  return agent;
+/** 사람에게 묻는 작은 창(요청 창)이 뜨기를 기다린다. act 가 그 창을 부른다. */
+async function askedBy(app, act) {
+  const [request] = await Promise.all([app.waitForEvent("window"), act()]);
+  await request.waitForLoadState("domcontentloaded");
+  return request;
 }
 
-/** 제목 표시줄의 새 탭(+)에서 로컬 터미널을 연다. */
-async function openTerminal(page) {
-  await page.getByRole("button", { name: "새 탭", exact: true }).click();
-  await page.getByRole("option", { name: /^로컬 터미널/ }).click();
-  await expect(
-    page.getByRole("button", { name: /세션 종료$/ }).first(),
-  ).toBeVisible();
+/** 홈의 MCP 화면을 연다. 터미널 탭을 보고 있었으면 홈으로 돌아온다. */
+async function openMcp(page) {
+  await page.getByRole("button", { name: "Home", exact: true }).click();
+  await page.getByRole("button", { name: /^MCP/ }).first().click();
+  await expect(page.getByText("MCP 서버", { exact: true })).toBeVisible();
 }
 
-/** 제목 표시줄(창 위 띠)만 찍는다. */
-async function titleBar(page, name) {
-  const width = await page.evaluate(() => window.innerWidth);
-  await shot(page, name, { clip: { x: 0, y: 0, width, height: 46 } });
+/** "에이전트 허용" 카드(화면을 감싼 section 이 아니라 안쪽 것). 옆의 "에이전트 연결" 카드에도 같은 이름이 나온다. */
+function agentsCard(page) {
+  return page
+    .locator("section")
+    .filter({
+      has: page.getByRole("heading", { name: "에이전트 허용", exact: true }),
+    })
+    .last();
 }
 
 /** 설정에 테마를 쓰고 창을 다시 읽는다(화면은 시작할 때 설정을 읽는다). */
@@ -343,96 +293,78 @@ test.describe("MCP 화면", () => {
   );
   test.afterEach(drainCleanups);
 
-  test("비밀번호를 기다리면 터미널에서도 제목 표시줄에 뜨고, 누르면 그 호스트의 활동에서 입력받는다", async () => {
+  test("처음 보는 에이전트를 요청 창에서 허용하면, 명령은 앱의 접속 화면으로 붙어 실행되고 활동에 남는다", async () => {
     test.setTimeout(240_000);
     const server = await startFixtureServer();
-    const { app, page, socket, record, configure } = await boot({
+    const { app, page, socket } = await boot({
       knownHosts: [trustedFixture(server)],
     });
     const hostId = await createFixtureHost(page, server.port, "mcp-fixture");
-    const agent = await approveAgent(socket, configure, record);
+    const askHostId = await createFixtureHost(page, server.port, "mcp-ask");
+    const agent = startAgent(socket);
+    await agent.init();
 
-    await openTerminal(page);
-    const call = agent.tool("run_command", {
-      hostId,
-      requestId: randomUUID(),
-      command: "uname -a",
+    const request = await askedBy(app, async () => {
+      expect((await agent.tool("get_status")).reason).toBe("approval_required");
     });
-    const chip = page.getByRole("button", { name: "MCP 확인 필요 1건" });
-    await expect(chip).toBeVisible({ timeout: 30_000 });
-    // 툴팁은 브라우저 기본(title)이다 — 앱 툴팁은 창 맨 위에서 잘린다.
-    await expect(chip).toHaveAttribute("title", "MCP 확인 필요 1건");
-    // 터미널 탭을 보는 중이다.
     await expect(
-      page.getByRole("button", { name: "Terminal 세션 종료" }),
+      request.getByRole("heading", { name: "외부 에이전트 접근 요청" }),
     ).toBeVisible();
-    await titleBar(page, "titlebar-chip-light");
-    await shot(page, "terminal-with-chip-light");
-    // 앞에 창이 있으니 OS 알림은 보내지 않았다.
-    expect((await record()).notices).toEqual([]);
+    await expect(
+      request.getByText(/이\(가\) Dolgate를 쓰려고 합니다\./),
+    ).toBeVisible();
+    await shot(request, "approval-light");
+    await request.getByRole("button", { name: "허용", exact: true }).click();
+    await expect.poll(() => app.windows().length).toBe(1);
+    expect((await agent.tool("get_status")).ready).toBe(true);
 
-    await chip.click();
-    const password = page.getByLabel(/이번 연결에만 사용할 비밀번호/);
-    await expect(password).toBeVisible();
-    // 그 작업의 입력칸으로 커서가 간다.
-    await expect(password).toBeFocused();
-    await expect(
-      page
-        .locator("button[aria-pressed=true]")
-        .filter({ hasText: "mcp-fixture" }),
-    ).toBeVisible();
-    await shot(page, "activity-waiting-light");
-    await password.fill("fixture");
-    await page.getByRole("button", { name: "연결", exact: true }).click();
-    console.log(
-      "[mcp-e2e] first run_command reply",
-      JSON.stringify(await call),
-    );
-    await expect(page.getByText("$ uname -a")).toBeVisible({ timeout: 30_000 });
+    // 저장된 비밀번호가 없다. 사람이 접속할 때와 같은 화면이 새 탭으로 열려 묻는다.
+    const call = agent.run(hostId, "uname -a");
+    const login = page.getByRole("dialog", {
+      name: "mcp-fixture 인증 정보를 다시 확인해 주세요.",
+    });
+    // 창은 뜬 직후에 칸을 처음 값으로 되돌린다. 계정이 채워진 뒤에 넣어야 지워지지 않는다.
+    await expect(login.getByLabel("Username")).toHaveValue("test", {
+      timeout: 30_000,
+    });
+    await shot(page, "connect-light");
+    await login.getByLabel("Password").fill("fixture");
+    await login.getByRole("button", { name: "다시 시도", exact: true }).click();
     // 테스트 서버는 받은 exec 줄을 그대로 돌려준다(ssh-core 가 sh -lc 로 감싼다).
+    expect(await call).toMatchObject({
+      state: "succeeded",
+      exitCode: 0,
+      stdout: "sh -lc 'uname -a'",
+    });
+
+    // 끝난 작업은 한 줄로 접혀 있고, 누르면 출력이 나온다.
+    await openMcp(page);
+    await page.getByRole("tab", { name: "활동" }).click();
+    const row = page.getByRole("button", { name: /\$ uname -a/ });
+    await expect(row).toContainText("완료");
+    await row.click();
     await expect(
       page.locator("pre").filter({ hasText: "sh -lc 'uname -a'" }),
-    ).toBeVisible({ timeout: 30_000 });
-    await expect(chip).toBeHidden();
+    ).toBeVisible();
     await expect(page.getByText("종료 코드 0")).toBeVisible();
     await shot(page, "activity-light");
 
-    // 다크 테마에서 같은 흐름. 다른 호스트는 연결을 새로 열어 비밀번호를 다시 묻는다.
-    await setTheme(page, "dark");
-    const second = await createFixtureHost(page, server.port, "mcp-fixture-2");
-    await openTerminal(page);
-    // 전체화면이면 제목 표시줄이 숨는다(macOS 는 다시 부를 수도 없다) — 창이 앞에 있어도 OS 알림을 보낸다.
-    // 진짜 전체화면은 새 데스크톱 공간을 만들어 띄운 화면을 흔들므로 그 값만 바꿔 끼운다.
-    await configure({ focused: true });
-    await app.evaluate(({ BrowserWindow }) => {
-      BrowserWindow.getAllWindows()[0].isFullScreen = () => true;
+    // 매번 확인으로 정한 호스트는 연결할 때마다 요청 창이 묻는다.
+    await page.getByRole("tab", { name: "호스트 권한" }).click();
+    await page
+      .getByRole("radiogroup", { name: "mcp-ask" })
+      .getByRole("radio", { name: "매번 확인" })
+      .click();
+    let waiting;
+    const confirm = await askedBy(app, async () => {
+      waiting = agent.run(askHostId, "hostname").catch(() => undefined);
     });
-    void agent.tool("run_command", {
-      hostId: second,
-      requestId: randomUUID(),
-      command: "hostname",
-    });
-    await expect(chip).toBeVisible({ timeout: 30_000 });
-    await expect
-      .poll(async () => (await record()).notices.map((notice) => notice.body))
-      .toContain("mcp-fixture-2: 비밀번호 필요. Dolgate에서 확인하세요.");
-    console.log(
-      "[mcp-e2e] fullscreen auth notification",
-      JSON.stringify((await record()).notices),
-    );
-    await app.evaluate(({ BrowserWindow }) => {
-      delete BrowserWindow.getAllWindows()[0].isFullScreen;
-    });
-    await configure({ focused: null });
-    await titleBar(page, "titlebar-chip-dark");
-    // 키보드 초점이 다크 제목 표시줄에서도 보인다(브라우저 기본 테두리).
-    await page.keyboard.press("Shift");
-    await chip.focus();
-    await titleBar(page, "titlebar-chip-focus-dark");
+    await expect(confirm.getByText("mcp-ask에 연결할까요?")).toBeVisible();
+    await shot(confirm, "confirm-light");
+    await expect(page.getByRole("tab", { name: /확인 대기 1/ })).toBeVisible();
+    await shot(page, "hosts-light");
 
-    // MCP 를 끄면 진행 중인 작업 수를 보여 주고 확인한 뒤에만 끈다.
-    await chip.click();
-    await shot(page, "activity-waiting-dark");
+    // 진행 중인 작업이 있으면 MCP 를 끌 때 몇 개인지 보여 주고, 확인한 뒤에만 끈다. 묻던 창도 거둔다.
     // Electron 은 window.confirm 을 스스로 띄워 Playwright 가 답할 수 없다 — 바꿔 끼워 묻는 말과 답을 정한다.
     await page.evaluate(() => {
       window.__mcpConfirms = [];
@@ -443,23 +375,25 @@ test.describe("MCP 화면", () => {
       };
     });
     const confirms = () => page.evaluate(() => window.__mcpConfirms);
-    const toggle = page.getByRole("switch", { name: /MCP/ });
-    await toggle.click();
+    const off = page.getByRole("button", { name: "끄기", exact: true });
+    await off.click();
     await expect.poll(async () => (await confirms()).length).toBe(1);
     expect((await confirms())[0]).toContain("진행 중인 작업 1개");
-    await expect(toggle).toHaveAttribute("aria-checked", "true");
+    await expect(page.getByText("켜짐", { exact: true })).toBeVisible();
     await page.evaluate(() => {
       window.__mcpConfirm = true;
     });
-    await toggle.click();
-    await expect(toggle).toHaveAttribute("aria-checked", "false");
-    await expect(chip).toBeHidden();
+    await off.click();
+    await expect(page.getByText("꺼짐", { exact: true })).toBeVisible();
+    await expect.poll(() => app.windows().length).toBe(1);
+    await waiting;
+    expect((await agent.tool("get_status")).reason).toBe("mcp_disabled");
   });
 
-  test("에이전트·연결 설정 탭과 지난 실행의 승인 대기, Claude 보조 프로그램 사본의 승인 요청", async () => {
+  test("에이전트 허용 목록은 지난 기록을 상태별로 보이고, 자리를 옮긴 Claude 보조 프로그램은 다시 묻는다", async () => {
     test.setTimeout(180_000);
     const old = new Date(Date.now() - 3_600_000).toISOString();
-    const { page, socket, record, configure, focus } = await boot({
+    const { app, page, socket } = await boot({
       agents: [
         {
           key: "2DC432GLL2/codex",
@@ -484,110 +418,77 @@ test.describe("MCP 화면", () => {
         },
       ],
     });
-    // 지난 실행의 승인 대기는 팝업 없이 배지·제목 표시줄로만 알린다.
-    const chip = page.getByRole("button", { name: "MCP 확인 필요 1건" });
-    await expect(chip).toBeVisible({ timeout: 30_000 });
-    expect((await record()).dialogs).toEqual([]);
-    await chip.click();
+    await openMcp(page);
+    const agents = agentsCard(page);
+    const listed = (name) =>
+      agents.locator("summary").filter({ hasText: name });
+    // 지난 실행의 허용 대기는 요청 창으로 다시 묻지 않는다. 목록과 탭의 배지로만 보인다.
+    await expect(page.getByRole("tab", { name: /허용 대기 1/ })).toBeVisible();
     await expect(
-      page.getByRole("tab", {
-        name: "에이전트 (승인 대기 1건)",
-        selected: true,
-      }),
+      agents.getByText("/Applications/Example.app/Contents/MacOS/Example"),
     ).toBeVisible();
-    await expect(
-      page.getByText("/Applications/Example.app/Contents/MacOS/Example"),
-    ).toBeVisible();
-    await shot(page, "agents-light", { fullPage: true });
+    await expect(listed("Codex")).toContainText("자동 허용");
+    await expect(listed("Claude Code")).toContainText("차단됨");
+    expect(app.windows()).toHaveLength(1);
+    await shot(page, "agents-light");
 
-    // 다른 위치로 옮긴 Claude 보조 프로그램(서명은 유효하다)으로 브리지를 띄운다 — 자동 허용되지 않고 승인을 묻는다.
+    // 다른 위치로 옮긴 Claude 보조 프로그램(서명은 유효하다)으로 브리지를 띄운다 — 자동 허용되지 않고 허용을 묻는다.
     if (fs.existsSync(claudeHelper)) {
       const dir = await mkdtemp(path.join(os.tmpdir(), "dolgate-disclaimer-"));
       trackCleanup(() => removeFixtureDir(dir));
       const copy = path.join(dir, "disclaimer");
       await fsp.copyFile(claudeHelper, copy);
       await fsp.chmod(copy, 0o755);
-      // 창이 앞에 없는 것으로 두어 알림 경로를 탄다.
-      await configure({ focused: false, response: 0 });
       const helper = startAgent(socket, [copy, "--pgroup", "--"]);
       await helper.init();
-      const status = await helper.tool("get_status");
-      expect(status.reason).toBe("approval_required");
-      await expect
-        .poll(async () => (await record()).notices.length)
-        .toBeGreaterThan(0);
-      // OS 가 보여 줬는지(show) 실패했는지(failed)는 따로 남긴다 — 알림 권한이 없으면 실패한다.
-      await expect
-        .poll(
-          async () => {
-            const [notice] = (await record()).notices;
-            return notice.shown || notice.failed !== null;
-          },
-          { timeout: 10_000 },
-        )
-        .toBe(true)
-        .catch(() => undefined);
-      const notices = (await record()).notices;
-      console.log("[mcp-e2e] approval notification", JSON.stringify(notices));
-      expect(notices[0].body).toBe(
-        "Claude Desktop (확인되지 않은 위치)의 접근 요청을 Dolgate에서 확인하세요.",
-      );
-      // 앞으로 가져오면 승인 창으로 묻는다. "나중에" 를 고르면 이번 실행 동안은 다시 묻지 않는다.
-      await configure({ focused: true, response: 0 });
-      await focus();
-      await expect
-        .poll(async () => (await record()).dialogs.length)
-        .toBeGreaterThan(0);
-      const dialog = (await record()).dialogs[0];
-      expect(dialog.message).toBe(
-        "Claude Desktop (확인되지 않은 위치)이(가) Dolgate를 쓰려고 합니다.",
-      );
-      // 서명 칸에는 Dolgate 의 내부 표시(/unrecognized-path)를 붙이지 않는다.
-      expect(dialog.detail).toContain("서명: Q6L2SF6YDW/disclaimer\n");
-      expect(dialog.detail).not.toContain("unrecognized-path");
-      expect(dialog.detail).toContain("허용은 이 실행 파일에만 적용됩니다.");
-      expect(dialog.detail).toContain(
-        "실행 파일: " + (await fsp.realpath(copy)),
-      );
-      expect(dialog.buttons).toEqual(["나중에", "차단", "허용"]);
+      const request = await askedBy(app, async () => {
+        expect((await helper.tool("get_status")).reason).toBe(
+          "approval_required",
+        );
+      });
       await expect(
-        page.getByRole("button", { name: "MCP 확인 필요 2건" }),
+        request.getByText(
+          "Claude Desktop (확인되지 않은 위치)이(가) Dolgate를 쓰려고 합니다.",
+        ),
       ).toBeVisible();
-      await expect(page.getByText("확인되지 않은 위치").first()).toBeVisible();
-      // "나중에" 뒤에는 다시 요청해도 이번 실행 동안 묻지 않는다.
+      // 서명 칸에는 Dolgate 의 내부 표시(/unrecognized-path)를 붙이지 않는다.
+      await expect(
+        request.getByText("Q6L2SF6YDW/disclaimer", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        request.getByText(/허용은 이 실행 파일에만 적용됩니다\./),
+      ).toBeVisible();
+      await expect(
+        request.getByText(await fsp.realpath(copy)),
+      ).toBeVisible();
+      await shot(request, "approval-moved-light");
+
+      // "나중에" 를 고르면 이번 실행 동안은 다시 묻지 않는다. 목록에서 정할 수 있다.
+      await request.getByRole("button", { name: "나중에", exact: true }).click();
+      await expect.poll(() => app.windows().length).toBe(1);
       expect((await helper.tool("get_status")).reason).toBe(
         "approval_required",
       );
-      await focus();
       await page.waitForTimeout(500);
-      expect((await record()).dialogs).toHaveLength(1);
-      test.info().annotations.push({
-        type: "notification",
-        description: JSON.stringify(notices),
-      });
+      expect(app.windows()).toHaveLength(1);
+      await expect(page.getByRole("tab", { name: /허용 대기 2/ })).toBeVisible();
+      await expect(agents.getByText(/확인되지 않은 위치/).first()).toBeVisible();
     }
 
-    await page.getByRole("tab", { name: "연결 설정" }).click();
-    await expect(page.getByText("지원 기능")).toBeVisible();
-    await page.getByRole("button", { name: "TOML" }).click();
+    await page.getByRole("button", { name: /직접 설정/ }).click();
+    await page.getByRole("button", { name: "TOML", exact: true }).click();
     await expect(page.getByText(/# BEGIN Dolgate managed MCP/)).toBeVisible();
     await shot(page, "setup-light", { fullPage: true });
 
     await setTheme(page, "dark");
-    // 다시 읽으면 홈으로 돌아간다. 사이드바 MCP 배지도 확인이 필요한 수를 센다.
-    await page.getByRole("button", { name: /^MCP \(확인 필요 \d\)$/ }).click();
-    await page.getByRole("tab", { name: "연결 설정" }).click();
-    await expect(page.getByText("지원 기능")).toBeVisible();
-    await shot(page, "setup-dark", { fullPage: true });
-    await page.getByRole("tab", { name: /^에이전트/ }).click();
+    await openMcp(page);
+    await expect(agents).toBeVisible();
     await shot(page, "agents-dark", { fullPage: true });
-    await page.getByRole("tab", { name: "활동" }).click();
-    await shot(page, "activity-empty-dark");
   });
 
-  // 메인은 이 맥 그대로 두고 렌더러만 Linux 로 본다 — Linux 기록(경로 키)이 어떻게 보이는지, 실험적 표시와
-  // Linux 안내가 두 테마에서 어떻게 보이는지 확인한다. 진짜 Linux 동작(식별·소켓)은 여기서 보지 않는다.
-  test("Linux 화면: 제목 옆 실험적 표시, 에이전트 탭의 Linux 안내와 서명 칸 없는 경로 기록", async () => {
+  // 메인은 이 맥 그대로 두고 렌더러만 Linux 로 본다 — Linux 기록(경로 키)이 어떻게 보이는지, Linux 안내가 두
+  // 테마에서 어떻게 보이는지 확인한다. 진짜 Linux 동작(식별·소켓)은 여기서 보지 않는다.
+  test("Linux 화면: 프로그램마다 한 번 묻는다고 알리고, 서명 없이 실행 경로로 보인다", async () => {
     test.setTimeout(120_000);
     const old = new Date(Date.now() - 3_600_000).toISOString();
     const { app, page } = await boot({
@@ -616,50 +517,28 @@ test.describe("MCP 화면", () => {
       ],
     });
     await pretendLinux(app, page);
-    const chip = page.getByRole("button", { name: "MCP 확인 필요 1건" });
-    await expect(chip).toBeVisible({ timeout: 30_000 });
-    await chip.click();
+    await openMcp(page);
+    const agents = agentsCard(page);
     await expect(
-      page.getByRole("tab", {
-        name: "에이전트 (승인 대기 1건)",
-        selected: true,
-      }),
-    ).toBeVisible();
-    const header = page.getByRole("heading", { name: "MCP", exact: true });
-    await expect(header).toBeVisible();
-    await expect(page.getByText("실험적", { exact: true })).toBeVisible();
-    await expect(
-      page.getByText(
+      agents.getByText(
         "Linux에서는 서명을 확인할 수 없어, 프로그램마다 처음 연결할 때 한 번 승인합니다.",
       ),
     ).toBeVisible();
     // 경로 키는 이름으로 보이고, 서명 칸이 없다(내부 키 linux:… 도 보이지 않는다).
-    await expect(page.getByText("Claude Code", { exact: true })).toBeVisible();
-    await expect(page.getByText("Codex", { exact: true })).toBeVisible();
-    await expect(page.getByText("python3.12", { exact: true })).toBeVisible();
-    await expect(page.getByText("서명", { exact: true })).toHaveCount(0);
-    await expect(page.getByText(/^linux:/)).toHaveCount(0);
+    for (const name of ["Claude Code", "Codex", "python3.12"]) {
+      await expect(agents.getByText(name, { exact: true })).toBeVisible();
+    }
+    await expect(agents.getByText("서명", { exact: true })).toHaveCount(0);
+    await expect(agents.getByText(/linux:/)).toHaveCount(0);
     await expect(
-      page.getByText("/home/me/.local/share/claude/versions/2.1.353"),
+      agents.getByText("/home/me/.local/share/claude/versions/2.1.353"),
     ).toBeVisible();
     await shot(page, "linux-agents-light", { fullPage: true });
-    const headerBox = async () => {
-      const box = await header.boundingBox();
-      return {
-        x: 0,
-        y: Math.max(0, box.y - 16),
-        width: Math.min(900, await page.evaluate(() => window.innerWidth)),
-        height: box.height + 32,
-      };
-    };
-    await shot(page, "linux-header-light", { clip: await headerBox() });
 
+    // 다시 읽어도 렌더러는 Linux 다.
     await setTheme(page, "dark");
-    // 다시 읽어도 렌더러는 Linux 다. 승인 대기로 다시 간다.
-    await page.getByRole("button", { name: "MCP 확인 필요 1건" }).click();
-    await expect(page.getByText("실험적", { exact: true })).toBeVisible();
-    await expect(page.getByText(/^Linux에서는 서명을/)).toBeVisible();
+    await openMcp(page);
+    await expect(agents.getByText(/^Linux에서는 서명을/)).toBeVisible();
     await shot(page, "linux-agents-dark", { fullPage: true });
-    await shot(page, "linux-header-dark", { clip: await headerBox() });
   });
 });

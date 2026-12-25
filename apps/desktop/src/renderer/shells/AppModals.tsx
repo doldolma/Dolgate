@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import type { HostRecord } from '@shared';
 import { AwsSftpConfigRetryDialog } from '../components/AwsSftpConfigRetryDialog';
 import { CredentialRetryDialog } from '../components/CredentialRetryDialog';
@@ -14,6 +15,18 @@ import { JoinTeamDialogHost } from '../components/teams/JoinTeamDialogHost';
 import type { useAppModalViewModel, useAppSettingsViewModel } from '../view-models/appViewModels';
 import { credentialRetryDialogRequest, findHost } from './appShellUtils';
 import { useTranslation } from 'react-i18next';
+
+/**
+ * 내용이 그대로면 앞서 준 요청을 그대로 준다.
+ *
+ * 요청 창들은 새 요청을 받으면 칸을 비운다. 그릴 때마다 요청을 새로 만들어 넘기면, 로그가 한 줄 늘거나 동기화가 한 번 돌 때마다
+ * 치던 비밀번호가 지워진다.
+ */
+function useSameRequest<T extends object | null>(request: T): T {
+  const content = JSON.stringify(request);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(() => request, [content]);
+}
 
 interface AppModalsProps {
   hosts: HostRecord[];
@@ -53,6 +66,28 @@ export function AppModals({
   onRequestLogin,
 }: AppModalsProps) {
   const { t: translate } = useTranslation();
+  const { pendingAwsSftpConfigRetry, pendingMissingUsernamePrompt } =
+    modalViewModel;
+  const credentialRetry = useSameRequest(
+    credentialRetryDialogRequest(hosts, modalViewModel.pendingCredentialRetry),
+  );
+  const awsSftpConfigRetry = useSameRequest(
+    pendingAwsSftpConfigRetry && {
+      hostLabel:
+        findHost(hosts, pendingAwsSftpConfigRetry.hostId)?.label ?? 'AWS Host',
+      message: pendingAwsSftpConfigRetry.message,
+      suggestedUsername: pendingAwsSftpConfigRetry.suggestedUsername,
+      suggestedPort: pendingAwsSftpConfigRetry.suggestedPort,
+    },
+  );
+  const missingUsername = useSameRequest(
+    pendingMissingUsernamePrompt && {
+      hostLabel:
+        findHost(hosts, pendingMissingUsernamePrompt.hostId)?.label ?? 'SSH Host',
+      source: pendingMissingUsernamePrompt.source,
+      teamHost: modalViewModel.pendingMissingUsernameTeamHost,
+    },
+  );
   return (
     <>
       {/* 포트 포워딩 편집기. 포트 화면과 세션 패널이 같은 한 벌을 여기서 나눠 쓴다. */}
@@ -68,40 +103,19 @@ export function AppModals({
       />
 
       <CredentialRetryDialog
-        request={credentialRetryDialogRequest(hosts, modalViewModel.pendingCredentialRetry)}
+        request={credentialRetry}
         onClose={modalViewModel.dismissPendingCredentialRetry}
         onSubmit={modalViewModel.submitCredentialRetry}
       />
 
       <AwsSftpConfigRetryDialog
-        request={
-          modalViewModel.pendingAwsSftpConfigRetry
-            ? {
-                hostLabel:
-                  findHost(hosts, modalViewModel.pendingAwsSftpConfigRetry.hostId)?.label ?? 'AWS Host',
-                message: modalViewModel.pendingAwsSftpConfigRetry.message,
-                suggestedUsername:
-                  modalViewModel.pendingAwsSftpConfigRetry.suggestedUsername,
-                suggestedPort:
-                  modalViewModel.pendingAwsSftpConfigRetry.suggestedPort,
-              }
-            : null
-        }
+        request={awsSftpConfigRetry}
         onClose={modalViewModel.dismissPendingAwsSftpConfigRetry}
         onSubmit={modalViewModel.submitAwsSftpConfigRetry}
       />
 
       <MissingUsernameDialog
-        request={
-          modalViewModel.pendingMissingUsernamePrompt
-            ? {
-                hostLabel:
-                  findHost(hosts, modalViewModel.pendingMissingUsernamePrompt.hostId)?.label ?? 'SSH Host',
-                source: modalViewModel.pendingMissingUsernamePrompt.source,
-                teamHost: modalViewModel.pendingMissingUsernameTeamHost,
-              }
-            : null
-        }
+        request={missingUsername}
         onClose={modalViewModel.dismissPendingMissingUsernamePrompt}
         onSubmit={modalViewModel.submitMissingUsernamePrompt}
       />

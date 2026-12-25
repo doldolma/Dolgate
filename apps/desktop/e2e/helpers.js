@@ -387,6 +387,15 @@ function fakeSshHost(sshd, overrides = {}) {
   };
 }
 
+/**
+ * 맥에서는 진짜 키체인을 쓰지 않는다.
+ *
+ * 시험용 앱은 만들 때마다 서명이 달라진다. 그대로 띄우면 맥이 키체인 접근을 허용할지 묻고, 사람이 답할 때까지
+ * 창이 뜨지 않아 모든 스펙이 시간 초과로 실패한다. 시험이 저장하는 비밀은 모두 가짜라 진짜 키체인이 필요 없다.
+ */
+const launchSwitches =
+  process.platform === "darwin" ? ["--use-mock-keychain"] : [];
+
 async function launchDesktop(env) {
   const e2eDefaultEnv = {
     DOLSSH_E2E_ALLOW_MULTI_INSTANCE:
@@ -412,14 +421,14 @@ async function launchDesktop(env) {
     });
     return electron.launch({
       executablePath: packagedLaunch.executablePath,
-      args: packagedLaunch.args,
+      args: [...launchSwitches, ...packagedLaunch.args],
       env: mergedEnv,
     });
   }
 
   return electron.launch({
     executablePath: electronPath,
-    args: [desktopMainPath],
+    args: [...launchSwitches, desktopMainPath],
     env: mergedEnv,
   });
 }

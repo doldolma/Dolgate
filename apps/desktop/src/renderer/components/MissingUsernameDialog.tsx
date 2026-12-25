@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { DialogBackdrop } from "./DialogBackdrop";
 import { Button, FieldGroup, Input, ModalBody, ModalFooter, ModalHeader, ModalShell, SectionLabel } from '../ui';
 import { useTranslation } from "react-i18next";
@@ -45,7 +45,8 @@ export function MissingUsernameDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  // 화면에 그리기 전에 되돌린다 — 그린 뒤에 하면 그사이 친 것이 지워진다.
+  useLayoutEffect(() => {
     setUsername("");
     setSubmitting(false);
     setError(null);

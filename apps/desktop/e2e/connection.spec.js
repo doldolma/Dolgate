@@ -74,6 +74,14 @@ test.describe("연결 화면", () => {
       .first();
   }
 
+  /** MCP 화면의 "에이전트 허용" 카드. 옆의 "에이전트 연결" 카드에도 같은 이름(Claude Desktop 등)이 나온다. */
+  function agentsCard(page, title) {
+    return page
+      .locator("section")
+      .filter({ has: page.getByRole("heading", { name: title, exact: true }) })
+      .last();
+  }
+
   test("MCP 한국어 다크 모드에서 Claude 헬퍼 권한을 표시한다", async () => {
     test.skip(process.platform !== "darwin");
     const page = await boot([
@@ -81,10 +89,10 @@ test.describe("연결 화면", () => {
     ], {theme:"dark",language:"ko"});
     await expect(page.locator("html")).toHaveAttribute("data-theme","dark");
     await page.getByRole("button", { name: "MCP", exact: true }).click();
-    await page.getByRole("switch", { name: /MCP/ }).click();
-    await page.getByRole("tab",{name:"에이전트"}).click();
-    await expect(page.getByText("자동 허용", {exact:true})).toBeVisible();
-    await expect(page.getByText("Claude Desktop", {exact:true})).toBeVisible();
+    await page.getByRole("button", { name: "켜기", exact: true }).click();
+    await expect(
+      agentsCard(page, "에이전트 허용").locator("summary").filter({ hasText: "Claude Desktop" }),
+    ).toContainText("자동 허용");
   });
 
   test("MCP 설정은 기본 비활성이고 켰다가 다시 끌 수 있다", async () => {
@@ -93,23 +101,24 @@ test.describe("연결 화면", () => {
       { key: "Q6L2SF6YDW/disclaimer", allowed: false, seen: new Date().toISOString() },
     ], {theme:"light",language:"en"});
     await page.getByRole("button", { name: "MCP", exact: true }).click();
-    const toggle = page.getByRole("switch", { name: /MCP/ });
-    await expect(toggle).toBeVisible();
-    await expect(toggle).not.toBeChecked();
-    await toggle.click();
-    await expect(toggle).toBeChecked();
-    await page.getByRole("tab",{name:"Agents"}).click();
-    await expect(page.getByText("Access history", {exact:true})).toBeVisible();
-    await expect(page.getByText("Blocked", {exact:true})).toBeVisible();
-    // 서명은 접힌 자세히 보기 없이 바로 보인다.
-    await expect(page.getByText("Q6L2SF6YDW/disclaimer", {exact:true})).toBeVisible();
-    await page.getByRole("button", {name:"Allow",exact:true}).click();
-    await expect(page.getByText("Allowed", {exact:true})).toBeVisible();
+    await expect(page.getByText("Off", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Turn on", exact: true }).click();
+    await expect(page.getByText("On", { exact: true })).toBeVisible();
+
+    const agents = agentsCard(page, "Agent access");
+    const helper = agents.locator("summary").filter({ hasText: "Claude Desktop" });
+    await expect(helper).toContainText("Blocked");
+    // 서명은 펼치지 않아도 이름 아래에 바로 보인다.
+    await expect(helper).toContainText("Q6L2SF6YDW/disclaimer");
+    await helper.click();
+    await agents.getByRole("button", { name: "Allow", exact: true }).click();
+    await expect(helper).toContainText("Allowed");
+
     const settings = await page.evaluate(() => window.dolssh.settings.mcp({ type: "read" }));
     expect(settings.enabled).toBe(true);
     expect(settings.issue).toBeUndefined();
-    await toggle.click();
-    await expect(toggle).not.toBeChecked();
+    await page.getByRole("button", { name: "Turn off", exact: true }).click();
+    await expect(page.getByText("Off", { exact: true })).toBeVisible();
   });
 
   /**
