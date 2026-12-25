@@ -8,7 +8,7 @@ const {
 module.exports = {
   appId: 'com.doldolma.dolgate',
   productName: 'Dolgate',
-  electronVersion: '44.7.0',
+  electronVersion: '44.13.3',
   artifactName: '${productName}-${version}-${os}-${arch}.${ext}',
   // dolgate: 로그인 콜백, dolgate-invite: 팀 초대 링크 페이지의 `앱 열기`(src/main/protocol-links.ts).
   protocols: [

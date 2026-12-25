@@ -144,7 +144,7 @@
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",
     "cross-env": "^7.0.3",
-    "electron": "44.7.0",
+    "electron": "44.13.3",
     "electron-builder": "^26.15.3",
     "jsdom": "^26.0.0",
     "react": "19.2.3",
