@@ -46,6 +46,9 @@ import {
 // 모바일 tsconfig 는 node 타입을 싣지 않는다. 쓰는 것만 적어 jest 로 받는다.
 interface ChildLike {
   kill(signal?: string): void;
+  once(event: 'exit', listener: () => void): void;
+  exitCode: number | null;
+  signalCode: string | null;
   stdout: {
     on(event: 'data', listener: (chunk: unknown) => void): void;
   } | null;
@@ -89,6 +92,7 @@ interface NodePath {
 
 const nodeProcess = jest.requireActual<{
   env: Record<string, string | undefined>;
+  platform: string;
 }>('process');
 const childProcess = jest.requireActual<NodeChildProcess>('child_process');
 const fs = jest.requireActual<NodeFs>('fs');
@@ -441,7 +445,10 @@ async function freePort(): Promise<number> {
       workDir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'dolgate-mobile-team-e2e-'),
       );
-      const binary = path.join(workDir, 'sync-api');
+      const binary = path.join(
+        workDir,
+        nodeProcess.platform === 'win32' ? 'sync-api.exe' : 'sync-api',
+      );
       childProcess.execFileSync('go', ['build', '-o', binary, './cmd/api'], {
         cwd: syncApiDir,
         stdio: 'pipe',
@@ -485,9 +492,17 @@ async function freePort(): Promise<number> {
       unreachable = false;
     });
 
-    afterAll(() => {
+    afterAll(async () => {
       globalThis.fetch = realFetch;
-      server?.kill('SIGTERM');
+      // 끝난 것을 보고 지운다 — 윈도우는 돌고 있는 실행 파일을 지우지 못한다.
+      const running = server;
+      if (running && running.exitCode === null && running.signalCode === null) {
+        const exited = new Promise<void>(resolve =>
+          running.once('exit', () => resolve()),
+        );
+        running.kill('SIGTERM');
+        await exited;
+      }
       if (workDir) {
         fs.rmSync(workDir, { recursive: true, force: true });
       }

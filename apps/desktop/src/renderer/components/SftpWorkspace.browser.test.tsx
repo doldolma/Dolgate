@@ -1621,6 +1621,46 @@ describe("SftpWorkspace column resizing", () => {
     expect(container.querySelector(".transfer-card")).toBeNull();
   });
 
+  it("keeps retry and close side by side and shows the whole reason of a failed transfer", () => {
+    const reason =
+      "remove C:\\Users\\someone\\Downloads\\a rather long folder name\\doc.bin: The process cannot access the file because it is being used by another process.";
+    const sftp = createSftpState();
+    sftp.transfers = [
+      {
+        id: "transfer-failed",
+        sourceLabel: "/remote/doc.bin",
+        targetLabel: "Local",
+        itemCount: 1,
+        bytesCompleted: 0,
+        bytesTotal: 128,
+        speedBytesPerSecond: null,
+        etaSeconds: null,
+        status: "failed",
+        startedAt: "2026-03-26T10:00:00.000Z",
+        updatedAt: "2026-03-26T10:00:01.000Z",
+        errorMessage: "1개 항목 전송에 실패했습니다.",
+        failedItems: [
+          {
+            item: { name: "doc.bin", path: "/remote/doc.bin", isDirectory: false, size: 128 },
+            errorMessage: reason,
+          },
+        ],
+      },
+    ];
+    renderWorkspace({ sftp });
+
+    // 같은 격자 칸에 따로 놓으면 "닫기"가 재시도 단추를 덮는다 — 한 줄로 묶여 있어야 한다.
+    const retry = screen.getByRole("button", { name: "실패 항목 재시도" });
+    const row = retry.parentElement as HTMLElement;
+    expect(within(row).getByRole("button", { name: "닫기" })).toBeTruthy();
+    expect(row).toHaveClass("inline-flex");
+
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    const line = screen.getByText(`doc.bin: ${reason}`);
+    expect(line).not.toHaveClass("whitespace-nowrap");
+    expect(line).not.toHaveClass("text-ellipsis");
+  });
+
   it("shows cancelling transfers as disabled until the cancelled event arrives", () => {
     const sftp = createSftpState();
     sftp.transfers = [

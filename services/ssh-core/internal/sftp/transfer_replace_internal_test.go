@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -83,7 +84,8 @@ func wantFile(t *testing.T, path string, content []byte, mode os.FileMode) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != mode {
+	// 윈도우 파일에는 권한 비트가 없다(읽기 전용 여부로 0666·0444 만 돌려준다).
+	if runtime.GOOS != "windows" && info.Mode().Perm() != mode {
 		t.Errorf("%s has mode %v, want %v", filepath.Base(path), info.Mode().Perm(), mode)
 	}
 }

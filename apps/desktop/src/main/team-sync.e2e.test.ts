@@ -1,5 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createDecipheriv, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
@@ -415,7 +416,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       unreachable ? Promise.reject(new TypeError("fetch failed")) : realFetch(input, init),
     );
     workDir = mkdtempSync(path.join(os.tmpdir(), "dolgate-team-e2e-"));
-    const binary = path.join(workDir, "sync-api");
+    const binary = path.join(workDir, process.platform === "win32" ? "sync-api.exe" : "sync-api");
     execFileSync("go", ["build", "-o", binary, "./cmd/api"], { cwd: SYNC_API_DIR, stdio: "pipe", timeout: 240_000 });
     const port = await freePort();
     baseUrl = `http://127.0.0.1:${port}`;
@@ -449,12 +450,17 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     deviceB = await createDevice("b", accountB);
   }, 300_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     for (const loop of liveLoops) {
       loop.stop();
     }
     vi.unstubAllGlobals();
-    server?.kill("SIGTERM");
+    // 끝난 것을 보고 지운다 — 윈도우는 돌고 있는 실행 파일을 지우지 못한다.
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, "exit");
+      server.kill("SIGTERM");
+      await exited;
+    }
     delete process.env.DOLSSH_USER_DATA_DIR;
     if (workDir) {
       rmSync(workDir, { recursive: true, force: true });
@@ -895,8 +901,9 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect(first.state).toBe("succeeded");
     await ops.call(caller, "run_command", command);
     expect(execute).toHaveBeenCalledOnce();
+    const localPath = process.platform === "win32" ? "C:\\private\\local-source" : "/private/local-source";
     const transfer = await ops.call(caller, "upload_file", {
-      hostId: "team-host", requestId: "file", localPath: "/private/local-source", remotePath: "/tmp/target",
+      hostId: "team-host", requestId: "file", localPath, remotePath: "/tmp/target",
     } as import("./external-mcp/operations").Args);
     await deviceA1.history.flush();
     const rows = await deviceB.history.listActivity(teamId, { limit: 10 });

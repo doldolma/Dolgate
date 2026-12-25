@@ -1,5 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
@@ -116,7 +117,7 @@ describe.skipIf(!RUN)("동기화 루프 — 실제 서버", () => {
 
   beforeAll(async () => {
     workDir = mkdtempSync(path.join(os.tmpdir(), "dolgate-sync-loop-e2e-"));
-    const binary = path.join(workDir, "sync-api");
+    const binary = path.join(workDir, process.platform === "win32" ? "sync-api.exe" : "sync-api");
     execFileSync("go", ["build", "-o", binary, "./cmd/api"], { cwd: SYNC_API_DIR, stdio: "pipe", timeout: 240_000 });
     const port = await freePort();
     baseUrl = `http://127.0.0.1:${port}`;
@@ -155,11 +156,16 @@ describe.skipIf(!RUN)("동기화 루프 — 실제 서버", () => {
     }
   }, 300_000);
 
-  afterAll(() => {
+  afterAll(async () => {
     for (const device of [a1, a2, b]) {
       device?.loop.stop();
     }
-    server?.kill("SIGTERM");
+    // 끝난 것을 보고 지운다 — 윈도우는 돌고 있는 실행 파일을 지우지 못한다.
+    if (server && server.exitCode === null && server.signalCode === null) {
+      const exited = once(server, "exit");
+      server.kill("SIGTERM");
+      await exited;
+    }
     if (workDir) {
       rmSync(workDir, { recursive: true, force: true });
     }

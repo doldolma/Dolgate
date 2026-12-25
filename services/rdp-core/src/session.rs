@@ -473,8 +473,8 @@ fn pump(
     }
     // 마지막으로 화면을 내보낸 시각.
     let mut last_flush = std::time::Instant::now();
-    // 채널이 열리기 전에 온 크기 요청.
-    let mut pending_resize: Option<(u16, u16)> = None;
+    // 앱이 부탁한 크기. 서버가 들어줄 때까지 들고 있는다.
+    let mut resize_request = ResizeRequest::default();
     // 지금 선언된 배치와, 채널이 열리기를 기다리는 배치.
     let mut declared = declared;
     let mut pending_layout: Option<MonitorLayout> = None;
@@ -497,7 +497,14 @@ fn pump(
             return Ok(());
         }
 
-        flush_resize_requests(resize, &mut active_stage, &mut framed, &mut pending_resize)?;
+        flush_resize_requests(
+            session_id,
+            resize,
+            &mut active_stage,
+            &mut framed,
+            &mut resize_request,
+            egfx_size,
+        )?;
         flush_microphone(
             session_id,
             microphone,
@@ -518,15 +525,19 @@ fn pump(
             camera_channel,
             &mut camera_sent,
         )?;
-        if flush_layout_requests(
+        let layout_sent = flush_layout_requests(
             session_id,
             layout_updates,
             &mut active_stage,
             &mut framed,
             &mut declared,
             &mut pending_layout,
-        )? && egfx_active(egfx)
-        {
+        )?;
+        if layout_sent {
+            // 그 전에 부탁한 한 화면 크기는 버린다. 다시 부탁하면 여러 화면이 하나로 접힌다.
+            resize_request = ResizeRequest::default();
+        }
+        if layout_sent && egfx_active(egfx) {
             // 그래픽 파이프라인은 재활성화 없이 배치를 바꾼다(ResetGraphics). 전체 크기가 그대로면
             // (노치 33px 처럼 한 화면만 줄면 바운딩 박스는 안 바뀐다) 아래의 크기 비교로는 아무
             // 일도 일어나지 않아, 나눠 그리는 창들이 옛 사각형으로 계속 잘라 낸다 = 레터박스.
@@ -1269,40 +1280,83 @@ fn flush_microphone(
     Ok(())
 }
 
+/// 서버가 크기를 바꿔 주지 않을 때 다시 부탁하기까지 기다리는 시간(초). 다 쓰면 그만둔다.
+///
+/// 원격이 로그인을 마치기 전에 보낸 요청을 서버는 답 없이 버린다(윈도우 실측: 첫 화면이 나온 뒤
+/// 1.5초 안에 보낸 것은 모두 사라졌고, 4초 뒤에 보낸 것은 1초 안에 바뀌었다). 앱은 창 크기가 바뀔
+/// 때만 보내므로, 여기서 다시 부탁하지 않으면 창을 한 번 더 흔들 때까지 옛 크기로 남는다.
+const RESIZE_RETRY_SECS: [u64; 6] = [2, 2, 2, 4, 8, 16];
+
+/// 앱이 부탁한 화면 크기 하나. 서버가 들어주거나 그만둘 때까지 들고 있는다.
+#[derive(Debug, Default)]
+struct ResizeRequest {
+    size: Option<(u16, u16)>,
+    /// 마지막으로 보낸 때와, 그때의 원격 화면 크기. 아직 못 보냈으면 None.
+    sent: Option<(std::time::Instant, (u16, u16))>,
+    sends: usize,
+}
+
+impl ResizeRequest {
+    fn ask(&mut self, size: (u16, u16)) {
+        *self = Self {
+            size: Some(size),
+            ..Self::default()
+        };
+    }
+
+    /// 지금 보낼 크기. 부탁한 것이 없거나, 들어줬거나, 아직 기다릴 때면 None.
+    fn due(&mut self, now: std::time::Instant, current: (u16, u16)) -> Option<(u16, u16)> {
+        let size = self.size?;
+        let Some((at, before)) = self.sent else {
+            return Some(size);
+        };
+        // 화면 크기가 바뀌었으면 들어준 것이다. 부탁한 것과 조금 다른 크기로 맞추는 서버도 있어 값은
+        // 따지지 않는다 — 따지면 그런 서버와 되풀이해 재협상하고, 그때마다 화면이 멎는다.
+        if current == size || current != before || self.sends > RESIZE_RETRY_SECS.len() {
+            *self = Self::default();
+            return None;
+        }
+        let wait = Duration::from_secs(RESIZE_RETRY_SECS[self.sends - 1]);
+        (now.duration_since(at) >= wait).then_some(size)
+    }
+
+    fn mark_sent(&mut self, now: std::time::Instant, current: (u16, u16)) {
+        self.sent = Some((now, current));
+        self.sends += 1;
+    }
+}
+
 /// Asks the server to change the desktop size.
 ///
 /// Only the newest request in the queue is sent. A window drag produces a request per frame, and
 /// every one the server accepts costs a full deactivation-reactivation round trip — sending them
 /// all would keep the session renegotiating long after the drag ended.
 fn flush_resize_requests(
+    session_id: &str,
     resize: &Receiver<(u16, u16)>,
     active_stage: &mut ActiveStage,
     framed: &mut UpgradedFramed,
-    // 아직 못 보낸 크기. 채널이 열릴 때까지 들고 있는다.
-    pending: &mut Option<(u16, u16)>,
+    request: &mut ResizeRequest,
+    // 지금 원격 화면의 크기.
+    current: (u16, u16),
 ) -> anyhow::Result<()> {
-    let mut latest = *pending;
-    loop {
-        match resize.try_recv() {
-            Ok(size) => latest = Some(size),
-            Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => break,
+    while let Ok((width, height)) = resize.try_recv() {
+        // [MS-RDPEDISP] 2.2.2.2.1: 양변 200~8192, 폭은 홀수 금지. 벗어난 값은 서버가 통째로 거부하므로
+        // 여기서 맞춰 보낸다.
+        let width = width.clamp(200, 8192) & !1;
+        let height = height.clamp(200, 8192);
+        if let Err(error) = validate_framebuffer_size(width, height) {
+            warn!(width, height, %error, "dropping oversized desktop resize request");
+            *request = ResizeRequest::default();
+            continue;
         }
+        request.ask((width, height));
     }
 
-    let Some((width, height)) = latest else {
+    let now = std::time::Instant::now();
+    let Some((width, height)) = request.due(now, current) else {
         return Ok(());
     };
-
-    // [MS-RDPEDISP] 2.2.2.2.1: 양변 200~8192, 폭은 홀수 금지. 벗어난 값은 서버가 통째로 거부하므로
-    // 여기서 맞춰 보낸다.
-    let width = width.clamp(200, 8192) & !1;
-    let height = height.clamp(200, 8192);
-    if let Err(error) = validate_framebuffer_size(width, height) {
-        warn!(width, height, %error, "dropping oversized desktop resize request");
-        *pending = None;
-        return Ok(());
-    }
 
     // None 이면 DISP 채널이 아직 안 열렸다는 뜻이다. 채널은 접속 직후 조금 뒤에 열리는데, 앱은
     // 붙자마자 한 번만 크기를 요청한다 — 여기서 버리면 그 뒤로 크기가 바뀌지 않는 한 다시 오지
@@ -1311,15 +1365,22 @@ fn flush_resize_requests(
     // 그래서 버리지 않고 들고 있다가 열리면 보낸다.
     let Some(encoded) = active_stage.encode_resize(u32::from(width), u32::from(height), None, None)
     else {
-        *pending = Some((width, height));
         return Ok(());
     };
-
-    *pending = None;
 
     framed
         .write_all(&encoded.context("encode resize")?)
         .context("write resize request")?;
+    request.mark_sent(now, current);
+    if request.sends > 1 {
+        info!(
+            session_id,
+            width,
+            height,
+            sends = request.sends,
+            "asked again for a desktop size the server has not applied"
+        );
+    }
 
     Ok(())
 }
@@ -3218,6 +3279,93 @@ mod layout_entry_tests {
         ])
         .expect("layout");
         assert!(!a.same_as(&changed), "높이가 달라지면 다시 보내야 한다");
+    }
+}
+
+#[cfg(test)]
+mod resize_request_tests {
+    use super::{RESIZE_RETRY_SECS, ResizeRequest};
+    use std::time::{Duration, Instant};
+
+    const OLD: (u16, u16) = (1440, 856);
+    const ASKED: (u16, u16) = (1100, 676);
+
+    /// 부탁한 크기를 `now` 부터 `seconds` 초 동안 0.1초마다 물어, 보낸 때(초)를 모은다.
+    fn sends_over(
+        request: &mut ResizeRequest,
+        start: Instant,
+        seconds: u64,
+        current: impl Fn(f64) -> (u16, u16),
+    ) -> Vec<f64> {
+        let mut sent = Vec::new();
+        for tick in 0..=seconds * 10 {
+            let now = start + Duration::from_millis(tick * 100);
+            let at = tick as f64 / 10.0;
+            if request.due(now, current(at)).is_some() {
+                request.mark_sent(now, current(at));
+                sent.push(at);
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn a_size_the_server_applies_is_sent_once() {
+        let mut request = ResizeRequest::default();
+        request.ask(ASKED);
+        let applied = |at| if at < 0.9 { OLD } else { ASKED };
+        let sent = sends_over(&mut request, Instant::now(), 60, applied);
+        assert_eq!(sent, vec![0.0]);
+    }
+
+    #[test]
+    fn a_size_ignored_during_logon_is_asked_for_again() {
+        // 로그인이 끝나는 5초까지는 버려지고, 그 뒤에 보낸 것은 0.5초 만에 바뀐다.
+        let mut request = ResizeRequest::default();
+        request.ask(ASKED);
+        let applied = |at| if at < 6.5 { OLD } else { ASKED };
+        let sent = sends_over(&mut request, Instant::now(), 60, applied);
+        assert_eq!(sent, vec![0.0, 2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn a_server_that_never_changes_is_left_alone_after_a_while() {
+        let mut request = ResizeRequest::default();
+        request.ask(ASKED);
+        let sent = sends_over(&mut request, Instant::now(), 300, |_| OLD);
+        assert_eq!(sent.len(), RESIZE_RETRY_SECS.len() + 1);
+        assert!(request.size.is_none());
+    }
+
+    #[test]
+    fn a_server_that_picks_another_size_is_not_asked_again() {
+        let mut request = ResizeRequest::default();
+        request.ask(ASKED);
+        let applied = |at| if at < 1.0 { OLD } else { (1096, 672) };
+        let sent = sends_over(&mut request, Instant::now(), 60, applied);
+        assert_eq!(sent, vec![0.0]);
+    }
+
+    #[test]
+    fn a_request_waits_until_it_can_be_sent() {
+        // DISP 채널이 안 열려 못 보낸 동안은 보낸 것으로 치지 않는다.
+        let mut request = ResizeRequest::default();
+        request.ask(ASKED);
+        let start = Instant::now();
+        for tick in 0..100 {
+            let now = start + Duration::from_millis(tick * 100);
+            assert_eq!(request.due(now, OLD), Some(ASKED));
+        }
+    }
+
+    #[test]
+    fn a_newer_size_replaces_the_one_being_asked_for() {
+        let mut request = ResizeRequest::default();
+        let start = Instant::now();
+        request.ask(ASKED);
+        request.mark_sent(start, OLD);
+        request.ask((1300, 756));
+        assert_eq!(request.due(start, OLD), Some((1300, 756)));
     }
 }
 

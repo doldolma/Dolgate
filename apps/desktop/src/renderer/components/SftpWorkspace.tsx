@@ -2871,12 +2871,11 @@ function TransferBar({
                       {translate(isFailureDetailOpen ? "sftp.transfer.hideDetails" : "sftp.transfer.details")}
                     </button>
                     {isFailureDetailOpen ? (
-                      <div className="mt-[0.4rem] grid gap-[0.25rem] rounded-[10px] bg-[color-mix(in_srgb,var(--surface-muted)_72%,transparent_28%)] px-[0.55rem] py-[0.4rem] text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
+                      <div className="mt-[0.4rem] grid max-h-[9rem] gap-[0.25rem] overflow-y-auto rounded-[10px] bg-[color-mix(in_srgb,var(--surface-muted)_72%,transparent_28%)] px-[0.55rem] py-[0.4rem] text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                         {failureDetailLines.map((line) => (
                           <span
                             key={line}
-                            className="overflow-hidden text-ellipsis whitespace-nowrap"
-                            title={line}
+                            className="min-w-0 [overflow-wrap:anywhere]"
                           >
                             {line}
                           </span>
@@ -2960,30 +2959,32 @@ function TransferBar({
                   {translate("sftp.jobStatus.cancelling")}
                 </Button>
               ) : null}
-              {job.status === "failed" ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="col-start-2 row-span-2 row-start-1 justify-self-end rounded-[10px] whitespace-nowrap"
-                  onClick={() => void onRetryTransfer(job.id)}
-                >
-                  {job.failedItems && job.failedItems.length > 0
-                    ? translate("sftp.transfer.retryFailedItems")
-                    : translate("sftp.transfer.retry")}
-                </Button>
-              ) : null}
               {job.status !== "running" &&
               job.status !== "paused" &&
               job.status !== "queued" &&
               job.status !== "cancelling" ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="col-start-2 row-span-2 row-start-1 justify-self-end rounded-[10px] whitespace-nowrap"
-                  onClick={() => onDismissTransfer(job.id)}
-                >
-                  {translate("common.close")}
-                </Button>
+                <div className="col-start-2 row-span-2 row-start-1 inline-flex justify-self-end gap-2">
+                  {job.status === "failed" ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="rounded-[10px] whitespace-nowrap"
+                      onClick={() => void onRetryTransfer(job.id)}
+                    >
+                      {job.failedItems && job.failedItems.length > 0
+                        ? translate("sftp.transfer.retryFailedItems")
+                        : translate("sftp.transfer.retry")}
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="rounded-[10px] whitespace-nowrap"
+                    onClick={() => onDismissTransfer(job.id)}
+                  >
+                    {translate("common.close")}
+                  </Button>
+                </div>
               ) : null}
             </div>
           </Card>
