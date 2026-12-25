@@ -1114,8 +1114,14 @@ export class PersonalHistoryService {
     return changed;
   }
 
+  /** 화면의 기록 목록 — 합친 것을 바로 주고, 새 줄은 뒤에서 받아 온다(바뀌면 logs.changed 로 다시 읽힌다). */
+  listForDisplay(local: readonly ActivityLogRecord[]): ActivityLogRecord[] {
+    this.noteListed();
+    return this.mergeForDisplay(local);
+  }
+
   /** 화면이 기록 목록을 읽었거나 동기화 한 판이 끝났다 — 켜져 있으면 받기를 건다(잦으면 거른다). */
-  noteListed(): void {
+  private noteListed(): void {
     if (!this.directoryPath || !this.isEnabled()) {
       return;
     }
@@ -1130,31 +1136,24 @@ export class PersonalHistoryService {
   // ── 합치기 ───────────────────────────────────────────────────────────────
 
   /**
-   * 화면의 기록 목록 — 로컬 기록에 다른 기기의 개인 줄을 더한다(같은 기록이면 로컬 것). 다른 기기 줄에는 그 기기를, 접속 줄에는
-   * 서버의 녹화 상태(Replay)를 싣는다. 로컬 터미널 줄에는 호스트명을 채운다.
+   * 화면의 기록 목록 — 로컬 기록에 다른 기기의 개인 줄을 더한다(같은 기록이면 로컬 것). 섞이면 줄마다 그것을 남긴 컴퓨터의 이름을,
+   * 다른 기기의 접속 줄에는 서버의 녹화 상태(Replay)를 싣는다. 로컬 터미널 줄에는 호스트명을 채운다.
    */
   mergeForDisplay(local: readonly ActivityLogRecord[]): ActivityLogRecord[] {
     const deviceName = this.options.device.name;
-    const merged = local.map((record) => withLocalHostname(record, deviceName));
+    const own = local.map((record) => withLocalHostname(record, deviceName));
     if (!this.directoryPath || !this.isEnabled() || this.remoteLines.size === 0) {
-      return merged;
+      return own;
     }
     const localIds = new Set(local.map((record) => record.id));
-    for (const line of this.remoteLines.values()) {
-      if (localIds.has(line.record.id)) {
-        continue;
-      }
-      merged.push(this.decorate(line));
-    }
-    return merged;
+    const others = [...this.remoteLines.values()].filter((line) => !localIds.has(line.record.id));
+    return [...own.map((record) => ({ ...record, deviceName })), ...others.map((line) => this.decorate(line))];
   }
 
   private decorate(line: RemoteLine): ActivityLogRecord {
     const record = line.record;
     const device = line.deviceId ? this.remote.devices[line.deviceId] : undefined;
     const metadata: Record<string, unknown> = { ...((record.metadata as Record<string, unknown> | null) ?? {}) };
-    metadata.historyDeviceId = line.deviceId;
-    metadata.historyDeviceName = device?.name ?? null;
     if (isLocalTerminal(record) && !(typeof metadata.localHostname === "string" && metadata.localHostname)) {
       metadata.localHostname = device?.name ?? null;
     }
@@ -1165,7 +1164,7 @@ export class PersonalHistoryService {
       metadata.hasReplay = Boolean(status && status.state !== "deleted" && status.segmentCount > 0);
       metadata.replaySource = PERSONAL_HISTORY_OWNER;
     }
-    return { ...record, metadata };
+    return { ...record, metadata, deviceName: device?.name ?? null };
   }
 
   /** 기록을 지웠다 — 받아 둔 다른 기기 줄도 지우고, 그 전에 만든 줄은 다시 받지 않는다. */

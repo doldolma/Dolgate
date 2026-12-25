@@ -103,6 +103,20 @@ function createDependencies(): RegisterIpcDependencies {
 }
 
 describe("createMainIpcContext", () => {
+  // 앱을 켤 때 받는 목록에 이 기기의 줄만 들어 있어, 다른 기기에 새 줄이 생기기 전까지 그것만 보였다.
+  it("lists this device's activity together with what other devices sent", () => {
+    const deps = createDependencies();
+    const local = [{ id: "local-1" }] as any;
+    vi.mocked(deps.activityLogs.list).mockReturnValue(local);
+    expect(createMainIpcContext(deps).listActivityLogs()).toBe(local);
+
+    const personalHistory = { listForDisplay: vi.fn((records: unknown[]) => [...records, { id: "remote-1" }]) } as any;
+    expect(createMainIpcContext({ ...deps, personalHistory }).listActivityLogs()).toEqual([
+      { id: "local-1" },
+      { id: "remote-1" },
+    ]);
+  });
+
   it("builds synced workspace snapshots through the coordinator context", async () => {
     const deps = createDependencies();
     vi.mocked(deps.hosts.list).mockReturnValueOnce([

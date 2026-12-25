@@ -44,7 +44,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
-	dbStore.SetTeamHistoryRetention(time.Duration(cfg.Teams.HistoryRetentionDays) * 24 * time.Hour)
 	dbStore.SetTeamHistoryLimits(store.TeamHistoryLimits{
 		ReplayMaxCount:             int64(cfg.Teams.ReplayMaxCount),
 		ReplayMaxBytes:             int64(cfg.Teams.ReplayMaxMegabytes) << 20,

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostRecord, SyncRecord } from "@shared";
+import { changedFields, listChangeSets, stamped, type ChangeLog, type HostRecord, type SyncRecord } from "@shared";
 import type { AuthSyncContext } from "./auth-service";
 import { FakeSyncServer, fetchViaFakeServer, type FakeServerOptions } from "./sync-loop-server.test-support";
 
@@ -387,7 +387,8 @@ describe("데스크톱 개인 볼트 동기화", () => {
     h.service.pause();
 
     expect(h.localHost()).toBeNull();
-    expect(h.posts).toHaveLength(postsBefore);
+    // 이력을 모르는 앱이 지운 것이라 이 기기가 대신 이력에 적는다 — 그것만 올라간다.
+    expect(h.posts.slice(postsBefore).flatMap((post) => Object.keys(post).filter((kind) => post[kind]?.length))).toEqual(["changes"]);
     expect(h.server.personal(CONTEXT.userId, "hosts", "h1")?.deleted_at).toBe(T2);
   });
 
@@ -644,7 +645,8 @@ describe("데스크톱 개인 볼트 동기화", () => {
 
     expect(h.localHost()?.label).toBe("renamed");
     expect(h.position().serverAt["hosts\0h1"]).toBe(Date.parse(T2));
-    expect(h.posts).toHaveLength(1);
+    // 받은 호스트는 다시 올리지 않는다(이력을 모르는 앱이 고친 것이라 그 이력만 올라간다).
+    expect(h.posts.slice(1).flatMap((post) => post.hosts ?? [])).toEqual([]);
   });
 
   describe("개인 기록·리플레이 동기화 설정(historySettings)", () => {
@@ -787,3 +789,256 @@ describe("MCP 호스트 권한 동기화", () => {
   });
 });
 
+// 호스트는 이력(changes)과 합친다 — 두 기기가 저마다 다른 필드를 고쳐도 둘 다 남고, 이력을 모르는 앱(1.9.15)이 통째로 올려도 그
+// 앱이 고친 필드만 바뀐다. 규칙은 vault-changes.test.ts, 여기서는 실제 저장과 동기화 위에서 맞는지 본다.
+describe("볼트 이력과 합치기", () => {
+  type Harness = Awaited<ReturnType<typeof createHarness>>;
+
+  /** 호스트 하나를 함께 가진 상태에서 시작한다. */
+  async function synced(): Promise<{ h: Harness; base: HostRecord }> {
+    const h = await createHarness();
+    const base = host("box", T1);
+    h.storage.updateState((state) => {
+      state.data.hosts = [base];
+    });
+    await h.service.bootstrap();
+    h.service.pause();
+    return { h, base };
+  }
+
+  /** 이력을 아는 다른 기기의 저장 — 레코드와 이력을 함께 올린다. */
+  function saveOnOtherDevice(h: Harness, before: HostRecord, patch: object, updatedAt: string): HostRecord {
+    const after = stamped({ ...before, ...patch, updatedAt } as HostRecord);
+    const log: ChangeLog = {
+      id: `log-${updatedAt}`,
+      kind: "hosts",
+      recordId: before.id,
+      deviceId: "other-device",
+      changes: [{ set: `other-${updatedAt}`, time: updatedAt, fields: changedFields("hosts", before, after)! }],
+      updatedAt,
+    };
+    h.server.writePersonal(CONTEXT.userId, "changes", h.record(log));
+    h.server.writePersonal(CONTEXT.userId, "hosts", h.record(after));
+    return after;
+  }
+
+  async function onServer(h: Harness): Promise<HostRecord> {
+    const { decodeEncryptedPayload } = await import("./sync-service");
+    return decodeEncryptedPayload(
+      h.server.personal(CONTEXT.userId, "hosts", "h1")!.encrypted_payload,
+      CONTEXT.vaultKeyBase64,
+    );
+  }
+
+  /** 할 일이 다 끝날 때까지 맞춘다. */
+  async function settle(h: Harness): Promise<void> {
+    await h.service.bootstrap();
+    await h.service.bootstrap();
+    h.service.pause();
+  }
+
+  it("끊긴 동안 이 기기는 포트를, 다른 기기는 이름을 고쳤으면 둘 다 남고 서버에도 합친 것이 있다", async () => {
+    const { h, base } = await synced();
+    h.storage.updateState((state) => {
+      state.client.installationId = "this-device";
+    });
+    const hosts = new h.database.HostRepository();
+    hosts.update("h1", { ...(base as object), port: 2222 } as never);
+    // 다른 기기가 나중에 고쳤다 — 예전에는 이 기기의 포트가 통째로 밀렸다.
+    saveOnOtherDevice(h, base, { label: "web" }, new Date(Date.now() + 60_000).toISOString());
+
+    await settle(h);
+
+    expect(h.localHost()).toMatchObject({ label: "web", port: 2222 });
+    expect(await onServer(h)).toMatchObject({ label: "web", port: 2222 });
+    // 합친 뒤에는 더 올리지 않는다.
+    const posts = h.posts.length;
+    await settle(h);
+    expect(h.posts).toHaveLength(posts);
+  });
+
+  it("90일이 지난 이력은 쓰지 않게 된 기기의 것이라도 치우고, 다 치운 줄은 서버에서도 지운다", async () => {
+    const h = await createHarness();
+    h.storage.updateState((state) => {
+      state.data.hosts = [host("box", T1)];
+    });
+    const day = (age: number) => new Date(Date.now() - age * 24 * 60 * 60 * 1000).toISOString();
+    const log = (id: string, recordId: string, changes: ChangeLog["changes"]): ChangeLog => ({
+      id,
+      kind: "hosts",
+      recordId,
+      deviceId: "retired-device",
+      changes,
+      updatedAt: day(100),
+    });
+    const kept = { set: "new", time: day(100), fields: { port: [21, 22] as [number, number] } };
+    h.server.writePersonal(CONTEXT.userId, "changes", h.record(log("ports", "h1", [
+      kept,
+      { set: "old", time: day(200), fields: { port: [20, 21] } },
+    ])));
+    h.server.writePersonal(CONTEXT.userId, "changes", h.record(log("gone", "h9", [
+      { set: "gone", time: day(100), deleted: { id: "h9", label: "gone" } },
+    ])));
+
+    await settle(h);
+
+    expect(h.storage.getState().data.changes).toMatchObject([{ id: "ports", changes: [kept] }]);
+    expect(h.server.personal(CONTEXT.userId, "changes", "gone")).toMatchObject({ deleted_at: expect.any(String) });
+    const { decodeEncryptedPayload } = await import("./sync-service");
+    const left = h.server.personal(CONTEXT.userId, "changes", "ports")!;
+    expect(decodeEncryptedPayload(left.encrypted_payload, CONTEXT.vaultKeyBase64)).toMatchObject({ changes: [kept] });
+    // 줄의 주인이 그 사이 적었으면 그것이 이기도록 시각은 거의 그대로다.
+    expect(Date.parse(left.updated_at) - Date.parse(day(100))).toBeLessThan(60_000);
+    const posts = h.posts.length;
+    await settle(h);
+    expect(h.posts).toHaveLength(posts);
+  });
+
+  it("다른 기기가 먼저 고치고 이 기기가 나중에 고쳤어도 둘 다 남는다", async () => {
+    const { h, base } = await synced();
+    saveOnOtherDevice(h, base, { label: "web" }, T2);
+    new h.database.HostRepository().update("h1", { ...(base as object), port: 2222 } as never);
+
+    await settle(h);
+
+    expect(h.localHost()).toMatchObject({ label: "web", port: 2222 });
+    expect(await onServer(h)).toMatchObject({ label: "web", port: 2222 });
+  });
+
+  it("이력을 모르는 앱이 옛 사본에서 별표만 눌러 올리면, 별표만 받아들이고 메모와 포트를 되살려 올린다", async () => {
+    const { h, base } = await synced();
+    const hosts = new h.database.HostRepository();
+    hosts.update("h1", { ...(base as object), port: 2222 } as never);
+    hosts.updateNotes("h1", () => ({ text: "재시작 금지" }));
+    await settle(h);
+    const { notes: _unknown, ...old } = base;
+    h.server.writePersonal(
+      CONTEXT.userId,
+      "hosts",
+      h.record({ ...old, favorite: true, updatedAt: new Date(Date.now() + 60_000).toISOString() } as HostRecord),
+    );
+
+    await settle(h);
+
+    const expected = { port: 2222, favorite: true, notes: { text: "재시작 금지" } };
+    expect(h.localHost()).toMatchObject(expected);
+    expect(await onServer(h)).toMatchObject(expected);
+  });
+
+  it("이력을 모르는 앱이 지운 호스트와 고친 스니펫은 이 기기가 대신 이력에 적는다", async () => {
+    const { h, base } = await synced();
+    const snippet = { id: "s1", label: "disk", command: "df", keyword: null, createdAt: T1, updatedAt: T1 };
+    h.storage.updateState((state) => {
+      state.data.snippets = [snippet as never];
+    });
+    await settle(h);
+    h.server.writePersonal(CONTEXT.userId, "snippets", h.record({ ...snippet, command: "df -h", updatedAt: T2 } as never));
+    h.server.writePersonal(CONTEXT.userId, "hosts", h.record({ ...base, updatedAt: T3 }, T3));
+
+    await settle(h);
+
+    const logs = h.storage.getState().data.changes;
+    expect(logs.find((log) => log.kind === "snippets")!.changes).toMatchObject([
+      { time: T2, base: 0, fields: { command: ["df", "df -h"] } },
+    ]);
+    expect(logs.find((log) => log.kind === "hosts")!.changes).toMatchObject([
+      { time: T3, base: 0, deleted: { id: "h1", label: "box" } },
+    ]);
+    // 그 이력도 볼트에 올라가 다른 기기에서 보인다.
+    const { decodeEncryptedPayload } = await import("./sync-service");
+    const uploaded = h.server.personal(CONTEXT.userId, "changes", logs[0]!.id)!;
+    expect(decodeEncryptedPayload<ChangeLog>(uploaded.encrypted_payload, CONTEXT.vaultKeyBase64)).toEqual(logs[0]);
+  });
+
+  it("비밀번호의 이력은 이 기기에 잠가 두고, 올릴 때는 볼트 키로 잠근 것에 담는다", async () => {
+    const { h } = await synced();
+    const { SecretStore } = await import("./secret-store");
+    const secrets = new SecretStore();
+    const secret = (password: string) =>
+      JSON.stringify({ secretRef: "secret:1", label: "box", password, updatedAt: new Date().toISOString() });
+    await secrets.save("secret:1", secret("pw-old"));
+    await secrets.save("secret:1", secret("pw-new"));
+
+    await settle(h);
+
+    const [log] = h.storage.getState().data.changes;
+    expect(log).toMatchObject({ kind: "secrets", recordId: "secret:1", changes: [], sealed: { encrypted: true } });
+    const { decodeEncryptedPayload } = await import("./sync-service");
+    const uploaded = decodeEncryptedPayload<ChangeLog>(
+      h.server.personal(CONTEXT.userId, "changes", log!.id)!.encrypted_payload,
+      CONTEXT.vaultKeyBase64,
+    );
+    expect(uploaded).not.toHaveProperty("sealed");
+    expect(uploaded.changes[0]!.fields!.secret![0]).toMatchObject({ password: "pw-old" });
+  });
+
+  it("폰이 만든 자격 증명(id 모양이 다르다)도 받는 즉시 읽고, 폰이 바꾸면 이력에 남는다", async () => {
+    const { h } = await synced();
+    const { SecretStore } = await import("./secret-store");
+    const ref = "secret-1798117031853-a1b2c3d4";
+    const password = async () => JSON.parse((await new SecretStore().load(ref)) ?? "null")?.password;
+    const savedOnPhone = (value: string, updatedAt: string) => {
+      const secret = { id: ref, secretRef: ref, label: "box", password: value, updatedAt };
+      h.server.writePersonal(CONTEXT.userId, "secrets", h.record(secret));
+    };
+    savedOnPhone("pw-1", T2);
+    await settle(h);
+    expect(await password()).toBe("pw-1");
+
+    savedOnPhone("pw-2", T3);
+    await settle(h);
+    expect(await password()).toBe("pw-2");
+    expect(h.storage.getState().data.changes).toMatchObject([{ kind: "secrets", recordId: ref }]);
+  });
+
+  it("목록만 새것이고 비밀번호는 옛것으로 남아 있으면(옛 버전) 서버의 새것을 받는다", async () => {
+    const h = await createHarness();
+    const { SecretStore, encodeSecretForStorage } = await import("./secret-store");
+    const ref = "secret-1798117031853-a1b2c3d4";
+    const secret = (password: string, updatedAt: string) => ({ id: ref, secretRef: ref, label: "box", password, updatedAt });
+    h.server.writePersonal(CONTEXT.userId, "secrets", h.record(secret("pw-new", T3)));
+    h.storage.updateState((state) => {
+      state.data.secretMetadata = [{ secretRef: ref, label: "box", hasPassword: true, updatedAt: T3 } as never];
+      state.secure.managedSecretsByRef[ref] = encodeSecretForStorage(JSON.stringify(secret("pw-old", T1)));
+    });
+
+    await settle(h);
+
+    expect(JSON.parse((await new SecretStore().load(ref))!)).toMatchObject({ password: "pw-new" });
+  });
+
+  it("두 기기가 같은 이름으로 만든 그룹을 앱이 하나로 합친 것은 내가 지운 것으로 보이지 않는다", async () => {
+    const h = await createHarness();
+    const group = (id: string, updatedAt: string) => ({
+      id,
+      name: "운영",
+      path: "운영",
+      parentPath: null,
+      createdAt: updatedAt,
+      updatedAt,
+    });
+    h.storage.updateState((state) => {
+      state.data.groups = [group("mine", T2)];
+    });
+    h.server.writePersonal(CONTEXT.userId, "groups", h.record(group("theirs", T1)));
+
+    await settle(h);
+
+    expect(h.storage.getState().data.groups).toHaveLength(1);
+    const deleted = ["mine", "theirs"].filter((id) => h.server.personal(CONTEXT.userId, "groups", id)?.deleted_at);
+    expect(deleted).toHaveLength(1);
+    const logs = h.storage.getState().data.changes;
+    expect(listChangeSets(logs)).toEqual([]);
+    // 다른 기기가 지움을 받아 대신 적지 않도록, 앱이 한 것이라는 줄은 함께 올라간다.
+    expect(logs).toMatchObject([{ kind: "groups", recordId: deleted[0], changes: [{ by: { app: true } }] }]);
+    expect(h.server.personal(CONTEXT.userId, "changes", logs[0]!.id)).toBeTruthy();
+  });
+
+  it("로그아웃하면 이력도 비운다", async () => {
+    const { h, base } = await synced();
+    new h.database.HostRepository().update("h1", { ...(base as object), port: 2222 } as never);
+    expect(h.storage.getState().data.changes).toHaveLength(1);
+    await h.service.purgeSyncedCache();
+    expect(h.storage.getState().data.changes).toEqual([]);
+  });
+});

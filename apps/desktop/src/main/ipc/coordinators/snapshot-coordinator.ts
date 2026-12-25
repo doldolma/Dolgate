@@ -1,9 +1,9 @@
 import type {
+  ActivityLogRecord,
   DesktopBootstrapSnapshot,
   DesktopSyncedWorkspaceSnapshot,
 } from "@shared";
 import type {
-  ActivityLogRepository,
   GroupRepository,
   KnownHostRepository,
   SecretMetadataRepository,
@@ -26,7 +26,7 @@ export function createSnapshotCoordinator(deps: {
   groups: GroupRepository;
   settings: SettingsRepository;
   knownHosts: KnownHostRepository;
-  activityLogs: ActivityLogRepository;
+  listActivityLogs: () => ActivityLogRecord[];
   secretMetadata: SecretMetadataRepository;
   coreManager: CoreManager;
   localFiles: LocalFileService;
@@ -37,7 +37,7 @@ export function createSnapshotCoordinator(deps: {
     groups,
     settings,
     knownHosts,
-    activityLogs,
+    listActivityLogs,
     secretMetadata,
     coreManager,
     localFiles,
@@ -66,7 +66,7 @@ export function createSnapshotCoordinator(deps: {
         Promise.resolve(dnsPortForwardCoordinator.listPortForwardSnapshot()),
         Promise.resolve(dnsPortForwardCoordinator.listResolvedDnsOverrides()),
         knownHosts.list(),
-        activityLogs.list(),
+        listActivityLogs(),
         secretMetadata.list(),
       ]);
       const localHomeListing = await localFiles.list(localHomePath);

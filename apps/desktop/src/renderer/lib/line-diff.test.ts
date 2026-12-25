@@ -8,6 +8,9 @@ describe('줄 비교', () => {
     expect(show(diffLines('a\nb\nc', 'a\nx\nc\nd'))).toEqual([' a', '-b', '+x', ' c', '+d']);
     expect(show(diffLines('', 'a\n\nb'))).toEqual(['+a', '+', '+b']);
     expect(show(diffLines('a', ''))).toEqual(['-a']);
+    // 앞뒤의 같은 줄이 겹쳐도 한 번씩만 센다.
+    expect(show(diffLines('a\nb\na', 'a\nb\na\nb\na'))).toEqual([' a', ' b', ' a', '+b', '+a']);
+    expect(show(diffLines('a\na\na', 'a'))).toEqual([' a', '-a', '-a']);
   });
 
   it('바뀐 줄과 그 앞뒤 한 줄만 덩어리로 모은다', () => {

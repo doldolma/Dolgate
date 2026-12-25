@@ -15,6 +15,7 @@ import type {
 import type { AwsService } from "../../aws-service";
 import type { HostRepository } from "../../database";
 import type { VaultCatalog } from "../../vault-catalog";
+import { asOneSave } from "../../vault-history";
 import { createEd25519SshKeyPair } from "../../ssh-key-material";
 import type {
   AwsConnectionProgressEmitter,
@@ -315,7 +316,7 @@ export function createAwsSftpCoordinator(deps: {
 
   /**
    * AWS 에서 찾은 값만 지금 레코드에 얹어 저장한다. 묻는 데 몇 초가 걸리므로, 묻기 전에 읽은 사본을 통째로 쓰면 그사이 고친
-   * 것(이 기기든 다른 기기든)을 덮는다.
+   * 것(이 기기든 다른 기기든)을 덮는다. 사람이 고친 것이 아니라서 볼트 이력 화면에는 보이지 않는다.
    */
   const saveFound = async (
     hostId: string,
@@ -323,7 +324,7 @@ export function createAwsSftpCoordinator(deps: {
   ): Promise<AwsEc2HostRecord> => {
     await pullFirst();
     const latest = requireLatestHost(hostId);
-    const saved = vaults.updateHost(hostId, toAwsHostDraft(latest, found(latest)));
+    const saved = asOneSave(() => vaults.updateHost(hostId, toAwsHostDraft(latest, found(latest))), { app: true });
     queueSync();
     return saved as AwsEc2HostRecord;
   };

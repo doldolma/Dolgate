@@ -601,7 +601,7 @@ func TestTeamLastMemberLeavingDeletesTheTeam(t *testing.T) {
 			if err != nil || !result.TeamDeleted {
 				t.Fatalf("last member leave = %#v, %v", result, err)
 			}
-			for _, model := range []any{&teamRow{}, &teamMemberRow{}, &teamInviteRow{}, &teamSyncRecordRow{}, &teamRecordHistoryRow{}, &teamMemberPrivateRow{}} {
+			for _, model := range []any{&teamRow{}, &teamMemberRow{}, &teamInviteRow{}, &teamSyncRecordRow{}, &teamMemberPrivateRow{}} {
 				column := "team_id"
 				if _, ok := model.(*teamRow); ok {
 					column = "id"
@@ -693,7 +693,7 @@ func TestTeamVaultResetAndAccountDeletionLeaveEveryTeam(t *testing.T) {
 	}
 }
 
-func TestTeamPushKeepsPreviousVersions(t *testing.T) {
+func TestTeamPushKeepsTheLatestWrite(t *testing.T) {
 	for _, testCase := range storeTestCases() {
 		t.Run(testCase.name, func(t *testing.T) {
 			store := testCase.open(t)
@@ -709,7 +709,7 @@ func TestTeamPushKeepsPreviousVersions(t *testing.T) {
 			if err != nil || revision != 1 {
 				t.Fatalf("first push = %d, %v", revision, err)
 			}
-			// 같은 것을 다시 올리면 변경이 아니다 — 리비전도 이전 판도 그대로다.
+			// 같은 것을 다시 올리면 변경이 아니다 — 리비전도 그대로다.
 			if revision, err := store.ApplyTeamPushRecords(ctx, teamID, owner.ID, first); err != nil || revision != 1 {
 				t.Fatalf("same push = %d, %v", revision, err)
 			}
@@ -722,28 +722,6 @@ func TestTeamPushKeepsPreviousVersions(t *testing.T) {
 			}
 			if revision, err := store.ApplyTeamPushRecords(ctx, teamID, member.ID, syncmodel.Payload{"hosts": {teamTestRecord("h1", "", base.Add(2*time.Minute), true)}}); err != nil || revision != 3 {
 				t.Fatalf("delete push = %d, %v", revision, err)
-			}
-
-			var history []teamRecordHistoryRow
-			if err := store.db.Where("team_id = ?", teamID).Order("seq ASC").Find(&history).Error; err != nil {
-				t.Fatalf("read history: %v", err)
-			}
-			if len(history) != 2 {
-				t.Fatalf("history rows = %d, want 2: %#v", len(history), history)
-			}
-			// 고쳐서 밀려난 판은 Deleted 가 아니고, 지워서 밀려난 판은 Deleted 다 — 지운 표시는 판으로 남지 않아
-			// 지웠는지는 여기에만 있다.
-			if history[0].EncryptedPayload != "v1" || history[0].UpdatedBy != owner.ID || history[0].ChangedBy != member.ID ||
-				history[0].RecordID != "h1" || history[0].Deleted {
-				t.Fatalf("first previous version = %#v", history[0])
-			}
-			if history[1].EncryptedPayload != "v2" || history[1].UpdatedBy != member.ID || history[1].ChangedBy != member.ID ||
-				!history[1].Deleted {
-				t.Fatalf("second previous version = %#v", history[1])
-			}
-			listed, err := store.ListTeamRecordVersions(ctx, teamID, owner.ID, TeamRecordVersionQuery{})
-			if err != nil || len(listed) != 2 || !listed[0].Deleted || listed[1].Deleted {
-				t.Fatalf("listed versions = %#v, %v", listed, err)
 			}
 
 			revision, payload, err := store.GetTeamSyncSnapshot(ctx, teamID, owner.ID)
@@ -762,31 +740,21 @@ func TestTeamPushKeepsPreviousVersions(t *testing.T) {
 	}
 }
 
-func TestTeamHistorySweepRemovesExpiredVersions(t *testing.T) {
+// 이력은 앱이 볼트 안에 남긴다 — 서버가 따로 담던 옛 표는 올릴 때 지워 옛 암호문이 남지 않는다.
+func TestMigrationDropsTheOldTeamRecordHistory(t *testing.T) {
 	for _, testCase := range storeTestCases() {
 		t.Run(testCase.name, func(t *testing.T) {
 			store := testCase.open(t)
-			owner := createTeamTestUser(t, store, "sweep-owner@example.com", true)
-			teamID := createTestTeam(t, store, owner, "Acme")
-			store.SetTeamHistoryRetention(time.Hour)
-			now := time.Now().UTC()
-			for index, changedAt := range []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Minute)} {
-				row := teamRecordHistoryRow{
-					TeamID: teamID, Kind: "hosts", RecordID: fmt.Sprintf("h%d", index), EncryptedPayload: "old",
-					UpdatedAt: changedAt, UpdatedBy: owner.ID, ChangedBy: owner.ID, ChangedAt: changedAt,
-				}
-				if err := store.db.Create(&row).Error; err != nil {
-					t.Fatalf("insert history: %v", err)
+			if err := store.db.Exec(`CREATE TABLE team_record_history (seq INTEGER PRIMARY KEY, encrypted_payload TEXT)`).Error; err != nil {
+				t.Fatalf("create the old table: %v", err)
+			}
+			for range 2 {
+				if err := store.migrate(); err != nil {
+					t.Fatalf("migrate: %v", err)
 				}
 			}
-			store.allowImmediateSweep(teamRecordHistoryRow{}.TableName())
-			store.sweepTeamRecordHistory()
-			var left []teamRecordHistoryRow
-			if err := store.db.Where("team_id = ?", teamID).Find(&left).Error; err != nil {
-				t.Fatalf("read history: %v", err)
-			}
-			if len(left) != 1 || left[0].RecordID != "h1" {
-				t.Fatalf("history after sweep = %#v, want only the recent one", left)
+			if store.db.Migrator().HasTable("team_record_history") {
+				t.Fatal("the old table is still there")
 			}
 		})
 	}

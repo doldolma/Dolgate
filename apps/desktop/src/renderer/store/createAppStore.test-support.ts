@@ -1049,8 +1049,11 @@ export function createMockApi(): DesktopApi {
       clearMyCredentials: vi.fn().mockResolvedValue(undefined),
       listActivity: vi.fn().mockResolvedValue([]),
       getReplayStatuses: vi.fn().mockResolvedValue([]),
-      listChanges: vi.fn().mockResolvedValue({ sets: [], nextBefore: null }),
-      restoreChange: vi.fn().mockResolvedValue({ status: 'restored', restored: [], dependencies: [], skipped: [] }),
+    },
+    vaultHistory: {
+      list: vi.fn().mockResolvedValue({ sets: [], nextBefore: null }),
+      listRecord: vi.fn().mockResolvedValue([]),
+      restore: vi.fn().mockResolvedValue({ status: 'restored', restored: [], dependencies: [], skipped: [] }),
     },
     savedWorkspaces: {
       list: vi.fn().mockResolvedValue([]),

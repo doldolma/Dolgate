@@ -145,7 +145,6 @@ describe("HostTransferService exporting team hosts", () => {
       },
       harness.teamKey,
       T1,
-      "user-2",
     );
     await harness.tickLoops();
 

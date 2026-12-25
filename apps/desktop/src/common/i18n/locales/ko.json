@@ -247,7 +247,7 @@
     },
     "deleteAccount": {
       "title": "회원 탈퇴",
-      "warning": "서버에 저장된 모든 데이터(동기화된 호스트·시크릿·스니펫·계정 정보)가 <strong>즉시 영구 삭제</strong>됩니다. 복구할 수 없으며, 로그인된 다른 기기도 곧 로그아웃됩니다.",
+      "warning": "서버에 저장된 모든 데이터(동기화된 호스트·시크릿·스니펫·계정 정보)가 <strong>즉시 영구 삭제</strong>됩니다. 되돌릴 수 없으며, 로그인된 다른 기기도 곧 로그아웃됩니다.",
       "localNote": "이 기기의 로컬 데이터(호스트·시크릿·세션 리플레이·활동 로그·AI 키)도 함께 삭제됩니다.",
       "teamsLeave": "팀 {{count}}개({{names}})에서도 빠집니다.",
       "teamsLeave_other": "팀 {{count}}개({{names}})에서도 빠집니다.",
@@ -1223,7 +1223,7 @@
     "serverUnreachable": "서버에 연결하지 못했습니다.",
     "authRequestFailed": "인증 요청에 실패했습니다.",
     "authResponseInvalid": "인증 응답 형식이 올바르지 않습니다.",
-    "vaultStateRestoreFailed": "동기화 볼트 상태를 복원할 수 없습니다.",
+    "vaultStateRestoreFailed": "동기화 볼트 상태를 복구하지 못했습니다.",
     "offlineLeaseExpired": "다시 로그인이 필요합니다.",
     "passkeyRegisterUnavailable": "패스키 등록을 시작할 수 없습니다.",
     "registrationLinkInvalid": "등록 링크가 올바르지 않습니다.",
@@ -1964,7 +1964,7 @@
       "setup": "종단간 암호화를 위한 동기화 암호를 설정해 주세요. 새 기기에서 로그인할 때 필요합니다.",
       "unlock": "이 계정의 동기화 암호를 입력해 주세요."
     },
-    "restoreFailed": "동기화 볼트 상태를 복원할 수 없습니다. 로그아웃한 뒤 다시 로그인해 주세요.",
+    "restoreFailed": "동기화 볼트 상태를 복구하지 못했습니다. 로그아웃한 뒤 다시 로그인해 주세요.",
     "field": {
       "passphrase": "동기화 암호",
       "confirm": "동기화 암호 확인"
@@ -1995,8 +1995,6 @@
   "notes": {
     "edit": "수정",
     "empty": "아직 메모가 없습니다.",
-    "history": "이력",
-    "restore": "이 수정 전으로 되돌리기",
     "agentEdit": "에이전트의 메모 수정 허용",
     "agentEditHint": "끄면 에이전트는 메모를 읽기만 합니다.",
     "tooLong": "메모는 {{max}}자까지 저장할 수 있습니다. 지금 {{length}}자입니다.",
@@ -2967,8 +2965,6 @@
     "myCredentialsTeamOnly": "내 자격 증명은 팀 호스트에만 둘 수 있습니다.",
     "myCredentialsSaved": "팀 호스트에 쓸 내 자격 증명을 저장했습니다.",
     "myCredentialsCleared": "팀 호스트에 쓰던 내 자격 증명을 지웠습니다.",
-    "restored": "팀 볼트에서 {{count}}개를 복원했습니다.",
-    "restoreGone": "이 변경은 보존 기간이 지나 복원할 수 없습니다.",
     "connectionsClosed": {
       "notice": "팀에서 빠져 이 연결을 닫았습니다.",
       "log": "{{team}} 팀에서 빠져 그 팀 호스트의 연결 {{count}}개를 닫았습니다."
@@ -3192,8 +3188,8 @@
     "roles": {
       "label": "역할마다 할 수 있는 것",
       "owner": "팀 이름 바꾸기·소유권 넘기기·팀 삭제까지 합니다.",
-      "admin": "초대 링크·멤버 빼기·역할 바꾸기·복원을 하고, 모두의 녹화를 봅니다.",
-      "member": "호스트를 고치고 지우고 팀으로 공유해 넣습니다.",
+      "admin": "초대 링크·멤버 빼기·역할 바꾸기를 하고, 모두의 녹화를 봅니다.",
+      "member": "호스트를 고치고 지우고 복원하고, 팀으로 공유해 넣습니다.",
       "viewer": "보고 접속만 합니다. 팀의 것은 고치지 못합니다."
     }
   },
@@ -3562,7 +3558,7 @@
     "killConfirm": "세션을 종료할까요? 되돌릴 수 없습니다.",
     "kill": "종료",
     "detachTitle": "서버 tmux 세션은 살린 채 이 클라이언트만 분리합니다. 다시 attach 하면 복원됩니다.",
-    "killTitle": "서버의 tmux 세션을 종료합니다(프로세스째 종료, 복원 불가)."
+    "killTitle": "서버의 tmux 세션을 프로세스째 종료합니다. 되돌릴 수 없습니다."
   },
   "hostBrowserEmpty": {
     "noHostsHint": "New Host로 첫 번째 호스트를 추가해보세요. 폼 맨 위에서 SSH·Serial·RDP·VNC를 고를 수 있습니다.",
@@ -3687,7 +3683,7 @@
     "closeSession": "{{title}} 세션 종료",
     "latency": "왕복 지연 {{ms}}ms",
     "zoomIn": "이 pane 만 크게 보기",
-    "zoomOut": "분할로 되돌리기",
+    "zoomOut": "분할로 돌아가기",
     "detachToTab": "독립 탭으로 빼내기"
   },
   "termiusImport": {
@@ -4460,7 +4456,7 @@
     "confirm": "그래도 로그아웃"
   },
   "snippetDelete": {
-    "body": "이 스니펫을 지웁니다. 되돌릴 수 없습니다.",
+    "body": "이 스니펫을 지웁니다.",
     "hostUsage": "호스트 {{count}}개의 시작 명령으로 쓰이고 있습니다 — 그 호스트의 시작 명령이 함께 해제됩니다."
   },
   "personalHistory": {
@@ -4496,19 +4492,22 @@
     "memberLeftEnd": "팀에서 빠져 연결이 끝났습니다.",
     "mobileNotRecorded": "모바일 접속은 녹화하지 않습니다"
   },
-  "teamChanges": {
+  "vaultHistory": {
+    "restored": "볼트 이력에서 {{count}}개를 복원했습니다.",
+    "gone": "이 변경은 이력에 남아 있지 않아 복원할 수 없습니다."
+  },
+  "vaultChanges": {
     "tabsLabel": "기록 보기",
     "about": {
-      "label": "바뀐 것과 복원",
-      "body": "팀 볼트에서 수정·삭제된 것을 보존 기간(기본 90일) 동안 복원할 수 있습니다.",
-      "together": "복원하면 그때 함께 바뀐 것과, 그것이 쓰던 것(비밀번호·점프 호스트 등)이 지워졌으면 그것도 함께 돌아옵니다.",
-      "admins": "관리자만 봅니다."
+      "label": "변경과 복원",
+      "body": "이 볼트에서 수정하거나 삭제한 것을 90일 동안 복원할 수 있습니다. 더 오래된 것은 필드마다 마지막 수정만 남습니다.",
+      "together": "복원하면 그때 함께 변경된 것도 복원됩니다. 쓰던 비밀번호나 점프 호스트 등이 삭제됐으면 그것도 함께 복원됩니다."
     },
     "searchPlaceholder": "Name, member",
-    "loading": "바뀐 것을 불러오는 중입니다",
-    "loadFailed": "바뀐 것을 불러오지 못했습니다",
+    "loading": "변경 이력을 불러오는 중입니다",
+    "loadFailed": "변경 이력을 불러오지 못했습니다",
     "emptyTitle": "복원할 것이 없습니다",
-    "emptyDescription": "보존 기간(기본 90일) 동안 이 팀 볼트에서 수정·삭제된 것이 없습니다.",
+    "emptyDescription": "이 볼트에서 수정하거나 삭제한 것이 여기에 남습니다.",
     "one": "{{name}} {{kind}}",
     "many": "{{kind}} {{count}}개",
     "kind": {
@@ -4538,23 +4537,34 @@
     "title": {
       "deleted": "{{what}} 삭제했습니다.",
       "edited": "{{what}} 수정했습니다.",
-      "mixed": "{{edited}} 수정하고 {{deleted}} 삭제했습니다."
+      "mixed": "{{edited}} 수정하고 {{deleted}} 삭제했습니다.",
+      "restored": "{{what}} 복원했습니다."
     },
     "badge": {
       "deleted": "삭제",
-      "edited": "수정"
+      "edited": "수정",
+      "restored": "복원"
     },
     "unreadable": "(열 수 없음)",
     "nowLabel": "지금 {{name}}",
     "more": "외 {{count}}개",
-    "changedLater": "이후 다시 수정됨",
-    "changedLaterHint": "복원하면 그 뒤의 변경을 덮습니다. 복원할 때 물어봅니다.",
+    "changedLater": "이후 다시 변경됨",
+    "changedLaterHint": "복원하면 그 뒤의 변경을 덮어씁니다. 복원할 때 물어봅니다.",
     "restore": "복원",
     "restored": "복원됨",
+    "recordEmpty": "아직 이력이 없습니다. 수정하면 여기에 남습니다.",
+    "edited": "수정됨",
+    "deleted": "삭제됨",
+    "none": "없음",
+    "field": {
+      "env": "환경 변수",
+      "layout": "화면 배치",
+      "certificate": "인증서"
+    },
     "restoredHint": "지금 내용과 같습니다",
     "result": {
       "restored": "{{count}}개를 복원했습니다 — {{names}}",
-      "dependencies": "함께 돌아온 것: {{names}}",
+      "dependencies": "함께 복원한 것: {{names}}",
       "skippedOtherVault": "건너뛴 것: {{names}} — 다른 볼트에 같은 것이 있습니다.",
       "skippedUnreadable": "건너뛴 것: {{names}} — 이 앱이 열 수 없습니다.",
       "nothing": "이미 지금 내용과 같습니다.",
@@ -4562,10 +4572,11 @@
     },
     "confirm": {
       "title": "{{what}} 복원",
-      "lead": "복원하면 그 뒤에 바뀐 것을 덮습니다.",
-      "changedBy": "{{name}} — {{by}} 님이 {{when}}에 다시 바꿨습니다",
+      "lead": "복원하면 그 뒤의 변경을 덮어씁니다.",
+      "changedBy": "{{name}} — {{by}} 님이 {{when}}에 다시 변경했습니다",
+      "changedAgain": "{{name}} — {{when}}에 다시 변경했습니다",
       "recreated": "{{name}} — 그 뒤에 다시 만들어졌습니다",
-      "overwrite": "덮고 복원"
+      "overwrite": "덮어쓰고 복원"
     }
   },
   "mcp": {

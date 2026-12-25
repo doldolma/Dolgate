@@ -119,7 +119,7 @@ import type {
   WarpgateImportEvent,
   WarpgateTargetSummary,
 } from "@dolssh/shared-core";
-import type { SyncKind, SyncPayloadV2 } from "@dolssh/shared-core";
+import type { ChangeAuthor, ChangedKind, SyncPayloadV2 } from "@dolssh/shared-core";
 // 팀 역할은 shared-core 에 있다(모바일도 같은 규칙을 쓴다). 여기서는 받아 쓰기만 한다 — @shared 가 shared-core 를 함께 내보낸다.
 import type { TeamAssignableRole, TeamInviteRole, TeamRole } from "@dolssh/shared-core";
 // 팀 기록 본문도 모바일이 같은 모양으로 올리므로 shared-core 에 있다(team-history-crypto.ts).
@@ -1451,75 +1451,85 @@ export interface PersonalHistoryState {
   devices: PersonalHistoryDeviceView[];
 }
 
-/** 팀 볼트 레코드의 종류 — 팀 동기화의 종류와 같다(앱 설정·개인 기록 설정은 팀에 없다). */
-export type TeamRecordKind = Exclude<SyncKind, "preferences" | "historySettings" | "mcpHostRules">;
+/** 볼트 이력에서 바뀐 필드 하나. 값은 화면에 보일 모양이다(가리키는 것은 그 이름). 보이지 않는 값이면 이름만 있다. */
+export interface VaultChangedField {
+  name: string;
+  was?: string | number | boolean | null;
+  now?: string | number | boolean | null;
+}
 
-/** 바뀐 것 묶음의 항목 하나 — 그 올리기가 고치거나 지운 레코드. */
-export interface TeamChangeItem {
-  kind: TeamRecordKind;
+/** 볼트 이력의 항목 하나 — 그 저장이 고치거나 지우거나 되살린 레코드. */
+export interface VaultChangeItem {
+  kind: ChangedKind;
   recordId: string;
-  /** 그 판의 이름(호스트 이름·그룹 경로·포워딩 이름 등). 풀지 못했으면 null. */
+  /** 그때의 이름(호스트 이름·그룹 경로·포워딩 이름 등). 알 수 없으면 null. */
   label: string | null;
-  /** 그 올리기가 지운 것인지(아니면 고쳤다). */
+  /** 지웠는지(아니면 고쳤다). */
   deleted: boolean;
   /** 고친 것이고 그 뒤 이름이 바뀌었으면 지금 이름. */
   currentLabel: string | null;
+  fields: VaultChangedField[];
 }
 
-/** 한 번에 올라간 변경 — 같은 사람·같은 시각에 밀려난 이전 판들. 복원하면 그 판들이 지금 것으로 돌아온다. */
-export interface TeamChangeSet {
-  /** 묶음의 판 순번 범위(서버). 복원할 때 그대로 넘긴다. */
-  firstSeq: number;
-  lastSeq: number;
-  changedBy: string;
-  changedByEmail: string;
-  changedAt: string;
-  items: TeamChangeItem[];
-  /** 그 뒤에 다시 바뀐 레코드가 있다 — 복원하면 그 변경을 덮는다. */
+/** 한 번에 저장한 변경. 복원하면 함께 되돌아온다. */
+export interface VaultChangeSet {
+  set: string;
+  time: string;
+  /** 바꾼 사람이나 에이전트. 계정 없이 고쳤거나 예전 앱이 고쳤으면 비어 있다. */
+  by: ChangeAuthor;
+  /** 이력에서 복원한 저장. 지웠던 것을 되살린 항목은 바뀐 필드가 없다. */
+  isRestore: boolean;
+  items: VaultChangeItem[];
+  /** 그 뒤에 다시 바뀐 것이 있다 — 복원하면 그 변경을 덮는다. */
   changedLater: boolean;
+  /** 복원할 것이 있다. 지운 것을 되살리기만 한 저장에는 없다. */
+  restorable: boolean;
   /** 모두 지금 내용과 같다 — 이미 복원했거나 되돌려져 복원할 것이 없다. */
   restored: boolean;
 }
 
-export interface TeamChangesPage {
-  sets: TeamChangeSet[];
-  /** 더 오래된 묶음을 받을 기준(listChanges 의 before). 끝이면 null. */
-  nextBefore: number | null;
+export interface VaultChangesPage {
+  sets: VaultChangeSet[];
+  /** 더 오래된 묶음을 받을 기준(list 의 before). 끝이면 null. */
+  nextBefore: string | null;
 }
 
-/** 복원할 묶음을 가리키는 것. */
-export type TeamChangeRef = Pick<TeamChangeSet, "firstSeq" | "lastSeq" | "changedBy" | "changedAt">;
+/** 복원할 것 — 묶음 전체, 또는 그 가운데 레코드 하나(호스트면 그 호스트의 비밀번호까지). */
+export interface VaultChangeRef {
+  set: string;
+  record?: { kind: ChangedKind; id: string };
+}
 
 /** 복원에 든 레코드 하나. */
-export interface TeamRestoredRecord {
-  kind: TeamRecordKind;
+export interface VaultRestoredRecord {
+  kind: ChangedKind;
   recordId: string;
   label: string | null;
 }
 
 /** 복원에서 건너뛴 레코드. */
-export interface TeamRestoreSkipped extends TeamRestoredRecord {
-  /** other-vault: 다른 볼트에 같은 것이 있다. unreadable: 이 앱이 열 수 없다(다른 키로 잠김·모르는 종류). */
+export interface VaultRestoreSkipped extends VaultRestoredRecord {
+  /** other-vault: 다른 볼트에 같은 것이 있다. unreadable: 남은 내용이 없거나 이 앱이 열 수 없다(더 새 버전이 만든 것 등). */
   reason: "other-vault" | "unreadable";
 }
 
 /** 복원하면 덮게 되는, 그 뒤의 변경. */
-export interface TeamRestoreOverwrite extends TeamRestoredRecord {
-  /** 그 뒤에 바꾼 사람·시각. 지운 것을 그 뒤 다시 만든 것이면 알 수 없다(null). */
-  byEmail: string | null;
+export interface VaultRestoreOverwrite extends VaultRestoredRecord {
+  /** 그 뒤에 바꾼 사람과 시각. 지운 것을 그 뒤 다시 만든 것이면 알 수 없다(null). */
+  by: ChangeAuthor | null;
   at: string | null;
 }
 
-export type TeamRestoreOutcome =
-  /** 남이 그 뒤에 바꾼 것을 덮게 된다 — 쓰지 않았다. 덮어도 되면 overwrite 로 다시 부른다. */
-  | { status: "needs-confirm"; overwrites: TeamRestoreOverwrite[] }
+export type VaultRestoreOutcome =
+  /** 그 뒤에 바뀐 것을 덮게 된다 — 쓰지 않았다. 덮어도 되면 overwrite 로 다시 부른다. */
+  | { status: "needs-confirm"; overwrites: VaultRestoreOverwrite[] }
   | {
       status: "restored";
-      restored: TeamRestoredRecord[];
+      restored: VaultRestoredRecord[];
       /** 복원한 것이 쓰는데 지워져 있어 함께 돌아온 것(비밀번호·점프 호스트 등). */
-      dependencies: TeamRestoredRecord[];
+      dependencies: VaultRestoredRecord[];
       /** 다른 볼트에 같은 것이 있거나 이 앱이 열 수 없어 건너뛴 것. */
-      skipped: TeamRestoreSkipped[];
+      skipped: VaultRestoreSkipped[];
     };
 
 /** 팀 녹화를 열 때 함께 받는 것. 이 기기의 녹화에는 없다. */
@@ -2436,19 +2446,20 @@ export interface DesktopApi {
     listActivity: (teamId: string, query?: TeamActivityQuery) => Promise<TeamActivityItem[]>;
     /** 그 녹화들이 팀 서버에 있는지와 상태. 서버에 없는 녹화는 결과에 없다. */
     getReplayStatuses: (teamId: string, recordingIds: string[]) => Promise<TeamReplayStatus[]>;
-    /** 관리자 이상. 팀 볼트에서 바뀐 것(이전 판)을 한 번에 올라간 묶음으로, 최신부터. before 를 주면 그 앞을 준다. */
-    listChanges: (teamId: string, query?: { before?: number }) => Promise<TeamChangesPage>;
-    /**
-     * 관리자 이상. 그 묶음의 판들을 지금 것으로 다시 쓰고 팀에 올린다. 그것이 쓰는데 지워진 것(비밀번호·점프 호스트 등)도
-     * 함께 돌아온다. 남이 그 뒤에 바꾼 것을 덮게 되면 overwrite 없이는 쓰지 않고 needs-confirm 을 돌려준다.
-     */
-    restoreChange: (
-      teamId: string,
-      change: TeamChangeRef,
-      options?: { overwrite?: boolean },
-    ) => Promise<TeamRestoreOutcome>;
     /** 팀 목록이 바뀌었다(참여·빠짐·이름·역할). */
     onChanged: (listener: () => void) => () => void;
+  };
+  /** 볼트 이력 — 개인·팀 볼트가 같다(vaultId 는 개인이면 "personal", 팀이면 팀 ID). */
+  vaultHistory: {
+    /** 볼트에서 바뀐 것을 한 번에 저장한 묶음으로, 새것부터. before 를 주면 그 묶음의 앞을 준다. */
+    list: (vaultId: string, query?: { before?: string }) => Promise<VaultChangesPage>;
+    /** 레코드 하나의 이력(호스트면 그 호스트의 비밀번호까지). 메모는 고치기 전후의 글이 함께 온다. */
+    listRecord: (vaultId: string, kind: ChangedKind, recordId: string) => Promise<VaultChangeSet[]>;
+    /**
+     * 그 변경을 되돌리거나 지운 것을 되살린다. 그것이 쓰는데 지워진 것(비밀번호·점프 호스트 등)도 함께 돌아온다. 그 뒤에
+     * 바뀐 것을 덮게 되면 overwrite 없이는 쓰지 않고 needs-confirm 을 돌려준다.
+     */
+    restore: (vaultId: string, change: VaultChangeRef, options?: { overwrite?: boolean }) => Promise<VaultRestoreOutcome>;
   };
   savedWorkspaces: {
     list: () => Promise<SavedWorkspaceRecord[]>;

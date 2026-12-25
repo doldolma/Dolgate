@@ -1,20 +1,25 @@
 import {
+  contestedRecords,
   deriveSyncOutbox,
   firstLiveSyncRecord,
   isAwsEc2HostRecord,
+  isMergedKind,
   isRdpHostRecord,
   isSshHostRecord,
   isVncHostRecord,
   mergeRemoteRecords,
   nextServerAt,
+  rebaseChanges,
   recordSentAt,
   syncRecordKey,
   SyncStopError,
+  type ChangeLog,
   type GroupRecord,
   type HostRecord,
   type KnownHostRecord,
   type LoadedManagedSecretPayload,
   type ManagedAwsProfilePayload,
+  type RecordChange,
   type SnippetRecord,
   type SyncCursor,
   type SyncOutboxEntry,
@@ -41,6 +46,9 @@ import { compareText } from '../lib/text-compare';
  * 받은 것은 레코드마다 나중 시각이 이긴 것만 로컬에 얹는다. 키체인(비밀값)·AWS 프로필·tailnet 을 먼저 저장하고, 그 뒤 로컬 목록과
  * 위치(커서·표)를 한 번에 놓는다 — 중간에 앱이 죽으면 위치가 앞서지 않아 다음에 다시 받는다. 쓰는 순간 그 레코드의 로컬 시각을
  * 다시 봐서, 받는 사이 이 기기에서 고친 것은 덮지 않는다.
+ *
+ * 이 폰이 고친 호스트·그룹의 볼트 이력(changes)은 올리기만 한다. 그 레코드까지 서버에 닿으면 폰에서는 지우므로, 남아 있는 줄은
+ * 곧 아직 못 올린 내 수정이다 — 받은 레코드 위에 그 필드들을 다시 얹는다(shared-core rebaseChanges).
  */
 
 /** 저장하는 위치 — 누구의(계정@서버) 것인지와 적은 앱 버전을 함께 든다. 다르면 버리고 처음부터 받는다. */
@@ -62,6 +70,7 @@ export interface PersonalRecords {
 
 export interface PersonalSyncStoreState extends PersonalRecords {
   syncOutbox: MobileOutboxEntry[];
+  changes: ChangeLog[];
   syncPosition: StoredSyncPosition | null;
 }
 
@@ -221,10 +230,49 @@ export function createPersonalVaultSync(deps: PersonalSyncDeps): PersonalVaultSy
 
   const outboxOf = (state: PersonalSyncStoreState): SyncOutboxEntry[] =>
     deriveSyncOutbox(
-      [...localRecordsOf(state)].filter(record => deps.canPush(record.kind)),
+      [
+        ...state.changes.map(log => ({ kind: 'changes', id: log.id, updatedAt: log.updatedAt })),
+        ...[...localRecordsOf(state)].filter(record => deps.canPush(record.kind)),
+      ],
       deletionsOf(state.syncOutbox).filter(deletion => deps.canPush(deletion.kind)),
       positionOf(state).serverAt,
     );
+
+  /** 이 실행에서 서버에 보낸 이력 줄 — 그 레코드까지 올라가면 지운다. */
+  const sentLogs = new Set<string>();
+
+  /** 보냈고 그 레코드도 올릴 것이 없는 줄을 뺀 나머지. */
+  const unsentChanges = (state: PersonalSyncStoreState): ChangeLog[] => {
+    const pending = new Set(outboxOf(state).map(entry => syncRecordKey(entry.kind, entry.id)));
+    return state.changes.filter(
+      log => !sentLogs.has(log.id) || pending.has(syncRecordKey(log.kind, log.recordId)),
+    );
+  };
+
+  /** 그 레코드에서 아직 못 올린 내 수정. */
+  const unsentOf = (state: PersonalSyncStoreState, kind: string, id: string): RecordChange[] =>
+    state.changes.filter(log => log.kind === kind && log.recordId === id).flatMap(log => log.changes);
+
+  /** 받은 호스트·그룹에 아직 못 올린 내 수정을 다시 얹는다. */
+  const rebased = (state: PersonalSyncStoreState, kind: string, id: string, value: unknown): unknown => {
+    if (!isMergedKind(kind)) {
+      return value;
+    }
+    const local = (state[kind] as Array<HostRecord | GroupRecord>).find(record => record.id === id);
+    return rebaseChanges(kind, value as HostRecord | GroupRecord, local ?? null, unsentOf(state, kind, id));
+  };
+
+  /** 받은 레코드를 푼다. 지금 볼트 키로 못 풀면(다른 기기에서 동기화 암호를 바꿈) 동기화를 멈춘다. */
+  const open = (record: SyncRecord): unknown => {
+    try {
+      return openSyncRecord<unknown>(record, deps.vaultKeyBase64);
+    } catch (error) {
+      if (isSyncRecordDecryptError(error)) {
+        throw new SyncStopError({ reason: 'keyChanged' });
+      }
+      throw error;
+    }
+  };
 
   /** 받은 값을 지금 목록에 얹는다 — 고르는 사이 로컬이 다시 바뀐 레코드(skip)는 건너뛴다. */
   const nextRecords = (
@@ -273,6 +321,14 @@ export function createPersonalVaultSync(deps: PersonalSyncDeps): PersonalVaultSy
     outbox: () => outboxOf(deps.getState()),
 
     build: (kind, id) => {
+      const log = kind === 'changes' && deps.getState().changes.find(item => item.id === id);
+      if (log) {
+        return {
+          id,
+          encrypted_payload: encodeEncryptedPayload(log, deps.vaultKeyBase64),
+          updated_at: log.updatedAt,
+        };
+      }
       if (!isPersonalKind(kind) || !deps.canPush(kind)) {
         return null;
       }
@@ -291,11 +347,12 @@ export function createPersonalVaultSync(deps: PersonalSyncDeps): PersonalVaultSy
       const state = deps.getState();
       const position = positionOf(state);
       const serverAt = { ...position.serverAt };
-      recordSentAt(serverAt, sent);
+      // 이력 줄은 곧 지우므로 표에 적지 않는다 — 적으면 지운 줄의 시각이 표에 쌓인다.
+      recordSentAt(serverAt, sent.filter(entry => entry.kind !== 'changes'));
       const sentDeletes = new Set(
         sent.flatMap(entry => (entry.op === 'delete' ? [`${entry.kind}\0${entry.id}\0${entry.deletedAt}`] : [])),
       );
-      deps.setState({
+      const next = {
         syncPosition: { ...position, serverAt },
         ...(sentDeletes.size > 0
           ? {
@@ -306,17 +363,27 @@ export function createPersonalVaultSync(deps: PersonalSyncDeps): PersonalVaultSy
               ),
             }
           : {}),
-      });
+      };
+      for (const entry of sent) {
+        if (entry.kind === 'changes') {
+          sentLogs.add(entry.id);
+        }
+      }
+      deps.setState({ ...next, changes: unsentChanges({ ...state, ...next }) });
     },
 
-    applyRemote: async answer => {
+    applyRemote: async received => {
+      // 다른 기기의 이력은 폰에 담지 않는다.
+      const { changes: _history, ...remote } = received.records;
+      const answer: SyncRemoteAnswer = { ...received, records: remote };
       const before = deps.getState();
       const local = indexLocal(before);
+      const outbox = outboxOf(before);
       // 레코드마다 나중 시각이 이긴다 — 못 올린 내 변경은 남는다.
       const merge = mergeRemoteRecords({
         remote: answer.records,
         full: answer.full,
-        outbox: outboxOf(before),
+        outbox,
         writable: true,
         localTime: (kind, id) => local.get(syncRecordKey(kind, id))?.updatedAt ?? null,
         localRecords: () => local.values(),
@@ -327,14 +394,7 @@ export function createPersonalVaultSync(deps: PersonalSyncDeps): PersonalVaultSy
       // 이긴 것이 없어도 여기서 알아챈다.
       const probe = answer.full ? firstLiveSyncRecord(answer.records, KIND_SET) : null;
       if (probe) {
-        try {
-          openSyncRecord<unknown>(probe, deps.vaultKeyBase64);
-        } catch (error) {
-          if (isSyncRecordDecryptError(error)) {
-            throw new SyncStopError({ reason: 'keyChanged' });
-          }
-          throw error;
-        }
+        open(probe);
       }
       const changes: Change[] = [];
       for (const { kind, record } of merge.take) {
@@ -348,20 +408,19 @@ export function createPersonalVaultSync(deps: PersonalSyncDeps): PersonalVaultSy
           }
           continue;
         }
-        let value: unknown;
-        try {
-          value = openSyncRecord<unknown>(record, deps.vaultKeyBase64);
-        } catch (error) {
-          if (isSyncRecordDecryptError(error)) {
-            throw new SyncStopError({ reason: 'keyChanged' });
-          }
-          throw error;
-        }
+        const value = open(record);
         if (storable(kind, value)) {
-          changes.push({ kind, id: record.id, value });
+          changes.push({ kind, id: record.id, value: rebased(before, kind, record.id, value) });
         } else if (local.has(key)) {
           // 폰이 다룰 수 없는 모양으로 바뀌었다(예: 호스트 종류) — 폰에서는 뺀다(서버의 것은 그대로).
           changes.push({ kind, id: record.id, value: null });
+        }
+      }
+      // 내가 고친 것이 더 나중이라 받지 않는 레코드도, 내가 고치지 않은 필드는 그쪽 것을 쓴다.
+      for (const { kind, record } of contestedRecords(answer.records, outbox, merge)) {
+        const value = open(record);
+        if (unsentOf(before, kind, record.id).length > 0 && storable(kind, value)) {
+          changes.push({ kind, id: record.id, value: rebased(before, kind, record.id, value) });
         }
       }
       // 받은 것이 이겨 되살아난 레코드의 지움은 거둔다 — 남기면 다음 올리기가 방금 받은 것을 지운다.

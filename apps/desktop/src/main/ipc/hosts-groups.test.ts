@@ -3,6 +3,7 @@ import { ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import { registerHostsGroupsIpcHandlers } from "./hosts-groups";
 import { withVaults } from "../vault-catalog.test-support";
+import { currentSave } from "../vault-history";
 
 vi.mock("electron", () => ({
   ipcMain: {
@@ -89,7 +90,7 @@ describe("registerHostsGroupsIpcHandlers", () => {
   });
 
   // 화면이 저장한 메모: 고친 사람은 로그인한 계정이고, 에이전트 수정 허용은 이력에 남지 않는다.
-  it("saves notes as the signed-in user, and the agent permission without touching the text", async () => {
+  it("saves notes, and the agent permission without touching the text", async () => {
     const ctx = createContext();
     let notes: any = { text: "a\nb" };
     const updateNotes = vi.fn((_id: string, change: (current: unknown) => unknown) => {
@@ -97,30 +98,36 @@ describe("registerHostsGroupsIpcHandlers", () => {
       return { id: "host-1", notes };
     });
     ctx.vaults = { ...ctx.vaults, writeHost: vi.fn((_id: string, write: (hosts: unknown) => unknown) => write({ updateNotes })) };
-    ctx.authService = { getState: () => ({ session: { user: { id: "u1", email: "me@example.com" } } }) };
     ctx.emitWorkspaceChanged = vi.fn();
     registerHostsGroupsIpcHandlers(ctx);
     const saveNotes = getRegisteredHandler(ipcChannels.hosts.saveNotes);
 
     await saveNotes({ sender: "window" }, "host-1", { text: "a\nc" });
-    expect(notes).toEqual({
-      text: "a\nc",
-      history: [{ time: expect.any(String), at: 2, was: "b", length: 1, userId: "u1", email: "me@example.com" }],
-    });
+    expect(notes).toEqual({ text: "a\nc" });
     expect(ctx.queueSync).toHaveBeenCalled();
     expect(ctx.emitWorkspaceChanged).toHaveBeenCalledWith("window");
 
     await saveNotes({}, "host-1", { agentEdit: false });
-    expect(notes).toMatchObject({ text: "a\nc", agentEdit: false });
-    expect(notes.history).toHaveLength(1);
+    expect(notes).toEqual({ text: "a\nc", agentEdit: false });
 
-    // 계정 없이 쓰는 중이면 이름 없이 남긴다. 그룹은 볼트까지 고른다.
-    ctx.authService = { getState: () => ({ status: "local-only" }) };
+    // 이력에서 복원한 글이면 이력에도 복원으로 남는다.
+    const marks: unknown[] = [];
+    updateNotes.mockImplementation((_id, change) => {
+      marks.push(currentSave("team-1").restore);
+      notes = change(notes);
+      return { id: "host-1", notes };
+    });
+    await saveNotes({}, "host-1", { text: "a\nb", restore: true });
+    await saveNotes({}, "host-1", { text: "a\nd" });
+    expect(notes).toEqual({ text: "a\nd", agentEdit: false });
+    expect(marks).toEqual([true, undefined]);
+
+    // 그룹은 볼트까지 고른다.
     const updateGroup = vi.fn((_path: string, change: (current: unknown) => unknown) => ({ path: "Prod", notes: change(null) }));
     ctx.vaults = { ...ctx.vaults, getScope: vi.fn(() => ({ groups: { updateNotes: updateGroup } })) };
     await expect(
       getRegisteredHandler(ipcChannels.groups.saveNotes)({}, "Prod", { text: "x" }, "team-1"),
-    ).resolves.toEqual({ path: "Prod", notes: { text: "x", history: [{ time: expect.any(String), at: 0, was: "", length: 1 }] } });
+    ).resolves.toEqual({ path: "Prod", notes: { text: "x" } });
     expect(ctx.vaults.getScope).toHaveBeenCalledWith("team-1");
   });
 

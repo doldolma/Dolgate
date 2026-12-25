@@ -54,6 +54,7 @@ import { ShortcutsDialog } from '../ShortcutsDialog';
 import { SshKeyInstallDialog } from '../SshKeyInstallDialog';
 import { loadSavedCredential } from '../../services/desktop/settings';
 import { useAppStore } from '../../store/appStore';
+import { PERSONAL_VAULT_ID } from '../../store/utils';
 import { terminalThemePresets } from '../../lib/terminal-presets';
 import { getHostAddress, getHostRegion, getHostTypeLabel } from './hostDisplay';
 import {
@@ -71,6 +72,7 @@ import { useTranslation } from 'react-i18next';
 import { getFormatLocale, t } from '../../i18n';
 import { resolveLogMessage } from '../../lib/activity-log-message';
 import { HostBadge } from './HostBadge';
+import { RecordHistory } from '../vault-history/RecordHistory';
 import { Notes } from './Notes';
 import { SectionCard } from './SectionCard';
 import { TeamNameTag } from '../teams/VaultMark';
@@ -90,12 +92,13 @@ interface HostDetailPanelProps {
   active?: boolean;
 }
 
-type DetailTab = 'overview' | 'connection' | 'notes';
+type DetailTab = 'overview' | 'connection' | 'notes' | 'history';
 
 const DETAIL_TAB_LABELS: Readonly<Record<DetailTab, string>> = {
   overview: 'Overview',
   connection: 'Connection',
   notes: 'Notes',
+  history: 'History',
 };
 
 function formatRelativeTime(value: string): string {
@@ -1204,6 +1207,7 @@ function GroupNotes({ hb, path, hostCount }: { hb: HostBrowserModel; path: strin
         key={id}
         id={id}
         notes={group?.notes}
+        record={{ vaultId: vault?.id ?? PERSONAL_VAULT_ID, kind: 'groups', id: group?.id ?? null }}
         teamUserId={vault?.kind === 'team' ? (hb.currentUserId ?? null) : undefined}
         readOnly={hb.isReadOnlyVault(hb.currentVaultId)}
         onSave={(input) => saveGroupNotes(path, input, vault?.id)}
@@ -1605,7 +1609,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelPr
 
       {/* Tabs (underline style) */}
       <div className="flex items-center gap-[1.1rem] border-b border-[var(--border)] px-[0.9rem]">
-        {(['overview', 'connection', 'notes'] as const).map((tab) => {
+        {(['overview', 'connection', 'notes', 'history'] as const).map((tab) => {
           const active = activeTab === tab;
           return (
             <button
@@ -1774,9 +1778,21 @@ export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelPr
             key={host.id}
             id={host.id}
             notes={host.notes}
+            record={{ vaultId: hostTeamId ?? PERSONAL_VAULT_ID, kind: 'hosts', id: host.id }}
             teamUserId={hostTeamId ? (hb.currentUserId ?? null) : undefined}
             readOnly={readOnly}
             onSave={(input) => saveHostNotes(host.id, input)}
+          />
+        ) : null}
+
+        {activeTab === 'history' ? (
+          <RecordHistory
+            key={host.id}
+            vaultId={hostTeamId ?? PERSONAL_VAULT_ID}
+            kind="hosts"
+            record={host}
+            teamUserId={hostTeamId ? (hb.currentUserId ?? null) : undefined}
+            readOnly={readOnly}
           />
         ) : null}
       </div>

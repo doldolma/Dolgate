@@ -259,14 +259,11 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     uploads.activate(history.stateDirectoryPath!);
     const viewer = new TeamReplayViewer({ api: teamApi, openTeamAccess, cache: new TeamReplayCache() });
     viewer.activate(history.stateDirectoryPath!);
-    // 바뀐 것과 복원 — ipc.ts 의 연결 그대로(올리기는 시험이 직접 건다).
-    const { TeamRestoreService } = await import("./team-restore-service");
-    const restore = new TeamRestoreService({
-      api: teamApi,
-      openTeamAccess,
-      writeTime: (forTeam, records) => service.writeTimeAfterServer(forTeam, records),
-      onRestored: () => undefined,
-    });
+    // 볼트 이력 — ipc.ts 의 연결 그대로(올리기는 시험이 직접 건다). 저장 하나는 save 로 묶는다(ipc/handle-save.ts).
+    const { asOneSave: save, setChangeAuthor } = await import("./vault-history");
+    setChangeAuthor(() => ({ userId: account.userId, email: account.email }));
+    const { VaultHistoryService } = await import("./vault-history-service");
+    const vaultHistory = new VaultHistoryService({ vaults: catalog, onRestored: () => undefined });
     forgetTeamHistory = (forgotten) => {
       history.forgetTeam(forgotten);
       uploads.forgetTeam(forgotten);
@@ -293,7 +290,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       recording,
       replayCacheDir: path.join(history.stateDirectoryPath!, "replay-cache"),
       api: teamApi,
-      restore,
+      vaultHistory,
+      save,
     };
   }
 
@@ -884,12 +882,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       vaults: deviceA1.catalog,
       settings: { get: () => ({ serverUrl: baseUrl }) },
       activityLogs: {
-        append(level: string, category: string, message: string, metadata: Record<string, unknown>) {
-          const now = new Date().toISOString();
-          deviceA1.history.mirror({
-            id: randomBytes(16).toString("hex"), level, category, message, metadata,
-            createdAt: now, updatedAt: now,
-          } as ActivityLogRecord);
+        upsertAppend(record: ActivityLogRecord) {
+          deviceA1.history.mirror(record);
         },
       },
     } as unknown as import("./ipc/context").MainIpcContext);
@@ -907,11 +901,12 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     await deviceA1.history.flush();
     const rows = await deviceB.history.listActivity(teamId, { limit: 10 });
     for (const id of [first.operationId, transfer.operationId]) {
-      const records = rows.map(row => row.activity?.record.metadata as Record<string, unknown>)
-        .filter(meta => meta?.operationId === id);
-      expect(records.map(meta => meta.operationPhase).sort()).toEqual(["end", "start"]);
-      expect(JSON.stringify(records)).not.toMatch(/private-output|local-source/);
-      expect(records.every(meta => meta.actor === "codex" && meta.vaultId === teamId)).toBe(true);
+      const lines = rows.filter(row => (row.activity?.record.metadata as Record<string, unknown> | undefined)?.operationId === id);
+      expect(lines.map(row => row.activity!.phase).sort()).toEqual(["end", "start"]);
+      expect(JSON.stringify(lines)).not.toMatch(/private-output|local-source/);
+      for (const row of lines) {
+        expect(row.activity!.record.metadata).toMatchObject({ agent: "codex", vaultId: teamId });
+      }
     }
   }, 60_000);
 
@@ -1059,22 +1054,19 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     await deviceA1.tick();
     expect(deviceA1.catalog.getHost("d-host")).toMatchObject({ label: "from-d" });
 
-    // 멤버가 지운 것은 이전 판에 남는다 — 관리자 이상만 본다.
-    deviceD.catalog.removeHosts(["d-host"]);
+    // 멤버가 지운 것은 볼트 이력에 남아 팀이 함께 본다.
+    deviceD.save(() => deviceD.catalog.removeHosts(["d-host"]));
     await deviceD.service.pushDirty();
-    await expect(deviceD.api.listRecordVersions(deviceD.service.openTeamAccess(teamId)!.lease, teamId)).rejects.toMatchObject({
-      code: "team_admin_only",
+    await deviceA1.tick();
+    expect(deviceA1.vaultHistory.list(teamId).sets[0]).toMatchObject({
+      by: { userId: accountD.userId, email: accountD.email },
+      items: [{ kind: "hosts", recordId: "d-host", label: "from-d", deleted: true }],
     });
-    const access = deviceA1.service.openTeamAccess(teamId)!;
-    const versions = await deviceA1.api.listRecordVersions(access.lease, teamId, { kind: "hosts", recordId: "d-host" });
-    expect(versions).toHaveLength(1);
-    expect(versions[0]).toMatchObject({ changedByEmail: accountD.email, updatedByEmail: accountD.email });
-    expect(decrypt<{ label: string }>(versions[0]!.encryptedPayload, access.teamKeyBase64)).toMatchObject({ label: "from-d" });
     await deviceD.teams.leave(teamId);
   }, 60_000);
 
   it("A restores a host B deleted with its password and jump host, though B removed those in a later push", async () => {
-    // 녹화 보기 때 관리자로 올린 B 를 멤버로 — 지우는 것은 멤버도 하지만, 바뀐 것과 복원은 관리자 이상이다.
+    // 녹화 보기 때 관리자로 올린 B 를 멤버로 — 지우고 복원하는 것은 멤버도 한다.
     const adminLink = await deviceB.teams.createInvite(teamId);
     const ownerLink = await deviceA1.teams.createInvite(teamId);
     await deviceA1.teams.setMemberRole(teamId, accountB.userId, "member");
@@ -1098,32 +1090,33 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db" });
 
     // B 가 앱의 지우기처럼 지운다 — 호스트를 먼저 올리고, 안 쓰게 된 비밀번호와 점프 호스트는 다음 올리기에.
-    deviceB.catalog.removeHosts(["restore-db"]);
+    deviceB.save(() => deviceB.catalog.removeHosts(["restore-db"]));
     await deviceB.service.pushDirty();
     const scopeB = deviceB.catalog.getScope(teamId)!;
-    scopeB.syncOutbox.upsertDeletions("secrets", [dbSecret]);
-    await scopeB.secrets.remove(dbSecret);
-    scopeB.secretMetadata.removeMany([dbSecret]);
-    deviceB.catalog.removeHosts(["restore-jump"]);
+    await deviceB.save(async () => {
+      scopeB.syncOutbox.upsertDeletions("secrets", [dbSecret]);
+      await scopeB.secrets.remove(dbSecret);
+      scopeB.secretMetadata.removeMany([dbSecret]);
+      deviceB.catalog.removeHosts(["restore-jump"]);
+    });
     await deviceB.service.pushDirty();
     await deviceA1.tick();
     expect(deviceA1.catalog.getHost("restore-db")).toBeNull();
 
-    // 멤버는 바뀐 것을 보지 못한다(관리자 이상).
-    await expect(deviceB.restore.listChanges(teamId)).rejects.toThrow();
-    const [cleanup, removal] = (await deviceA1.restore.listChanges(teamId)).sets;
-    expect(cleanup.items.map((item) => [item.kind, item.recordId, item.deleted]).sort()).toEqual([
+    const [cleanup, removal] = deviceA1.vaultHistory.list(teamId).sets;
+    expect(deviceB.vaultHistory.list(teamId).sets.slice(0, 2)).toEqual([cleanup, removal]);
+    expect(cleanup!.items.map((item) => [item.kind, item.recordId, item.deleted]).sort()).toEqual([
       ["hosts", "restore-jump", true],
       ["secrets", dbSecret, true],
     ]);
     expect(removal).toMatchObject({
-      changedByEmail: accountB.email,
+      by: { email: accountB.email },
       items: [{ kind: "hosts", recordId: "restore-db", label: "restore-db", deleted: true, currentLabel: null }],
       changedLater: false,
       restored: false,
     });
 
-    const outcome = await deviceA1.restore.restoreChange(teamId, removal);
+    const outcome = await deviceA1.vaultHistory.restore(teamId, removal!);
     expect(outcome).toMatchObject({ status: "restored", restored: [{ recordId: "restore-db" }], skipped: [] });
     expect(outcome.status === "restored" ? outcome.dependencies.map((record) => record.recordId).sort() : null).toEqual(
       ["restore-jump", dbSecret].sort(),
@@ -1133,44 +1126,57 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db", jumpHostIds: ["restore-jump"] });
     expect(deviceB.catalog.getHost("restore-jump")).toMatchObject({ label: "restore-jump" });
     await expect(deviceB.catalog.loadSecret(dbSecret)).resolves.toContain("s3cret");
-    const after = (await deviceA1.restore.listChanges(teamId)).sets;
-    expect(after.find((set) => set.lastSeq === removal.lastSeq)).toMatchObject({ restored: true });
+    expect(deviceB.vaultHistory.list(teamId).sets.find((set) => set.set === removal!.set)).toMatchObject({ restored: true });
   }, 60_000);
 
-  it("A reverts B's rename, and overwrites B's later edit of that host only when told to", async () => {
+  it("A reverts B's rename without touching B's later address edit, and asks before overwriting a later rename", async () => {
     const draft = (label: string, hostname: string) =>
       ({ kind: "ssh", label, hostname, port: 22, username: "ops", authType: "password", jumpHostIds: ["restore-jump"] }) as never;
-    deviceB.catalog.updateHost("restore-db", draft("restore-db-2", "db.internal"), "secret:e2e-restore-db");
-    await deviceB.service.pushDirty();
-    deviceB.catalog.updateHost("restore-db", draft("restore-db-2", "db2.internal"), "secret:e2e-restore-db");
+    const edit = (device: Device, label: string, hostname: string) =>
+      device.save(() => device.catalog.updateHost("restore-db", draft(label, hostname), "secret:e2e-restore-db"));
+    edit(deviceB, "restore-db-2", "db.internal");
+    edit(deviceB, "restore-db-2", "db2.internal");
     await deviceB.service.pushDirty();
     await deviceA1.tick();
 
-    const [hostnameEdit, rename] = (await deviceA1.restore.listChanges(teamId)).sets;
-    expect(hostnameEdit).toMatchObject({ changedLater: false, items: [{ recordId: "restore-db", deleted: false }] });
-    expect(rename).toMatchObject({
-      changedLater: true,
-      items: [{ recordId: "restore-db", label: "restore-db", deleted: false, currentLabel: "restore-db-2" }],
-    });
-    const asked = await deviceA1.restore.restoreChange(teamId, rename);
-    expect(asked).toMatchObject({
-      status: "needs-confirm",
-      overwrites: [{ recordId: "restore-db", byEmail: accountB.email }],
-    });
-    expect(deviceA1.catalog.getHost("restore-db")).toMatchObject({ hostname: "db2.internal" });
-
-    await expect(deviceA1.restore.restoreChange(teamId, rename, { overwrite: true })).resolves.toMatchObject({
-      status: "restored",
-    });
+    const [addressEdit, rename] = deviceA1.vaultHistory.listRecord(teamId, "hosts", "restore-db");
+    expect(addressEdit!.items[0]!.fields).toEqual([{ name: "hostname", was: "db.internal", now: "db2.internal" }]);
+    expect(rename).toMatchObject({ changedLater: false, by: { email: accountB.email } });
+    await expect(deviceA1.vaultHistory.restore(teamId, rename!)).resolves.toMatchObject({ status: "restored" });
     await deviceA1.service.pushDirty();
     await deviceB.tick();
-    expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db", hostname: "db.internal" });
-    // 덮인 판은 A 의 새 변경으로 남아 다시 되돌릴 수 있다.
-    const [newest] = (await deviceA1.restore.listChanges(teamId)).sets;
-    expect(newest).toMatchObject({
-      changedByEmail: accountA.email,
-      items: [{ recordId: "restore-db", label: "restore-db-2", deleted: false, currentLabel: "restore-db" }],
+    expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db", hostname: "db2.internal" });
+    // 되돌린 것도 A 의 새 변경으로 남아 다시 되돌릴 수 있다.
+    expect(deviceB.vaultHistory.list(teamId).sets[0]).toMatchObject({
+      by: { email: accountA.email },
+      items: [{ fields: [{ name: "label", was: "restore-db-2", now: "restore-db" }] }],
     });
+
+    edit(deviceB, "restore-db-3", "db2.internal");
+    await deviceB.service.pushDirty();
+    await deviceA1.tick();
+    const asked = await deviceA1.vaultHistory.restore(teamId, rename!);
+    expect(asked).toMatchObject({ status: "needs-confirm", overwrites: [{ recordId: "restore-db", by: { email: accountB.email } }] });
+    expect(deviceA1.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db-3" });
+    await expect(deviceA1.vaultHistory.restore(teamId, rename!, { overwrite: true })).resolves.toMatchObject({ status: "restored" });
+    await deviceA1.service.pushDirty();
+    await deviceB.tick();
+    expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db", hostname: "db2.internal" });
+  }, 60_000);
+
+  it("A and B edit different fields of the same host while both are offline, and both edits survive", async () => {
+    const draft = (extra: object) =>
+      ({ kind: "ssh", label: "restore-db", hostname: "db2.internal", port: 22, username: "ops", authType: "password", jumpHostIds: ["restore-jump"], ...extra }) as never;
+    deviceA1.save(() => deviceA1.catalog.updateHost("restore-db", draft({ port: 2222 }), "secret:e2e-restore-db"));
+    deviceB.save(() => deviceB.catalog.updateHost("restore-db", draft({ username: "deploy" }), "secret:e2e-restore-db"));
+    await deviceB.service.pushDirty();
+    await deviceA1.service.pushDirty();
+    await deviceA1.tick();
+    await deviceB.tick();
+    await deviceA1.tick();
+    for (const device of [deviceA1, deviceB]) {
+      expect(device.catalog.getHost("restore-db")).toMatchObject({ port: 2222, username: "deploy" });
+    }
   }, 60_000);
 
   it("removing B wipes B's copy and the old link stops working", async () => {

@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  contestedRecords,
   canEditTeamVault,
   collectGroupPaths,
   dedupeGroupPaths,
   deriveTeamInviteJoinToken,
+  isChangedKind,
   isKnownHostKind,
   isTeamCryptoError,
   materializeImplicitHostGroups,
@@ -16,6 +18,8 @@ import {
   SyncStopError,
   unwrapTeamDek,
   wrapTeamDek,
+  type ChangedKind,
+  type ChangeLog,
   type ManagedAwsProfilePayload,
   type ManagedSecretPayload,
   type DnsOverrideRecord,
@@ -50,6 +54,7 @@ import {
   normalizeTeamHostPrefsRecord,
   normalizeTeamWorkspacePrefsRecord,
   TEAM_PRIVATE_SECRET_KINDS,
+  VAULT_FIELD_OF_KIND,
   type DesktopVaultData,
   type DesktopVaultSecure,
   type StoredEncryptedValue,
@@ -58,7 +63,6 @@ import {
   type TeamPrivateDeletionRecord,
   type TeamPrivateKind,
   type TeamPrivateSecretKind,
-  type VaultRecordIdSets,
 } from "./state-storage";
 import {
   collectRenamedGroupPaths,
@@ -87,9 +91,16 @@ import {
   TEAM_MEMBER_CREDENTIAL_NORMALIZERS,
 } from "./team-member-prefs";
 import { createTeamVaultScope } from "./team-vault-scope";
-import { writeTimeAfter } from "./vault-write-times";
+import {
+  changeLogCandidate,
+  deleteMergedGroups,
+  reconcileReceived,
+  storedChangeLog,
+  sweepExpiredChanges,
+  type ReceivedRecord,
+} from "./vault-history-sync";
 import type { TeamVaultScope, VaultScope, VaultSecretStore } from "./vault-catalog";
-import { TeamVaultNotFoundError } from "./vault-root";
+import { TeamVaultNotFoundError, vaultRootOf } from "./vault-root";
 
 /*
  * 팀 볼트. 앱의 동기화 루프(개인 동기화 SyncService 가 맡는다)가 팀 목록과 팀마다 팀 칸·내 칸을 맞출 때 여기를 부른다.
@@ -202,24 +213,13 @@ const VAULT_FIELDS = [
   "secretMetadata",
 ] as const;
 
-/** 팀 레코드 종류 → 팀 볼트의 칸. */
-const TEAM_RECORD_FIELDS: Readonly<Record<string, (typeof VAULT_FIELDS)[number]>> = {
-  groups: "groups",
-  hosts: "hosts",
-  knownHosts: "knownHosts",
-  portForwards: "portForwards",
-  dnsOverrides: "dnsOverrides",
-  snippets: "snippets",
-  workspaces: "savedWorkspaces",
-  tailnets: "tailnets",
-  awsProfiles: "awsProfiles",
-  secrets: "secretMetadata",
-};
-
-
-
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+/** 레코드 종류의 칸. 이 빌드가 모르는 종류면 없다. */
+function fieldOf(kind: string): (typeof VAULT_FIELDS)[number] | undefined {
+  return isChangedKind(kind) ? VAULT_FIELD_OF_KIND[kind] : undefined;
 }
 
 function recordKey(kind: string, id: string): string {
@@ -410,22 +410,6 @@ export class TeamSyncService implements TeamVaultSyncPorts {
     return info.teamId;
   }
 
-  /**
-   * 되살린 레코드에 붙일 시각 — 지금, 그러나 서버에 있는 그 레코드(지운 표시 포함)보다는 늦게. 서버와 받기는 시각이 더 늦은
-   * 쪽을 받으므로, 시계가 늦은 기기에서 되살리면 남이 지운 표시가 이겨 되살린 것이 조용히 사라진다.
-   */
-  writeTimeAfterServer(teamId: string, records: ReadonlyArray<{ kind: string; id: string }>): string {
-    const serverAt = this.storage.getSyncPosition({ kind: "team", teamId }).serverAt;
-    let latest = Date.now();
-    for (const { kind, id } of records) {
-      const known = serverAt[recordKey(kind, id)];
-      if (typeof known === "number" && known >= latest) {
-        latest = known + 1;
-      }
-    }
-    return new Date(latest).toISOString();
-  }
-
   // ── 루프 포트 ─────────────────────────────────────────────────────────────
 
   cursor(vault: TeamSyncVault): SyncCursor | null {
@@ -453,8 +437,9 @@ export class TeamSyncService implements TeamVaultSyncPorts {
       if (materialized.length !== groups.length) {
         team.scope.groups.replaceAll(materialized);
       }
+      sweepExpiredChanges(vaultRootOf(vault.teamId));
     }
-    const candidates = await collectTeamRecordCandidates(team.scope);
+    const candidates = await this.collectCandidates(team);
     this.counted.set(vaultKey(vault), new Map(candidates.map((candidate) => [recordKey(candidate.kind, candidate.id), candidate])));
     // 앱 설정(preferences)은 팀에 없다.
     const deletions = team.scope.syncOutbox.list().filter((entry) => entry.kind !== "preferences");
@@ -702,6 +687,14 @@ export class TeamSyncService implements TeamVaultSyncPorts {
     return this.storage.removeTeam(teamId);
   }
 
+  /** 올릴 수 있는 팀 레코드와 이력 — 서버에 올리는 모양 그대로. */
+  private async collectCandidates(team: OpenTeam): Promise<TeamCandidate[]> {
+    const logs = this.storage.getTeamState(team.teamId)?.data.changes ?? [];
+    const candidates: TeamCandidate[] = logs.map(changeLogCandidate);
+    await forEachTeamRecord(team.scope, (kind, id, updatedAt, value) => candidates.push({ kind, id, updatedAt, value }));
+    return candidates;
+  }
+
   /** 이 팀의 레코드를 고치고 올릴 수 있는지(멤버 이상). */
   private canEdit(teamId: string): boolean {
     const role = this.storage.getTeamState(teamId)?.info.role;
@@ -720,24 +713,31 @@ export class TeamSyncService implements TeamVaultSyncPorts {
     if (!team) {
       return false;
     }
-    const candidates = await collectTeamRecordCandidates(team.scope);
+    const candidates = await this.collectCandidates(team);
     const local = new Map(candidates.map((candidate) => [recordKey(candidate.kind, candidate.id), candidate]));
     const deletions = team.scope.syncOutbox.list().filter((entry) => entry.kind !== "preferences");
     const position = this.storage.getSyncPosition(vault);
+    const outbox = deriveSyncOutbox(candidates, deletions, position.serverAt);
     const merge = mergeRemoteRecords({
       remote: answer.records,
       full: answer.full,
-      outbox: deriveSyncOutbox(candidates, deletions, position.serverAt),
+      outbox,
       writable,
       localTime: (kind, id) => local.get(recordKey(kind, id))?.updatedAt ?? null,
       localRecords: () => candidates.map(({ kind, id }) => ({ kind, id })),
     });
     let taken: Array<{ kind: string; record: SyncRecord; value: unknown }>;
+    let contested: Array<{ kind: string; record: SyncRecord; value: unknown }>;
     try {
       taken = merge.take.map(({ kind, record }) => ({
         kind,
         record,
         value: record.deleted_at ? null : decodeEncryptedPayload<unknown>(record.encrypted_payload, team.dekBase64),
+      }));
+      contested = (writable ? contestedRecords(answer.records, outbox, merge) : []).map(({ kind, record }) => ({
+        kind,
+        record,
+        value: decodeEncryptedPayload<unknown>(record.encrypted_payload, team.dekBase64),
       }));
     } catch (error) {
       if (error instanceof SyncVaultDecodeError) {
@@ -751,21 +751,22 @@ export class TeamSyncService implements TeamVaultSyncPorts {
     const revived = merge.drop.flatMap((entry) =>
       entry.op === "delete" ? [{ kind: entry.kind, recordId: entry.id, deletedAt: entry.deletedAt } as SyncDeletionRecord] : [],
     );
-    if (taken.length === 0 && merge.remove.length === 0 && revived.length === 0) {
+    if (taken.length === 0 && contested.length === 0 && merge.remove.length === 0 && revived.length === 0) {
       this.storage.updateSyncPosition(vault, (draft) => {
         draft.cursor = nextPosition.cursor;
         draft.serverAt = nextPosition.serverAt;
       });
       return false;
     }
-    const outside = this.storage.collectRecordIdsOutsideTeam(vault.teamId);
+    const outside = this.storage.collectRecordIdsOutsideVault(vault.teamId);
     const editable = this.canEdit(vault.teamId);
     let applied = 0;
     let duplicateGroups: GroupRecord[] = [];
     this.storage.patchTeamVault(
       vault.teamId,
-      ({ data, secure }) => {
-        applied = patchTeamRecords(data, secure, taken, merge.remove, outside);
+      ({ data, secure }, deviceId) => {
+        // 읽기 전용이면 합친 것을 올리지 못하니 받은 그대로 둔다.
+        applied = patchTeamRecords(data, secure, taken, merge.remove, outside, editable ? { deviceId, contested } : null);
         // 두 멤버가 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘이다 — 정해진 규칙(dedupeGroupPaths)으로 하나만
         // 남기고 나머지는 지움으로 올린다(개인과 같다). 읽기 전용이면 올리지 못하니 받은 그대로 둔다.
         if (editable && applied > 0) {
@@ -777,11 +778,7 @@ export class TeamSyncService implements TeamVaultSyncPorts {
       },
       { position: nextPosition, clearDeletions: revived },
     );
-    // 뺀 그룹의 지움은 그 레코드의 시각보다 뒤로 적는다 — 시계 빠른 멤버가 만든 것이어도 서버가 받게.
-    const removedAt = nowIso();
-    for (const group of duplicateGroups) {
-      team.scope.syncOutbox.upsertDeletion("groups", group.id, writeTimeAfter(removedAt, group.updatedAt));
-    }
+    deleteMergedGroups(vault.teamId, team.scope.syncOutbox, duplicateGroups);
     // 팀 레코드에서 사라진 호스트·워크스페이스의 내 값을 지운다 — 내 칸에 지움이 생기면 올린다.
     if (this.storage.pruneTeamMemberPrefs(vault.teamId)) {
       void this.pushDirty();
@@ -896,14 +893,15 @@ export class TeamSyncService implements TeamVaultSyncPorts {
 /**
  * 이긴 팀 레코드를 팀 볼트 사본에 얹는다(patchTeamVault 의 한 쓰기 안에서). 그 순간의 로컬 시각보다 새로울 때만 얹는다 — 받는
  * 사이 이 기기에서 고쳤으면 그것을 둔다. 사람마다 다른 값과 키(tailnet auth key·AWS 정적 키)는 담지 않고, 이 기기에 넣어 둔 키는
- * 그대로 둔다(team-member-prefs.ts). 얹은 수를 돌려준다.
+ * 그대로 둔다(team-member-prefs.ts). 고칠 수 있는 팀이면(reconcile) 개인과 같이 이력과 합친다. 바뀐 수를 돌려준다.
  */
 function patchTeamRecords(
   data: DesktopVaultData,
   secure: DesktopVaultSecure,
   taken: ReadonlyArray<{ kind: string; record: SyncRecord; value: unknown }>,
   remove: ReadonlyArray<{ kind: string; id: string }>,
-  outside: VaultRecordIdSets,
+  outside: Record<ChangedKind, ReadonlySet<string>>,
+  reconcile: { deviceId: string; contested: ReadonlyArray<{ kind: string; record: SyncRecord; value: unknown }> } | null,
 ): number {
   const previousGroups = materializeImplicitHostGroups(data.groups, data.hosts);
   // 받기 전의 그룹 레코드(호스트만으로 있던 경로를 채운 것 말고) — 사라진 그룹을 가른다.
@@ -913,6 +911,22 @@ function patchTeamRecords(
     const records = data[field] as unknown as ReadonlyArray<{ id?: string; secretRef?: string | null; updatedAt: string }>;
     fields.set(field, new Map(records.map((record) => [(field === "secretMetadata" ? record.secretRef : record.id) ?? "", record])));
   }
+  const changes = new Map(data.changes.map((log) => [log.id, log]));
+  const received: ReceivedRecord[] = [];
+  const logs: ChangeLog[] = [];
+  /** 이 기기의 내용 — 이력과 견줄 때 쓴다. */
+  const contentOf = (kind: string, id: string): object | null => {
+    if (kind === "awsProfiles") {
+      const profile = readLockedAwsProfile(secure.managedAwsProfilesById[id]);
+      return profile && stripAwsProfileKeys(profile);
+    }
+    if (kind === "secrets") {
+      const raw = secure.managedSecretsByRef[id] ? decodeSecretFromStorage(secure.managedSecretsByRef[id]) : null;
+      return raw ? (JSON.parse(raw) as object) : null;
+    }
+    const field = fieldOf(kind);
+    return (field && fields.get(field)?.get(id)) ?? null;
+  };
   let applied = 0;
   const drop = (field: string, id: string) => {
     fields.get(field)?.delete(id);
@@ -925,7 +939,21 @@ function patchTeamRecords(
     }
   };
   for (const { kind, record, value } of taken) {
-    const field = TEAM_RECORD_FIELDS[kind];
+    if (kind === "changes") {
+      const here = changes.get(record.id)?.updatedAt;
+      if (here !== undefined && !(Date.parse(record.updated_at) > Date.parse(here))) {
+        continue;
+      }
+      applied += 1;
+      if (value === null) {
+        changes.delete(record.id);
+      } else {
+        changes.set(record.id, storedChangeLog(value));
+        logs.push(value as ChangeLog);
+      }
+      continue;
+    }
+    const field = fieldOf(kind);
     const records = field ? fields.get(field) : undefined;
     if (!field || !records) {
       // 이 빌드가 모르는 종류 — 담지 않는다.
@@ -936,15 +964,19 @@ function patchTeamRecords(
     if (local !== undefined && !(Date.parse(record.updated_at) > Date.parse(local))) {
       continue;
     }
+    const before = isChangedKind(kind) ? contentOf(kind, id) : null;
     if (value === null) {
       if (records.has(id)) {
         drop(field, id);
         applied += 1;
+        if (isChangedKind(kind)) {
+          received.push({ kind, id, time: record.updated_at, before, after: null });
+        }
       }
       continue;
     }
     // 다른 볼트(개인·먼저 있는 팀)와 id 가 겹치면 담지 않는다 — 개인이 이긴다.
-    if ((outside[field] as Set<string>).has(id)) {
+    if (outside[kind as ChangedKind].has(id)) {
       continue;
     }
     applied += 1;
@@ -988,15 +1020,34 @@ function patchTeamRecords(
       default:
         records.set(id, value as { updatedAt: string });
     }
+    const after = contentOf(kind, id);
+    if (after && isChangedKind(kind)) {
+      received.push({ kind, id, time: record.updated_at, before, after });
+    }
+  }
+  for (const { kind, record, value } of reconcile?.contested ?? []) {
+    // 받는 사이 이 기기에서 지웠으면 둔다.
+    const before = contentOf(kind, record.id);
+    if (before && isChangedKind(kind)) {
+      const after = kind === "hosts" ? stripHostMemberPrefs(value as HostRecord) : (value as object);
+      received.push({ kind, id: record.id, time: record.updated_at, before, after });
+    }
   }
   for (const { kind, id } of remove) {
-    const field = TEAM_RECORD_FIELDS[kind];
+    if (kind === "changes") {
+      changes.delete(id);
+    }
+    const field = fieldOf(kind);
     if (field && fields.get(field)?.has(id)) {
       drop(field, id);
     }
   }
   for (const field of VAULT_FIELDS) {
     (data as unknown as Record<string, unknown>)[field] = [...(fields.get(field)?.values() ?? [])];
+  }
+  data.changes = [...changes.values()];
+  if (reconcile && reconcileReceived(data, reconcile.deviceId, { records: received, logs })) {
+    applied += 1;
   }
   // 그룹 이름 변경을 따라 워크스페이스 경로를 옮기고, 사라진 그룹에 남은 것은 위로 올린다(개인과 같은 규칙).
   const renamed = collectRenamedGroupPaths(previousGroups, data.groups);
@@ -1073,75 +1124,6 @@ export async function forEachTeamRecord(
   }
 }
 
-/** 올릴 수 있는 팀 레코드 — 서버에 올리는 모양 그대로(forEachTeamRecord). */
-async function collectTeamRecordCandidates(scope: Omit<VaultScope, "id">): Promise<TeamCandidate[]> {
-  const candidates: TeamCandidate[] = [];
-  await forEachTeamRecord(scope, (kind, id, updatedAt, value) => candidates.push({ kind, id, updatedAt, value }));
-  return candidates;
-}
-
-/** 팀 레코드 묶음 — 서버에 올리는 모양 그대로(키 없음). 받은 것과 되살린 것을 이 기기 모양으로 바꿀 때 쓴다. */
-export interface TeamRecordSet {
-  groups: GroupRecord[];
-  hosts: HostRecord[];
-  knownHosts: KnownHostRecord[];
-  portForwards: PortForwardRuleRecord[];
-  dnsOverrides: DnsOverrideRecord[];
-  snippets: SnippetRecord[];
-  savedWorkspaces: SavedWorkspaceRecord[];
-  tailnets: TailnetPayload[];
-  awsProfiles: ManagedAwsProfilePayload[];
-  secrets: ManagedSecretPayload[];
-}
-
-/**
- * 팀 레코드를 이 기기의 팀 볼트 모양(레코드와 잠근 비밀값)으로 바꾼다. 로그인한 계정과 키는 사람 것이라 섞여 와도
- * 담지 않고(옛 앱), 이 기기에 넣어 둔 키(here — 내 것을 공유하며 채운 것 포함)만 얹는다.
- */
-export function toStoredTeamRecords(
-  set: TeamRecordSet,
-  here: DesktopVaultSecure | undefined,
-): { records: Omit<DesktopVaultData, "syncOutbox">; secure: DesktopVaultSecure } {
-  return {
-    records: {
-      groups: set.groups,
-      hosts: set.hosts,
-      knownHosts: set.knownHosts,
-      portForwards: set.portForwards,
-      dnsOverrides: set.dnsOverrides,
-      snippets: set.snippets,
-      savedWorkspaces: set.savedWorkspaces,
-      tailnets: set.tailnets.map(({ loginName: _theirs, authKey: _person, ...tailnet }) =>
-        normalizeTailnetPayloadForStorage(tailnet),
-      ),
-      awsProfiles: set.awsProfiles.map((profile) => ({
-        id: profile.id,
-        name: profile.name,
-        kind: profile.kind,
-        updatedAt: profile.updatedAt,
-      })),
-      secretMetadata: set.secrets.map(secretMetadataFromSyncedSecret),
-    },
-    secure: {
-      managedSecretsByRef: Object.fromEntries(
-        set.secrets.map((secret) => [secret.secretRef, encodeSecretForStorage(JSON.stringify(secret))]),
-      ),
-      tailnetAuthKeysById: Object.fromEntries(
-        set.tailnets.flatMap((tailnet) => {
-          const key = here?.tailnetAuthKeysById[tailnet.id];
-          return key ? [[tailnet.id, key]] : [];
-        }),
-      ),
-      managedAwsProfilesById: Object.fromEntries(
-        set.awsProfiles.map((profile) => [
-          profile.id,
-          lockReceivedAwsProfile(stripAwsProfileKeys(profile), here?.managedAwsProfilesById[profile.id]),
-        ]),
-      ),
-    },
-  };
-}
-
 /**
  * 받은 팀 AWS 프로필을 이 기기에 담을 값. 정적 프로필이면 이 기기에 있던 키를 얹는다 — 키는 팀에 올리지 않으니 받은
  * 것에는 없다. 얹은 결과가 이 기기 것과 같으면 잠가 둔 값을 그대로 쓴다(Windows 는 같은 내용도 잠글 때마다 결과가
@@ -1160,7 +1142,10 @@ function lockReceivedAwsProfile(
 }
 
 /** 이 기기에 잠가 둔 프로필. 풀 수 없으면(깨진 값) 없는 것으로 본다 — 받기를 막을 이유는 없다. */
-function readLockedAwsProfile(value: StoredEncryptedValue): ManagedAwsProfilePayload | null {
+function readLockedAwsProfile(value: StoredEncryptedValue | undefined): ManagedAwsProfilePayload | null {
+  if (!value) {
+    return null;
+  }
   try {
     const raw = decodeSecretFromStorage(value);
     return raw ? (JSON.parse(raw) as ManagedAwsProfilePayload) : null;

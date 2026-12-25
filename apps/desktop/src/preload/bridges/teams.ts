@@ -35,9 +35,6 @@ export function buildTeamsBridge(ipcRenderer: IpcRenderer): DesktopApi["teams"] 
     listActivity: (teamId, query) => ipcRenderer.invoke(ipcChannels.teams.listActivity, teamId, query),
     getReplayStatuses: (teamId, recordingIds) =>
       ipcRenderer.invoke(ipcChannels.teams.getReplayStatuses, teamId, recordingIds),
-    listChanges: (teamId, query) => ipcRenderer.invoke(ipcChannels.teams.listChanges, teamId, query),
-    restoreChange: (teamId, change, options) =>
-      ipcRenderer.invoke(ipcChannels.teams.restoreChange, teamId, change, options),
     onChanged: (listener) => subscribeTeamsChanged(listener),
     onInviteLink: (listener) => subscribeTeamInviteLink(listener),
   };

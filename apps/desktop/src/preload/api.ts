@@ -47,6 +47,7 @@ import { buildAiBridge } from "./bridges/ai";
 import { buildRdpBridge } from "./bridges/rdp";
 import { buildVncBridge } from "./bridges/vnc";
 import { buildTeamsBridge } from "./bridges/teams";
+import { buildVaultHistoryBridge } from "./bridges/vault-history";
 
 export function createDesktopApi(ipcRenderer: IpcRenderer): DesktopApi {
   return {
@@ -77,6 +78,7 @@ export function createDesktopApi(ipcRenderer: IpcRenderer): DesktopApi {
     dnsOverrides: buildDnsOverridesBridge(ipcRenderer),
     snippets: buildSnippetsBridge(ipcRenderer),
     teams: buildTeamsBridge(ipcRenderer),
+    vaultHistory: buildVaultHistoryBridge(ipcRenderer),
     savedWorkspaces: buildSavedWorkspacesBridge(ipcRenderer),
     notifications: buildNotificationsBridge(ipcRenderer),
     knownHosts: buildKnownHostsBridge(ipcRenderer),

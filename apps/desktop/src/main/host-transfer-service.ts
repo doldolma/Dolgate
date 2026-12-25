@@ -40,6 +40,7 @@ import {
 } from "./host-transfer-format";
 import { buildOpenSshConfig, type OpenSshExportBuild } from "./openssh-export";
 import {
+  isCredentialRef,
   getDesktopStateStorage,
   normalizeDnsOverrideRecord,
   normalizeHostRecord,
@@ -177,7 +178,7 @@ function parseSecret(value: unknown): ManagedSecretPayload {
     throw new Error(t("transfer.error.invalidSecret"));
   }
   const secretRef = requireString(value.secretRef, "transfer.field.secretId");
-  if (!secretRef.startsWith("secret:")) {
+  if (!isCredentialRef(secretRef)) {
     throw new Error(t("transfer.error.invalidSecretId"));
   }
   const label = requireString(value.label, "transfer.field.secretLabel");

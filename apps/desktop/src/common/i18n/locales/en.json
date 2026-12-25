@@ -247,7 +247,7 @@
     },
     "deleteAccount": {
       "title": "Delete account",
-      "warning": "<strong>All data stored on the server will be permanently deleted immediately</strong> — synced hosts, secrets, snippets, and account details. This cannot be recovered, and other signed-in devices will be signed out shortly.",
+      "warning": "<strong>All data stored on the server will be permanently deleted immediately</strong> — synced hosts, secrets, snippets, and account details. This cannot be undone, and other signed-in devices will be signed out shortly.",
       "localNote": "Local data on this device (hosts, secrets, session replays, activity logs, AI keys) is deleted as well.",
       "teamsLeave": "You'll also leave {{count}} team ({{names}}).",
       "teamsLeave_other": "You'll also leave {{count}} teams ({{names}}).",
@@ -1187,7 +1187,7 @@
     "vaultRequestTimeout": "The sync passphrase request timed out. Check your network and try again.",
     "passwordChangeTimeout": "The password change request timed out. Check your network and try again.",
     "e2eSessionInvalid": "DOLSSH_E2E_AUTH_SESSION_JSON is not a valid AuthSession.",
-    "sessionRestoreFailed": "The session could not be restored.",
+    "sessionRestoreFailed": "The session could not be recovered.",
     "sessionExpired": "Your session has expired. Sign in again.",
     "loginServerInvalid": "The sign-in server address is not valid.",
     "callbackMissingCode": "The sign-in callback has no code.",
@@ -1223,7 +1223,7 @@
     "serverUnreachable": "Could not reach the server.",
     "authRequestFailed": "The authentication request failed.",
     "authResponseInvalid": "The authentication response format is not valid.",
-    "vaultStateRestoreFailed": "The sync vault state could not be restored.",
+    "vaultStateRestoreFailed": "The sync vault state could not be recovered.",
     "offlineLeaseExpired": "Please sign in again.",
     "passkeyRegisterUnavailable": "Passkey registration cannot be started.",
     "registrationLinkInvalid": "The registration link is not valid.",
@@ -1964,7 +1964,7 @@
       "setup": "Set a sync passphrase for end-to-end encryption. You need it when signing in on a new device.",
       "unlock": "Enter this account's sync passphrase."
     },
-    "restoreFailed": "The sync vault state could not be restored. Sign out and sign in again.",
+    "restoreFailed": "The sync vault state could not be recovered. Sign out and sign in again.",
     "field": {
       "passphrase": "Sync passphrase",
       "confirm": "Confirm sync passphrase"
@@ -1995,8 +1995,6 @@
   "notes": {
     "edit": "Edit",
     "empty": "No notes yet.",
-    "history": "History",
-    "restore": "Restore the version before this edit",
     "agentEdit": "Allow agents to edit these notes",
     "agentEditHint": "When off, agents can only read them.",
     "tooLong": "Notes can be up to {{max}} characters. This one has {{length}}.",
@@ -2967,8 +2965,6 @@
     "myCredentialsTeamOnly": "My credentials are only for team hosts.",
     "myCredentialsSaved": "Saved my credentials for a team host.",
     "myCredentialsCleared": "Removed my credentials for a team host.",
-    "restored": "Restored {{count}} items in the team vault.",
-    "restoreGone": "This change is past the retention period and can't be restored.",
     "connectionsClosed": {
       "notice": "Closed because you are no longer in the team.",
       "log": "No longer in {{team}} — closed {{count}} connections to its hosts."
@@ -3192,8 +3188,8 @@
     "roles": {
       "label": "What each role can do",
       "owner": "Also renames the team, transfers ownership and deletes the team.",
-      "admin": "Makes invite links, removes members, changes roles, restores changes and sees everyone's recordings.",
-      "member": "Edits and deletes hosts and shares into the team.",
+      "admin": "Makes invite links, removes members, changes roles and sees everyone's recordings.",
+      "member": "Edits, deletes and restores hosts and shares into the team.",
       "viewer": "Views and connects only. Can't change the team's items."
     }
   },
@@ -3562,7 +3558,7 @@
     "killConfirm": "End the session? This cannot be undone.",
     "kill": "End",
     "detachTitle": "Detaches only this client and leaves the server tmux session running. Re-attaching restores it.",
-    "killTitle": "Ends the tmux session on the server (kills the processes — not recoverable)."
+    "killTitle": "Ends the tmux session on the server and kills its processes. This cannot be undone."
   },
   "hostBrowserEmpty": {
     "noHostsHint": "Add your first host with New Host. Pick SSH, Serial, RDP, or VNC at the top of the form.",
@@ -3687,7 +3683,7 @@
     "closeSession": "End the {{title}} session",
     "latency": "Round-trip latency {{ms}}ms",
     "zoomIn": "Maximize this pane",
-    "zoomOut": "Restore the split",
+    "zoomOut": "Back to split view",
     "detachToTab": "Move to its own tab"
   },
   "termiusImport": {
@@ -4460,7 +4456,7 @@
     "confirm": "Sign out anyway"
   },
   "snippetDelete": {
-    "body": "This snippet will be deleted. This cannot be undone.",
+    "body": "This snippet will be deleted.",
     "hostUsage": "It is the startup command for {{count}} hosts — those hosts will lose their startup command."
   },
   "personalHistory": {
@@ -4496,19 +4492,22 @@
     "memberLeftEnd": "Ended when this member left the team.",
     "mobileNotRecorded": "Mobile connections are not recorded"
   },
-  "teamChanges": {
+  "vaultHistory": {
+    "restored": "Restored {{count}} items from the vault history.",
+    "gone": "This change is no longer in the history, so it can't be restored."
+  },
+  "vaultChanges": {
     "tabsLabel": "Log view",
     "about": {
       "label": "Changes and restore",
-      "body": "Edits and deletions in the team vault can be restored for the retention period (90 days by default).",
-      "together": "Restoring brings back what changed with it, and anything it uses (passwords, jump hosts and so on) if that was deleted.",
-      "admins": "Only admins see this."
+      "body": "Edits and deletions in this vault can be restored for 90 days. After that, only the last edit to each field is kept.",
+      "together": "What changed with it is restored too, along with anything it uses (passwords, jump hosts and so on) that was deleted."
     },
     "searchPlaceholder": "Name, member",
     "loading": "Loading changes",
     "loadFailed": "Couldn't load changes",
     "emptyTitle": "Nothing to restore",
-    "emptyDescription": "Nothing in this team vault was edited or deleted within the retention period (90 days by default).",
+    "emptyDescription": "What you edit or delete in this vault shows up here.",
     "one": "the {{name}} {{kind}}",
     "many": "{{count}} {{kind}}",
     "kind": {
@@ -4538,11 +4537,13 @@
     "title": {
       "deleted": "Deleted {{what}}.",
       "edited": "Edited {{what}}.",
-      "mixed": "Edited {{edited}} and deleted {{deleted}}."
+      "mixed": "Edited {{edited}} and deleted {{deleted}}.",
+      "restored": "Restored {{what}}."
     },
     "badge": {
       "deleted": "Deleted",
-      "edited": "Edited"
+      "edited": "Edited",
+      "restored": "Restored"
     },
     "unreadable": "(can't open)",
     "nowLabel": "now {{name}}",
@@ -4551,10 +4552,19 @@
     "changedLaterHint": "Restoring overwrites the later change. You'll be asked when you restore.",
     "restore": "Restore",
     "restored": "Restored",
+    "recordEmpty": "No history yet. Edits show up here.",
+    "edited": "Edited",
+    "deleted": "Deleted",
+    "none": "None",
+    "field": {
+      "env": "Environment variables",
+      "layout": "Layout",
+      "certificate": "Certificate"
+    },
     "restoredHint": "Same as it is now",
     "result": {
       "restored": "Restored {{count}} — {{names}}",
-      "dependencies": "Came back with it: {{names}}",
+      "dependencies": "Also restored: {{names}}",
       "skippedOtherVault": "Skipped: {{names}} — another vault has the same item.",
       "skippedUnreadable": "Skipped: {{names}} — this app can't open it.",
       "nothing": "Already the same as now.",
@@ -4562,8 +4572,9 @@
     },
     "confirm": {
       "title": "Restore {{what}}",
-      "lead": "Restoring overwrites what changed after it.",
+      "lead": "Restoring overwrites the later changes.",
       "changedBy": "{{name}} — {{by}} changed it again at {{when}}",
+      "changedAgain": "{{name}} — changed again at {{when}}",
       "recreated": "{{name}} — made again after it",
       "overwrite": "Overwrite and restore"
     }

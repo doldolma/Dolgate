@@ -970,7 +970,7 @@ describe('TerminalWorkspace workspace switching', () => {
 
     // 확대 중에는 그 pane 의 헤더만 남고, 아이콘이 되돌리기로 바뀐다.
     expect(
-      screen.getByRole('button', { name: '분할로 되돌리기' }),
+      screen.getByRole('button', { name: '분할로 돌아가기' }),
     ).toBeTruthy();
   });
 

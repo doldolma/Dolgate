@@ -1159,21 +1159,21 @@ describe('HomeShell vault sections', () => {
     expect(desktopApi.teams.listMembers).toHaveBeenCalledWith(TEAM);
   });
 
-  // 바뀐 것과 복원 — 볼트 표의 역할이 기록 화면까지 가야 관리자에게 Changes 탭이 생긴다(7-4).
-  it('lets an admin restore a change from the logs screen', async () => {
-    vi.mocked(desktopApi.teams.listChanges).mockResolvedValue({
+  // 바뀐 것과 복원 — 개인과 팀이 같은 화면이고, 고른 볼트의 것을 읽고 복원한다.
+  it('restores a change of the chosen vault from the logs screen', async () => {
+    vi.mocked(desktopApi.vaultHistory.list).mockResolvedValue({
       sets: [
         {
-          firstSeq: 3,
-          lastSeq: 4,
-          changedBy: 'user-b',
-          changedByEmail: 'b@acme.dev',
-          changedAt: '2026-10-26T08:24:20.000Z',
+          set: 'save-1',
+          time: '2026-10-26T08:24:20.000Z',
+          by: { userId: 'user-b', email: 'b@acme.dev' },
           items: [
-            { kind: 'hosts', recordId: 'web-1', label: 'web-1', deleted: true, currentLabel: null },
-            { kind: 'hosts', recordId: 'web-2', label: 'web-2', deleted: true, currentLabel: null },
+            { kind: 'hosts', recordId: 'web-1', label: 'web-1', deleted: true, currentLabel: null, fields: [] },
+            { kind: 'hosts', recordId: 'web-2', label: 'web-2', deleted: true, currentLabel: null, fields: [] },
           ],
           changedLater: false,
+          isRestore: false,
+          restorable: true,
           restored: false,
         },
       ],
@@ -1184,15 +1184,11 @@ describe('HomeShell vault sections', () => {
 
     fireEvent.change(await screen.findByRole('combobox', { name: 'Vault' }), { target: { value: TEAM } });
     fireEvent.click(await screen.findByRole('tab', { name: 'Changes' }));
-    const card = await screen.findByTestId('team-change-card');
+    const card = await screen.findByTestId('vault-change-card');
     expect(within(card).getByText('호스트 2개를 삭제했습니다.')).toBeInTheDocument();
     fireEvent.click(within(card).getByRole('button', { name: '복원' }));
     await waitFor(() =>
-      expect(desktopApi.teams.restoreChange).toHaveBeenCalledWith(
-        TEAM,
-        { firstSeq: 3, lastSeq: 4, changedBy: 'user-b', changedAt: '2026-10-26T08:24:20.000Z' },
-        undefined,
-      ),
+      expect(desktopApi.vaultHistory.restore).toHaveBeenCalledWith(TEAM, { set: 'save-1' }, undefined),
     );
   });
 });
@@ -1216,13 +1212,28 @@ describe('HomeShell vaults — read-only team', () => {
   const card = (hostId: string) => document.querySelector<HTMLElement>(`[data-home-asset-key="host:${hostId}"]`)!;
   const menuItems = () => within(screen.getByRole('menu')).getAllByRole('button').map((item) => item.textContent);
 
-  it('gives a read-only member no Changes tab in the logs screen', async () => {
+  it('shows a read-only member the changes without a way to restore them', async () => {
+    vi.mocked(desktopApi.vaultHistory.list).mockResolvedValue({
+      sets: [
+        {
+          set: 'save-1',
+          time: '2026-10-26T08:24:20.000Z',
+          by: { userId: 'user-b', email: 'b@acme.dev' },
+          items: [{ kind: 'hosts', recordId: 'web-1', label: 'web-1', deleted: true, currentLabel: null, fields: [] }],
+          changedLater: false,
+          isRestore: false,
+          restorable: true,
+          restored: false,
+        },
+      ],
+      nextBefore: null,
+    });
     appStore.setState({ homeSection: 'logs' });
     render(<Home />);
     fireEvent.change(await screen.findByRole('combobox', { name: 'Vault' }), { target: { value: TEAM } });
-    await waitFor(() => expect(desktopApi.teams.listActivity).toHaveBeenCalled());
-    expect(screen.queryByRole('tab', { name: 'Changes' })).toBeNull();
-    expect(desktopApi.teams.listChanges).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Changes' }));
+    expect(await screen.findByTestId('vault-change-card')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '복원' })).toBeNull();
   });
 
   it('marks only the read-only team with a dim eye that says what Viewer means', () => {

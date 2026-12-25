@@ -547,7 +547,7 @@ describe("SettingsScreen server save navigation", () => {
     expect(list).toHaveBeenCalledTimes(1);
     expect(alertSpy).toHaveBeenCalledTimes(1);
     expect(alertSpy.mock.calls[0][1]).toBe(
-      "서버에 저장된 모든 데이터(동기화된 호스트·시크릿·계정 정보)가 즉시 영구 삭제됩니다. 복구할 수 없으며, 로그인된 다른 기기도 곧 로그아웃됩니다.\n\n팀(Acme, Ops)에서도 빠집니다. 혼자 있는 팀은 서버에서도 지워집니다: Ops.",
+      "서버에 저장된 모든 데이터(동기화된 호스트·시크릿·계정 정보)가 즉시 영구 삭제됩니다. 되돌릴 수 없으며, 로그인된 다른 기기도 곧 로그아웃됩니다.\n\n팀(Acme, Ops)에서도 빠집니다. 혼자 있는 팀은 서버에서도 지워집니다: Ops.",
     );
 
     alertSpy.mockRestore();
@@ -590,7 +590,7 @@ describe("SettingsScreen server save navigation", () => {
     });
     expect(alertSpy).toHaveBeenCalledTimes(1);
     expect(alertSpy.mock.calls[0][1]).toBe(
-      "서버에 저장된 모든 데이터(동기화된 호스트·시크릿·계정 정보)가 즉시 영구 삭제됩니다. 복구할 수 없으며, 로그인된 다른 기기도 곧 로그아웃됩니다.",
+      "서버에 저장된 모든 데이터(동기화된 호스트·시크릿·계정 정보)가 즉시 영구 삭제됩니다. 되돌릴 수 없으며, 로그인된 다른 기기도 곧 로그아웃됩니다.",
     );
     expect(findPressableByText(tree!.root, "회원 탈퇴").props.disabled).toBe(false);
 

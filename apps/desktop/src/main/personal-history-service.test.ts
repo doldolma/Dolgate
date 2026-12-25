@@ -435,6 +435,8 @@ describe("PersonalHistoryService — 받기와 합치기", () => {
     const mine = line({ message: "a's own" });
     a.logs.push(mine);
     a.service.mirror(mine);
+    // 이 컴퓨터의 줄뿐이면 이름을 싣지 않는다.
+    expect(a.service.mergeForDisplay(a.logs)).toEqual([mine]);
     const theirs = line({ message: "b's line" });
     b.service.mirror(theirs);
     await a.service.flushBeforeQuit(1000);
@@ -444,8 +446,11 @@ describe("PersonalHistoryService — 받기와 합치기", () => {
     const merged = a.service.mergeForDisplay(a.logs);
 
     expect(merged.map((record) => record.message).sort()).toEqual(["a's own", "b's line"]);
-    const remote = merged.find((record) => record.id === theirs.id)!;
-    expect(remote.metadata).toMatchObject({ historyDeviceId: "device-b", historyDeviceName: "mac-b" });
+    // 섞이면 줄마다 어느 컴퓨터의 것인지 싣는다.
+    expect(merged.map((record) => [record.message, record.deviceName]).sort()).toEqual([
+      ["a's own", "mac-a"],
+      ["b's line", "mac-b"],
+    ]);
     expect(a.changed).toHaveBeenCalled();
   });
 

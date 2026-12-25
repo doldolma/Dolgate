@@ -26,7 +26,7 @@ import {
 import type { TeamManagedAwsProfiles } from "./aws-service";
 import { isDeveloperModeOn } from "./developer-mode";
 import type { DnsOverrideVault } from "./hosts-override-manager";
-import { decodeSecretFromStorage, encodeSecretForStorage } from "./secret-store";
+import { decodeSecretFromStorage, encodeSecretForStorage, recordSecretChange } from "./secret-store";
 import {
   getDesktopStateStorage,
   type TeamHostPrefsPatch,
@@ -253,8 +253,10 @@ class TeamSecretStore implements VaultSecretStore {
   async save(secretRef: string, secret: string): Promise<string> {
     const storage = getDesktopStateStorage();
     const current = storage.readTeamSecret(this.teamId, secretRef);
-    const stamped = stampSecretAfterCurrent(secret, current ? decodeSecretFromStorage(current) : null);
+    const before = current ? decodeSecretFromStorage(current) : null;
+    const stamped = stampSecretAfterCurrent(secret, before);
     storage.writeTeamSecret(this.teamId, secretRef, encodeSecretForStorage(stamped));
+    recordSecretChange(teamVaultRoot(this.teamId), secretRef, before, stamped);
     return secretRef;
   }
 

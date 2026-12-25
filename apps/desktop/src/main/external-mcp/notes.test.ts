@@ -210,7 +210,10 @@ describe("쓰기", () => {
     await save({ hostId: "web", oldText: "- 로그: /var/log/app\n", newText: "" });
     const { notes } = new db.HostRepository().getById("web")!;
     expect(notes).toMatchObject({ text: "- 포트: 9090\n- 재시작: systemctl restart app" });
-    expect(notes!.history!.map((change) => change.agent)).toEqual(["Codex", "Codex", "Codex"]);
+    const { getDesktopStateStorage } = await import("../state-storage");
+    const log = getDesktopStateStorage().getState().data.changes.find((entry) => entry.recordId === "web")!;
+    expect(log.changes.map((change) => change.by?.agent)).toEqual(["Codex", "Codex", "Codex"]);
+    expect(log.changes[0].fields!.notes[1]).toEqual(notes);
   });
 
   it("그룹 메모는 경로로 고치고, 메모가 없던 호스트와 그룹에는 첫 메모를 쓴다", async () => {

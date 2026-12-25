@@ -22,6 +22,7 @@ import type { HostsOverrideManager } from "./hosts-override-manager";
 import type { OpenSshImportService } from "./openssh-import-service";
 import { PortForwardLifecycleLogger } from "./port-forward-lifecycle-logger";
 import type { SecretStore } from "./secret-store";
+import type { PersonalHistoryService } from "./personal-history-service";
 import type { SessionReplayService } from "./session-replay-service";
 import type { SessionShareService } from "./session-share-service";
 import type { SyncService } from "./sync-service";
@@ -81,6 +82,8 @@ export interface RegisterIpcDependencies {
   xshellImportService: XshellImportService;
   sessionShareService: SessionShareService;
   sessionReplayService: SessionReplayService;
+  /** 다른 기기의 개인 기록. 시험에서는 없을 수 있다. */
+  personalHistory?: PersonalHistoryService;
 }
 
 export function createMainIpcContext(
@@ -113,6 +116,7 @@ export function createMainIpcContext(
     xshellImportService,
     sessionShareService,
     sessionReplayService,
+    personalHistory,
   } = deps;
 
   const vaults = createVaultCatalog(
@@ -202,12 +206,14 @@ export function createMainIpcContext(
     emitContainersConnectionProgress:
       coreEventBridge.emitContainersConnectionProgress,
   });
+  const listActivityLogs = () =>
+    personalHistory?.listForDisplay(activityLogs.list()) ?? activityLogs.list();
   const snapshotCoordinator = createSnapshotCoordinator({
     vaults,
     groups,
     settings,
     knownHosts,
-    activityLogs,
+    listActivityLogs,
     secretMetadata,
     coreManager,
     localFiles,
@@ -241,6 +247,7 @@ export function createMainIpcContext(
     aiService,
     portForwardLifecycleLogger,
     ...saving,
+    listActivityLogs,
     getInitialBootstrapSnapshot:
       snapshotCoordinator.getInitialBootstrapSnapshot,
     getSyncedWorkspaceSnapshot: snapshotCoordinator.getSyncedWorkspaceSnapshot,

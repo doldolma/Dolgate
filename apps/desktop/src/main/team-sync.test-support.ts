@@ -99,29 +99,11 @@ export interface FakeTeam {
   infoRevision: number;
   records: Rows;
   members: Map<string, FakeMember>;
-  /** 레코드마다 지금 판을 쓴 사람(`종류:id`). */
-  updatedBy: Map<string, string>;
-  /** 덮어쓰이거나 지워진 판(내용이 있던 것만) — 서버의 team_record_history. */
-  versions: FakeVersion[];
   /** 줄마다 마지막으로 쓴 리비전(`종류:id`) — 서버의 team_sync_records.change_revision. 옛 서버가 쓴 줄은 옛 값 그대로다. */
   changeRevisions: Map<string, number>;
   /** 바뀐 것만 받기의 두 기준 — 서버의 teams.changes_revision·changes_floor. */
   changesRevision: number;
   changesFloor: number;
-}
-
-export interface FakeVersion {
-  seq: number;
-  kind: string;
-  recordId: string;
-  encryptedPayload: string;
-  updatedAt: string;
-  deletedAt?: string;
-  updatedBy: string;
-  changedBy: string;
-  changedAt: string;
-  /** 밀어낸 올리기가 지운 것인지. */
-  deleted: boolean;
 }
 
 interface FakeInvite {
@@ -158,7 +140,6 @@ function noContent(): Response {
 function upsert(
   rows: Rows,
   payload: Record<string, Row[]>,
-  onReplace?: (kind: string, current: Row, next: Row) => void,
   onWrite?: (kind: string, next: Row) => void,
 ): number {
   let written = 0;
@@ -177,9 +158,6 @@ function upsert(
         (current.deleted_at ?? null) === (record.deleted_at ?? null)
       ) {
         continue;
-      }
-      if (current) {
-        onReplace?.(kind, current, record);
       }
       byId.set(record.id, { ...record });
       onWrite?.(kind, record);
@@ -235,7 +213,6 @@ export class FakeTeamServer {
     resolve: (response: Response) => void;
     state: "waiting" | "answered" | "aborted";
   }> = [];
-  private lastChangedAtMs = 0;
 
   addTeam(id: string, name: string, wrapped: string | null): FakeTeam {
     const team: FakeTeam = {
@@ -245,8 +222,6 @@ export class FakeTeamServer {
       infoRevision: 1,
       records: new Map(),
       members: new Map(),
-      updatedBy: new Map(),
-      versions: [],
       changeRevisions: new Map(),
       changesRevision: 0,
       changesFloor: 0,
@@ -270,43 +245,17 @@ export class FakeTeamServer {
     value: unknown,
     keyBase64: string,
     updatedAt = T0,
-    by = this.userId,
   ): void {
-    this.pushRows(this.teams.get(teamId)!, { [kind]: [{ id, encrypted_payload: seal(value, keyBase64), updated_at: updatedAt }] }, by);
-  }
-
-  /**
-   * 다른 멤버가 한 번에 올린 것처럼 여러 레코드를 쓴다 — value 가 없으면 지움이다. 한 올리기라 밀려난 판들의 시각이
-   * 같다(서버에서 한 묶음).
-   */
-  pushBatch(
-    teamId: string,
-    records: Array<{ kind: string; id: string; value?: unknown; at: string }>,
-    keyBase64: string,
-    by = this.userId,
-  ): void {
-    const payload: Record<string, Row[]> = {};
-    for (const record of records) {
-      (payload[record.kind] ??= []).push(
-        record.value === undefined
-          ? { id: record.id, encrypted_payload: "", updated_at: record.at, deleted_at: record.at }
-          : { id: record.id, encrypted_payload: seal(record.value, keyBase64), updated_at: record.at },
-      );
-    }
-    this.pushRows(this.teams.get(teamId)!, payload, by);
+    this.pushRows(this.teams.get(teamId)!, { [kind]: [{ id, encrypted_payload: seal(value, keyBase64), updated_at: updatedAt }] });
   }
 
   /** 다른 멤버가 지운 것처럼 지움 표시를 둔다. */
-  deleteRecord(teamId: string, kind: string, id: string, deletedAt: string, by = this.userId): void {
-    this.pushRows(this.teams.get(teamId)!, { [kind]: [{ id, encrypted_payload: "", updated_at: deletedAt, deleted_at: deletedAt }] }, by);
+  deleteRecord(teamId: string, kind: string, id: string, deletedAt: string): void {
+    this.pushRows(this.teams.get(teamId)!, { [kind]: [{ id, encrypted_payload: "", updated_at: deletedAt, deleted_at: deletedAt }] });
   }
 
-  /** 팀 레코드 올리기(서버의 ApplyTeamPushRecords) — 밀려난 판 가운데 내용이 있던 것은 이전 판으로 남긴다. */
-  private pushRows(team: FakeTeam, payload: Record<string, Row[]>, by: string): number {
-    // 올리기마다 다른 시각 — 서버는 마이크로초까지 남겨 한 올리기의 판만 같은 시각이다. 같은 밀리초에 두 번 올리면
-    // 한 묶음으로 보이지 않게 1ms 씩 민다.
-    this.lastChangedAtMs = Math.max(Date.now(), this.lastChangedAtMs + 1);
-    const changedAt = new Date(this.lastChangedAtMs).toISOString();
+  /** 팀 레코드 올리기(서버의 ApplyTeamPushRecords). */
+  private pushRows(team: FakeTeam, payload: Record<string, Row[]>): number {
     // 이 서버 모르게 리비전이 움직였으면 지금을 새 출발점으로 삼는다(서버 ApplyTeamPushRecords). 쓰는 줄에는 이 올리기가
     // 만들 리비전을 찍는다.
     if (team.changesRevision !== team.revision) {
@@ -314,27 +263,7 @@ export class FakeTeamServer {
       team.changesRevision = team.revision;
     }
     const next = team.revision + 1;
-    const written = upsert(team.records, payload, (kind, current, next) => {
-      if (current.encrypted_payload) {
-        team.versions.push({
-          seq: team.versions.length + 1,
-          kind,
-          recordId: current.id,
-          encryptedPayload: current.encrypted_payload,
-          updatedAt: current.updated_at,
-          ...(current.deleted_at ? { deletedAt: current.deleted_at } : {}),
-          updatedBy: team.updatedBy.get(`${kind}:${current.id}`) ?? by,
-          changedBy: by,
-          changedAt,
-          deleted: Boolean(next.deleted_at),
-        });
-      }
-    }, (kind, record) => team.changeRevisions.set(`${kind}:${record.id}`, next));
-    for (const [kind, records] of Object.entries(payload)) {
-      for (const record of records) {
-        team.updatedBy.set(`${kind}:${record.id}`, by);
-      }
-    }
+    const written = upsert(team.records, payload, (kind, record) => team.changeRevisions.set(`${kind}:${record.id}`, next));
     if (written > 0) {
       team.revision = next;
       team.changesRevision = next;
@@ -689,24 +618,6 @@ export class FakeTeamServer {
       team.infoRevision += 1;
       return noContent();
     }
-    if (verb === "GET" && path === "versions") {
-      if (!isAdmin) {
-        return json(ADMIN_ONLY, 403);
-      }
-      // 서버와 같이 최신부터, before 앞을 limit 만큼, kind·recordId 를 주면 그 레코드만.
-      const before = Number(query.get("before") ?? 0);
-      const limit = Number(query.get("limit") ?? 100);
-      const kind = query.get("kind");
-      const recordId = query.get("recordId");
-      return json({
-        versions: [...team.versions]
-          .reverse()
-          .filter((version) => !before || version.seq < before)
-          .filter((version) => !kind || (version.kind === kind && version.recordId === recordId))
-          .slice(0, limit)
-          .map((version) => ({ ...version, updatedByEmail: `${version.updatedBy}@example.com`, changedByEmail: `${version.changedBy}@example.com` })),
-      });
-    }
     switch (route) {
       case "PATCH ":
         if (!isOwner) {
@@ -818,7 +729,7 @@ export class FakeTeamServer {
         if (!canEditTeamVault(member.role)) {
           return json(READ_ONLY, 403);
         }
-        this.pushRows(team, body, this.userId);
+        this.pushRows(team, body);
         return json({ revision: team.revision }, 202);
       case "GET me": {
         const etag = `"${member.privateRevision}"`;

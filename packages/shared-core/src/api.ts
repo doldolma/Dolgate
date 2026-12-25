@@ -87,7 +87,8 @@ export type SyncKind =
   | 'workspaces'
   | 'tailnets'
   | 'historySettings'
-  | 'mcpHostRules';
+  | 'mcpHostRules'
+  | 'changes';
 
 // 서버는 payload를 해석하지 않고 암호문 그대로 저장한다.
 export interface SyncRecord {
@@ -123,6 +124,8 @@ export interface SyncPayloadV2 {
    * 올리지도 않는다(historySettings 와 같은 방식). 서버는 종류를 따로 가리지 않는다.
    */
   mcpHostRules?: SyncRecord[];
+  /** 볼트 이력(줄 하나가 레코드 하나: ChangeLog, vault-changes.ts). 이력을 모르는 앱은 읽지도 올리지도 않는다. */
+  changes?: SyncRecord[];
 }
 
 export interface ServerInfoResponse {

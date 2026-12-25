@@ -12,6 +12,7 @@ import {
   rmSync,
   writeFileSync
 } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import type {
@@ -72,14 +73,14 @@ import {
   normalizeTeamRole,
   PERSONAL_HISTORY_SETTINGS_ID
 } from '@shared';
-import type { HostDetectedOs, McpHostRuleRecord, SyncKind, TeamHostPrefsRecord, TeamRole, TeamWorkspacePrefsRecord } from '@shared';
-import { isHostAuthType, normalizeMcpHostRules, normalizeTeamHostPrefsRecord, normalizeTeamWorkspacePrefsRecord } from '@shared';
+import type { ChangedKind, ChangeLog, HostDetectedOs, McpHostRuleRecord, SyncKind, TeamHostPrefsRecord, TeamRole, TeamWorkspacePrefsRecord } from '@shared';
+import { dedupeGroupPaths, isHostAuthType, serverTimeOf, normalizeMcpHostRules, normalizeTeamHostPrefsRecord, normalizeTeamWorkspacePrefsRecord } from '@shared';
 import { normalizeAppLanguage } from '../common/i18n/locale';
 import {
   resolveLocalHistoryScope,
   type LocalHistoryOwner
 } from './local-history-scope';
-import { assertTeamVaultEditable, PERSONAL_VAULT_ID, TeamVaultNotFoundError } from './vault-root';
+import { assertTeamVaultEditable, PERSONAL_VAULT_ID, TeamVaultNotFoundError, vaultRootOf } from './vault-root';
 import { beginVaultWrites, endVaultWrites, writeTimeAfter } from './vault-write-times';
 
 const STORAGE_DIRNAME = 'storage';
@@ -327,6 +328,8 @@ export interface DesktopStateFile {
     tailnets: TailnetRecord[];
     snippets: SnippetRecord[];
     savedWorkspaces: SavedWorkspaceRecord[];
+    /** 볼트 이력(vault-history.ts). */
+    changes: StoredChangeLog[];
     syncOutbox: SyncDeletionRecord[];
   };
   secure: {
@@ -349,7 +352,18 @@ export interface DesktopStateFile {
 /** 볼트 하나의 레코드. 개인 볼트는 `data`, 팀 볼트는 `teams[팀 ID].data` 이고 모양이 같다. */
 export type DesktopVaultData = DesktopStateFile['data'];
 
-/** 볼트의 레코드 종류(삭제 대기열 빼고). */
+/** 볼트 이력 한 줄. 비밀번호의 이력은 내용(changes)을 잠가 둔다 — sealed 가 있으면 changes 는 비어 있다. */
+export interface StoredChangeLog extends ChangeLog {
+  sealed?: StoredEncryptedValue;
+}
+
+/** 이력에 적을 이 기기의 번호. 없으면 만든다. */
+export function changeDeviceId(state: DesktopStateFile): string {
+  state.client.installationId ??= randomUUID();
+  return state.client.installationId;
+}
+
+/** 볼트의 레코드 종류(이력과 삭제 대기열 빼고). */
 export const VAULT_RECORD_KEYS = [
   'groups',
   'hosts',
@@ -361,10 +375,21 @@ export const VAULT_RECORD_KEYS = [
   'tailnets',
   'snippets',
   'savedWorkspaces'
-] as const satisfies ReadonlyArray<Exclude<keyof DesktopVaultData, 'syncOutbox'>>;
+] as const satisfies ReadonlyArray<Exclude<keyof DesktopVaultData, 'changes' | 'syncOutbox'>>;
 
-/** 종류별 레코드 ID. 비밀값(secretMetadata)은 secretRef 다. */
-export type VaultRecordIdSets = Record<(typeof VAULT_RECORD_KEYS)[number], Set<string>>;
+/** 동기화 종류 → 볼트의 칸. */
+export const VAULT_FIELD_OF_KIND: Readonly<Record<ChangedKind, (typeof VAULT_RECORD_KEYS)[number]>> = {
+  groups: 'groups',
+  hosts: 'hosts',
+  knownHosts: 'knownHosts',
+  portForwards: 'portForwards',
+  dnsOverrides: 'dnsOverrides',
+  secrets: 'secretMetadata',
+  awsProfiles: 'awsProfiles',
+  tailnets: 'tailnets',
+  snippets: 'snippets',
+  workspaces: 'savedWorkspaces'
+};
 
 /** 볼트 하나에 딸린 비밀값. 개인 볼트는 `secure` 의 세 맵, 팀 볼트는 `teams[팀 ID].secure` 다. */
 export type DesktopVaultSecure = Pick<
@@ -847,6 +872,7 @@ export function createEmptyVaultData(): DesktopVaultData {
     tailnets: [],
     snippets: [],
     savedWorkspaces: [],
+    changes: [],
     syncOutbox: []
   };
 }
@@ -895,7 +921,7 @@ function normalizeSyncPosition(value: unknown): DesktopVaultSyncPosition {
   return { cursor: revision === null ? null : { revision, epoch }, serverAt };
 }
 
-type KeyedRecord = { id?: string; secretRef?: string };
+type KeyedRecord = { id?: string; secretRef?: string; updatedAt?: string };
 
 /** 레코드 목록에 같은 id 의 것은 갈아 끼우고 없는 것은 뒤에 더한다. 비밀값 메타데이터의 id 는 secretRef 다. */
 function upsertById<T extends KeyedRecord>(
@@ -1543,27 +1569,15 @@ function normalizeStateFile(value: unknown): DesktopStateFile {
   const normalizedTerminalFontFamily = normalizeTerminalFontFamily(terminal.fontFamily, fallback.terminal.fontFamily);
   const normalizedTerminalWebglEnabled = normalizeTerminalWebglEnabled(terminal.webglEnabled);
 
-  const normalizedAppSecrets: Record<string, StoredEncryptedValue> = {};
-  for (const [account, record] of Object.entries(appSecrets)) {
-    const normalized = normalizeStoredEncryptedValue(record);
-    if (normalized) {
-      normalizedAppSecrets[account] = normalized;
-    }
-  }
-
-  const normalizedManagedSecrets: Record<string, StoredEncryptedValue> = {};
-  for (const [secretRef, record] of Object.entries(managedSecrets)) {
-    const normalized = normalizeStoredEncryptedValue(record);
-    if (!normalized) {
-      continue;
-    }
-    // 과거 버전이 앱 시크릿(auth:*, ai:*)을 이 맵에 저장했다 — sync 교체에 지워지지 않게 이전한다.
-    if (!secretRef.startsWith('secret:')) {
-      normalizedAppSecrets[secretRef] ??= normalized;
-      continue;
-    }
-    normalizedManagedSecrets[secretRef] = normalized;
-  }
+  // 과거 버전은 앱 시크릿(auth:*, ai:*)을 자격 증명의 자리에 두거나, 폰이 만든 자격 증명을 앱 시크릿의 자리로 옮겨 두었다. 저마다
+  // 제자리로 돌린다 — 제자리에 이미 있으면(동기화가 받은 새것) 그것을 둔다.
+  const storedManagedSecrets = normalizeEncryptedValueMap(managedSecrets);
+  const storedAppSecrets = normalizeEncryptedValueMap(appSecrets);
+  const normalizedManagedSecrets = pickAccounts({ ...storedAppSecrets, ...storedManagedSecrets }, isCredentialRef);
+  const normalizedAppSecrets = pickAccounts(
+    { ...storedManagedSecrets, ...storedAppSecrets },
+    (account) => !isCredentialRef(account)
+  );
   const normalizedManagedAwsProfiles = normalizeEncryptedValueMap(managedAwsProfiles);
   const normalizedTailnetAuthKeys = normalizeEncryptedValueMap(tailnetAuthKeys);
 
@@ -1750,8 +1764,32 @@ function normalizeVaultData(data: Record<string, unknown>): DesktopVaultData {
       : [],
     awsProfiles: Array.isArray(data.awsProfiles) ? (data.awsProfiles as AwsProfileMetadataRecord[]) : [],
     tailnets: Array.isArray(data.tailnets) ? (data.tailnets as TailnetRecord[]) : [],
+    changes: Array.isArray(data.changes) ? data.changes.filter(isStoredChangeLog) : [],
     syncOutbox: Array.isArray(data.syncOutbox) ? (data.syncOutbox as SyncDeletionRecord[]) : []
   };
+}
+
+function isStoredChangeLog(value: unknown): value is StoredChangeLog {
+  return (
+    isObject(value) &&
+    typeof value.id === 'string' &&
+    typeof value.kind === 'string' &&
+    typeof value.recordId === 'string' &&
+    typeof value.updatedAt === 'string' &&
+    Array.isArray(value.changes)
+  );
+}
+
+/** 동기화하는 자격 증명의 id 인가 — 데스크톱은 secret:<uuid>, 폰은 secret-<시각>-<난수> 로 만든다. */
+export function isCredentialRef(account: string): boolean {
+  return /^secret[:-]/.test(account);
+}
+
+function pickAccounts(
+  values: Record<string, StoredEncryptedValue>,
+  wanted: (account: string) => boolean
+): Record<string, StoredEncryptedValue> {
+  return Object.fromEntries(Object.entries(values).filter(([account]) => wanted(account)));
 }
 
 function normalizeEncryptedValueMap(value: unknown): Record<string, StoredEncryptedValue> {
@@ -1797,7 +1835,7 @@ function normalizeTeamState(value: unknown): DesktopTeamState | null {
   const managedSecrets = normalizeEncryptedValueMap(secure.managedSecretsByRef);
   for (const secretRef of Object.keys(managedSecrets)) {
     // 팀 비밀값은 secretRef 형식만 둔다(앱 시크릿이 섞일 길이 없다).
-    if (!secretRef.startsWith('secret:')) {
+    if (!isCredentialRef(secretRef)) {
       delete managedSecrets[secretRef];
     }
   }
@@ -2018,7 +2056,10 @@ class DesktopStateStorage {
       endVaultWrites(null);
       throw error;
     }
-    endVaultWrites((vaultId) => (vaultId === PERSONAL_VAULT_ID ? this.state.data : this.state.teams[vaultId]?.data));
+    endVaultWrites({
+      data: (vaultId) => (vaultId === PERSONAL_VAULT_ID ? this.state.data : this.state.teams[vaultId]?.data),
+      deviceId: () => changeDeviceId(this.state)
+    });
     this.persistState();
     return deepClone(this.state);
   }
@@ -2152,13 +2193,13 @@ class DesktopStateStorage {
   }
 
   // sync 스냅샷이 통째로 교체하는 맵은 managedSecretsByRef 뿐이므로,
-  // sync 관리 시크릿(secret:*)만 거기에 두고 나머지 계정은 appSecretsByAccount 에 격리한다.
+  // sync 관리 시크릿(자격 증명)만 거기에 두고 나머지 계정은 appSecretsByAccount 에 격리한다.
   readSecureValue(account: string): StoredEncryptedValue | null {
     this.ensureLoaded();
     if (account === 'auth:refresh-token') {
       return this.state.secure.refreshToken ? { ...this.state.secure.refreshToken } : null;
     }
-    const record = account.startsWith('secret:')
+    const record = isCredentialRef(account)
       ? this.state.secure.managedSecretsByRef[account]
       : this.state.secure.appSecretsByAccount[account];
     return record ? { ...record } : null;
@@ -2171,7 +2212,7 @@ class DesktopStateStorage {
         draft.auth.updatedAt = nowIso();
         return;
       }
-      if (account.startsWith('secret:')) {
+      if (isCredentialRef(account)) {
         draft.secure.managedSecretsByRef[account] = { ...record };
         return;
       }
@@ -2186,7 +2227,7 @@ class DesktopStateStorage {
         draft.auth.updatedAt = nowIso();
         return;
       }
-      if (account.startsWith('secret:')) {
+      if (isCredentialRef(account)) {
         delete draft.secure.managedSecretsByRef[account];
         return;
       }
@@ -2218,7 +2259,7 @@ class DesktopStateStorage {
     });
   }
 
-  // 팀 볼트의 비밀값(secret:*). 개인 비밀값은 위의 read/write/deleteSecureValue 로만 다룬다 —
+  // 팀 볼트의 비밀값(자격 증명). 개인 비밀값은 위의 read/write/deleteSecureValue 로만 다룬다 —
   // 개인 동기화가 그 길로 읽고 지우므로 팀 것이 섞이면 안 된다.
   readTeamSecret(teamId: string, secretRef: string): StoredEncryptedValue | null {
     this.ensureLoaded();
@@ -2228,7 +2269,7 @@ class DesktopStateStorage {
 
   writeTeamSecret(teamId: string, secretRef: string, record: StoredEncryptedValue): void {
     // 팀 볼트에는 동기화되는 비밀값만 둔다. 다른 계정은 다시 읽을 때 normalizeTeamState 가 버린다.
-    if (!secretRef.startsWith('secret:')) {
+    if (!isCredentialRef(secretRef)) {
       throw new Error(`team vault secrets must be secret:* refs: ${secretRef}`);
     }
     this.updateState((draft) => {
@@ -2326,33 +2367,50 @@ class DesktopStateStorage {
     });
   }
 
+  /** 되돌리거나 되살린 레코드에 붙일 시각 — 지금, 그러나 서버에 있는 그 레코드와 지운 표시보다는 뒤다. */
+  restoreTime(vaultId: string, kind: ChangedKind, id: string): string {
+    this.ensureLoaded();
+    const vault = vaultId === PERSONAL_VAULT_ID ? this.state : this.requireTeam(vaultId);
+    const position = vaultId === PERSONAL_VAULT_ID ? this.state.sync.position : this.requireTeam(vaultId).sync.records;
+    const deletion = vault.data.syncOutbox.find((entry) => entry.kind === kind && entry.recordId === id);
+    return writeTimeAfter(writeTimeAfter(nowIso(), serverTimeOf(position.serverAt, kind, id)), deletion?.deletedAt);
+  }
+
   /**
-   * 되살린 팀 레코드를 그 팀 볼트에 그 id 로 다시 넣는다(있으면 갈아 끼운다). 그 레코드들의 지움 대기열은 치운다 —
-   * 아직 올리지 못한 지움이 남아 있으면 다음 올리기가 되살린 것을 다시 지운다. 한꺼번에 바꿔 끼우므로 도중에
-   * 실패하면 아무것도 바뀌지 않는다.
+   * 되돌리거나 되살린 레코드를 그 볼트에 그 id 로 놓는다(있으면 갈아 끼운다). 보통 저장이라 고친 것은 이력에 남는다. 되살린
+   * 것의 지움 대기열은 치운다 — 아직 올리지 못한 지움이 남아 있으면 다음 올리기가 되살린 것을 다시 지운다. 비밀번호와 AWS
+   * 프로필은 내용이 잠근 값에 있어 부르는 쪽이 저장소로 쓰고, 여기서는 지움만 치운다. time 은 restoreTime 이다.
    */
-  restoreTeamRecords(
-    teamId: string,
-    write: { records: Omit<DesktopVaultData, 'syncOutbox'>; secure: DesktopVaultSecure },
-    restored: ReadonlyArray<{ kind: string; recordId: string }>
+  restoreVaultRecords(
+    vaultId: string,
+    records: ReadonlyArray<{ kind: ChangedKind; id: string; value: object; time: string }>,
   ): void {
     this.updateState((draft) => {
-      assertTeamVaultEditable(draft, teamId);
-      const team = this.requireTeam(teamId, draft);
-      const next = { ...team.data };
-      for (const key of VAULT_RECORD_KEYS) {
-        next[key] = upsertById(
-          team.data[key] as readonly KeyedRecord[],
-          write.records[key] as readonly KeyedRecord[],
-          key === 'secretMetadata'
-        ) as never;
+      const root = vaultRootOf(vaultId);
+      const data = root.edit(draft);
+      for (const { kind, id, value, time: updatedAt } of records) {
+        data.syncOutbox = data.syncOutbox.filter((entry) => entry.kind !== kind || entry.recordId !== id);
+        if (kind === 'secrets' || kind === 'awsProfiles') {
+          continue;
+        }
+        const field = VAULT_FIELD_OF_KIND[kind];
+        const current = (data[field] as KeyedRecord[]).find((record) => record.id === id);
+        const record: KeyedRecord = {
+          ...value,
+          updatedAt,
+          // 이력에 남기지 않는, 이 기기에만 뜻이 있는 값.
+          ...(kind === 'workspaces' ? { lastOpenedAt: (current as SavedWorkspaceRecord | undefined)?.lastOpenedAt ?? null } : {}),
+          ...(kind === 'knownHosts' ? { lastSeenAt: (current as KnownHostRecord | undefined)?.lastSeenAt ?? updatedAt } : {}),
+          ...(kind === 'tailnets' ? { hasAuthKey: Boolean(root.secure(draft).tailnetAuthKeysById[id]) } : {})
+        };
+        (data as unknown as Record<string, KeyedRecord[]>)[field] = upsertById(data[field] as KeyedRecord[], [record], false);
       }
-      const cleared = new Set(restored.map(({ kind, recordId }) => `${kind}\u0000${recordId}`));
-      next.syncOutbox = team.data.syncOutbox.filter((entry) => !cleared.has(`${entry.kind}\u0000${entry.recordId}`));
-      team.data = next;
-      Object.assign(team.secure.managedSecretsByRef, write.secure.managedSecretsByRef);
-      Object.assign(team.secure.managedAwsProfilesById, write.secure.managedAwsProfilesById);
-      Object.assign(team.secure.tailnetAuthKeysById, write.secure.tailnetAuthKeysById);
+      // 되살린 그룹과 같은 경로의 그룹이 그사이 생겼으면 하나만 남긴다(받을 때와 같은 규칙).
+      const deduped = dedupeGroupPaths(data.groups);
+      for (const group of data.groups.filter(({ id }) => deduped.removedGroupIds.includes(id))) {
+        data.syncOutbox.push({ kind: 'groups', recordId: group.id, deletedAt: writeTimeAfter(nowIso(), group.updatedAt) });
+      }
+      data.groups = deduped.groups;
     });
   }
 
@@ -2583,12 +2641,12 @@ class DesktopStateStorage {
    */
   patchTeamVault(
     teamId: string,
-    mutate: (vault: { data: DesktopVaultData; secure: DesktopVaultSecure }) => void,
+    mutate: (vault: { data: DesktopVaultData; secure: DesktopVaultSecure }, deviceId: string) => void,
     update: { position: DesktopVaultSyncPosition; clearDeletions?: ReadonlyArray<SyncDeletionRecord> }
   ): void {
     this.updateState((draft) => {
       const team = this.requireTeam(teamId, draft);
-      mutate({ data: team.data, secure: team.secure });
+      mutate({ data: team.data, secure: team.secure }, changeDeviceId(draft));
       const cleared = new Set(
         (update.clearDeletions ?? []).map((entry) => `${entry.kind}\u0000${entry.recordId}\u0000${entry.deletedAt}`)
       );
@@ -2632,27 +2690,23 @@ class DesktopStateStorage {
     });
   }
 
-  /** 그 팀 말고 다른 볼트(개인·다른 팀)에 있는 레코드 ID. 팀 레코드를 받을 때 겹치는 것을 버리는 데 쓴다. */
-  collectRecordIdsOutsideTeam(teamId: string): VaultRecordIdSets {
+  /** 그 볼트 말고 다른 볼트에 있는 레코드 ID(종류별). 팀 레코드를 받거나 복원할 때 겹치는 것을 버리는 데 쓴다. */
+  collectRecordIdsOutsideVault(vaultId: string): Record<ChangedKind, Set<string>> {
     this.ensureLoaded();
-    const sets = Object.fromEntries(VAULT_RECORD_KEYS.map((key) => [key, new Set<string>()])) as VaultRecordIdSets;
-    const collect = (data: DesktopVaultData) => {
-      for (const key of VAULT_RECORD_KEYS) {
-        for (const record of data[key] as Array<{ id?: string; secretRef?: string }>) {
-          const id = key === 'secretMetadata' ? record.secretRef : record.id;
-          if (id) {
-            sets[key].add(id);
-          }
-        }
-      }
-    };
-    collect(this.state.data);
-    for (const [otherTeamId, team] of Object.entries(this.state.teams)) {
-      if (otherTeamId !== teamId) {
-        collect(team.data);
-      }
-    }
-    return sets;
+    const others = [
+      ...(vaultId === PERSONAL_VAULT_ID ? [] : [this.state.data]),
+      ...Object.entries(this.state.teams).flatMap(([teamId, team]) => (teamId === vaultId ? [] : [team.data]))
+    ];
+    return Object.fromEntries(
+      Object.entries(VAULT_FIELD_OF_KIND).map(([kind, field]) => [
+        kind,
+        new Set(
+          others.flatMap((data) =>
+            (data[field] as KeyedRecord[]).flatMap((record) => (kind === 'secrets' ? record.secretRef : record.id) ?? [])
+          )
+        )
+      ])
+    ) as Record<ChangedKind, Set<string>>;
   }
 
   /** 아직 올리지 못한 개인 칸 지움 표시. */

@@ -5,11 +5,8 @@ import type {
   TeamActivityItem,
   TeamActivityQuery,
   TeamAssignableRole,
-  TeamChangeRef,
-  TeamChangesPage,
   TeamInviteRole,
   TeamReplayStatus,
-  TeamRestoreOutcome,
   VaultCopyRequest,
   VaultIndex,
 } from "@shared";
@@ -124,41 +121,6 @@ export function registerTeamsIpcHandlers(ctx: MainIpcContext): void {
           )
         : [],
   );
-  // 바뀐 것과 복원(관리자 이상 — 서버도 막는다).
-  ipcMain.handle(
-    ipcChannels.teams.listChanges,
-    async (_event, teamId: string, query?: { before?: unknown }): Promise<TeamChangesPage> =>
-      ctx.teamRestore
-        ? ctx.teamRestore.listChanges(teamId, {
-            before: typeof query?.before === "number" && Number.isSafeInteger(query.before) ? query.before : undefined,
-          })
-        : { sets: [], nextBefore: null },
-  );
-  ipcMain.handle(
-    ipcChannels.teams.restoreChange,
-    async (_event, teamId: string, change: unknown, options?: { overwrite?: unknown }): Promise<TeamRestoreOutcome> => {
-      if (!ctx.teamRestore) {
-        throw new Error("team restore is not available");
-      }
-      return ctx.teamRestore.restoreChange(teamId, parseTeamChangeRef(change), { overwrite: options?.overwrite === true });
-    },
-  );
-}
-
-/** 화면이 넘긴 묶음 — 목록이 준 그대로여야 한다. */
-function parseTeamChangeRef(value: unknown): TeamChangeRef {
-  const change = (value ?? {}) as Partial<Record<keyof TeamChangeRef, unknown>>;
-  const { firstSeq, lastSeq, changedBy, changedAt } = change;
-  if (
-    !Number.isSafeInteger(firstSeq) ||
-    !Number.isSafeInteger(lastSeq) ||
-    (firstSeq as number) > (lastSeq as number) ||
-    typeof changedBy !== "string" ||
-    typeof changedAt !== "string"
-  ) {
-    throw new Error("invalid team change");
-  }
-  return { firstSeq: firstSeq as number, lastSeq: lastSeq as number, changedBy, changedAt };
 }
 
 /**

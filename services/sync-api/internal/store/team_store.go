@@ -27,8 +27,8 @@ var (
 	// ErrTeamOwnerOnly 는 소유자만 하는 일(소유권 넘기기·이름 바꾸기·팀 삭제, 관리자를 빼거나 바꾸기)을
 	// 다른 역할이 하려는 경우다.
 	ErrTeamOwnerOnly = errors.New("team owner only")
-	// ErrTeamAdminOnly 는 관리자 이상이 하는 일(초대 링크·멤버 빼기·역할 바꾸기·이전 판 보기)을 멤버나
-	// 읽기 전용이 하려는 경우다.
+	// ErrTeamAdminOnly 는 관리자 이상이 하는 일(초대 링크·멤버 빼기·역할 바꾸기)을 멤버나 읽기 전용이
+	// 하려는 경우다.
 	ErrTeamAdminOnly = errors.New("team admin only")
 	// ErrTeamReadOnly 는 읽기 전용 멤버가 팀 레코드를 바꾸려는 경우다.
 	ErrTeamReadOnly = errors.New("team read only")
@@ -108,9 +108,6 @@ func teamInviteRoleOrDefault(role string) (string, error) {
 // teamSuccessorOrder 는 소유자가 빠질 때 이을 사람의 순서다 — 관리자 → 멤버 → 읽기 전용, 같은 역할이면
 // 먼저 들어온 사람. 역할 이름은 상수라 SQL 에 그대로 넣는다.
 const teamSuccessorOrder = "CASE role WHEN '" + TeamRoleAdmin + "' THEN 0 WHEN '" + TeamRoleMember + "' THEN 1 ELSE 2 END, added_at ASC, user_id ASC"
-
-// defaultTeamHistoryRetention 은 이전 판을 남겨 두는 기간의 기본값이다(설정 teams.historyRetentionDays).
-const defaultTeamHistoryRetention = 90 * 24 * time.Hour
 
 // teamRow 는 팀 하나다. 이름은 평문이다 — 링크 페이지·알림·팀 목록이 풀지 않고 바로 쓴다(설계).
 type teamRow struct {
@@ -218,29 +215,6 @@ type teamSyncRecordRow struct {
 
 func (teamSyncRecordRow) TableName() string {
 	return "team_sync_records"
-}
-
-// teamRecordHistoryRow 는 덮어쓰이거나 지워진 팀 레코드의 이전 판이다(암호문 그대로). 관리자 이상이
-// 목록을 받아 앱에서 풀고, 보통 올리기로 되살린다. 보존 기간이 지나면 지운다.
-type teamRecordHistoryRow struct {
-	Seq              int64      `gorm:"column:seq;primaryKey;autoIncrement;index:idx_team_record_history_team_seq,priority:2"`
-	TeamID           string     `gorm:"column:team_id;not null;index:idx_team_record_history_record,priority:1;index:idx_team_record_history_team_seq,priority:1;type:varchar(191)"`
-	Kind             string     `gorm:"column:kind;not null;index:idx_team_record_history_record,priority:2;type:varchar(64)"`
-	RecordID         string     `gorm:"column:record_id;not null;index:idx_team_record_history_record,priority:3;type:varchar(191)"`
-	EncryptedPayload string     `gorm:"column:encrypted_payload;not null;type:text"`
-	UpdatedAt        time.Time  `gorm:"column:updated_at;not null;autoUpdateTime:false"`
-	DeletedAt        *time.Time `gorm:"column:deleted_at"`
-	// updated_by 는 그 판을 쓴 사람, changed_by 는 그 판을 밀어낸 사람이다.
-	UpdatedBy string    `gorm:"column:updated_by;not null;type:varchar(191)"`
-	ChangedBy string    `gorm:"column:changed_by;not null;type:varchar(191)"`
-	ChangedAt time.Time `gorm:"column:changed_at;not null;index"`
-	// Deleted 는 이 판을 밀어낸 올리기가 그 레코드를 지웠는지다(아니면 고쳤다). deleted_at 은 이 판 자신의
-	// 지운 시각이라 다르다 — 지운 표시는 빈 암호문이라 판으로 남지 않으므로, 지웠는지는 여기에만 남는다.
-	Deleted bool `gorm:"column:deleted;not null;default:false"`
-}
-
-func (teamRecordHistoryRow) TableName() string {
-	return "team_record_history"
 }
 
 // TeamSummary 는 한 사용자가 본 팀이다 — 내 역할과 내 사본이 붙는다.
@@ -361,34 +335,6 @@ type TeamWatchKey struct {
 	UserID string
 }
 
-// TeamRecordVersion 은 이전 판 하나다(암호문 그대로). 같은 올리기에서 밀려난 판들은 ChangedBy·ChangedAt 이
-// 같다 — 앱은 그것으로 "한 번에 바뀐 묶음"을 짓는다.
-type TeamRecordVersion struct {
-	Seq              int64
-	Kind             string
-	RecordID         string
-	EncryptedPayload string
-	UpdatedAt        time.Time
-	DeletedAt        *time.Time
-	// UpdatedBy 는 그 판을 쓴 사람, ChangedBy 는 그 판을 밀어낸(덮어쓰거나 지운) 사람이다.
-	UpdatedBy      string
-	UpdatedByEmail string
-	ChangedBy      string
-	ChangedByEmail string
-	ChangedAt      time.Time
-	// Deleted 는 밀어낸 올리기가 지운 것인지다(아니면 고쳤다).
-	Deleted bool
-}
-
-// TeamRecordVersionQuery 는 이전 판 목록이다. 최신부터, Before(순번) 앞부터 준다. Kind·RecordID 를 주면 그
-// 레코드의 판만 준다.
-type TeamRecordVersionQuery struct {
-	Before   int64
-	Limit    int
-	Kind     string
-	RecordID string
-}
-
 // TeamStore 는 팀 볼트 저장 기능이다. Store 가 품는다.
 //
 // 잠금 순서 전역 규칙: users → teams → 팀 하위 표. 개인 DEK 로 잠근 것을 올리는 길(팀 만들기·
@@ -434,8 +380,6 @@ type TeamStore interface {
 	RaiseTeamDataFloor(ctx context.Context, teamID string, floor int) (bool, error)
 	GetTeamPrivateSnapshot(ctx context.Context, teamID string, userID string) (int64, syncmodel.Payload, error)
 	ApplyTeamPrivateRecords(ctx context.Context, teamID string, userID string, payload syncmodel.Payload, vaultEpoch int64) (int64, error)
-	// ListTeamRecordVersions 는 이전 판 목록이다(관리자 이상). 되살리기는 앱이 그 판을 보통 올리기로 다시 쓴다.
-	ListTeamRecordVersions(ctx context.Context, teamID string, actorID string, query TeamRecordVersionQuery) ([]TeamRecordVersion, error)
 
 	// GetTeamWatchValues 는 감시 묶음 확인용이다 — 그 팀들의 멤버마다 감시 값(TeamGate.WatchValue)을 준다. 멤버가
 	// 아니게 된 키는 결과에 없다.
@@ -443,22 +387,6 @@ type TeamStore interface {
 	// TouchTeamsRevisions 는 팀 목록이 바뀐 사람들의 팀 목록 리비전을 +1 한다. 사람마다 따로 커밋한다(users 행을
 	// 한꺼번에 잡지 않는다). 개인 리비전은 건드리지 않는다.
 	TouchTeamsRevisions(ctx context.Context, userIDs []string) error
-}
-
-// SetTeamHistoryRetention 은 이전 판을 남겨 두는 기간이다. 0 이하면 기본값(90일)이다.
-func (s *GormStore) SetTeamHistoryRetention(retention time.Duration) {
-	s.sweepMu.Lock()
-	defer s.sweepMu.Unlock()
-	s.teamHistoryRetention = retention
-}
-
-func (s *GormStore) teamHistoryRetentionValue() time.Duration {
-	s.sweepMu.Lock()
-	defer s.sweepMu.Unlock()
-	if s.teamHistoryRetention <= 0 {
-		return defaultTeamHistoryRetention
-	}
-	return s.teamHistoryRetention
 }
 
 // HashTeamJoinToken 은 참여 토큰을 저장·대조하는 모양(SHA-256 hex)으로 바꾼다. 앱도 같은 식으로
@@ -587,7 +515,6 @@ func removeTeamMemberTx(tx *gorm.DB, teamID string, userID string, now time.Time
 // 돌린다 — 큰 구간 행은 정리 작업이 나눠 지운다(markTeamReplaysDeletedTx).
 func deleteTeamDataTx(tx *gorm.DB, teamID string) error {
 	for _, model := range []any{
-		&teamRecordHistoryRow{},
 		&teamSyncRecordRow{},
 		&teamMemberPrivateRow{},
 		&teamInviteRow{},
@@ -1529,15 +1456,12 @@ func (s *GormStore) GetTeamSyncChanges(ctx context.Context, teamID string, userI
 }
 
 // ApplyTeamPushRecords 는 팀 레코드를 개인 push 와 같은 규칙(레코드 단위로 나중에 쓴 쪽, 같은 내용의
-// 재-push 는 변경 아님)으로 반영하고 팀 리비전을 돌려준다. 덮어쓰거나 지우기 직전의 판은 이전 판
-// 표로 옮긴다 — 개인 쪽은 지우면 빈 암호문으로 덮여 내용이 사라지지만, 팀은 관리자가 되살릴 수 있어야
-// 한다. 읽기 전용 멤버는 올리지 못한다.
+// 재-push 는 변경 아님)으로 반영하고 팀 리비전을 돌려준다. 읽기 전용 멤버는 올리지 못한다.
 func (s *GormStore) ApplyTeamPushRecords(ctx context.Context, teamID string, userID string, payload syncmodel.Payload) (int64, error) {
 	if err := payload.Validate(); err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrBadSyncRecord, err)
 	}
 	kinds := payload.Kinds()
-	now := time.Now().UTC()
 	var revision int64
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		team, err := s.lockTeamRowTx(tx, teamID)
@@ -1564,7 +1488,7 @@ func (s *GormStore) ApplyTeamPushRecords(ctx context.Context, teamID string, use
 		next := team.Revision + 1
 		total := 0
 		for _, kind := range kinds {
-			written, err := upsertTeamRecordsTx(tx, teamID, userID, kind, payload[kind], now, next)
+			written, err := upsertTeamRecordsTx(tx, teamID, userID, kind, payload[kind], next)
 			if err != nil {
 				return err
 			}
@@ -1595,12 +1519,11 @@ func (s *GormStore) ApplyTeamPushRecords(ctx context.Context, teamID string, use
 	if err != nil {
 		return 0, err
 	}
-	s.sweepTeamRecordHistory()
 	return revision, nil
 }
 
 // changeRevision 은 실제로 쓴 줄에 찍을 팀 리비전이다(upsertSyncRecordsTx 와 같다).
-func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmodel.Kind, records []syncmodel.Record, now time.Time, changeRevision int64) (int, error) {
+func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmodel.Kind, records []syncmodel.Record, changeRevision int64) (int, error) {
 	written := 0
 	for _, record := range records {
 		// 시각 해석은 개인 레코드와 같은 규칙을 쓴다.
@@ -1632,24 +1555,6 @@ func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmod
 				current.EncryptedPayload == row.EncryptedPayload &&
 				equalTimePointers(current.DeletedAt, row.DeletedAt) {
 				continue
-			}
-			// 내용이 있는 판만 남긴다 — 지운 표시(빈 암호문)는 되돌릴 내용이 없다.
-			if current.EncryptedPayload != "" {
-				history := teamRecordHistoryRow{
-					TeamID:           current.TeamID,
-					Kind:             current.Kind,
-					RecordID:         current.ID,
-					EncryptedPayload: current.EncryptedPayload,
-					UpdatedAt:        current.UpdatedAt,
-					DeletedAt:        current.DeletedAt,
-					UpdatedBy:        current.UpdatedBy,
-					ChangedBy:        userID,
-					ChangedAt:        now,
-					Deleted:          row.DeletedAt != nil,
-				}
-				if err := tx.Create(&history).Error; err != nil {
-					return written, err
-				}
 			}
 		}
 
@@ -1894,93 +1799,6 @@ func (s *GormStore) sweepExpiredTeamInviteBoxes() {
 		return
 	}
 	if len(codes) >= expiredRowSweepBatch {
-		s.allowImmediateSweep(table)
-	}
-}
-
-const (
-	teamRecordVersionListDefault = 100
-	teamRecordVersionListMax     = 500
-)
-
-func (s *GormStore) ListTeamRecordVersions(ctx context.Context, teamID string, actorID string, query TeamRecordVersionQuery) ([]TeamRecordVersion, error) {
-	db := s.db.WithContext(ctx)
-	actor, err := getTeamMemberTx(db, teamID, actorID)
-	if err != nil {
-		return nil, err
-	}
-	// 이전 판을 보는 것은 되살리기를 하는 사람, 곧 관리자 이상이다.
-	if !teamRoleAtLeast(actor.Role, TeamRoleAdmin) {
-		return nil, ErrTeamAdminOnly
-	}
-	limit := query.Limit
-	if limit <= 0 {
-		limit = teamRecordVersionListDefault
-	}
-	limit = min(limit, teamRecordVersionListMax)
-	scope := db.Where("team_id = ?", teamID)
-	if query.Before > 0 {
-		scope = scope.Where("seq < ?", query.Before)
-	}
-	if query.Kind != "" || query.RecordID != "" {
-		scope = scope.Where("kind = ? AND record_id = ?", query.Kind, query.RecordID)
-	}
-	var rows []teamRecordHistoryRow
-	if err := scope.Order("seq DESC").Limit(limit).Find(&rows).Error; err != nil {
-		return nil, err
-	}
-	userIDs := make([]string, 0, len(rows)*2)
-	for _, row := range rows {
-		userIDs = append(userIDs, row.UpdatedBy, row.ChangedBy)
-	}
-	emails, err := teamUserEmailsTx(db, userIDs...)
-	if err != nil {
-		return nil, err
-	}
-	versions := make([]TeamRecordVersion, 0, len(rows))
-	for _, row := range rows {
-		versions = append(versions, TeamRecordVersion{
-			Seq:              row.Seq,
-			Kind:             row.Kind,
-			RecordID:         row.RecordID,
-			EncryptedPayload: row.EncryptedPayload,
-			UpdatedAt:        row.UpdatedAt.UTC(),
-			DeletedAt:        utcTimePointer(row.DeletedAt),
-			UpdatedBy:        row.UpdatedBy,
-			UpdatedByEmail:   emails[row.UpdatedBy],
-			ChangedBy:        row.ChangedBy,
-			ChangedByEmail:   emails[row.ChangedBy],
-			ChangedAt:        row.ChangedAt.UTC(),
-			Deleted:          row.Deleted,
-		})
-	}
-	return versions, nil
-}
-
-// sweepTeamRecordHistory 는 보존 기간이 지난 이전 판을 지운다. 팀 push 뒤에 간격을 두고 돈다.
-func (s *GormStore) sweepTeamRecordHistory() {
-	now := time.Now().UTC()
-	table := teamRecordHistoryRow{}.TableName()
-	if !s.shouldSweepExpired(table, now) {
-		return
-	}
-	cutoff := now.Add(-s.teamHistoryRetentionValue())
-	var seqs []int64
-	if err := s.db.Model(&teamRecordHistoryRow{}).
-		Where("changed_at < ?", cutoff).
-		Limit(expiredRowSweepBatch).
-		Pluck("seq", &seqs).Error; err != nil {
-		log.Printf("store: 지난 이전 판 조회 실패: %v", err)
-		return
-	}
-	if len(seqs) == 0 {
-		return
-	}
-	if err := s.db.Where("seq IN ?", seqs).Delete(&teamRecordHistoryRow{}).Error; err != nil {
-		log.Printf("store: 지난 이전 판 정리 실패: %v", err)
-		return
-	}
-	if len(seqs) >= expiredRowSweepBatch {
 		s.allowImmediateSweep(table)
 	}
 }

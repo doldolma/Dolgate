@@ -117,7 +117,7 @@ export function HomeShell({
   const settingsViewModel = useSettingsViewModel();
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<
-    "overview" | "connection" | "notes"
+    "overview" | "connection" | "notes" | "history"
   >("overview");
   const [isAwsImportOpen, setIsAwsImportOpen] = useState(false);
   const [isDolgateImportOpen, setIsDolgateImportOpen] = useState(false);
@@ -1298,6 +1298,7 @@ export function HomeShell({
                   onOpenReplay={openSessionReplay}
                   teams={homeViewModel.vaultIndex?.teams}
                   onListMembers={homeViewModel.listTeamMembers}
+                  currentUserId={authState.session?.user.id ?? null}
                 />
               ) : null}
 

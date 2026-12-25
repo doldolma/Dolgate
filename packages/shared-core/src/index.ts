@@ -34,6 +34,7 @@ export * from "./sync-loop-merge";
 export * from "./sync-server-at";
 export * from "./server-info-reader";
 export * from "./team-activity-follow";
+export * from "./vault-changes";
 export * from "./write-time";
 export * from "./terminal-autocomplete";
 export * from "./team-api-types";

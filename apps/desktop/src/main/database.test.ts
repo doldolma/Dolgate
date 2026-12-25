@@ -2938,8 +2938,9 @@ describe('remote desktop hosts in group mutations', () => {
       : { ...common, kind, port: 5900, viewOnly: true, shared: false },
     'secret-remote');
     const expectPreserved = (groupName: string) => {
+      // 만든 시각 뒤에는 쓸 때마다 그 판의 표시가 붙는다(shared-core stamped).
       expect(hosts.getById(original.id)).toMatchObject({
-        ...original, groupName, updatedAt: expect.any(String),
+        ...original, groupName, createdAt: expect.stringContaining(original.createdAt.slice(0, 23)), updatedAt: expect.any(String),
       });
       expect(hosts.getById(original.id)).not.toHaveProperty('username');
     };

@@ -149,6 +149,7 @@ function resetStore(overrides?: {
     activeConnectionTab: null,
     secretsByRef: {},
     syncOutbox: [],
+    changes: [],
     syncPosition: null,
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,

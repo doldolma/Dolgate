@@ -26,6 +26,7 @@ import { t } from '../i18n';
 import { PERSONAL_VAULT_ID } from "../vault-catalog";
 import { findCrossVaultReference } from "../vault-references";
 import { logMessage } from "../activity-log-message";
+import { asOneRestore } from "../vault-history";
 
 /**
  * 비밀번호로 붙는 종류(RDP·VNC)의 자격증명으로 저장할 값.
@@ -489,28 +490,28 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  // 화면에서 고친 메모. 고친 사람은 지금 로그인한 계정이다(계정 없이 쓰는 중이면 비워 둔다).
+  // 화면에서 고친 메모.
   const notesFromUser =
     (input: NotesInput): ChangeNotes =>
     (notes: NotesRecord | null) => {
-      const user = ctx.authService.getState().session?.user;
-      const by = user ? { userId: user.id, email: user.email } : {};
-      const edited =
-        input.text === undefined ? notes : editNotes(notes, input.text, by, new Date().toISOString());
+      const edited = input.text === undefined ? notes : editNotes(notes, input.text);
       return input.agentEdit === undefined
         ? edited
         : { ...(edited ?? { text: "" }), agentEdit: input.agentEdit };
     };
 
+  const saveNotes = <T>(input: NotesInput, save: () => T): T =>
+    input.restore ? asOneRestore(save) : save();
+
   handleSave(ctx, ipcChannels.hosts.saveNotes, async (event, id: string, input: NotesInput) =>
-    actions.updateHostNotes(id, notesFromUser(input), event?.sender),
+    saveNotes(input, () => actions.updateHostNotes(id, notesFromUser(input), event?.sender)),
   );
 
   handleSave(
     ctx,
     ipcChannels.groups.saveNotes,
     async (event, path: string, input: NotesInput, vaultId?: string | null) =>
-      actions.updateGroupNotes(path, notesFromUser(input), vaultId, event?.sender),
+      saveNotes(input, () => actions.updateGroupNotes(path, notesFromUser(input), vaultId, event?.sender)),
   );
 
   ipcMain.handle(ipcChannels.groups.list, async () => ctx.groups.list());

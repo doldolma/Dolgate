@@ -67,6 +67,11 @@ export const PERSONAL_VAULT_ROOT: VaultRoot = {
   secure: (state) => state.secure,
 };
 
+/** 볼트 ID 로 그 볼트의 뿌리를 찾는다. */
+export function vaultRootOf(vaultId: string): VaultRoot {
+  return vaultId === PERSONAL_VAULT_ID ? PERSONAL_VAULT_ROOT : teamVaultRoot(vaultId);
+}
+
 /** 팀 볼트의 뿌리. 그 팀이 이 기기에 없으면 읽기·쓰기 모두 TeamVaultNotFoundError 를 던진다. */
 export function teamVaultRoot(teamId: string): VaultRoot {
   const team = (state: DesktopStateFile) => {

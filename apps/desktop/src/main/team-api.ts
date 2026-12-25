@@ -128,26 +128,6 @@ export interface RawTeamReplay {
   viewable?: boolean;
 }
 
-/** 이전 판 하나(서버 모양). 같은 올리기에서 밀려난 판은 changedBy·changedAt 이 같다. */
-export interface RawTeamRecordVersion {
-  seq: number;
-  kind: string;
-  recordId: string;
-  /** 팀 키로 잠근 그 판 그대로. */
-  encryptedPayload: string;
-  updatedAt: string;
-  deletedAt?: string;
-  /** 그 판을 쓴 사람. */
-  updatedBy: string;
-  updatedByEmail: string;
-  /** 그 판을 밀어낸(덮어쓰거나 지운) 사람. */
-  changedBy: string;
-  changedByEmail: string;
-  changedAt: string;
-  /** 밀어낸 올리기가 지운 것인지(아니면 고쳤다). 옛 서버는 주지 않는다. deletedAt 은 그 판 자신의 지운 시각이다. */
-  deleted?: boolean;
-}
-
 export type TeamReplayExtraKind = "commands" | "snapshot";
 
 /** 녹화를 열 때 받는 것 — 메타와 구간·덧붙임의 목록(내용 없이). 메타·구간 정보는 녹화 열쇠로 잠근 것이다. */
@@ -370,24 +350,6 @@ export class TeamApi {
     const suffix = params.size > 0 ? `?${params.toString()}` : "";
     const body = await this.json<{ replays?: RawTeamReplay[] }>(lease, "GET", `${teamPath(teamId)}/replays${suffix}`);
     return body.replays ?? [];
-  }
-
-  /** 이전 판 목록(관리자 이상). 최신부터, before(순번) 앞부터. kind·recordId 를 주면 그 레코드의 판만. */
-  async listRecordVersions(
-    lease: TeamRequestLease,
-    teamId: string,
-    query: { before?: number; limit?: number; kind?: string; recordId?: string } = {},
-  ): Promise<RawTeamRecordVersion[]> {
-    const params = new URLSearchParams();
-    if (query.before) params.set("before", String(query.before));
-    if (query.limit) params.set("limit", String(query.limit));
-    if (query.kind && query.recordId) {
-      params.set("kind", query.kind);
-      params.set("recordId", query.recordId);
-    }
-    const suffix = params.size > 0 ? `?${params.toString()}` : "";
-    const body = await this.json<{ versions?: RawTeamRecordVersion[] }>(lease, "GET", `${teamPath(teamId)}/versions${suffix}`);
-    return body.versions ?? [];
   }
 
   async getTeamReplay(lease: TeamRequestLease, teamId: string, recordingId: string): Promise<RawTeamReplayDetail> {

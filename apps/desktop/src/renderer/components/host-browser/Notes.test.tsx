@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { ComponentProps } from 'react';
-import { editNotes, type GroupRecord, type NotesRecord, type SshHostRecord } from '@shared';
+import type { ChangeAuthor, GroupRecord, SshHostRecord, VaultChangeSet } from '@shared';
 import { appStore } from '../../store/appStore';
 import { HostDetailPanel } from './HostDetailPanel';
 import { Notes } from './Notes';
@@ -9,17 +9,41 @@ import type { HostBrowserModel } from './useHostBrowser';
 
 const time = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute).toISOString();
 
-/** 나 → Codex → 나 순서로 고친 메모. */
-function edited(): NotesRecord {
-  const first = editNotes(null, '# 웹 서버\n- 포트: 8080', { userId: 'me', email: 'me@acme.dev' }, time(20, 20, 14))!;
-  const second = editNotes(first, `${first.text}\n- 로그: \`/var/log/app\``, { agent: 'Codex' }, time(23, 21, 40))!;
-  return editNotes(second, second.text.replace('8080', '9090'), { userId: 'me', email: 'me@acme.dev' }, time(24, 10, 12))!;
-}
+const ME = { userId: 'me', email: 'me@acme.dev' };
+/** 메모를 고친 이력 한 묶음. */
+const change = (by: ChangeAuthor, at: string, was: string, now: string): VaultChangeSet => ({
+  set: at,
+  time: at,
+  by,
+  items: [
+    { kind: 'hosts', recordId: 'web', label: 'web', deleted: false, currentLabel: null, fields: [{ name: 'notes', was, now }] },
+  ],
+  isRestore: false,
+  changedLater: false,
+  restorable: true,
+  restored: false,
+});
+const FIRST = '# 웹 서버\n- 포트: 8080';
+const SECOND = `${FIRST}\n- 로그: \`/var/log/app\``;
+const THIRD = SECOND.replace('8080', '9090');
+/** 나 → Codex → 나 순서로 고친 메모. 사이에 포트만 고친 묶음도 있다. */
+const edited = () => ({ text: THIRD });
+const HISTORY = [
+  change(ME, time(24, 10, 12), SECOND, THIRD),
+  { ...change(ME, time(24, 9), '', ''), items: [{ ...change(ME, '', '', '').items[0], fields: [{ name: 'port', was: 22, now: 2222 }] }] },
+  change({ agent: 'Codex' }, time(23, 21, 40), FIRST, SECOND),
+  change(ME, time(20, 20, 14), '', FIRST),
+];
+
+const listRecordChanges = vi.hoisted(() => vi.fn());
+vi.mock('../../services/desktop/vault-history', () => ({ listRecordChanges, listVaultChanges: vi.fn(), restoreVaultChange: vi.fn() }));
+beforeEach(() => listRecordChanges.mockReset().mockResolvedValue(HISTORY));
 
 let nextId = 0;
 function renderNotes(props: Partial<ComponentProps<typeof Notes>> = {}) {
   const onSave = vi.fn(async () => undefined);
-  const all = { id: `notes-${++nextId}`, notes: edited(), readOnly: false, onSave, ...props };
+  const record = { vaultId: 'personal', kind: 'hosts' as const, id: 'web' };
+  const all = { id: `notes-${++nextId}`, notes: edited(), record, readOnly: false, onSave, ...props };
   const view = render(<Notes {...all} />);
   return { ...view, onSave, id: all.id };
 }
@@ -31,19 +55,21 @@ function freezeToday() {
 }
 
 describe('Notes', () => {
-  it('Markdown 으로 보이고, 마지막에 고친 사람과 때를 적는다', () => {
+  it('Markdown 으로 보이고, 마지막에 고친 사람과 때를 적는다', async () => {
     freezeToday();
     renderNotes();
     expect(screen.getByRole('heading', { name: '웹 서버' })).toBeInTheDocument();
     expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual(['포트: 9090', '로그: /var/log/app']);
     // 오전·오후는 엔진마다 다르게 적는다(앱은 "오전", 테스트의 Node 는 "AM").
-    expect(screen.getByText(/^나 · 오늘 .*10:12$/)).toBeInTheDocument();
+    expect(await screen.findByText(/^나 · 오늘 .*10:12$/)).toBeInTheDocument();
+    expect(listRecordChanges).toHaveBeenCalledWith('personal', 'hosts', 'web');
   });
 
   it('수정해서 저장하면 글만 보내고, 취소하면 버린다', async () => {
+    listRecordChanges.mockResolvedValue([]);
     const { onSave } = renderNotes({ notes: null });
     expect(screen.getByText('아직 메모가 없습니다.')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '이력' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'History' })).not.toBeInTheDocument();
 
     fireEvent.click(button('수정'));
     // 스위치는 누르는 즉시 저장된다 — 저장 단추가 보이는 동안에는 숨긴다.
@@ -93,7 +119,7 @@ describe('Notes', () => {
   it('이력은 누가 언제 무엇을 바꿨는지 보이고, 그 수정 전으로 되돌린다', async () => {
     freezeToday();
     const { onSave } = renderNotes();
-    fireEvent.click(button('이력'));
+    fireEvent.click(await screen.findByRole('button', { name: 'History' }));
     const rows = screen.getAllByRole('button', { expanded: false });
     expect(screen.getByRole('button', { expanded: true })).toHaveTextContent(/^나오늘 .*10:12$/);
     expect(rows).toHaveLength(2);
@@ -106,21 +132,27 @@ describe('Notes', () => {
     fireEvent.click(rows[0]);
     expect(screen.getByText('+ - 로그: `/var/log/app`')).toBeInTheDocument();
     expect(screen.queryByText('+ - 포트: 9090')).not.toBeInTheDocument();
-    fireEvent.click(button('이 수정 전으로 되돌리기'));
+    fireEvent.click(button('복원'));
     await waitFor(() => expect(screen.queryByRole('button', { name: '닫기' })).not.toBeInTheDocument());
-    expect(onSave).toHaveBeenCalledExactlyOnceWith({ text: '# 웹 서버\n- 포트: 8080' });
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({ text: '# 웹 서버\n- 포트: 8080', restore: true });
   });
 
-  it('팀에서는 다른 사람이 고친 것을 그 사람 이름으로 적는다', () => {
-    const notes = editNotes(null, '메모', { userId: 'alice', email: 'alice@acme.dev' }, time(24, 10))!;
-    const mine = renderNotes({ notes, teamUserId: 'alice' });
-    expect(screen.getByText(/^나 · /)).toBeInTheDocument();
+  it('팀에서는 다른 사람이 고친 것을 그 사람 이름으로 적는다', async () => {
+    listRecordChanges.mockResolvedValue([change({ userId: 'alice', email: 'alice@acme.dev' }, time(24, 10), '', '메모')]);
+    const mine = renderNotes({ notes: { text: '메모' }, teamUserId: 'alice' });
+    expect(await screen.findByText(/^나 · /)).toBeInTheDocument();
     mine.unmount();
-    renderNotes({ notes, teamUserId: 'me' });
-    expect(screen.getByText(/^alice · /)).toBeInTheDocument();
+    renderNotes({ notes: { text: '메모' }, teamUserId: 'me' });
+    expect(await screen.findByText(/^alice · /)).toBeInTheDocument();
   });
 
-  it('에이전트의 메모 수정 허용은 처음부터 켜져 있고 따로 저장한다. 읽기 전용이면 고치는 것을 모두 숨긴다', () => {
+  it('호스트의 경로로만 있는 그룹은 이력을 묻지 않는다', () => {
+    renderNotes({ record: { vaultId: 'personal', kind: 'groups', id: null } });
+    expect(listRecordChanges).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'History' })).not.toBeInTheDocument();
+  });
+
+  it('에이전트의 메모 수정 허용은 처음부터 켜져 있고 따로 저장한다. 읽기 전용이면 고치는 것을 모두 숨긴다', async () => {
     const toggle = () => screen.getByRole('switch', { name: /에이전트의 메모 수정 허용/ });
     const fresh = renderNotes({ notes: null });
     expect(toggle()).toBeChecked();
@@ -137,8 +169,8 @@ describe('Notes', () => {
     renderNotes({ readOnly: true });
     expect(screen.queryByRole('switch')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '수정' })).not.toBeInTheDocument();
-    fireEvent.click(button('이력'));
-    expect(screen.queryByRole('button', { name: '이 수정 전으로 되돌리기' })).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: 'History' }));
+    expect(screen.queryByRole('button', { name: '복원' })).not.toBeInTheDocument();
   });
 });
 

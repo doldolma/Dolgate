@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { currentSave } from "../../vault-history";
 import { createAwsSftpCoordinator } from "./aws-sftp-coordinator";
 import { withVaults } from "../../vault-catalog.test-support";
 import { Fault } from "../../external-mcp/operations";
@@ -110,11 +111,18 @@ describe("AWS SFTP coordinator", () => {
   // 팀 EC2 호스트의 메타데이터는 그 팀 레코드에 쓴다 — 카탈로그가 그 호스트의 볼트로 보낸다.
   it("writes refreshed SSH metadata through the vault that holds the host", async () => {
     const { deps, coordinator, host } = createCoordinator({}, { awsSshUsername: null, awsSshMetadataStatus: "idle" });
-    const updateHost = vi.spyOn(deps.vaults, "updateHost");
+    const original = deps.vaults.updateHost;
+    const savedBy: unknown[] = [];
+    const updateHost = vi.spyOn(deps.vaults, "updateHost").mockImplementation((...args) => {
+      savedBy.push(currentSave("team-1").by);
+      return original(...args);
+    });
 
     await coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true });
 
     expect(updateHost).toHaveBeenCalledWith("host-1", expect.objectContaining({ awsSshMetadataStatus: "ready" }));
+    // 앱이 알아낸 값이다 — 볼트 이력 화면에 사람이 고친 것으로 보이지 않는다.
+    expect(new Set(savedBy)).toEqual(new Set([{ app: true }]));
   });
 
   it("preserves the AWS SSM server proxy flag while refreshing SSH metadata", async () => {

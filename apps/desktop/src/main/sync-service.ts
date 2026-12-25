@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import type {
   AwsProfilesServerSupport,
+  ChangeLog,
   GroupRecord,
   HostRecord,
   ManagedAwsProfilePayload,
@@ -13,6 +14,7 @@ import type {
   SyncCursor,
   SyncHttpRequest,
   SyncHttpResponse,
+  SyncKind,
   SyncLoop,
   SyncOutboxEntry,
   SyncPayloadV2,
@@ -26,10 +28,12 @@ import type {
   TerminalPreferencesRecord,
 } from "@shared";
 import {
+  contestedRecords,
   createSyncLoop,
   pullBeforeSave,
   deriveSyncOutbox,
   firstLiveSyncRecord,
+  isChangedKind,
   isKnownHostKind,
   nextServerAt,
   recordSentAt,
@@ -47,6 +51,7 @@ import {
   PERSONAL_VAULT,
   rebaseGroupPath,
   projectSecretMetadata,
+  stripAwsProfileKeys,
   SyncRejectedError,
   SyncStopError,
   SyncTooLargeError,
@@ -70,10 +75,25 @@ import {
   normalizeTailnetPayloadForStorage,
   type SyncDeletionRecord
 } from './database';
-import { encodeSecretForStorage, SecretStore } from './secret-store';
+import { decodeSecretFromStorage, encodeSecretForStorage, SecretStore } from './secret-store';
 import { AuthService, type AuthSyncContext } from './auth-service';
-import { GLOBAL_THEME_NEVER_PICKED, getDesktopStateStorage, normalizePersonalHistorySettings } from './state-storage';
+import {
+  changeDeviceId,
+  GLOBAL_THEME_NEVER_PICKED,
+  getDesktopStateStorage,
+  normalizePersonalHistorySettings,
+} from './state-storage';
 import { forgetMcpHostRules, notifyMcpHostRulesChanged } from './mcp-host-rules';
+import {
+  changeLogCandidate,
+  deleteMergedGroups,
+  reconcileReceived,
+  storedChangeLog,
+  sweepExpiredChanges,
+  type ReceivedRecord,
+} from './vault-history-sync';
+import { PERSONAL_VAULT_ID, PERSONAL_VAULT_ROOT } from './vault-root';
+import { forgetRemovedRecords } from './vault-write-times';
 import { createDesktopServerInfoReader } from './server-info';
 import { isDeveloperModeOn } from './developer-mode';
 import {
@@ -711,6 +731,11 @@ export class SyncService {
       });
       notifyMcpHostRulesChanged();
     }
+    // 볼트 이력도 계정의 것이다. 지우며 기억해 둔 레코드도 남기지 않는다.
+    this.stateStorage.updateState((state) => {
+      state.data.changes = [];
+    });
+    forgetRemovedRecords();
     this.outbox.clearAll();
     this.stateStorage.updateSyncPosition(PERSONAL_VAULT, (position) => {
       position.cursor = null;
@@ -1026,6 +1051,7 @@ export class SyncService {
 
   private async personalOutbox(): Promise<SyncOutboxEntry[]> {
     const awsProfilesServerSupport = this.state.awsProfilesServerSupport ?? 'unknown';
+    sweepExpiredChanges(PERSONAL_VAULT_ROOT);
     const candidates = await this.collectPushCandidates(awsProfilesServerSupport);
     this.counted = new Map(candidates.map((candidate) => [syncRecordKey(candidate.kind, candidate.id), candidate]));
     return deriveSyncOutbox(
@@ -1067,10 +1093,11 @@ export class SyncService {
     const local = new Map(candidates.map((candidate) => [syncRecordKey(candidate.kind, candidate.id), candidate]));
     const deletions = this.listSyncableDeletions(awsProfilesServerSupport);
     const position = this.stateStorage.getSyncPosition(PERSONAL_VAULT);
+    const outbox = deriveSyncOutbox(candidates, deletions, position.serverAt);
     const merge = mergeRemoteRecords({
       remote: records,
       full: answer.full,
-      outbox: deriveSyncOutbox(candidates, deletions, position.serverAt),
+      outbox,
       writable: true,
       localTime: (kind, id) => local.get(syncRecordKey(kind, id))?.updatedAt ?? null,
       localRecords: () => candidates.map(({ kind, id }) => ({ kind, id })),
@@ -1078,6 +1105,7 @@ export class SyncService {
     // 이긴 것부터 푼다 — 못 풀면(다른 기기에서 볼트 키가 바뀜) 아무것도 바꾸지 않고 멈춘다. 통째 답이면(처음·볼트 세대가 바뀜·옛
     // 서버) 한 레코드를 먼저 풀어 본다 — 다른 기기가 동기화 암호를 바꾸고 같은 시각으로 다시 올렸으면 이긴 것이 없어도 알아챈다.
     let taken: Array<{ kind: string; record: SyncRecord; value: unknown }>;
+    let contested: Array<{ kind: string; record: SyncRecord; value: unknown }>;
     try {
       const probe = answer.full ? firstLiveSyncRecord(records) : null;
       if (probe) {
@@ -1087,6 +1115,11 @@ export class SyncService {
         kind,
         record,
         value: record.deleted_at ? null : decodeEncryptedPayload<unknown>(record.encrypted_payload, context.vaultKeyBase64),
+      }));
+      contested = contestedRecords(records, outbox, merge).map(({ kind, record }) => ({
+        kind,
+        record,
+        value: decodeEncryptedPayload<unknown>(record.encrypted_payload, context.vaultKeyBase64),
       }));
     } catch (error) {
       if (error instanceof SyncVaultDecodeError) {
@@ -1101,7 +1134,7 @@ export class SyncService {
     const revived = merge.drop.flatMap((entry) =>
       entry.op === 'delete' ? [{ kind: entry.kind as SyncRecordKind, recordId: entry.id, deletedAt: entry.deletedAt }] : [],
     );
-    if (taken.length === 0 && revived.length === 0) {
+    if (taken.length === 0 && contested.length === 0 && revived.length === 0) {
       this.stateStorage.updateSyncPosition(PERSONAL_VAULT, (draft) => {
         draft.cursor = nextPosition.cursor;
         draft.serverAt = nextPosition.serverAt;
@@ -1114,24 +1147,27 @@ export class SyncService {
       ),
     );
     this.assertCurrent(context);
-    return this.patchPersonalState(taken, includeAwsProfiles, nextPosition, revived, awsPayloads);
+    return this.patchPersonalState(taken, contested, includeAwsProfiles, nextPosition, revived, awsPayloads);
   }
 
   /**
    * 이긴 레코드를 지금 로컬 상태에 얹는다 — 한 번의 쓰기에서. 쓰는 순간 그 레코드의 로컬 시각을 다시 본다: 받는 사이 이 기기에서
-   * 고쳐 더 새로워졌으면 건너뛴다(그것은 다음 올리기가 가져간다). 그 뒤 같은 경로 그룹은 하나만 남기고(나머지는 지움으로 올린다),
+   * 고쳐 더 새로워졌으면 건너뛴다(그것은 다음 올리기가 가져간다). 그 뒤 호스트·그룹을 이력과 합치고(contested 는 이 기기 것이 더
+   * 새롭지만 서버에도 다른 판이 있는 것), 같은 경로 그룹은 하나만 남기고(나머지는 지움으로 올린다),
    * 이름이 바뀐 그룹을 따라 워크스페이스를 옮기고, AWS 프로필 이름 충돌을 푼다 — 그렇게 고친 레코드는 시각이 새로워 다음 올리기가
    * 가져간다. 커서와 '서버에 있는 시각' 표도 같은 쓰기에서 적는다. 로컬이 바뀌었으면 true.
    */
   private patchPersonalState(
     taken: Array<{ kind: string; record: SyncRecord; value: unknown }>,
+    contested: Array<{ kind: string; record: SyncRecord; value: unknown }>,
     includeAwsProfiles: boolean,
     position: { cursor: SyncCursor | null; serverAt: Record<string, number> },
     revivedDeletions: Array<{ kind: SyncRecordKind; recordId: string; deletedAt: string }>,
     awsPayloads: Map<string, ManagedAwsProfilePayload>,
   ): boolean {
     let applied = 0;
-    let duplicateGroupIds: string[] = [];
+    let merged = false;
+    let duplicateGroups: GroupRecord[] = [];
     let historySettingsChanged = false;
     let hostRulesChanged = false;
     // 다른 기기에서 지운 호스트·그룹 — 그 규칙도 지운다(지운 기기가 옛 버전이면 규칙의 지움이 따로 오지 않는다).
@@ -1154,6 +1190,9 @@ export class SyncService {
       const awsProfiles = byId(state.data.awsProfiles);
       const secrets = new Map(state.data.secretMetadata.map((record) => [record.secretRef, record]));
       const hostRules = byId(state.settings.mcpHostRules);
+      const changes = byId(state.data.changes);
+      const received: ReceivedRecord[] = [];
+      const logs: ChangeLog[] = [];
       const plain: Partial<Record<string, Map<string, { id: string; updatedAt: string }>>> = {
         groups,
         hosts,
@@ -1164,10 +1203,22 @@ export class SyncService {
         workspaces,
         tailnets,
         awsProfiles,
+        changes,
+      };
+      /** 받기 전 이 기기의 내용 — 이력과 견줄 때 쓴다. */
+      const contentOf = (kind: string, id: string): object | null => {
+        if (kind === 'secrets') {
+          const stored = state.secure.managedSecretsByRef[id];
+          const raw = stored ? decodeSecretFromStorage(stored) : null;
+          return raw ? (JSON.parse(raw) as object) : null;
+        }
+        const payload = kind === 'awsProfiles' ? awsPayloads.get(id) : undefined;
+        return payload ? stripAwsProfileKeys(payload) : (plain[kind]?.get(id) ?? null);
       };
       const localTime = (kind: string, id: string): string | null => {
         if (kind === 'secrets') {
-          return secrets.get(id)?.updatedAt ?? null;
+          // 목록의 시각이 아니라 담긴 비밀번호의 시각이다 — 옛 버전은 목록만 새것으로 바꾸고 비밀번호는 옛것을 둔 적이 있다.
+          return (contentOf(kind, id) as ManagedSecretPayload | null)?.updatedAt ?? null;
         }
         if (kind === 'preferences') {
           return state.terminal.globalThemeUpdatedAt ?? null;
@@ -1188,7 +1239,18 @@ export class SyncService {
         }
         const id = record.id;
         applied += 1;
+        const before = isChangedKind(kind) ? contentOf(kind, id) : null;
         switch (kind) {
+          case 'changes': {
+            // 볼트 이력 한 줄.
+            if (value) {
+              changes.set(id, storedChangeLog(value));
+              logs.push(value as ChangeLog);
+            } else {
+              changes.delete(id);
+            }
+            break;
+          }
           case 'hosts': {
             // **이 빌드가 모르는 종류는 상태에 두지 않는다.** 다른 기기의 새 버전이 만든 호스트가 그대로 들어오면 그 레코드의
             // 없는 필드를 읽는 코드가 렌더 중에 던져 목록이 통째로 빈다(1.8.10 이 RDP 호스트를 받고 그렇게 됐다). 로컬에서
@@ -1298,14 +1360,30 @@ export class SyncService {
             }
           }
         }
+        // 이 빌드가 모르는 종류의 호스트는 담지 않았다 — 지운 것이 아니다.
+        const after = value === null ? null : contentOf(kind, id);
+        if (isChangedKind(kind) && (after || value === null)) {
+          received.push({ kind, id, time: record.updated_at, before, after });
+        }
       }
+      for (const { kind, record, value } of contested) {
+        // 받는 사이 이 기기에서 지웠으면 둔다.
+        const before = contentOf(kind, record.id);
+        if (before && isChangedKind(kind)) {
+          received.push({ kind, id: record.id, time: record.updated_at, before, after: value as object });
+        }
+      }
+      state.data.groups = [...groups.values()];
+      state.data.hosts = [...hosts.values()];
+      state.data.changes = [...changes.values()];
+      merged = reconcileReceived(state.data, changeDeviceId(state), { records: received, logs });
       // 내 두 기기가 받기 전에 같은 이름의 그룹을 만들면 같은 경로 레코드가 둘이다 — 정해진 규칙(dedupeGroupPaths)으로 하나만
       // 남기고 나머지는 지움으로 올린다. 같은 규칙이라 기기마다 따로 정리해도 같은 것이 남는다.
-      const deduped = dedupeGroupPaths([...groups.values()]);
-      duplicateGroupIds = deduped.removedGroupIds;
-      const nextHosts = [...hosts.values()];
+      const deduped = dedupeGroupPaths(state.data.groups);
+      const removed = new Set(deduped.removedGroupIds);
+      duplicateGroups = state.data.groups.filter((group) => removed.has(group.id));
+      const nextHosts = state.data.hosts;
       state.data.groups = deduped.groups;
-      state.data.hosts = nextHosts;
       state.data.knownHosts = [...knownHosts.values()];
       state.data.portForwards = [...portForwards.values()];
       state.data.dnsOverrides = [...dnsOverrides.values()];
@@ -1348,22 +1426,21 @@ export class SyncService {
       }
       state.sync.position = { cursor: position.cursor, serverAt: position.serverAt };
     });
-    if (duplicateGroupIds.length > 0) {
-      this.outbox.upsertDeletions('groups', duplicateGroupIds);
-    }
+    deleteMergedGroups(PERSONAL_VAULT_ID, this.outbox, duplicateGroups);
     if (historySettingsChanged) {
       this.onHistorySettingsChanged?.();
     }
     if (deletedHostIds.length > 0) {
       forgetMcpHostRules(this.stateStorage, this.outbox, 'host', deletedHostIds);
     }
-    if (deletedGroupIds.length > 0 || duplicateGroupIds.length > 0) {
+    if (deletedGroupIds.length > 0 || duplicateGroups.length > 0) {
+      const duplicateGroupIds = duplicateGroups.map((group) => group.id);
       forgetMcpHostRules(this.stateStorage, this.outbox, 'group', [...deletedGroupIds, ...duplicateGroupIds]);
     }
     if (hostRulesChanged) {
       notifyMcpHostRulesChanged();
     }
-    return applied > 0;
+    return applied > 0 || merged;
   }
 
   /** 다른 기기에서 개인 기록·리플레이 동기화 설정을 받아 바꿨을 때 부른다. */
@@ -1398,7 +1475,8 @@ export class SyncService {
         state.data.groups = materializedGroups;
       });
     }
-    const candidates: PushCandidate[] = [];
+    // 볼트 이력.
+    const candidates: PushCandidate[] = this.stateStorage.read((state) => state.data.changes).map(changeLogCandidate);
     const add = (kind: SyncRecordKind, id: string, updatedAt: string, value: unknown) => {
       candidates.push({ kind, id, updatedAt, value });
     };
@@ -1494,17 +1572,4 @@ export class SyncService {
   }
 }
 
-type SyncRecordKind =
-  | 'groups'
-  | 'hosts'
-  | 'secrets'
-  | 'knownHosts'
-  | 'portForwards'
-  | 'dnsOverrides'
-  | 'snippets'
-  | 'workspaces'
-  | 'preferences'
-  | 'awsProfiles'
-  | 'tailnets'
-  | 'historySettings'
-  | 'mcpHostRules';
+type SyncRecordKind = SyncKind;

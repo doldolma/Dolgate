@@ -180,6 +180,7 @@ function seed(input: { hosts: SshHostRecord[]; secrets: LoadedManagedSecretPaylo
     secretsByRef: Object.fromEntries(input.secrets.map(item => [item.secretRef, item])),
     // 출시된 앱의 데이터처럼 서버 위치가 없다 — 처음 맞추기가 받은 뒤 서버에 없는 것을 모두 올린다.
     syncOutbox: [],
+    changes: [],
     syncPosition: null,
   });
 }

@@ -1,5 +1,6 @@
 import type { McpHostRuleStore } from "../mcp-host-rules";
 import type {
+  ActivityLogRecord,
   AppSettings,
   AwsSftpDiagnosticDetails,
   AwsSftpDiagnosticReasonCode,
@@ -60,10 +61,10 @@ import type { SyncService } from "../sync-service";
 import type { TeamService } from "../team-service";
 import type { TeamHistoryService } from "../team-history-service";
 import type { PersonalHistoryService } from "../personal-history-service";
-import type { TeamRestoreService } from "../team-restore-service";
 import type { TermiusImportService } from "../termius-import-service";
 import type { UpdateService } from "../update-service";
 import type { VaultCatalog, VaultScope } from "../vault-catalog";
+import type { VaultHistoryService } from "../vault-history-service";
 import type { WarpgateService } from "../warpgate-service";
 import type { XshellImportService } from "../xshell-import-service";
 
@@ -164,8 +165,8 @@ export interface MainIpcContext {
   teamHistory?: TeamHistoryService;
   /** 개인 기록·리플레이 동기화(다른 기기의 개인 기록 합치기, 설정). 시험에서는 없을 수 있다. */
   personalHistory?: PersonalHistoryService;
-  /** 팀 볼트의 바뀐 것과 복원(관리자 이상). 시험에서는 없을 수 있다. */
-  teamRestore?: TeamRestoreService;
+  /** 볼트 이력 보기와 복원. 시험에서는 없을 수 있다. */
+  vaultHistory?: VaultHistoryService;
   termiusImportService: TermiusImportService;
   opensshImportService: OpenSshImportService;
   xshellImportService: XshellImportService;
@@ -177,6 +178,8 @@ export interface MainIpcContext {
   queueSync: () => void;
   /** 저장하기 전에 못 받은 것을 받는다(길어야 2초). 다 받은 상태면 바로 풀린다. 저장 창구는 handleSave 가 부른다. */
   pullFirst: () => Promise<void>;
+  /** 화면의 기록 목록 — 이 기기의 기록에 다른 기기의 개인 기록을 합친다. 앱을 켤 때도 다시 읽을 때도 이것이다. */
+  listActivityLogs: () => ActivityLogRecord[];
   getInitialBootstrapSnapshot: (
     ownerWebContentsId?: number,
   ) => Promise<DesktopBootstrapSnapshot>;

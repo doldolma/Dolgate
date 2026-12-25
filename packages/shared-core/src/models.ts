@@ -3246,6 +3246,8 @@ export interface ActivityLogRecord {
   metadata: Record<string, unknown> | null;
   createdAt: string;
   updatedAt?: string;
+  /** 이 줄을 남긴 컴퓨터의 이름. 화면에 줄 때만 싣는다 — 내 여러 기기의 기록이 섞여 있을 때(개인 기록 동기화). */
+  deviceName?: string | null;
 }
 
 // SecretMetadataRecord는 원문 secret 없이 저장 위치와 존재 여부만 표현한다.

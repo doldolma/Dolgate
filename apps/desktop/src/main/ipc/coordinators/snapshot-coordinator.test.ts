@@ -9,7 +9,7 @@ describe("snapshot coordinator", () => {
       groups: { list: vi.fn(() => [{ id: "group-1" }]) } as any,
       settings: { get: vi.fn(() => ({ theme: "system" })) } as any,
       knownHosts: { list: vi.fn(() => [{ id: "known-1" }]) } as any,
-      activityLogs: { list: vi.fn(() => [{ id: "log-1" }]) } as any,
+      listActivityLogs: vi.fn(() => [{ id: "log-1" }]) as any,
       secretMetadata: { list: vi.fn(() => [{ secretRef: "secret-1" }]) } as any,
       coreManager: { listTabs: vi.fn(() => [{ id: "tab-1" }]) } as any,
       localFiles: {
@@ -26,6 +26,7 @@ describe("snapshot coordinator", () => {
       hosts: [{ id: "host-1" }],
       groups: [{ id: "group-1" }],
       tabs: [{ id: "tab-1" }],
+      activityLogs: [{ id: "log-1" }],
       localHomePath: "/Users/test",
     });
     await expect(coordinator.getSyncedWorkspaceSnapshot()).resolves.toMatchObject({

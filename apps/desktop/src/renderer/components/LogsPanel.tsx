@@ -16,7 +16,7 @@ import type {
   PortForwardTransport,
   TeamMember,
 } from '@shared';
-import { canManageTeam } from '@shared';
+import { canEditTeamVault } from '@shared';
 import {
   Badge,
   Button,
@@ -45,10 +45,10 @@ import type { LogsAbsoluteRangeValue, LogsRelativeRangeValue } from '../store/ty
 import { LogsRangePickerDialog } from './LogsRangePickerDialog';
 import { reachedSince, useTeamActivity } from '../controllers/useTeamActivity';
 import { memberLeavesOf, withMemberLeftEnd } from './teams/team-member-left';
-import { AuthorLine } from './teams/AuthorLine';
+import { AuthorLine, DeviceLine } from './teams/AuthorLine';
 import { TeamNameTag } from './teams/VaultMark';
 import { useAppStore } from '../store/appStore';
-import { TeamChangesList } from './teams/TeamChangesList';
+import { VaultChangesList } from './vault-history/VaultChangesList';
 import { TEAM_ROLE_LABELS } from './teams/team-format';
 
 type Translate = (key: string, params?: Record<string, unknown>) => string;
@@ -58,12 +58,14 @@ interface LogsPanelProps {
   onClear: () => Promise<void>;
   /** teamId 를 주면 그 팀의 녹화(서버)를 연다. */
   onOpenReplay: (recordingId: string, teamId?: string | null) => Promise<void>;
-  /** 이 기기의 팀. 있으면 Vault 를 골라 팀 기록(서버)을 본다. 관리자 이상이면 바뀐 것(Changes)도 본다. */
+  /** 이 기기의 팀. 있으면 Vault 를 골라 팀 기록(서버)을 본다. */
   teams?: ReadonlyArray<{ id: string; name: string; role?: TeamRole }>;
   /** 팀 멤버 — Person 에 기록을 아직 안 남긴 멤버도 보이게. 없으면 받은 기록의 사람만. */
   onListMembers?: (teamId: string) => Promise<TeamMember[]>;
   /** 홈이 보이는가 — 다른 탭을 보는 동안에는 팀 기록의 새 줄을 묻지 않는다. 없으면 보이는 것으로 본다. */
   active?: boolean;
+  /** 나 — 팀 볼트의 바뀐 것에서 내가 바꾼 것을 가린다. */
+  currentUserId?: string | null;
 }
 
 const PERSONAL_VAULT = 'personal';
@@ -700,13 +702,17 @@ function getLogSearchText(log: ActivityLogRecord, translate: Translate): string 
     .toLocaleLowerCase();
 }
 
-/** 줄의 찾기 글 — 카드에 보이는 것, 팀 기록이면 남긴 사람과(폰이면) 'mobile'. */
+/** 줄의 찾기 글 — 카드에 보이는 것, 남긴 사람과(폰이면) 'mobile', 또는 남긴 컴퓨터. */
 function getRowSearchText(row: LogRow, translate: Translate): string {
   const text = getLogSearchText(row.log, translate);
   // 폰이 남긴 줄은 'mobile' 로도 찾는다 — 작성자 뒤에 보이는 그 글자다.
   const mobile = row.mobile ? ' mobile' : '';
-  return row.author ? `${text} ${row.author.toLocaleLowerCase()}${mobile}` : text;
+  const origin = row.author ? `${row.author}${mobile}` : row.log.deviceName;
+  return origin ? `${text} ${origin.toLocaleLowerCase()}` : text;
 }
+
+/** 한 번에 그리는 줄 수 — 기록은 1만 줄까지라 한꺼번에 그리면 화면이 몇 초씩 멈춘다. 내려가면 이만큼씩 더 그린다. */
+const DRAWN_PAGE = 100;
 
 const TEAM_CSV_HEADER = ['Time', 'Person', 'Device', 'Kind', 'Host', 'Status', 'Message', 'Started', 'Ended', 'Duration (s)'];
 const PERSONAL_CSV_HEADER = ['Time', 'Kind', 'Host', 'Status', 'Message', 'Started', 'Ended', 'Duration (s)'];
@@ -793,12 +799,14 @@ function csvFieldsOf(log: ActivityLogRecord, translate: Translate): CsvFields {
 }
 
 /**
- * 거른 줄을 CSV 로. 팀 기록은 사람·기기 칸이 더 있다(서버가 남긴 멤버 변화 줄은 둘 다 비어 있다). 명령 내용은 원래
- * 서버에 올리지 않으므로 없다.
+ * 거른 줄을 CSV 로. 팀 기록은 사람·기기 칸이 더 있고(서버가 남긴 멤버 변화 줄은 둘 다 비어 있다), 개인 기록은 여러 기기의 것이
+ * 섞여 있으면 컴퓨터 이름 칸이 있다. 명령 내용은 원래 서버에 올리지 않으므로 없다.
  */
 export function buildLogsCsv(rows: readonly LogRow[], team: boolean, translate: Translate): string {
+  const devices = !team && rows.some((row) => row.log.deviceName);
+  const [time, ...rest] = PERSONAL_CSV_HEADER;
   return buildCsv(
-    team ? TEAM_CSV_HEADER : PERSONAL_CSV_HEADER,
+    team ? TEAM_CSV_HEADER : devices ? [time, 'Device', ...rest] : PERSONAL_CSV_HEADER,
     rows.map((row) => {
       const fields = csvFieldsOf(row.log, translate);
       const tail: CsvValue[] = [
@@ -812,7 +820,7 @@ export function buildLogsCsv(rows: readonly LogRow[], team: boolean, translate: 
         typeof fields.durationMs === 'number' ? Math.floor(fields.durationMs / 1000) : null,
       ];
       if (!team) {
-        return [formatCsvTime(row.log.createdAt), ...tail];
+        return [formatCsvTime(row.log.createdAt), ...(devices ? [row.log.deviceName ?? ''] : []), ...tail];
       }
       const device = row.author ? (row.mobile ? 'Mobile' : 'Desktop') : '';
       return [formatCsvTime(row.log.createdAt), row.author ?? '', device, ...tail];
@@ -820,7 +828,15 @@ export function buildLogsCsv(rows: readonly LogRow[], team: boolean, translate: 
   );
 }
 
-export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembers, active }: LogsPanelProps) {
+export function LogsPanel({
+  logs,
+  onClear,
+  onOpenReplay,
+  teams = [],
+  onListMembers,
+  active,
+  currentUserId = null,
+}: LogsPanelProps) {
   const { t: translate } = useTranslation();
   const [category, setCategory] = useState<'all' | ActivityLogCategory>('all');
   const [level, setLevel] = useState<'all' | ActivityLogLevel>('all');
@@ -828,9 +844,9 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
   const [vault, setVault] = useState<string>(PERSONAL_VAULT);
   // 고른 팀이 이 기기에서 없어지면(나감·지움) 개인 기록으로 돌아간다.
   const teamId = vault !== PERSONAL_VAULT && teams.some((team) => team.id === vault) ? vault : null;
-  // 바뀐 것과 복원은 관리자 이상만(서버도 막는다). 멤버·읽기 전용과 개인 볼트에는 탭 줄이 없다.
+  // 볼트에서 바뀐 것은 그 볼트를 여는 사람이 모두 보고, 고칠 수 있는 사람이 복원한다.
   const teamRole = teams.find((team) => team.id === teamId)?.role;
-  const canRestore = Boolean(teamId && teamRole && canManageTeam(teamRole));
+  const readOnly = Boolean(teamRole && !canEditTeamVault(teamRole));
   const [view, setView] = useState<'activity' | 'changes'>('activity');
   // 이 기기 기록(개인 칸)에는 내가 팀 호스트에 붙은 줄도 섞인다 — 그 줄에는 어느 팀 것인지 표시를 단다.
   const teamIdByHostId = useAppStore((state) => state.vaultIndex?.teamIdByHostId);
@@ -849,7 +865,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
   // 내보내기 알림 — 내보낼 때 보던 것(view)과 지금 보는 것이 같을 때만 보인다. 다른 볼트·거르기로 가면 사라진다.
   const [exportNote, setExportNote] = useState<{ tone: 'saved' | 'failed'; text: string; view: string } | null>(null);
   const [members, setMembers] = useState<{ teamId: string; emails: string[] } | null>(null);
-  const showChanges = canRestore && view === 'changes';
+  const showChanges = view === 'changes';
   const teamActivity = useTeamActivity(teamId, { live: active });
   const teamRows = useMemo(
     () => (teamId ? buildTeamRows(teamActivity.items, translate) : null),
@@ -951,23 +967,41 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
   const oldestItem = teamActivity.items[teamActivity.items.length - 1];
   const periodLoaded = range !== null && reachedSince(oldestItem, new Date(range.start).toISOString());
 
-  // 팀 기록은 목록 끝까지 내려오면 더 받는다(더 보기 단추는 두지 않는다). 거른 줄이 적어 끝 자리가 계속 보이면 쪽마다
-  // 다시 지켜 이어 받는다. 기간을 골랐으면 그 시작까지만.
-  const loadMoreRef = useRef<HTMLDivElement>(null);
+  const viewKey = JSON.stringify([teamId ?? PERSONAL_VAULT, personValue, period, category, level, search]);
+  // 보는 것(탭·볼트·거르기·찾기)이 바뀌면 처음 한 쪽부터 다시 그린다.
+  const drawnView = `${view} ${viewKey}`;
+  const [drawn, setDrawn] = useState({ view: drawnView, count: DRAWN_PAGE });
+  if (drawn.view !== drawnView) {
+    setDrawn({ view: drawnView, count: DRAWN_PAGE });
+  }
+  const drawnCount = drawn.view === drawnView ? drawn.count : DRAWN_PAGE;
+  const moreToDraw = visibleLogs.length > drawnCount;
+
+  // 목록 끝에 가까워지면 더 그린다(더 보기 단추는 두지 않는다). 팀 기록은 그릴 것이 떨어지기 전에 지난 줄을 더 받는다 — 거른
+  // 줄이 적어 끝 자리가 계속 보이면 쪽마다 다시 지켜 이어 받고, 기간을 골랐으면 그 시작까지만 받는다.
+  const loadMoreRef = useRef<HTMLSpanElement>(null);
   const keepLoading = Boolean(teamId) && hasMore && !periodLoaded;
+  const moreBelow = !showChanges && (moreToDraw || keepLoading);
   useEffect(() => {
     const sentinel = loadMoreRef.current;
-    if (!keepLoading || !sentinel || typeof IntersectionObserver === 'undefined') {
+    if (!moreBelow || !sentinel || typeof IntersectionObserver === 'undefined') {
       return undefined;
     }
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
+      if (!entries.some((entry) => entry.isIntersecting)) {
+        return;
+      }
+      const next = drawnCount + DRAWN_PAGE;
+      if (moreToDraw) {
+        setDrawn({ view: drawnView, count: next });
+      }
+      if (keepLoading && next >= visibleLogs.length) {
         loadMore();
       }
     });
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [keepLoading, loadMore, teamActivity.items.length, visibleLogs.length]);
+  }, [drawnCount, drawnView, keepLoading, loadMore, moreBelow, moreToDraw, teamActivity.items.length, visibleLogs.length]);
 
   const periodLabel =
     period.mode === 'all'
@@ -982,7 +1016,6 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
         })
       : null;
 
-  const viewKey = JSON.stringify([teamId ?? PERSONAL_VAULT, personValue, period, category, level, search]);
   const shownNote = exportNote?.view === viewKey ? exportNote : null;
 
   /**
@@ -1074,27 +1107,21 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
           </label>
         ) : null}
 
-        {canRestore ? (
-          <div className="flex items-center gap-2">
-            <Tabs role="tablist" aria-label={translate('teamChanges.tabsLabel')}>
-              <TabButton role="tab" aria-selected={!showChanges} active={!showChanges} onClick={() => setView('activity')}>
-                Activity
-              </TabButton>
-              <TabButton role="tab" aria-selected={showChanges} active={showChanges} onClick={() => setView('changes')}>
-                Changes
-              </TabButton>
-            </Tabs>
-            <InfoHint label={translate('teamChanges.about.label')}>
-              <InfoHintPoints
-                items={[
-                  translate('teamChanges.about.body'),
-                  translate('teamChanges.about.together'),
-                  translate('teamChanges.about.admins'),
-                ]}
-              />
-            </InfoHint>
-          </div>
-        ) : null}
+        <div className="flex items-center gap-2">
+          <Tabs role="tablist" aria-label={translate('vaultChanges.tabsLabel')}>
+            <TabButton role="tab" aria-selected={!showChanges} active={!showChanges} onClick={() => setView('activity')}>
+              Activity
+            </TabButton>
+            <TabButton role="tab" aria-selected={showChanges} active={showChanges} onClick={() => setView('changes')}>
+              Changes
+            </TabButton>
+          </Tabs>
+          <InfoHint label={translate('vaultChanges.about.label')}>
+            <InfoHintPoints
+              items={[translate('vaultChanges.about.body'), translate('vaultChanges.about.together')]}
+            />
+          </InfoHint>
+        </div>
 
         {/* 바뀐 것에는 사람·분류·수준이 없다 — 찾기만 남는다. */}
         {showChanges ? null : (
@@ -1155,12 +1182,12 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder={showChanges ? translate('teamChanges.searchPlaceholder') : 'Host, container, port, error'}
+            placeholder={showChanges ? translate('vaultChanges.searchPlaceholder') : 'Host, container, port, error'}
           />
         </label>
 
         {/* 팀 기록은 서버의 것이라 이 기기에서 지우지 않는다. */}
-        {teamId ? null : (
+        {teamId || showChanges ? null : (
           <Button variant="secondary" className="ml-auto" onClick={() => void onClear()}>
             Clear logs
           </Button>
@@ -1217,8 +1244,13 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
       )}
 
       <PanelSection>
-        {showChanges && teamId ? (
-          <TeamChangesList teamId={teamId} search={search} />
+        {showChanges ? (
+          <VaultChangesList
+            vaultId={teamId ?? PERSONAL_VAULT}
+            teamUserId={teamId ? currentUserId : undefined}
+            readOnly={readOnly}
+            search={search}
+          />
         ) : teamId && teamActivity.error && visibleLogs.length === 0 ? (
           <EmptyState title={translate('teamLogs.loadFailed')} description={teamActivity.error} />
         ) : teamId && (teamActivity.loading || keepLoading) && visibleLogs.length === 0 ? (
@@ -1230,7 +1262,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
             description={translate(teamId ? 'teamLogs.emptyDescription' : 'logs.empty.description')}
           />
         ) : (
-          visibleLogs.map((log) => {
+          visibleLogs.slice(0, drawnCount).map((log) => {
             const sessionLifecycleMetadata =
               log.kind === 'session-lifecycle' && isSessionLifecycleMetadata(log.metadata)
                 ? log.metadata
@@ -1275,8 +1307,13 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                       typeof sessionLifecycleMetadata.recordingId === 'string'
                     ? { kind: 'open', recordingId: sessionLifecycleMetadata.recordingId, teamId: null }
                     : null;
-            const author = authorById.get(log.id) ?? null;
-            const mobile = mobileIds.has(log.id);
+            const author = authorById.get(log.id);
+            // 팀 기록이면 누가, 내 여러 기기의 기록이 섞여 있으면 어느 컴퓨터가 남겼는지.
+            const origin = author ? (
+              <AuthorLine email={author} mobile={mobileIds.has(log.id)} />
+            ) : log.deviceName ? (
+              <DeviceLine name={log.deviceName} />
+            ) : null;
 
             return containerLifecycleMetadata ? (
               <Card key={log.id} data-testid="logs-container-lifecycle-card">
@@ -1287,7 +1324,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                       <div className="text-[0.9rem] text-[var(--text-soft)]">
                         {containerLifecycleMetadata.workspaceKind === 'ecs-cluster' ? 'ECS cluster' : 'Host containers'}
                       </div>
-                      {author ? <AuthorLine email={author} mobile={mobile} /> : null}
+                      {origin}
                     </div>
                     <div className="flex flex-wrap items-center gap-[0.55rem]">
                       <Badge tone={containerLifecycleMetadata.transport === 'aws-ecs' ? 'starting' : 'running'}>
@@ -1356,7 +1393,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                       {containerActionMetadata.containerName ? (
                         <div className="text-[0.82rem] text-[var(--text-soft)]">{containerActionMetadata.containerId}</div>
                       ) : null}
-                      {author ? <AuthorLine email={author} mobile={mobile} /> : null}
+                      {origin}
                     </div>
                     <div className="flex flex-wrap items-center gap-[0.55rem]">
                       {containerActionMetadata.runtime ? (
@@ -1400,7 +1437,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                       {getSessionLifecycleSubtitle(sessionLifecycleMetadata) ? (
                         <div className="text-[0.9rem] text-[var(--text-soft)]">{getSessionLifecycleSubtitle(sessionLifecycleMetadata)}</div>
                       ) : null}
-                      {author ? <AuthorLine email={author} mobile={mobile} /> : null}
+                      {origin}
                     </div>
                     <div className="flex flex-wrap items-center gap-[0.55rem]">
                       <Badge tone={getConnectionKindTone(sessionLifecycleMetadata.connectionKind)}>
@@ -1477,7 +1514,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                       {sftpLifecycleMetadata.title.trim() && sftpLifecycleMetadata.title.trim() !== sftpLifecycleMetadata.hostLabel.trim() ? (
                         <div className="text-[0.9rem] text-[var(--text-soft)]">{sftpLifecycleMetadata.title}</div>
                       ) : null}
-                      {author ? <AuthorLine email={author} mobile={mobile} /> : null}
+                      {origin}
                     </div>
                     <div className="flex flex-wrap items-center gap-[0.55rem]">
                       <Badge tone="running">SFTP</Badge>
@@ -1533,7 +1570,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                       <div className="text-[0.9rem] text-[var(--text-soft)]">
                         {`${portForwardLifecycleMetadata.bindAddress}:${portForwardLifecycleMetadata.bindPort} -> ${portForwardLifecycleMetadata.targetSummary}`}
                       </div>
-                      {author ? <AuthorLine email={author} mobile={mobile} /> : null}
+                      {origin}
                     </div>
                     <div className="flex flex-wrap items-center gap-[0.55rem]">
                       <Badge tone={getPortForwardTransportTone(portForwardLifecycleMetadata.transport)}>
@@ -1576,7 +1613,7 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
                     <span>{log.category}</span>
                     <span>{formatLogTimestamp(log.createdAt)}</span>
                   </div>
-                  {author ? <AuthorLine email={author} mobile={mobile} /> : null}
+                  {origin}
                   {log.metadata ? (
                     <details className="mt-[0.7rem] rounded-[10px] border border-[var(--border)] bg-[color-mix(in_srgb,var(--surface)_72%,transparent_28%)] px-[0.9rem] py-[0.9rem]">
                       <summary>Metadata</summary>
@@ -1588,8 +1625,10 @@ export function LogsPanel({ logs, onClear, onOpenReplay, teams = [], onListMembe
             );
           })
         )}
-        {!showChanges && keepLoading ? (
-          <div ref={loadMoreRef} data-logs-load-more className="py-3 text-center text-[0.85rem] text-[var(--text-soft)]">
+        {moreBelow ? (
+          <div data-logs-load-more className="relative py-3 text-center text-[0.85rem] text-[var(--text-soft)]">
+            {/* 끝에 닿기 전에 더 그리도록 위로 늘려 둔 자리 */}
+            <span ref={loadMoreRef} aria-hidden className="pointer-events-none absolute bottom-0 left-0 h-[1200px] w-px" />
             {teamActivity.loading && visibleLogs.length > 0 ? translate('teamLogs.loading') : null}
           </div>
         ) : null}

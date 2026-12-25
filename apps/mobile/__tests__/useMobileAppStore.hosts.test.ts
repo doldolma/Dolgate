@@ -159,6 +159,7 @@ function resetStore(overrides?: {
     pendingCredentialPrompt: null,
     pendingCredentialRetry: null,
     syncOutbox: [],
+    changes: [],
     syncPosition: null,
   });
 }
@@ -425,7 +426,8 @@ describe("useMobileAppStore host mutations", () => {
     // 정체성과 데스크톱 관리 필드는 보존된다.
     expect(pushedHost.id).toBe(existing.id);
     expect(pushedHost.secretRef).toBe(existing.secretRef);
-    expect(pushedHost.createdAt).toBe(existing.createdAt);
+    // 만든 시각은 그대로다 — 밀리초 뒤에 "이력을 아는 앱이 썼다"는 표시만 붙는다.
+    expect(pushedHost.createdAt.startsWith(existing.createdAt.slice(0, -1))).toBe(true);
     expect(pushedHost.jumpHostIds).toEqual(["jump-1"]);
     expect(pushedHost.env).toEqual([{ key: "FOO", value: "bar" }]);
     expect(pushedHost.favorite).toBe(true);

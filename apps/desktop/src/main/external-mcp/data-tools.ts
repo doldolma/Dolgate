@@ -64,6 +64,7 @@ import {
 } from "./save-input";
 import type { McpChange } from "../../common/external-mcp";
 import { describeMcpAgent } from "../../common/mcp-name";
+import { asOneSave } from "../vault-history";
 
 /** 창에 맡기는 일(사람이 그 창에서 누른 것처럼). ipc/external-mcp.ts 가 준다. */
 export interface DataWindows {
@@ -486,17 +487,22 @@ export class DataTools {
         await this.ctx.pullFirst();
         if (j.controller.signal.aborted) throw new Fault("cancelled");
       }
-      if (j.name === "port_forward") return await this.portForward(j);
-      if (j.name === "save_host") return await this.saveHost(j);
-      if (j.name === "delete_host") return await this.deleteHosts(j);
-      if (j.name === "save_group") return await this.saveGroup(j);
-      if (j.name === "delete_group") return await this.deleteGroup(j);
-      if (j.name === "save_notes") return this.saveNotes(j);
-      if (j.name === "snippet") return await this.snippet(j);
-      throw new Fault("tool_unavailable");
+      // 고친 것은 볼트 이력에 그 에이전트의 이름으로 남는다.
+      return await asOneSave(() => this.save(j), { agent: describeMcpAgent(j.caller.program).name });
     } catch (error) {
       throw this.failure(error, j.name);
     }
+  }
+
+  private async save(j: Job): Promise<Record<string, unknown>> {
+    if (j.name === "port_forward") return this.portForward(j);
+    if (j.name === "save_host") return this.saveHost(j);
+    if (j.name === "delete_host") return this.deleteHosts(j);
+    if (j.name === "save_group") return this.saveGroup(j);
+    if (j.name === "delete_group") return this.deleteGroup(j);
+    if (j.name === "save_notes") return this.saveNotes(j);
+    if (j.name === "snippet") return this.snippet(j);
+    throw new Fault("tool_unavailable");
   }
 
   /** 창이 부탁받은 포트포워딩을 켜지 못했다고 알렸다. */
@@ -662,7 +668,7 @@ export class DataTools {
           `would make these notes ${text.length} characters long; ${MAX_NOTES_LENGTH} is the most.`,
           "Nothing was saved. Shorten what is outdated with oldText and newText first, or save less.",
         );
-      return editNotes(notes, text, { agent: describeMcpAgent(j.caller.program).name }, new Date().toISOString());
+      return editNotes(notes, text);
     };
     const saved = a.hostId
       ? this.saving.updateHostNotes(a.hostId, change)

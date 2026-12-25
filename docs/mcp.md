@@ -91,7 +91,7 @@ What works depends on the kind of host:
 | SSH, Warpgate, EC2 (Linux/UNIX) | Yes | Yes |
 | RDP, VNC, serial, ECS, Windows EC2 | No | Yes |
 
-- **Changes apply to your data right away.** Hosts, groups, port forwards, and snippets that an agent saves or deletes sync to your other devices, just like your own changes. Deletions cannot be undone.
+- **Changes apply to your data right away.** Hosts, groups, port forwards, and snippets that an agent saves or deletes sync to your other devices, just like your own changes. You can restore what was deleted for 90 days from **Logs** > **Changes** in the sidebar.
 - **Each command stands alone.** Commands are non-interactive, and a `cd` or `export` in one does not carry over to the next.
 - **Transfers work on single files.** Whole folders cannot be transferred, and an existing file is never overwritten.
 - **On hosts connected through mosh or an SSM shell**, Dolgate types the command into a terminal, so standard output and errors arrive together and the exit code may be unknown. An SSM shell is what Dolgate falls back to when it cannot open an SSH connection to an EC2 instance.

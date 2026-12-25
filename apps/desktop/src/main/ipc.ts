@@ -30,9 +30,9 @@ import type { SyncService } from "./sync-service";
 import { TeamService } from "./team-service";
 import type { TeamSyncService } from "./team-sync-service";
 import { resolveLogTeamId, type TeamHistoryService } from "./team-history-service";
-import { TeamRestoreService } from "./team-restore-service";
 import { logMessage } from "./activity-log-message";
-import { TeamApi } from "./team-api";
+import { setChangeAuthor } from "./vault-history";
+import { VaultHistoryService } from "./vault-history-service";
 import { PERSONAL_VAULT_ID } from "./vault-root";
 import { createStoredTeamVaults } from "./team-vault-scope";
 import type { TermiusImportService } from "./termius-import-service";
@@ -63,6 +63,7 @@ import { registerSshKeyIpcHandlers } from "./ipc/ssh-keys";
 import { registerSshIpcHandlers } from "./ipc/ssh";
 import { registerSyncIpcHandlers } from "./ipc/sync";
 import { registerTeamsIpcHandlers } from "./ipc/teams";
+import { registerVaultHistoryIpcHandlers } from "./ipc/vault-history";
 import {
   registerWindowUpdaterSettingsFilesIpcHandlers,
   type DesktopWindowIpcRuntime,
@@ -135,34 +136,36 @@ export function registerIpcHandlers(
     xshellImportService,
     sessionShareService,
     sessionReplayService,
+    personalHistory,
   });
-  // 팀 볼트 복원 — 이전 판을 팀 키로 풀어 묶어 보이고, 되살린 것은 보통 올리기로 올린다. 기록은 팀 기록에도 간다.
-  const teamRestore = new TeamRestoreService({
-    api: new TeamApi(authService),
-    openTeamAccess: (teamId) => teamSync.openTeamAccess(teamId),
-    writeTime: (teamId, records) => teamSync.writeTimeAfterServer(teamId, records),
-    onRestored: async (teamId, outcome) => {
+  // 볼트 이력에 적을 사람 — 지금 로그인한 계정이다(계정 없이 쓰는 중이면 비워 둔다).
+  setChangeAuthor(() => {
+    const user = authService.getState().session?.user;
+    return user ? { userId: user.id, email: user.email } : undefined;
+  });
+  const vaultHistory = new VaultHistoryService({
+    vaults: baseCtx.vaults,
+    onRestored: (vaultId, outcome) => {
       baseCtx.activityLogs.append(
         "info",
         "audit",
-        logMessage("teams.restored", { count: outcome.restored.length + outcome.dependencies.length }),
+        logMessage("vaultHistory.restored", { count: outcome.restored.length + outcome.dependencies.length }),
         {
-          vaultId: teamId,
+          vaultId,
           restored: outcome.restored.length,
           dependencies: outcome.dependencies.length,
           skipped: outcome.skipped.length,
         },
       );
-      // 팀 볼트만 바뀌었다 — 그 팀에 올리고 기다린다(실패해도 던지지 않는다. 남은 것은 다음 올리기가 가져간다).
-      await teamSync.pushDirty();
+      baseCtx.queueSync();
+      baseCtx.emitWorkspaceChanged?.();
     },
   });
   // 팀 기록은 기록의 볼트를 여기서 만든 카탈로그로 찾는다.
   const ctx = {
     ...baseCtx,
     teamHistory,
-    teamRestore,
-    personalHistory,
+    vaultHistory,
     // MCP 호스트 권한 — 개인 설정(개인 볼트로 동기화).
     mcpHostRules: new McpHostRuleStore(getDesktopStateStorage(), syncOutbox),
   };
@@ -181,6 +184,7 @@ export function registerIpcHandlers(
   registerAuthIpcHandlers(ctx);
   registerSyncIpcHandlers(ctx);
   registerTeamsIpcHandlers(ctx);
+  registerVaultHistoryIpcHandlers(ctx);
   registerSessionShareIpcHandlers(ctx);
   registerPersonalHistoryIpcHandlers(ctx);
   registerHostsGroupsIpcHandlers(ctx);

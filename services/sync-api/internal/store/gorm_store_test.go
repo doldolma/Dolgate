@@ -117,7 +117,6 @@ func resetTestStore(t *testing.T, store *GormStore) {
 		"team_replay_segments",
 		"team_replays",
 		"team_events",
-		"team_record_history",
 		"team_sync_records",
 		"team_member_private",
 		"team_invites",

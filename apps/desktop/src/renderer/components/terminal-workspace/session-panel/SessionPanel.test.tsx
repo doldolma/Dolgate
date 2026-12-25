@@ -758,7 +758,7 @@ describe('SessionPanel 스니펫 관리', () => {
     fireEvent.click(screen.getByRole('button', { name: '삭제' }));
     // 확인이 뜨기만 하고 아직 지우지 않는다.
     expect(removeSnippet).not.toHaveBeenCalled();
-    expect(screen.getByText('이 스니펫을 지웁니다. 되돌릴 수 없습니다.')).toBeTruthy();
+    expect(screen.getByText('이 스니펫을 지웁니다.')).toBeTruthy();
 
     // 확인 대화상자의 삭제(뒤에 그려진 것)를 누른다.
     const confirms = screen.getAllByRole('button', { name: '삭제' });

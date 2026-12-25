@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ActivityLogRecord, ContainerActionLogMetadata, ContainerLifecycleLogMetadata, PortForwardLifecycleLogMetadata, SessionLifecycleLogMetadata, SftpLifecycleLogMetadata } from '@shared';
 import { LogsPanel } from './LogsPanel';
 import { appStore } from '../store/appStore';
@@ -81,6 +81,95 @@ function createContainerActionLog(metadata: ContainerActionLogMetadata): Activit
     updatedAt: metadata.completedAt,
   };
 }
+
+/** 목록 끝 자리가 보이게 됐다고 알리는 함수를 돌려준다. */
+function stubScrolling() {
+  let seen: (entries: Array<{ isIntersecting: boolean }>) => void = () => undefined;
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      constructor(callback: typeof seen) {
+        seen = callback;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  return () => act(async () => seen([{ isIntersecting: true }]));
+}
+
+it('내 여러 기기의 기록이 섞여 있으면 어느 컴퓨터의 것인지 보이고, 그 이름으로 찾는다', () => {
+  const session = (host: string, deviceName?: string): ActivityLogRecord => ({
+    ...createLifecycleLog({
+      sessionId: host,
+      hostId: host,
+      hostLabel: host,
+      title: host,
+      connectionKind: 'ssh',
+      connectedAt: '2026-12-24T00:00:00.000Z',
+      status: 'closed',
+    } as SessionLifecycleLogMetadata),
+    deviceName,
+  });
+  const audit: ActivityLogRecord = {
+    id: 'audit',
+    level: 'info',
+    category: 'audit',
+    message: '로그인했습니다.',
+    metadata: null,
+    createdAt: '2026-12-24T00:00:00.000Z',
+    deviceName: 'office-pc',
+  };
+  render(<LogsPanel logs={[session('web', 'mina-mac'), session('db', 'office-pc'), session('old'), audit]} onClear={vi.fn()} onOpenReplay={vi.fn()} />);
+  const card = (text: string) => screen.getByText(text).closest('article')!;
+  expect(within(card('web')).getByText('mina-mac')).toBeInTheDocument();
+  expect(within(card('db')).getByText('office-pc')).toBeInTheDocument();
+  expect(within(card('로그인했습니다.')).getByText('office-pc')).toBeInTheDocument();
+  expect(card('old')).not.toHaveTextContent(/mac|pc/);
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Office' } });
+  expect(screen.queryByText('web')).toBeNull();
+  expect(screen.getByText('db')).toBeInTheDocument();
+});
+
+describe('LogsPanel 의 많은 기록', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('처음 100줄만 그리고 내려가면 더 그린다. 개수와 찾기는 전체를 본다', async () => {
+    const reachEnd = stubScrolling();
+    const logs = Array.from({ length: 250 }, (_, index) =>
+      createLifecycleLog({
+        sessionId: `s${index}`,
+        hostId: 'host',
+        hostLabel: `web-${index}`,
+        title: `web-${index}`,
+        connectionKind: 'ssh',
+        connectedAt: '2026-12-24T00:00:00.000Z',
+        status: 'closed',
+      } as SessionLifecycleLogMetadata),
+    );
+    render(<LogsPanel logs={logs} onClear={vi.fn()} onOpenReplay={vi.fn()} />);
+    const cards = () => screen.queryAllByTestId('logs-lifecycle-card');
+    expect(cards()).toHaveLength(100);
+    expect(screen.getByText('250줄')).toBeInTheDocument();
+    await reachEnd();
+    expect(cards()).toHaveLength(200);
+    await reachEnd();
+    expect(cards()).toHaveLength(250);
+    expect(document.querySelector('[data-logs-load-more]')).toBeNull();
+
+    const search = screen.getByRole('searchbox');
+    fireEvent.change(search, { target: { value: 'web-24' } });
+    expect(cards()).toHaveLength(11);
+    // 찾기를 지우거나 다른 탭에 다녀오면 다시 처음 한 쪽부터다.
+    fireEvent.change(search, { target: { value: '' } });
+    expect(cards()).toHaveLength(100);
+    await reachEnd();
+    expect(cards()).toHaveLength(200);
+    fireEvent.click(screen.getByRole('tab', { name: 'Changes' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Activity' }));
+    expect(cards()).toHaveLength(100);
+  });
+});
 
 describe('LogsPanel', () => {
   it.each([

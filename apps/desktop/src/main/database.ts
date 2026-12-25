@@ -9,15 +9,18 @@ import {
   MAX_HOST_STARTUP_COMMAND_LENGTH,
   MAX_SESSION_REPLAY_RETENTION_COUNT,
   MIN_SESSION_REPLAY_RETENTION_COUNT,
+  changedFields,
   clampAiTemperature,
   clampAutoReconnectDelayMs,
   clampAutoReconnectMaxAttempts,
   clampCommandNotificationThresholdSeconds,
   createGroupIn,
+  deletedContent,
   getGroupLabel,
   getParentGroupPath,
   isAwsEc2HostDraft,
   isAwsEcsHostDraft,
+  isChangedKind,
   isDnsOverrideEligiblePortForwardRule,
   isGroupWithinPath,
   isLinkedDnsOverrideDraft,
@@ -46,6 +49,7 @@ import {
   removeGroupFrom,
   removeHostsFrom,
   renameGroupIn,
+  stripAwsProfileKeys,
   stripRemovedGroupSegment,
   type RdpAwsSsmTarget,
   type RdpDriveShare,
@@ -117,6 +121,7 @@ import type { ActivityLogMessage } from './activity-log-message';
 import { DesktopConfigService } from './app-config';
 import { resolveDeveloperMode } from './developer-mode';
 import {
+  changeDeviceId,
   GLOBAL_THEME_NEVER_PICKED,
   getDesktopStateStorage,
   type DesktopStateFile,
@@ -125,8 +130,16 @@ import {
 } from './state-storage';
 import type { LocalHistoryOwner } from './local-history-scope';
 import { PERSONAL_VAULT_ROOT, type VaultRoot } from './vault-root';
-import { decodeSecretFromStorage, encodeSecretForStorage } from './secret-store';
-import { sameRecordContent, takeRemovedVaultWriteTime, vaultRecordWriteTime, writeTimeAfter } from './vault-write-times';
+import { CHANGE_LOG_SEAL, decodeSecretFromStorage, encodeSecretForStorage } from './secret-store';
+import { currentSave, writeChange } from './vault-history';
+import {
+  rememberRemovedRecord,
+  sameRecordContent,
+  takeRemovedRecord,
+  vaultRecord,
+  writeTimeAfter,
+  type RemovedRecord,
+} from './vault-write-times';
 import { getServerUrlValidationMessage } from '../common/shared-messages';
 
 function nowIso(): string {
@@ -3086,14 +3099,33 @@ export class AwsProfileRepository {
       encodeSecretForStorage(JSON.stringify(nextPayload)),
       this.root.teamId
     );
+    // 이력에는 키를 남기지 않는다 — 팀에 올리지 않는 값이고, 개인도 같다.
+    const fields = current && changedFields('awsProfiles', stripAwsProfileKeys(current), stripAwsProfileKeys(nextPayload));
+    if (fields) {
+      stateStorage.updateState((state) => {
+        writeChange(this.root.edit(state), changeDeviceId(state), 'awsProfiles', nextPayload.id, {
+          ...currentSave(this.root.vaultId),
+          time: nextPayload.updatedAt,
+          fields
+        });
+      });
+    }
     return nextPayload;
   }
 
   remove(id: string): void {
+    const payload = this.getPayloadById(id);
     stateStorage.updateState((state) => {
       this.root.edit(state).awsProfiles = this.root.edit(state).awsProfiles.filter((record) => record.id !== id);
     });
     stateStorage.deleteManagedAwsProfileValue(id, this.root.teamId);
+    if (payload) {
+      // 레코드에는 이름만 있다 — 지움을 이력에 남길 내용을 따로 기억해 둔다.
+      rememberRemovedRecord(this.root.vaultId, 'awsProfiles', id, {
+        updatedAt: payload.updatedAt,
+        record: stripAwsProfileKeys(payload)
+      });
+    }
   }
 
   replaceAll(payloads: ManagedAwsProfilePayload[]): void {
@@ -3134,12 +3166,12 @@ function laterTime(time: string, other: string | null): string {
   return other && Date.parse(other) > Date.parse(time) ? other : time;
 }
 
-/** 잠근 비밀값 안의 시각. 못 풀거나 시각이 없으면 null. */
-function readSecretUpdatedAt(stored: StoredEncryptedValue): string | null {
+/** 잠근 값(비밀값·AWS 프로필)의 내용. 못 풀거나 시각이 없으면 null. */
+function readSealedRecord(stored: StoredEncryptedValue): { updatedAt: string } | null {
   try {
     const raw = decodeSecretFromStorage(stored);
-    const updatedAt = raw ? (JSON.parse(raw) as { updatedAt?: unknown } | null)?.updatedAt : null;
-    return typeof updatedAt === 'string' ? updatedAt : null;
+    const content = raw ? (JSON.parse(raw) as { updatedAt?: unknown } | null) : null;
+    return typeof content?.updatedAt === 'string' ? (content as { updatedAt: string }) : null;
   } catch {
     return null;
   }
@@ -3163,17 +3195,19 @@ export class SyncOutboxRepository {
     if (recordIds.some((recordId) => typeof recordId !== 'string' || recordId.length === 0)) {
       throw new TypeError(`sync deletion needs string ids (${kind})`);
     }
+    const save = currentSave(this.root.vaultId);
     stateStorage.updateState((state) => {
       const outbox = this.root.data(state).syncOutbox;
       for (const recordId of recordIds) {
         const currentIndex = outbox.findIndex((entry) => entry.kind === kind && entry.recordId === recordId);
+        const removed = this.removedRecord(state, kind, recordId);
         const nextRecord: SyncDeletionRecord = {
           kind,
           recordId,
           // 지움은 그 레코드의 마지막 시각보다 뒤여야 서버가 받는다(vault-write-times.ts). 같은 지움을 다시 남겨도
           // 앞당기지 않는다.
           deletedAt: laterTime(
-            writeTimeAfter(deletedAt, this.lastWriteTime(state, kind, recordId)),
+            writeTimeAfter(deletedAt, removed?.updatedAt),
             currentIndex >= 0 ? outbox[currentIndex]!.deletedAt : null
           )
         };
@@ -3182,26 +3216,49 @@ export class SyncOutboxRepository {
         } else {
           outbox.push(nextRecord);
         }
+        // 지우기 직전의 내용을 이력에 남긴다 — 복원할 때 쓴다.
+        if (removed?.record && isChangedKind(kind)) {
+          writeChange(
+            this.root.data(state),
+            changeDeviceId(state),
+            kind,
+            recordId,
+            { ...save, time: nextRecord.deletedAt, deleted: deletedContent(kind, removed.record) },
+            CHANGE_LOG_SEAL
+          );
+        }
       }
     });
   }
 
   /**
-   * 볼트에서 지울 그 레코드의 마지막 시각 — 아직 있으면 그 레코드의 것(비밀값은 잠근 값 안의 것), 먼저 지웠으면 지울 때
-   * 기억해 둔 것.
+   * 볼트에서 지울 그 레코드 — 아직 있으면 그 레코드(비밀값·AWS 프로필은 잠근 값의 내용), 먼저 지웠으면 지울 때 기억해 둔 것.
    */
-  private lastWriteTime(state: DesktopStateFile, kind: SyncKind, recordId: string): string | null {
-    const removed = takeRemovedVaultWriteTime(this.root.vaultId, kind, recordId);
-    if (kind === 'secrets') {
-      const stored = this.root.secure(state).managedSecretsByRef[recordId];
-      return (stored ? readSecretUpdatedAt(stored) : null) ?? removed;
+  private removedRecord(state: DesktopStateFile, kind: SyncKind, recordId: string): RemovedRecord | null {
+    const removed = takeRemovedRecord(this.root.vaultId, kind, recordId);
+    if (kind === 'secrets' || kind === 'awsProfiles') {
+      const secure = this.root.secure(state);
+      const stored = (kind === 'secrets' ? secure.managedSecretsByRef : secure.managedAwsProfilesById)[recordId];
+      const content = stored ? readSealedRecord(stored) : null;
+      const record = content && kind === 'awsProfiles' ? stripAwsProfileKeys(content as unknown as ManagedAwsProfilePayload) : content;
+      return content ? { updatedAt: content.updatedAt, record: record ?? undefined } : removed;
     }
-    return vaultRecordWriteTime(this.root.data(state), kind, recordId) ?? removed;
+    const record = vaultRecord(this.root.data(state), kind, recordId);
+    return record ? { updatedAt: record.updatedAt, record } : removed;
   }
 
+  /** 지움을 거둔다 — 지우지 못했을 때다. 이력에 남긴 것도 함께 거둔다. */
   clear(kind: SyncKind, recordId: string): void {
     stateStorage.updateState((state) => {
-      this.root.data(state).syncOutbox = this.root.data(state).syncOutbox.filter((entry) => !(entry.kind === kind && entry.recordId === recordId));
+      const data = this.root.data(state);
+      const cleared = data.syncOutbox.find((entry) => entry.kind === kind && entry.recordId === recordId);
+      data.syncOutbox = data.syncOutbox.filter((entry) => entry !== cleared);
+      for (const [index, log] of data.changes.entries()) {
+        if (cleared && log.kind === kind && log.recordId === recordId && log.deviceId === changeDeviceId(state)) {
+          const changes = CHANGE_LOG_SEAL.open(log).filter((change) => !change.deleted || change.time !== cleared.deletedAt);
+          data.changes[index] = CHANGE_LOG_SEAL.close({ ...log, changes, updatedAt: writeTimeAfter(nowIso(), log.updatedAt) });
+        }
+      }
     });
   }
 

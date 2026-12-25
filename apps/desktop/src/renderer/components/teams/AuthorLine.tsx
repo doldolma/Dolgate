@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { Tooltip } from '../../ui';
-import { Smartphone, User } from '../../ui/icons';
+import { Monitor, Smartphone, User } from '../../ui/icons';
 
 /**
  * 폰이 남긴 팀 기록 줄의 표시 — 작성자 뒤에 '· Mobile'. 폰은 그 사람의 기기라 작성자 옆에 둔다. 폰은 녹화하지 않으므로
@@ -21,13 +21,29 @@ export function MobileMark({ icon = true }: { icon?: boolean }) {
   );
 }
 
-/** 기록 카드의 누가 한 줄 — 팀 기록과 바뀐 것이 같은 모양으로 쓴다. 폰이 남긴 줄이면 뒤에 MobileMark. */
-export function AuthorLine({ email, mobile = false }: { email: string; mobile?: boolean }) {
+const LINE_CLASSNAME = 'mt-[0.15rem] flex min-w-0 items-center gap-[0.3rem] text-[0.82rem] text-[var(--text-soft)]';
+
+/**
+ * 기록 카드의 누가 한 줄 — 팀 기록과 바뀐 것이 같은 모양으로 쓴다. 폰이 남긴 팀 기록이면 뒤에 MobileMark, 개인 볼트에서 바뀐
+ * 것이면 어느 기기에서 고쳤는지.
+ */
+export function AuthorLine({ email, mobile = false, device }: { email: string; mobile?: boolean; device?: string }) {
   return (
-    <div className="mt-[0.15rem] flex min-w-0 items-center gap-[0.3rem] text-[0.82rem] text-[var(--text-soft)]">
+    <div className={LINE_CLASSNAME}>
       <User className="h-[0.8rem] w-[0.8rem] shrink-0" aria-hidden />
       <span className="truncate">{email}</span>
       {mobile ? <MobileMark /> : null}
+      {device ? <span className="truncate">· {device}</span> : null}
+    </div>
+  );
+}
+
+/** 기록 카드의 어느 컴퓨터 한 줄 — 내 여러 기기의 기록이 섞여 있을 때. */
+export function DeviceLine({ name }: { name: string }) {
+  return (
+    <div className={LINE_CLASSNAME}>
+      <Monitor className="h-[0.8rem] w-[0.8rem] shrink-0" aria-hidden />
+      <span className="truncate">{name}</span>
     </div>
   );
 }

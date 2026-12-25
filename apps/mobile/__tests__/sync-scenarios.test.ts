@@ -2,10 +2,18 @@ import { act } from 'react-test-renderer';
 import type {
   AuthSession,
   AuthState,
+  ChangeLog,
+  SshHostRecord,
   SyncPayloadV2,
   SyncRecord,
 } from '@dolssh/shared-core';
-import { isSshHostRecord } from '@dolssh/shared-core';
+import {
+  changedFields,
+  isSshHostRecord,
+  mergeWithChanges,
+  stamped,
+  writtenByOldApp,
+} from '@dolssh/shared-core';
 import { gcm } from '@noble/ciphers/aes.js';
 import { randomBytes } from '@noble/ciphers/utils.js';
 import { fromByteArray, toByteArray } from 'base64-js';
@@ -13,6 +21,7 @@ import { Buffer } from 'buffer';
 import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
+  openSyncRecord,
 } from '../src/lib/mobile';
 import { installFakeSync, type FakeSync } from '../test-support/fake-sync';
 import {
@@ -76,6 +85,7 @@ const SYNC_KINDS = [
   'snippets',
   'workspaces',
   'tailnets',
+  'changes',
 ] as const;
 type SyncKind = (typeof SYNC_KINDS)[number];
 
@@ -202,6 +212,7 @@ function bootApp(persisted?: {
   groups?: ReturnType<typeof useMobileAppStore.getState>['groups'];
   knownHosts?: ReturnType<typeof useMobileAppStore.getState>['knownHosts'];
   syncOutbox?: ReturnType<typeof useMobileAppStore.getState>['syncOutbox'];
+  changes?: ReturnType<typeof useMobileAppStore.getState>['changes'];
   syncPosition?: ReturnType<typeof useMobileAppStore.getState>['syncPosition'];
 }): void {
   resetMobileStoreRuntimeForTests();
@@ -230,6 +241,7 @@ function bootApp(persisted?: {
     activeConnectionTab: null,
     secretsByRef: {},
     syncOutbox: persisted?.syncOutbox ?? [],
+    changes: persisted?.changes ?? [],
     syncPosition: persisted?.syncPosition ?? null,
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,
@@ -246,6 +258,7 @@ function restartApp(): void {
     groups: state.groups,
     knownHosts: state.knownHosts,
     syncOutbox: state.syncOutbox,
+    changes: state.changes,
     syncPosition: state.syncPosition,
   });
 }
@@ -901,5 +914,188 @@ describe('sync survives the awkward orders', () => {
         ?.label,
     ).toBe('desktop newer');
     expect(useMobileAppStore.getState().syncOutbox).toEqual([]);
+  });
+});
+
+describe('볼트 이력', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterAll(() => {
+    globalThis.fetch = originalFetch;
+    resetMobileStoreRuntimeForTests();
+  });
+
+  beforeEach(async () => {
+    pushBlocked = false;
+    pullBlocked = false;
+    startServer();
+    mockKeychainStore.clear();
+    mockKeychainFlags.readFails = false;
+    jest.clearAllMocks();
+    bootApp();
+    await restoreSecrets();
+  });
+
+  function onServer<T>(kind: SyncKind): T[] {
+    return server
+      .snapshot()
+      [kind]!.filter(record => !record.deleted_at)
+      .map(record => openSyncRecord<T>(record, VAULT_KEY_BASE64));
+  }
+
+  function localHost(hostId: string): SshHostRecord {
+    return useMobileAppStore.getState().hosts.filter(isSshHostRecord).find(host => host.id === hostId)!;
+  }
+
+  async function edit(hostId: string, patch: Partial<SshHostRecord>): Promise<void> {
+    const host = localHost(hostId);
+    await act(async () => {
+      await useMobileAppStore.getState().saveHost({
+        hostId,
+        label: host.label,
+        hostname: host.hostname,
+        port: host.port,
+        username: host.username,
+        authType: 'password',
+        groupName: host.groupName ?? null,
+        credentialMode: 'preserve',
+        ...patch,
+      } as never);
+    });
+  }
+
+  /** 데스크톱이 고쳐 올린 것 — 레코드와 이력을 함께. */
+  function editOnDesktop(before: SshHostRecord, patch: Partial<SshHostRecord>, updatedAt: string): ChangeLog {
+    const after = stamped({ ...before, ...patch, updatedAt });
+    const log: ChangeLog = {
+      id: `desktop-${updatedAt}`,
+      kind: 'hosts',
+      recordId: before.id,
+      deviceId: 'desktop',
+      changes: [{ set: updatedAt, time: updatedAt, fields: changedFields('hosts', before, after)! }],
+      updatedAt,
+    };
+    server.push({
+      hosts: [remoteRecord(before.id, after, updatedAt)],
+      changes: [remoteRecord(log.id, log, updatedAt)],
+    });
+    return log;
+  }
+
+  function goOffline(offline: boolean): void {
+    pushBlocked = offline;
+    pullBlocked = offline;
+  }
+
+  const later = (ms: number) => new Date(Date.now() + ms).toISOString();
+
+  it('폰에서 고친 것은 누가 무엇을 바꿨는지 서버에 남고, 폰에는 쌓이지 않는다', async () => {
+    const { hostId } = await addHostWithPassword('web', 'pw');
+    await settle();
+    await edit(hostId, { label: 'web2', port: 2222 });
+    await settle();
+
+    expect(onServer<ChangeLog>('changes')).toMatchObject([
+      {
+        kind: 'hosts',
+        recordId: hostId,
+        changes: [
+          {
+            time: localHost(hostId).updatedAt,
+            by: { userId: 'user-1', email: 'scenario@example.com', device: 'Mobile' },
+            fields: { label: ['web', 'web2'], port: [22, 2222] },
+          },
+        ],
+      },
+    ]);
+    expect(writtenByOldApp(onServer<SshHostRecord>('hosts')[0]!)).toBe(false);
+    const state = useMobileAppStore.getState();
+    expect(state.changes).toEqual([]);
+    expect(Object.keys(state.syncPosition!.serverAt).some(key => key.startsWith('changes'))).toBe(false);
+  });
+
+  it('지운 호스트는 지우기 직전의 내용이 남는다', async () => {
+    const { hostId } = await addHostWithPassword('gone', 'pw');
+    await settle();
+    await act(async () => {
+      await useMobileAppStore.getState().deleteHost(hostId);
+    });
+    await settle();
+
+    const [log] = onServer<ChangeLog>('changes');
+    expect(log).toMatchObject({ recordId: hostId, changes: [{ deleted: { id: hostId, label: 'gone' } }] });
+    const tombstone = server.snapshot().hosts.find(record => record.id === hostId)!;
+    expect(log!.changes[0]!.time).toBe(tombstone.updated_at);
+    expect(useMobileAppStore.getState().changes).toEqual([]);
+  });
+
+  it.each([
+    ['먼저', -1],
+    ['나중에', 60_000],
+  ])('끊긴 동안 폰은 포트를, 데스크톱은 %s 이름을 고쳤으면 둘 다 남는다', async (_when, gap) => {
+    const { hostId } = await addHostWithPassword('box', 'pw');
+    await settle();
+    const base = localHost(hostId);
+    goOffline(true);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await edit(hostId, { port: 2222 });
+    const mine = localHost(hostId);
+    // 끊긴 채로 앱을 껐다 켜도 남는다.
+    restartApp();
+    const desktop = editOnDesktop(base, { label: 'renamed' }, new Date(Date.parse(mine.updatedAt) + Number(gap)).toISOString());
+    goOffline(false);
+    await restoreSecrets();
+    await settle();
+
+    expect(localHost(hostId)).toMatchObject({ label: 'renamed', port: 2222 });
+    const [stored] = onServer<SshHostRecord>('hosts');
+    expect(stored).toMatchObject({ label: 'renamed', port: 2222 });
+    // 이력을 다 가진 데스크톱이 받아도 더 고칠 것이 없다.
+    const changes = onServer<ChangeLog>('changes').flatMap(log => log.changes);
+    expect(changes).toHaveLength(2);
+    expect(mergeWithChanges('hosts', stored!, null, changes)).toMatchObject({ changed: false });
+    expect(changes).toContainEqual(desktop.changes[0]);
+    const revision = server.revision;
+    await settle();
+    expect(server.revision).toBe(revision);
+  });
+
+  it('이력 없이 고친 채 업데이트한 수정은 받은 옛 내용에 밀리지 않는다', async () => {
+    const { hostId } = await addHostWithPassword('old', 'pw');
+    await settle();
+    const base = localHost(hostId);
+    goOffline(true);
+    await edit(hostId, { port: 2222 });
+    // 업데이트하기 전의 앱은 이력을 남기지 않는다.
+    useMobileAppStore.setState({ changes: [] });
+    editOnDesktop(base, { label: 'renamed' }, new Date(Date.parse(base.updatedAt) + 1).toISOString());
+    goOffline(false);
+    await settle();
+
+    expect(localHost(hostId)).toMatchObject({ port: 2222 });
+  });
+
+  it('데스크톱의 이력은 폰에 담지 않는다', async () => {
+    const { hostId } = await addHostWithPassword('web', 'pw');
+    await settle();
+    editOnDesktop(localHost(hostId), { label: 'renamed' }, later(60_000));
+    await settle();
+
+    const state = useMobileAppStore.getState();
+    expect(localHost(hostId).label).toBe('renamed');
+    expect(state.changes).toEqual([]);
+    expect(Object.keys(state.syncPosition!.serverAt).some(key => key.startsWith('changes'))).toBe(false);
+  });
+
+  it('로그아웃하면 못 올린 이력도 비운다', async () => {
+    const { hostId } = await addHostWithPassword('mine', 'pw');
+    await settle();
+    goOffline(true);
+    await edit(hostId, { port: 2222 });
+    expect(useMobileAppStore.getState().changes).toHaveLength(1);
+    await act(async () => {
+      await useMobileAppStore.getState().logout();
+    });
+    expect(useMobileAppStore.getState().changes).toEqual([]);
   });
 });

@@ -31,9 +31,6 @@ type HistoryConfig struct {
 
 // TeamsConfig 는 팀 볼트의 보존 한도다.
 type TeamsConfig struct {
-	// HistoryRetentionDays 는 바뀌거나 지워진 팀 레코드의 이전 판을 남겨 두는 날 수다. 소유자는 이
-	// 기간 안의 판으로 되돌릴 수 있고, 지나면 서버가 지운다.
-	HistoryRetentionDays int `json:"historyRetentionDays"`
 	// ReplayMaxCount 는 팀마다 남겨 두는 녹화 수다. 넘으면 끝났거나 끊긴 녹화를 오래된 것부터 지운다.
 	ReplayMaxCount int `json:"replayMaxCount"`
 	// ReplayMaxMegabytes 는 팀의 녹화가 차지할 수 있는 용량(MB)이다. 진행 중인 녹화도 센다.
@@ -140,7 +137,6 @@ func defaultConfig() AppConfig {
 			},
 		},
 		Teams: TeamsConfig{
-			HistoryRetentionDays:           90,
 			ReplayMaxCount:                 1000,
 			ReplayMaxMegabytes:             2048,
 			ReplayMaxMegabytesPerRecording: 200,
@@ -235,7 +231,6 @@ func applyEnvOverrides(cfg *AppConfig) {
 	cfg.Auth.WebAuthn.RPID = getenv("WEBAUTHN_RP_ID", cfg.Auth.WebAuthn.RPID)
 	cfg.Auth.WebAuthn.RPDisplayName = getenv("WEBAUTHN_RP_DISPLAY_NAME", cfg.Auth.WebAuthn.RPDisplayName)
 	cfg.Auth.WebAuthn.Origins = getenvCSV("WEBAUTHN_ORIGINS", cfg.Auth.WebAuthn.Origins)
-	cfg.Teams.HistoryRetentionDays = getenvInt("TEAM_HISTORY_RETENTION_DAYS", cfg.Teams.HistoryRetentionDays)
 	cfg.Teams.ReplayMaxCount = getenvInt("TEAM_REPLAY_MAX_COUNT", cfg.Teams.ReplayMaxCount)
 	cfg.Teams.ReplayMaxMegabytes = getenvInt("TEAM_REPLAY_MAX_MEGABYTES", cfg.Teams.ReplayMaxMegabytes)
 	cfg.Teams.ReplayMaxMegabytesPerRecording = getenvInt("TEAM_REPLAY_MAX_MEGABYTES_PER_RECORDING", cfg.Teams.ReplayMaxMegabytesPerRecording)
@@ -255,9 +250,6 @@ func validateConfig(cfg AppConfig) error {
 	}
 	if strings.TrimSpace(cfg.Auth.SigningPrivateKeyPEM) == "" && strings.TrimSpace(cfg.Auth.SigningPrivateKeyPath) == "" {
 		return errors.New("auth.signingPrivateKeyPem or auth.signingPrivateKeyPath is required")
-	}
-	if cfg.Teams.HistoryRetentionDays < 1 {
-		return errors.New("teams.historyRetentionDays must be at least 1")
 	}
 	if cfg.Teams.ReplayMaxCount < 1 {
 		return errors.New("teams.replayMaxCount must be at least 1")

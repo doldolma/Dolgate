@@ -356,6 +356,11 @@ export const ipcChannels = {
     update: 'snippets:update',
     remove: 'snippets:remove'
   },
+  vaultHistory: {
+    list: 'vault-history:list',
+    listRecord: 'vault-history:list-record',
+    restore: 'vault-history:restore'
+  },
   teams: {
     list: 'teams:list',
     listForVaultReset: 'teams:list-for-vault-reset',
@@ -384,8 +389,6 @@ export const ipcChannels = {
     clearMyCredentials: 'teams:clear-my-credentials',
     listActivity: 'teams:list-activity',
     getReplayStatuses: 'teams:get-replay-statuses',
-    listChanges: 'teams:list-changes',
-    restoreChange: 'teams:restore-change',
     // 팀 목록이 바뀌었을 때 메인이 렌더러로 보낸다.
     changed: 'teams:changed',
     // 브라우저의 링크 페이지가 초대 링크를 넘겼다 — 화면은 takePendingInviteLink 로 가져간다.

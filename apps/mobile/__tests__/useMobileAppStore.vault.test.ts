@@ -316,6 +316,7 @@ function resetStore(overrides?: {
     pendingCredentialPrompt: null,
     pendingCredentialRetry: null,
     syncOutbox: [],
+    changes: [],
     syncPosition: null,
   });
 }

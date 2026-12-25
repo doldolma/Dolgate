@@ -58,6 +58,7 @@ import {
   renameGroupIn,
 } from '@dolssh/shared-core';
 import { enqueueManySyncOutbox, type SyncOutboxEntry } from '../lib/sync-outbox';
+import { recordEdits, type EditedRecords } from '../lib/vault-history';
 import { readServerInfo, serverInfoReader } from '../lib/server-info';
 import { createMobileSync, type MobileSync } from './mobile-sync';
 import { APP_VERSION } from '../lib/app-metadata';
@@ -104,6 +105,7 @@ import {
   SyncRejectedError,
   SyncTooLargeError,
   writeTimeAfter,
+  type ChangeLog,
   type ServerInfoRead,
   type ServerInfoResponse,
 } from '@dolssh/shared-core';
@@ -942,6 +944,8 @@ interface MobileAppState {
    * 레코드가 올릴 것이다. 지운 레코드는 로컬에 없어 셀 근거가 없으므로 여기 남는다(오프라인에서 지워도 다음에 올라간다).
    */
   syncOutbox: SyncOutboxEntry[];
+  /** 아직 서버에 올리지 못한 개인 볼트 이력 — 이 폰이 고친 호스트·그룹(lib/vault-history.ts). */
+  changes: ChangeLog[];
   /** 개인 볼트의 동기화 위치(커서·'서버에 있는 시각' 표) — 로컬 목록과 같은 저장에 든다. */
   syncPosition: StoredSyncPosition | null;
   hosts: HostRecord[];
@@ -2596,6 +2600,7 @@ function createEmptyProtectedState(): Pick<
   | 'vault'
   | 'groups'
   | 'syncOutbox'
+  | 'changes'
   | 'syncPosition'
   | 'hosts'
   | 'awsProfiles'
@@ -2620,6 +2625,7 @@ function createEmptyProtectedState(): Pick<
     vault: { status: 'none' },
     groups: [],
     syncOutbox: [],
+    changes: [],
     syncPosition: null,
     hosts: [],
     awsProfiles: [],
@@ -2838,16 +2844,13 @@ async function disconnectAllRuntimeSessions(): Promise<void> {
 export const useMobileAppStore = create<MobileAppState>()(
   persist(
     (set, get) => {
-      const updateSecretsState = async (
-        secretsByRef: Record<string, LoadedManagedSecretPayload>,
-        hostsOverride?: HostRecord[],
-      ) => {
-        await saveStoredSecrets(secretsByRef);
-        const nextHosts = hostsOverride ?? get().hosts;
-        set({
-          secretsByRef,
-          secretMetadata: deriveSecretMetadata(nextHosts, secretsByRef),
+      /** 비밀값 하나를 놓고 키체인에 적는다 — 먼저 놓아야 함께 고친 호스트와 한 번에 올라간다. */
+      const placeSecret = async (secret: LoadedManagedSecretPayload) => {
+        set(state => {
+          const secretsByRef = { ...state.secretsByRef, [secret.secretRef]: secret };
+          return { secretsByRef, secretMetadata: deriveSecretMetadata(state.hosts, secretsByRef) };
         });
+        await saveStoredSecrets(get().secretsByRef);
       };
 
       const clearPersistedSecureState = async (options?: {
@@ -4032,6 +4035,35 @@ export const useMobileAppStore = create<MobileAppState>()(
         mobileSync?.pullFirst() ?? Promise.resolve();
 
       /**
+       * 개인 볼트의 호스트·그룹을 고쳐 놓는다 — 무엇이 바뀌었는지 볼트 이력에도 남긴다(지운 것은 deletions). 올리기는 부르는
+       * 쪽이 enqueueAndDrain 으로 건다.
+       */
+      const placeEditedRecords = (
+        next: EditedRecords,
+        deletions: readonly SyncOutboxEntry[] = [],
+      ) => {
+        set(state => {
+          const user = state.auth.session?.user;
+          const { records, changes } = recordEdits(
+            state,
+            next,
+            deletions,
+            { ...(user ? { userId: user.id, email: user.email } : {}), device: 'Mobile' },
+          );
+          return {
+            ...(records.groups ? { groups: sortGroups(records.groups) } : {}),
+            ...(records.hosts
+              ? {
+                  hosts: sortHosts(records.hosts),
+                  secretMetadata: deriveSecretMetadata(records.hosts, state.secretsByRef),
+                }
+              : {}),
+            changes: [...state.changes, ...changes],
+          };
+        });
+      };
+
+      /**
        * 로컬을 먼저 바꾼 뒤 부른다 — 지움은 지움 대기열에 적고(고친 것은 '서버에 있는 시각' 표가 센다) 루프를 깨워 올린다.
        * 오프라인이면 남았다가 다시 닿으면 올라간다.
        */
@@ -4052,9 +4084,7 @@ export const useMobileAppStore = create<MobileAppState>()(
        * **로컬 먼저다.** 오프라인이어도 저장되고 큐가 다음 기회에 서버로 나른다 — 저장이
        * 서버 왕복을 기다리면 지하철에서 호스트를 못 만든다.
        *
-       * 순서가 규약이다: 목록을 정렬해 넣고(`sortHosts`), 시크릿 상태를 **새 목록과 함께**
-       * 갱신하고(`updateSecretsState` 가 그 목록으로 메타데이터를 다시 만든다), 그 뒤에 큐에
-       * 넣는다. SSH·원격 데스크톱 두 저장 경로가 이 순서를 각자 적어 두고 있었다.
+       * 순서가 규약이다: 호스트를 놓고(`placeEditedRecords`), 시크릿을 놓고(`placeSecret`), 그 뒤에 큐에 넣는다.
        */
       const persistHostAndSecret = async (
         draftRecord: HostRecord,
@@ -4073,17 +4103,12 @@ export const useMobileAppStore = create<MobileAppState>()(
         if (record === current && (!nextSecret || nextSecret === currentSecret)) {
           return; // 바꾸지 않고 저장했다.
         }
-        const nextHosts = sortHosts([
-          ...get().hosts.filter(host => host.id !== record.id),
-          record,
-        ]);
-        set({ hosts: nextHosts });
-        await updateSecretsState(
-          nextSecret
-            ? { ...get().secretsByRef, [nextSecret.secretRef]: nextSecret }
-            : get().secretsByRef,
-          nextHosts,
-        );
+        placeEditedRecords({
+          hosts: [...get().hosts.filter(host => host.id !== record.id), record],
+        });
+        if (nextSecret) {
+          await placeSecret(nextSecret);
+        }
 
         enqueueAndDrain([
           { kind: 'hosts', id: record.id, op: 'upsert' },
@@ -4898,25 +4923,19 @@ export const useMobileAppStore = create<MobileAppState>()(
         const entries: SyncOutboxEntry[] = [
           { kind: 'secrets', id: secretRef, op: 'upsert' },
         ];
-        let nextHosts = get().hosts;
         if (!host.secretRef) {
           const record: HostRecord = {
             ...host,
             secretRef,
             updatedAt: writeTimeAfter(new Date().toISOString(), host.updatedAt),
           };
-          nextHosts = sortHosts([
-            ...nextHosts.filter(item => item.id !== hostId),
-            record,
-          ]);
-          set({ hosts: nextHosts });
+          placeEditedRecords({
+            hosts: [...get().hosts.filter(item => item.id !== hostId), record],
+          });
           entries.push({ kind: 'hosts', id: hostId, op: 'upsert' });
         }
 
-        await updateSecretsState(
-          { ...get().secretsByRef, [secretRef]: merged },
-          nextHosts,
-        );
+        await placeSecret(merged);
         enqueueAndDrain(entries);
       };
 
@@ -4974,13 +4993,8 @@ export const useMobileAppStore = create<MobileAppState>()(
           username,
           updatedAt: writeTimeAfter(new Date().toISOString(), stored.updatedAt),
         };
-        const nextHosts = sortHosts([
-          ...get().hosts.filter(item => item.id !== host.id),
-          record,
-        ]);
-        set({
-          hosts: nextHosts,
-          secretMetadata: deriveSecretMetadata(nextHosts, get().secretsByRef),
+        placeEditedRecords({
+          hosts: [...get().hosts.filter(item => item.id !== host.id), record],
         });
         enqueueAndDrain([{ kind: 'hosts', id: host.id, op: 'upsert' }]);
       };
@@ -6293,13 +6307,9 @@ export const useMobileAppStore = create<MobileAppState>()(
           certificateFingerprint: fingerprint,
           updatedAt: writeTimeAfter(new Date().toISOString(), current.updatedAt),
         };
-        set(state => ({
-          hosts: sortHosts([
-            ...state.hosts.filter(item => item.id !== record.id),
-            record,
-          ]),
-          syncStatus: { ...state.syncStatus, pendingPush: true },
-        }));
+        placeEditedRecords({
+          hosts: [...get().hosts.filter(item => item.id !== record.id), record],
+        });
 
         // Trust is already explicit at this point. Keep the local pin even if the network is
         // down — 아웃박스가 다음 기회에 민다. 예전에는 pendingPush 만 세우고 재시도할 주체가
@@ -8514,6 +8524,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           // 큐도 계정과 함께 비운다. 남겨 두면 다음에 **다른 계정**으로 로그인했을 때
           // 그 계정으로 밀려 나간다 — 삭제 항목은 로컬 레코드 없이도 스스로 밀린다.
           syncOutbox: [],
+          changes: [],
           syncPosition: null,
           pendingBrowserLoginState: null,
           pendingAwsSsoLogin: null,
@@ -8562,6 +8573,7 @@ export const useMobileAppStore = create<MobileAppState>()(
         syncStatus: createDefaultSyncStatus(),
         groups: [],
         syncOutbox: [],
+        changes: [],
         syncPosition: null,
         hosts: [],
         awsProfiles: [],
@@ -9499,6 +9511,7 @@ export const useMobileAppStore = create<MobileAppState>()(
               // 큐도 서버와 함께 비운다. 남겨 두면 옛 서버의 변경이 **새 서버**로 밀려
               // 나간다 — 삭제 항목은 로컬 레코드 없이도 스스로 밀린다.
               syncOutbox: [],
+              changes: [],
               syncPosition: null,
               pendingBrowserLoginState: null,
               pendingAwsSsoLogin: null,
@@ -9860,13 +9873,8 @@ export const useMobileAppStore = create<MobileAppState>()(
           };
 
           // 즐겨찾기는 목록에서 곧바로 반응해야 한다. 로컬을 먼저 바꾸고 큐에 넣는다.
-          const nextHosts = sortHosts([
-            ...get().hosts.filter(item => item.id !== hostId),
-            record,
-          ]);
-          set({
-            hosts: nextHosts,
-            secretMetadata: deriveSecretMetadata(nextHosts, get().secretsByRef),
+          placeEditedRecords({
+            hosts: [...get().hosts.filter(item => item.id !== hostId), record],
           });
           enqueueAndDrain([{ kind: 'hosts', id: hostId, op: 'upsert' }]);
         },
@@ -9885,13 +9893,8 @@ export const useMobileAppStore = create<MobileAppState>()(
             updatedAt: writeTimeAfter(new Date().toISOString(), host.updatedAt),
           };
 
-          const nextHosts = sortHosts([
-            ...get().hosts.filter(item => item.id !== hostId),
-            record,
-          ]);
-          set({
-            hosts: nextHosts,
-            secretMetadata: deriveSecretMetadata(nextHosts, get().secretsByRef),
+          placeEditedRecords({
+            hosts: [...get().hosts.filter(item => item.id !== hostId), record],
           });
           enqueueAndDrain([{ kind: 'hosts', id: hostId, op: 'upsert' }]);
         },
@@ -9916,16 +9919,11 @@ export const useMobileAppStore = create<MobileAppState>()(
             before,
             timestamp,
           );
-          set({
-            hosts: next.records,
-            secretMetadata: deriveSecretMetadata(
-              next.records,
-              get().secretsByRef,
-            ),
-          });
-          enqueueAndDrain([
+          const deletions: SyncOutboxEntry[] = [
             { kind: 'hosts', id: hostId, op: 'delete', deletedAt },
-          ]);
+          ];
+          placeEditedRecords({ hosts: next.records }, deletions);
+          enqueueAndDrain(deletions);
         },
         // ── 그룹 편집 ───────────────────────────────────────────────────────
         //
@@ -9964,7 +9962,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             timestamp,
           });
 
-          set({ groups: sortGroups(groups) });
+          placeEditedRecords({ groups });
           enqueueAndDrain([{ kind: 'groups', id: created.id, op: 'upsert' }]);
         },
         renameGroup: async (path: string, name: string) => {
@@ -9998,15 +9996,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             timestamp,
           );
 
-          set({
-            groups: sortGroups(groups.records),
-            hosts: sortHosts(hosts.records),
-            secretMetadata: deriveSecretMetadata(
-              hosts.records,
-              get().secretsByRef,
-            ),
-          });
-          enqueueAndDrain([
+          const entries: SyncOutboxEntry[] = [
             ...groups.stampedIds.map(id => ({
               kind: 'groups' as const,
               id,
@@ -10025,7 +10015,9 @@ export const useMobileAppStore = create<MobileAppState>()(
               id,
               op: 'upsert' as const,
             })),
-          ]);
+          ];
+          placeEditedRecords({ groups: groups.records, hosts: hosts.records }, entries);
+          enqueueAndDrain(entries);
         },
         removeGroup: async (path: string, mode: GroupRemoveMode) => {
           await pullFirst();
@@ -10052,15 +10044,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             timestamp,
           );
 
-          set({
-            groups: sortGroups(groups.records),
-            hosts: sortHosts(hosts.records),
-            secretMetadata: deriveSecretMetadata(
-              hosts.records,
-              get().secretsByRef,
-            ),
-          });
-          enqueueAndDrain([
+          const entries: SyncOutboxEntry[] = [
             ...groups.stampedIds.map(id => ({
               kind: 'groups' as const,
               id,
@@ -10091,7 +10075,9 @@ export const useMobileAppStore = create<MobileAppState>()(
               op: 'delete' as const,
               deletedAt: entry.deletedAt,
             })),
-          ]);
+          ];
+          placeEditedRecords({ groups: groups.records, hosts: hosts.records }, entries);
+          enqueueAndDrain(entries);
         },
         disconnectRemoteDesktopSession: async (sessionId: string) => {
           // 기록을 **지우지 않는다.** closeRemoteDesktopSession 이 status 를 'closed' 로
@@ -11588,6 +11574,7 @@ export const useMobileAppStore = create<MobileAppState>()(
         // 못 민 변경은 앱을 껐다 켜도 남아야 한다. 안 그러면 비행기 모드에서 고친 것이
         // 앱을 내리는 순간 사라진다.
         syncOutbox: state.syncOutbox,
+        changes: state.changes,
         // 개인 볼트의 동기화 위치 — 로컬 목록(hosts 등)과 같은 한 값에 들어 함께 바뀐다.
         syncPosition: state.syncPosition,
         // 콜드스타트 첫 접속에도 스니펫이 필요하다 — pull 이 끝나기 전에 붙으면 startup

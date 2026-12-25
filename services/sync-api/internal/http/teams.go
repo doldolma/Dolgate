@@ -446,43 +446,6 @@ func registerTeamRoutes(
 		ctx.JSON(http.StatusAccepted, gin.H{"revision": revision})
 	})
 
-	// 이전 판 목록(관리자 이상) — 암호문 그대로. 앱이 풀어 "한 번에 바뀐 묶음"으로 보이고, 되살리기는 그 판을
-	// 보통 올리기(POST /sync)로 다시 쓴다. kind·recordId 를 함께 주면 그 레코드의 판만 준다.
-	data.GET("/versions", func(ctx *gin.Context) {
-		query := storepkg.TeamRecordVersionQuery{
-			Kind:     strings.TrimSpace(ctx.Query("kind")),
-			RecordID: strings.TrimSpace(ctx.Query("recordId")),
-		}
-		if (query.Kind == "") != (query.RecordID == "") {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "잘못된 요청입니다."})
-			return
-		}
-		if raw := strings.TrimSpace(ctx.Query("before")); raw != "" {
-			before, err := strconv.ParseInt(raw, 10, 64)
-			if err != nil || before <= 0 {
-				ctx.JSON(http.StatusBadRequest, gin.H{"error": "잘못된 요청입니다."})
-				return
-			}
-			query.Before = before
-		}
-		limit, ok := parseTeamHistoryLimit(ctx.Query("limit"), teamVersionListDefault, teamVersionListMax)
-		if !ok {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": "잘못된 요청입니다."})
-			return
-		}
-		query.Limit = limit
-		versions, err := dataStore.ListTeamRecordVersions(ctx.Request.Context(), ctx.Param("teamId"), ctx.GetString("userId"), query)
-		if err != nil {
-			respondTeamError(ctx, err)
-			return
-		}
-		items := make([]gin.H, 0, len(versions))
-		for _, version := range versions {
-			items = append(items, teamRecordVersionJSON(version))
-		}
-		ctx.JSON(http.StatusOK, gin.H{"versions": items})
-	})
-
 	registerTeamHistoryRoutes(data, dataStore)
 
 	// 링크 페이지 — 로그인 없이 열린다. 팀 이름만 보이고(초대한 사람은 앱의 참여 카드에서), `앱 열기` 는 페이지
@@ -619,27 +582,6 @@ func teamInviteJSON(invite storepkg.TeamInvite) gin.H {
 	}
 	if invite.SealedSecret != "" {
 		body["sealedSecret"] = invite.SealedSecret
-	}
-	return body
-}
-
-func teamRecordVersionJSON(version storepkg.TeamRecordVersion) gin.H {
-	body := gin.H{
-		"seq":              version.Seq,
-		"kind":             version.Kind,
-		"recordId":         version.RecordID,
-		"encryptedPayload": version.EncryptedPayload,
-		"updatedAt":        version.UpdatedAt.UTC().Format(time.RFC3339Nano),
-		"updatedBy":        version.UpdatedBy,
-		"updatedByEmail":   version.UpdatedByEmail,
-		"changedBy":        version.ChangedBy,
-		"changedByEmail":   version.ChangedByEmail,
-		"changedAt":        version.ChangedAt.UTC().Format(time.RFC3339Nano),
-		// 그 판을 밀어낸 올리기가 지운 것인지(아니면 고쳤다). deletedAt 은 그 판 자신의 지운 시각이다.
-		"deleted": version.Deleted,
-	}
-	if version.DeletedAt != nil {
-		body["deletedAt"] = version.DeletedAt.UTC().Format(time.RFC3339Nano)
 	}
 	return body
 }

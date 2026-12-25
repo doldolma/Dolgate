@@ -669,8 +669,8 @@ export interface UseHostBrowserParams {
   onActivateContainers?: () => void | Promise<void>;
   onOpenSettingsSection?: (section: SettingsSection) => void | Promise<void>;
   onQuickConnectSsh?: (input: ParsedQuickSshCommand) => Promise<void>;
-  detailTab?: "overview" | "connection" | "notes";
-  onDetailTabChange?: (tab: "overview" | "connection" | "notes") => void;
+  detailTab?: "overview" | "connection" | "notes" | "history";
+  onDetailTabChange?: (tab: "overview" | "connection" | "notes" | "history") => void;
   /** 로그인한 계정(없으면 null) — 팀 메모를 고친 사람이 나인지 가른다. */
   currentUserId?: string | null;
   /** teamId 를 주면 그 팀의 녹화(서버)를 연다 — 팀 호스트 상세의 다른 멤버 접속. 없으면 이 기기의 녹화다. */

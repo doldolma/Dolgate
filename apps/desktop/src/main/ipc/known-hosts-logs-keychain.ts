@@ -254,15 +254,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     ctx.queueSync();
   });
 
-  ipcMain.handle(ipcChannels.logs.list, async () => {
-    const local = ctx.activityLogs.list();
-    if (!ctx.personalHistory) {
-      return local;
-    }
-    // 개인 기록 동기화가 켜져 있으면 다른 기기의 개인 기록을 합친다. 새 줄은 뒤에서 받아 오고, 바뀌면 logs.changed 가 다시 읽힌다.
-    ctx.personalHistory.noteListed();
-    return ctx.personalHistory.mergeForDisplay(local);
-  });
+  ipcMain.handle(ipcChannels.logs.list, async () => ctx.listActivityLogs());
 
   ipcMain.handle(ipcChannels.logs.clear, async () => {
     ctx.activityLogs.clear();

@@ -316,6 +316,7 @@ async function freePort(): Promise<number> {
         snippets: [],
         secretsByRef: {},
         syncOutbox: [],
+        changes: [],
         syncPosition: null,
         teamVaults: [],
         teamSecrets: {},

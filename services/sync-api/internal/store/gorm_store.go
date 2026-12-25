@@ -238,8 +238,6 @@ type GormStore struct {
 	// 차지해 exchange code 는 사실상 정리되지 않는다.
 	sweepMu     sync.Mutex
 	lastSweptAt map[string]time.Time
-	// teamHistoryRetention 은 팀 레코드의 이전 판을 남겨 두는 기간이다(0 이면 기본값). sweepMu 로 보호한다.
-	teamHistoryRetention time.Duration
 	// teamHistoryLimits 는 팀 기록·녹화 한도다(0 인 값은 기본값). sweepMu 로 보호한다.
 	teamHistoryLimits TeamHistoryLimits
 	// personalHistoryLimits 는 계정마다의 개인 기록·녹화 한도다(0 인 값은 기본값). sweepMu 로 보호한다.
@@ -403,7 +401,6 @@ func (s *GormStore) migrate() error {
 		&teamInviteRow{},
 		&teamMemberPrivateRow{},
 		&teamSyncRecordRow{},
-		&teamRecordHistoryRow{},
 		&teamEventRow{},
 		&teamReplayRow{},
 		&teamReplaySegmentRow{},
@@ -413,6 +410,10 @@ func (s *GormStore) migrate() error {
 		&userReplaySegmentRow{},
 		&userReplayExtraRow{},
 	); err != nil {
+		return err
+	}
+	// 팀 레코드의 이전 판을 따로 담던 옛 표다. 이력은 이제 앱이 볼트 안에 남긴다(kind "changes").
+	if err := s.db.Migrator().DropTable("team_record_history"); err != nil {
 		return err
 	}
 	// 현재 v2 행 또는 reset 이력(vault_epoch > 0)이 있는 계정은 E2EE floor를 복원한다.

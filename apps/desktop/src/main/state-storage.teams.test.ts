@@ -36,6 +36,23 @@ afterEach(() => {
   delete process.env.DOLSSH_USER_DATA_DIR;
 });
 
+describe("credentials and app secrets", () => {
+  // 폰이 만든 자격 증명의 id 는 secret-… 이다. 예전에는 다시 켤 때 앱 시크릿의 자리로 옮겨져, 그 뒤 받은 새 비밀번호를 쓰지 않았다.
+  it("puts every value back in its place, keeping the one already there", async () => {
+    const { getDesktopStateStorage } = await loadStorage();
+    const value = (text: string) => ({ encrypted: true, value: Buffer.from(text).toString("base64") });
+    getDesktopStateStorage().updateState((state) => {
+      state.secure.managedSecretsByRef = { "secret:1": value("a"), "secret-9-x": value("new"), "ai:key": value("ai") };
+      state.secure.appSecretsByAccount = { "secret-9-x": value("old"), "secret-8-y": value("moved"), "auth:dek": value("dek") };
+    });
+
+    const { secure } = (await loadStorage()).getDesktopStateStorage().getState();
+
+    expect(secure.managedSecretsByRef).toEqual({ "secret:1": value("a"), "secret-9-x": value("new"), "secret-8-y": value("moved") });
+    expect(secure.appSecretsByAccount).toEqual({ "ai:key": value("ai"), "auth:dek": value("dek") });
+  });
+});
+
 describe("team vault local state", () => {
   it("survives a reload with data, secrets, private prefs and device-local themes", async () => {
     const first = await loadStorage();
@@ -163,19 +180,10 @@ describe("team vault local state", () => {
       state.teams["team-1"] = team;
       state.teams["team-ro"] = module.createTeamState({ name: "RO", role: "viewer", wrappedTeamDek: "w", dataFloor: 1, updatedAt: T });
     });
-    const empty = { groups: [], hosts: [], knownHosts: [], portForwards: [], dnsOverrides: [], snippets: [], savedWorkspaces: [], tailnets: [], awsProfiles: [], secretMetadata: [] };
-    storage.restoreTeamRecords(
-      "team-1",
-      {
-        records: { ...empty, hosts: [record("renamed", "renamed"), record("gone", "gone")], secretMetadata: [{ secretRef: "secret:gone", label: "gone" } as never] },
-        secure: { managedSecretsByRef: { "secret:gone": SECRET }, managedAwsProfilesById: {}, tailnetAuthKeysById: {} },
-      },
-      [
-        { kind: "hosts", recordId: "renamed" },
-        { kind: "hosts", recordId: "gone" },
-        { kind: "secrets", recordId: "secret:gone" },
-      ],
-    );
+    storage.restoreVaultRecords("team-1", [
+      { kind: "hosts", id: "renamed", value: record("renamed", "renamed"), time: storage.restoreTime("team-1", "hosts", "renamed") },
+      { kind: "hosts", id: "gone", value: record("gone", "gone"), time: storage.restoreTime("team-1", "hosts", "gone") },
+    ]);
     const team = storage.getTeamState("team-1")!;
     expect(team.data.hosts.map((host) => [host.id, host.label])).toEqual([
       ["keep", "keep"],
@@ -184,15 +192,9 @@ describe("team vault local state", () => {
     ]);
     // 아직 올리지 못한 지움이 남아 있으면 다음 올리기가 되살린 것을 다시 지운다 — 그것만 치운다.
     expect(team.data.syncOutbox.map((entry) => entry.recordId)).toEqual(["other"]);
-    expect(team.data.secretMetadata.map((entry) => entry.secretRef)).toEqual(["secret:gone"]);
-    expect(team.secure.managedSecretsByRef["secret:gone"]).toEqual(SECRET);
-    expect(() =>
-      storage.restoreTeamRecords(
-        "team-ro",
-        { records: { ...empty, hosts: [record("x", "x")] }, secure: { managedSecretsByRef: {}, managedAwsProfilesById: {}, tailnetAuthKeysById: {} } },
-        [{ kind: "hosts", recordId: "x" }],
-      ),
-    ).toThrow();
+    // 되살린 것은 그 지움보다 뒤 시각이라 서버가 받는다.
+    expect(Date.parse(team.data.hosts[2]!.updatedAt)).toBeGreaterThan(Date.parse(T));
+    expect(() => storage.restoreVaultRecords("team-ro", [{ kind: "hosts", id: "x", value: record("x", "x"), time: T }])).toThrow();
     expect(storage.getTeamState("team-ro")!.data.hosts).toEqual([]);
   });
 });

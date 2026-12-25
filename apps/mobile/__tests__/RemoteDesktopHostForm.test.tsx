@@ -115,6 +115,7 @@ function resetStore(hosts: HostRecord[] = []): void {
     secretsByRef: {},
     secretMetadata: [],
     syncOutbox: [],
+    changes: [],
   });
 }
 

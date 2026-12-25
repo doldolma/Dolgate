@@ -1,9 +1,13 @@
 import { safeStorage } from "electron";
+import { editedFields, type ManagedSecretPayload, type RecordChange } from "@shared";
 import {
+  changeDeviceId,
   getDesktopStateStorage,
   type StoredEncryptedValue,
 } from "./state-storage";
 import { t } from './i18n';
+import { currentSave, writeChange, type ChangeLogSeal } from "./vault-history";
+import { PERSONAL_VAULT_ROOT, type VaultRoot } from "./vault-root";
 import { stampSecretAfterCurrent } from "./vault-write-times";
 
 const REFRESH_TOKEN_ACCOUNT = "auth:refresh-token";
@@ -87,6 +91,44 @@ export function decodeSecretFromStorage(record: StoredEncryptedValue): string | 
   }
 }
 
+/** 비밀번호의 이력에는 이전 비밀번호가 들어 있다 — 이 기기에서도 잠가 둔다. */
+export const CHANGE_LOG_SEAL: ChangeLogSeal = {
+  open: (log) =>
+    log.sealed ? (JSON.parse(decodeSecretFromStorage(log.sealed) ?? "[]") as RecordChange[]) : log.changes,
+  close: (log) =>
+    log.kind === "secrets" ? { ...log, changes: [], sealed: encodeSecret(JSON.stringify(log.changes)) } : log,
+};
+
+/** 저장된 값이 동기화하는 자격 증명이면 그 내용. 토큰·초대 링크 같은 다른 값이면 null. */
+function readCredential(secretRef: string, value: string | null): ManagedSecretPayload | null {
+  try {
+    const payload = JSON.parse(value ?? "null") as ManagedSecretPayload | null;
+    return payload?.secretRef === secretRef ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 비밀번호를 고친 것을 이력에 적는다. 새로 만든 것, 바뀐 것이 없는 저장, 비밀번호가 아닌 값(토큰 등)은 적지 않는다. */
+export function recordSecretChange(root: VaultRoot, secretRef: string, before: string | null, after: string): void {
+  const previous = before === after ? null : readCredential(secretRef, before);
+  const next = previous && readCredential(secretRef, after);
+  const fields = next && editedFields("secrets", previous, next);
+  if (!fields) {
+    return;
+  }
+  getDesktopStateStorage().updateState((state) => {
+    writeChange(
+      root.data(state),
+      changeDeviceId(state),
+      "secrets",
+      secretRef,
+      { ...currentSave(root.vaultId), time: next.updatedAt, fields },
+      CHANGE_LOG_SEAL,
+    );
+  });
+}
+
 export class SecretStore {
   private readonly storage = getDesktopStateStorage();
 
@@ -98,8 +140,10 @@ export class SecretStore {
     // 동기화하는 자격 증명(JSON)이면 안의 시각을 있던 것보다 뒤로 — 다른 기기 시계가 빨라도 지지 않게(vault-write-times.ts).
     // 받은 자격 증명을 담는 길(동기화 적용)은 여기를 거치지 않는다. 토큰처럼 JSON 이 아닌 값은 그대로다.
     const current = this.storage.readSecureValue(account);
-    const stamped = stampSecretAfterCurrent(secret, current ? decodeSecretFromStorage(current) : null);
+    const before = current ? decodeSecretFromStorage(current) : null;
+    const stamped = stampSecretAfterCurrent(secret, before);
     this.storage.writeSecureValue(account, encodeSecret(stamped));
+    recordSecretChange(PERSONAL_VAULT_ROOT, account, before, stamped);
     return account;
   }
 

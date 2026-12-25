@@ -49,7 +49,6 @@ var teamRouteRules = map[string]teamRouteRule{
 	"PUT /teams/:teamId/me":                                       anyTeamMember,
 	"GET /teams/:teamId/sync":                                     anyTeamMember,
 	"POST /teams/:teamId/sync":                                    teamWritersOnly,
-	"GET /teams/:teamId/versions":                                 teamAdminsOnly,
 	"POST /teams/:teamId/events":                                  anyTeamMember,
 	"GET /teams/:teamId/events":                                   anyTeamMember,
 	"POST /teams/:teamId/replays":                                 anyTeamMember,
@@ -324,76 +323,6 @@ func TestTeamRolesOverHTTP(t *testing.T) {
 	}
 	if !viewableFor(member) || viewableFor(viewer) || !viewableFor(owner) {
 		t.Fatal("viewable flags do not follow the roles")
-	}
-
-	// 이전 판 목록 — 관리자 이상, 암호문과 누가·언제.
-	push := func(payload string) {
-		t.Helper()
-		expectStatus(t, teamCall(router, member, http.MethodPost, "/teams/"+teamID+"/sync", payload, nil), http.StatusAccepted, "push")
-	}
-	push(`{"hosts":[{"id":"h1","encrypted_payload":"v1","updated_at":"2026-10-26T01:00:00.000Z"}]}`)
-	push(`{"hosts":[{"id":"h1","encrypted_payload":"v2","updated_at":"2026-10-26T01:01:00.000Z"}]}`)
-	expectTeamCode(t, teamCall(router, member, http.MethodGet, "/teams/"+teamID+"/versions", "", nil), http.StatusForbidden, "team_admin_only", "member versions")
-	listed := teamCall(router, owner, http.MethodGet, "/teams/"+teamID+"/versions?kind=hosts&recordId=h1", "", nil)
-	expectStatus(t, listed, http.StatusOK, "versions")
-	var versions struct {
-		Versions []struct {
-			Seq              int64  `json:"seq"`
-			Kind             string `json:"kind"`
-			RecordID         string `json:"recordId"`
-			EncryptedPayload string `json:"encryptedPayload"`
-			UpdatedByEmail   string `json:"updatedByEmail"`
-			ChangedByEmail   string `json:"changedByEmail"`
-			ChangedAt        string `json:"changedAt"`
-			Deleted          *bool  `json:"deleted"`
-		} `json:"versions"`
-	}
-	decodeJSON(t, listed, &versions)
-	if len(versions.Versions) != 1 || versions.Versions[0].EncryptedPayload != "v1" || versions.Versions[0].Kind != "hosts" ||
-		versions.Versions[0].ChangedByEmail != "roles-http-member@example.com" || versions.Versions[0].ChangedAt == "" ||
-		versions.Versions[0].Deleted == nil || *versions.Versions[0].Deleted {
-		t.Fatalf("versions = %s", listed.Body.String())
-	}
-	for _, query := range []string{"?kind=hosts", "?recordId=h1", "?before=0", "?before=x", "?limit=0"} {
-		expectStatus(t, teamCall(router, owner, http.MethodGet, "/teams/"+teamID+"/versions"+query, "", nil), http.StatusBadRequest, "versions"+query)
-	}
-	// 지운 표시와 함께 내용이 있던 판이면 지운 시각도 싣는다.
-	push(`{"hosts":[{"id":"h2","encrypted_payload":"gone","updated_at":"2026-10-26T02:00:00.000Z","deleted_at":"2026-10-26T02:00:00.000Z"}]}`)
-	push(`{"hosts":[{"id":"h2","encrypted_payload":"back","updated_at":"2026-10-26T02:01:00.000Z"}]}`)
-	deleted := teamCall(router, owner, http.MethodGet, "/teams/"+teamID+"/versions?kind=hosts&recordId=h2", "", nil)
-	expectStatus(t, deleted, http.StatusOK, "deleted versions")
-	var deletedVersions struct {
-		Versions []struct {
-			DeletedAt string `json:"deletedAt"`
-			Deleted   bool   `json:"deleted"`
-		} `json:"versions"`
-	}
-	decodeJSON(t, deleted, &deletedVersions)
-	// 그 판을 밀어낸 올리기는 되살리기(지움이 아님)다.
-	if len(deletedVersions.Versions) != 1 || deletedVersions.Versions[0].DeletedAt == "" || deletedVersions.Versions[0].Deleted {
-		t.Fatalf("deleted version = %s", deleted.Body.String())
-	}
-	// 살아 있던 레코드를 지운 올리기의 판은 deleted 다.
-	push(`{"hosts":[{"id":"h3","encrypted_payload":"alive","updated_at":"2026-10-26T03:00:00.000Z"}]}`)
-	push(`{"hosts":[{"id":"h3","encrypted_payload":"","updated_at":"2026-10-26T03:01:00.000Z","deleted_at":"2026-10-26T03:01:00.000Z"}]}`)
-	removed := teamCall(router, owner, http.MethodGet, "/teams/"+teamID+"/versions?kind=hosts&recordId=h3", "", nil)
-	expectStatus(t, removed, http.StatusOK, "removed versions")
-	var removedVersions struct {
-		Versions []struct {
-			EncryptedPayload string `json:"encryptedPayload"`
-			DeletedAt        string `json:"deletedAt"`
-			Deleted          bool   `json:"deleted"`
-		} `json:"versions"`
-	}
-	decodeJSON(t, removed, &removedVersions)
-	if len(removedVersions.Versions) != 1 || removedVersions.Versions[0].EncryptedPayload != "alive" ||
-		removedVersions.Versions[0].DeletedAt != "" || !removedVersions.Versions[0].Deleted {
-		t.Fatalf("removed version = %s", removed.Body.String())
-	}
-	emptied := teamCall(router, owner, http.MethodGet, fmt.Sprintf("/teams/%s/versions?before=%d", teamID, versions.Versions[0].Seq), "", nil)
-	expectStatus(t, emptied, http.StatusOK, "versions before")
-	if strings.Contains(emptied.Body.String(), `"seq"`) {
-		t.Fatalf("versions before the oldest = %s", emptied.Body.String())
 	}
 }
 

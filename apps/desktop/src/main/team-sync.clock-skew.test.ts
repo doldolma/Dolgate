@@ -43,7 +43,7 @@ const plus1ms = (time: string) => new Date(Date.parse(time) + 1).toISOString();
 /** 다른 팀원(user-2)이 올린 레코드를 받은 상태. 앱은 레코드 안의 시각과 서버 줄의 시각을 늘 같게 올린다. */
 async function teamWithTheirRecord(kind: string, id: string, value: object, theirTime: string) {
   const harness = await createSyncedTeamIn(tempDir, []);
-  harness.server.putRecord(TEAM_ID, kind, id, { ...value, updatedAt: theirTime }, harness.teamKey, theirTime, "user-2");
+  harness.server.putRecord(TEAM_ID, kind, id, { ...value, updatedAt: theirTime }, harness.teamKey, theirTime);
   await harness.tickLoops();
   harness.server.requests.length = 0;
   const root = harness.vaultRoot.teamVaultRoot(TEAM_ID);
@@ -56,7 +56,7 @@ async function teamWithTheirRecord(kind: string, id: string, value: object, thei
   /** 다른 팀원이 나중에 상관없는 호스트를 하나 더 올린다 — 이 기기가 서버 사본을 통째로 다시 받게. */
   const someoneElsePushesLater = async () => {
     const later = plus1ms(theirTime);
-    harness.server.putRecord(TEAM_ID, "hosts", "team-z", host("team-z", { updatedAt: later }), harness.teamKey, later, "user-2");
+    harness.server.putRecord(TEAM_ID, "hosts", "team-z", host("team-z", { updatedAt: later }), harness.teamKey, later);
     await harness.tickLoops();
   };
   return { ...harness, root, serverRow, pushed, someoneElsePushesLater };

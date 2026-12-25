@@ -116,6 +116,22 @@ async function chooseTeam() {
   await screen.findByText('web-300');
 }
 
+/** 목록 끝 자리가 보이게 됐다고 알리는 함수를 돌려준다. */
+function stubScrolling() {
+  let seen: (entries: Array<{ isIntersecting: boolean }>) => void = () => undefined;
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      constructor(callback: typeof seen) {
+        seen = callback;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  return () => act(async () => seen([{ isIntersecting: true }]));
+}
+
 const countLine = () => screen.getByText(/^\d[\d,]*줄/);
 const lifecycleCards = () => screen.queryAllByTestId('logs-lifecycle-card');
 const bulkCalls = () =>
@@ -178,6 +194,7 @@ describe('LogsPanel — 사람·기간·CSV', () => {
   });
 
   it('picks a period in the container logs window, loads older rows up to its start, and goes back to all time', async () => {
+    const reachEnd = stubScrolling();
     renderPanel();
     await chooseTeam();
 
@@ -193,8 +210,12 @@ describe('LogsPanel — 사람·기간·CSV', () => {
     // 1주(168시간) 안은 133..300 — 첫 쪽(300..201) 뒤 한 쪽을 더 받고 멈춘다.
     await waitFor(() => expect(countLine()).toHaveTextContent('168줄'));
     expect(bulkCalls()).toEqual([{ before: 201, limit: 200 }]);
-    // 그 기간을 다 받았으니 목록 끝에서 더 받지 않는다.
+    // 그 기간을 다 받았으니 목록 끝에서는 나머지를 그리기만 하고 더 받지 않는다.
+    expect(lifecycleCards()).toHaveLength(100);
+    await reachEnd();
+    expect(lifecycleCards()).toHaveLength(168);
     expect(document.querySelector('[data-logs-load-more]')).toBeNull();
+    expect(bulkCalls()).toHaveLength(1);
     expect(screen.getByRole('button', { name: '기간: 최근 1주' })).toBeInTheDocument();
     expect(screen.queryByText('web-132')).toBeNull();
     expect(screen.getByText('web-133')).toBeInTheDocument();
@@ -449,6 +470,19 @@ describe('buildLogsCsv', () => {
     expect(lines[3]!.join(',')).toContain('daemon down');
     expect(lines[4]!.join(',')).toContain('no such container');
     expect(lines[5]!.join(',')).toContain('호스트 키가 바뀌었습니다.');
+  });
+
+  it('adds the computer to my own history when lines from several computers are mixed', () => {
+    const mine = record('session-lifecycle', { ...sessionLog('mine').metadata }, { deviceName: 'mina-mac' });
+    const old = record('session-lifecycle', { ...sessionLog('old').metadata });
+    const rows = [mine, old].map((log) => ({ log, author: null, mobile: false }));
+    const [header, ...lines] = buildLogsCsv(rows, false, t).slice(1).split('\r\n');
+    expect(header).toMatch(/^Time,Device,Kind,Host,/);
+    expect(lines.slice(0, 2).map((line) => line.split(',').slice(1, 4))).toEqual([
+      ['mina-mac', 'SSH', 'web-mine'],
+      ['', 'SSH', 'web-old'],
+    ]);
+    expect(buildLogsCsv([rows[1]], false, t).slice(1)).toMatch(/^Time,Kind,Host,/);
   });
 
   it('leaves person and device empty on lines the server wrote', () => {
