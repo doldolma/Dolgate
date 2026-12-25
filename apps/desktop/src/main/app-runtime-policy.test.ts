@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  openedByAgent,
   refusedDebugSwitch,
   shouldRequestSingleInstanceLock,
 } from "./app-runtime-policy";
@@ -62,5 +65,29 @@ describe("app runtime policy", () => {
     expect(
       refusedDebugSwitch({ isPackaged: true, smokePackage: true, hasSwitch }),
     ).toBeUndefined();
+  });
+});
+
+describe("에이전트가 켠 앱", () => {
+  // 브리지(services/ssh-core/cmd/dolgate-mcp/wake.go)가 붙이는 인자와 같아야 한다.
+  it("브리지가 붙인 인자로 안다", () => {
+    const flag = /openedByAgent = "(--[a-z-]+)"/.exec(
+      readFileSync(
+        path.resolve("../../services/ssh-core/cmd/dolgate-mcp/wake.go"),
+        "utf8",
+      ),
+    )?.[1];
+    expect(flag).toBeTruthy();
+    expect(openedByAgent(["/opt/Dolgate/dolgate", flag!])).toBe(true);
+    // 두 번째 실행의 인자에는 Chromium 이 제 것을 끼워 넣는다.
+    expect(
+      openedByAgent(["dolgate.exe", "--allow-file-access-from-files", flag!]),
+    ).toBe(true);
+  });
+
+  it("사용자가 켠 것은 아니다", () => {
+    expect(openedByAgent(["/opt/Dolgate/dolgate"])).toBe(false);
+    expect(openedByAgent(["dolgate.exe", "--new-window"])).toBe(false);
+    expect(openedByAgent(["dolgate.exe", "dolgate://auth/callback"])).toBe(false);
   });
 });

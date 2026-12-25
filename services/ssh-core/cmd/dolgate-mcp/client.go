@@ -42,14 +42,21 @@ type client struct {
 	parent int
 	// orphaned reports that the program that started the bridge exited.
 	orphaned func() bool
+	// launch starts the installed Dolgate (launchInstalled), and patience is
+	// how long a call waits for it (openTimeout).
+	launch   func() string
+	patience time.Duration
+	opening  sync.Mutex // held by the call that opens Dolgate
 
-	mu   sync.Mutex
-	idle net.Conn
+	mu       sync.Mutex
+	idle     net.Conn
+	answered time.Time // when Dolgate last answered
+	opened   time.Time // when this bridge last opened Dolgate
 }
 
 func newClient(path string) *client {
 	parent, orphaned := startedBy()
-	return &client{path: path, owner: strings.ToUpper(uuid.NewString()), timeout: exchangeTimeout, alive: connAlive, parent: parent, orphaned: orphaned}
+	return &client{path: path, owner: strings.ToUpper(uuid.NewString()), timeout: exchangeTimeout, alive: connAlive, parent: parent, orphaned: orphaned, launch: func() string { return launchInstalled(path) }, patience: openTimeout}
 }
 
 // startedBy returns the program that started the bridge and a check whether
@@ -85,16 +92,36 @@ func (c *client) request(name string, arguments json.RawMessage) reply {
 		return failure("invalid_path")
 	}
 	line := encodeLine(forwardRequest{KeepAlive: true, Owner: c.owner, MinVersion: 1, MaxVersion: 1, Name: name, Arguments: arguments, Version: 1, Parent: c.parent})
+	deadline := time.Now().Add(c.patience)
+	for {
+		answer := c.send(line, deadline)
+		// Dolgate does not look at a call before it knows whether the user is
+		// signed in, a few seconds after it opened. Nothing ran, so the call
+		// can be sent again.
+		if stringField(answer.fields, "reason") != "app_starting" || !time.Now().Before(deadline) {
+			return answer
+		}
+		time.Sleep(openPoll)
+	}
+}
+
+// send sends one request line and returns Dolgate's reply.
+func (c *client) send(line []byte, deadline time.Time) reply {
 	conn := c.take()
 	reused := conn != nil
 	for {
 		if conn == nil {
 			var reason string
-			if conn, reason = c.connect(); conn == nil {
+			if conn, reason = c.connect(deadline); conn == nil {
 				return failure(reason)
 			}
 		}
 		data, retry := c.exchange(conn, line, reused)
+		if len(data) > 0 {
+			c.mu.Lock()
+			c.answered = time.Now()
+			c.mu.Unlock()
+		}
 		if !retry {
 			return parseReply(data)
 		}
@@ -128,7 +155,8 @@ func (c *client) release(conn net.Conn) {
 	}
 }
 
-func (c *client) connect() (net.Conn, string) {
+// connect connects to Dolgate, and opens it first when it is closed.
+func (c *client) connect(deadline time.Time) (net.Conn, string) {
 	// Dolgate identifies each new connection by the bridge's parent. A bridge
 	// whose parent exited keeps the connection it has but opens no other: its
 	// answers would go to a client that is gone.
@@ -137,7 +165,17 @@ func (c *client) connect() (net.Conn, string) {
 	}
 	conn, err := dial(c.path, c.timeout)
 	if err != nil {
-		return nil, "app_unreachable"
+		reason := "app_unreachable"
+		if notRunning(err) {
+			conn, reason = c.open(deadline)
+		}
+		if conn == nil {
+			return nil, reason
+		}
+		if c.orphaned() {
+			conn.Close()
+			return nil, "unverified_client"
+		}
 	}
 	if verifyServer(conn) != nil {
 		conn.Close()

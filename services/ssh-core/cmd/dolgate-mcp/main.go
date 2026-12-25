@@ -1,7 +1,7 @@
 // Command dolgate-mcp is the stdio MCP server that agents such as Claude and
-// Codex start. It forwards tool calls to the running Dolgate app over a local
-// socket, and Dolgate runs it with --identify to find out which program
-// connected.
+// Codex start. It forwards tool calls to the Dolgate app over a local socket,
+// opens the app when it is closed (wake.go), and Dolgate runs it with
+// --identify to find out which program connected.
 //
 //	dolgate-mcp --socket <path>
 //	dolgate-mcp --identify packaged|dev

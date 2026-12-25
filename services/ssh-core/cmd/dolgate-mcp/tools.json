@@ -3,7 +3,7 @@
   "tools": [
     {
       "name": "get_status",
-      "description": "Check Dolgate availability. Does not start the app.",
+      "description": "Check Dolgate availability. Opens Dolgate if it is closed.",
       "inputSchema": {
         "type": "object",
         "properties": {},

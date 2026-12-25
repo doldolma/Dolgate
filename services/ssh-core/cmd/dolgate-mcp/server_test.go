@@ -497,6 +497,8 @@ func TestNextStep(t *testing.T) {
 	// The bridge advises on its own failures only.
 	want := map[string]string{
 		"app_unreachable":   "Open Dolgate. If it is already open, ask the user to check this client's registration in Dolgate's MCP menu > Setup. If a request may have been sent, check get_operation with the original requestId before retrying.",
+		"app_closed":        "The user closed Dolgate while you were using it, so it was not opened again. Ask the user to open it if you should go on.",
+		"mcp_disabled":      "MCP is turned off in Dolgate, so Dolgate was not opened. Ask the user to open it and turn on MCP in its MCP menu.",
 		"protocol_mismatch": "Restart the MCP client to load the current Dolgate bridge.",
 		"unverified_server": "Dolgate could not be verified. Ask the user to restart Dolgate and register this client again in Dolgate's MCP menu > Setup.",
 		"invalid_path":      "The Dolgate socket path in this client's MCP settings is invalid. Ask the user to register this client again in Dolgate's MCP menu > Setup.",
@@ -514,7 +516,7 @@ func TestNextStep(t *testing.T) {
 		}
 	}
 	// Dolgate gives the nextStep for the reasons it reports.
-	for _, reason := range []string{"mcp_disabled", "unverified_client", "access_denied", "approval_required", "login_required", "vault_locked"} {
+	for _, reason := range []string{"app_starting", "unverified_client", "access_denied", "approval_required", "login_required", "vault_locked"} {
 		raw := `{"version":1,"ready":false,"reason":"` + reason + `"}`
 		message := mustTranscript(t, fixed(raw), "list_hosts")
 		if item := message["result"].(map[string]any)["content"].([]any)[0].(map[string]any); item["text"] != raw {

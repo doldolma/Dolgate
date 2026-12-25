@@ -528,6 +528,11 @@ describe("상태 안내", () => {
       /MCP menu > Agents/,
     ],
     [
+      "app_starting",
+      status({ status: "loading" } as never, record(true), example),
+      /still starting/,
+    ],
+    [
       "login_required",
       status({ status: "unauthenticated" } as never, record(true), example),
       /sign in to Dolgate/,

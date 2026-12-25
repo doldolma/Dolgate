@@ -179,6 +179,8 @@ const STATUS_STEPS: Record<string, string> = {
     "This app is waiting for the user's approval. Dolgate shows the user a window asking to allow it: ask the user to allow it there, then try again. If the user chose Later, they can allow it in Dolgate's MCP menu > Agents.",
   access_denied:
     "The user blocked this app. Only the user can allow it again, in Dolgate's MCP menu > Agents.",
+  app_starting:
+    "Dolgate is still starting. Wait a few seconds, then try again.",
   login_required:
     "Dolgate is signed out. Ask the user to sign in to Dolgate, then try again.",
   vault_locked:
@@ -236,11 +238,14 @@ export function status(
         : record?.allowed === false
           ? "access_denied"
           : "approval_required"
-      : !local && !authenticated
-        ? "login_required"
-        : !unlocked
-          ? "vault_locked"
-          : null;
+      : // 켠 뒤 몇 초 동안은 로그인되어 있는지 아직 모른다. 브리지가 잠시 뒤 다시 보낸다(wake.go).
+        auth.status === "loading"
+        ? "app_starting"
+        : !local && !authenticated
+          ? "login_required"
+          : !unlocked
+            ? "vault_locked"
+            : null;
   return {
     version: 1,
     appRunning: true,

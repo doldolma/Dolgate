@@ -16,7 +16,7 @@ MCP is **off by default**. It is available in the desktop app (macOS, Windows, L
 4. Quit the agent completely and start it again (for Claude Desktop, closing the window is not enough), then ask for something in a new chat, for example *"Check the disk usage on web-01 with Dolgate."*
 5. If Dolgate opens a window asking whether to allow the program, click **Allow**. Some agents are allowed without asking (see [Allowing an agent](#allowing-an-agent)).
 
-While you use an agent, Dolgate has to be running, signed in (or used with **Skip sign-in**), and unlocked. Agents cannot start it for you.
+If Dolgate is closed, it opens in the background when an agent needs it. It has to be signed in (or used with **Skip sign-in**) and unlocked; if it is not, the agent tells you. It stays closed if MCP is off, or if you quit it while an agent was using it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./images/mcp-agents-dark.png">

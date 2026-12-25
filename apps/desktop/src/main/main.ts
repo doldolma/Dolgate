@@ -80,7 +80,7 @@ import { NotificationService } from './notification-service';
 import { registerNotificationsIpcHandlers } from './ipc/notifications';
 import { WarpgateService } from './warpgate-service';
 import { XshellImportService } from './xshell-import-service';
-import { refusedDebugSwitch, shouldRequestSingleInstanceLock } from './app-runtime-policy';
+import { openedByAgent, refusedDebugSwitch, shouldRequestSingleInstanceLock } from './app-runtime-policy';
 import { termiusHelperArgs } from './termius-helper-args';
 import { installRendererRecovery } from './renderer-recovery';
 import { logMessage, type ActivityLogMessage } from './activity-log-message';
@@ -778,8 +778,25 @@ if (termiusHelperArgIndex >= 0) {
     }
   }
 
+  // 에이전트가 앱을 켜며 뒤에 연 창(openedByAgent). 사용자가 한 번 보면 비운다.
+  let unseenWindow: BrowserWindow | null = null;
+  /**
+   * 앞에 있는 프로그램의 입력을 가져가지도, 그 창을 가리지도 않게 창을 보인다. showInactive 는 입력만 그대로 두고 맨 위에
+   * 띄우므로(실측), macOS 는 맨 뒤로 보내고(blur 가 그렇게 한다) Windows 는 작업 표시줄로 내린다 — 보인 적 없는 창을 바로
+   * 내리면 입력을 가져간다. Linux 는 창 관리자가 입력이 없는 새 창을 뒤에 놓는다.
+   */
+  const showBehind = (window: BrowserWindow) => {
+    window.showInactive();
+    if (process.platform === 'darwin') {
+      window.blur();
+    } else if (process.platform === 'win32') {
+      window.minimize();
+    }
+  };
+
   async function createWindow(
     launchIntent?: DesktopWindowLaunchIntent,
+    inBackground = false,
   ): Promise<BrowserWindow> {
     const sourceWindow = BrowserWindow.getFocusedWindow();
     const sourceBounds = sourceWindow?.getNormalBounds();
@@ -885,7 +902,22 @@ if (termiusHelperArgIndex >= 0) {
     updateService.registerWindow(window);
     notificationService.registerWindow(window);
 
+    if (inBackground) {
+      unseenWindow = window;
+      const seen = () => {
+        if (unseenWindow === window) {
+          unseenWindow = null;
+        }
+      };
+      window.once('focus', seen);
+      window.once('closed', seen);
+    }
+
     window.once('ready-to-show', () => {
+      if (inBackground) {
+        showBehind(window);
+        return;
+      }
       window.show();
       if (window.isMinimized()) {
         window.restore();
@@ -907,6 +939,12 @@ if (termiusHelperArgIndex >= 0) {
       });
     }
 
+    if (inBackground) {
+      if (!window.isVisible() && !window.isMinimized()) {
+        showBehind(window);
+      }
+      return window;
+    }
     if (!window.isVisible()) {
       window.show();
     }
@@ -927,6 +965,10 @@ if (termiusHelperArgIndex >= 0) {
   installDevStdioWriteGuard();
 
   app.on('second-instance', (_event, argv) => {
+    // 에이전트 둘이 거의 함께 켰다. 이미 켜지는 중이니 새 창을 열지 않는다.
+    if (openedByAgent(argv)) {
+      return;
+    }
     const focusExistingWindow = () => {
       const window =
         BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
@@ -957,6 +999,12 @@ if (termiusHelperArgIndex >= 0) {
       if (app.isReady()) {
         void handleAuthCallbackUrl(protocolUrl);
       }
+      focusExistingWindow();
+      return;
+    }
+
+    // 에이전트가 뒤에서 켜 둔 것을 모르고 앱을 연 경우다. 창을 하나 더 열지 않고 그 창을 보여 준다.
+    if (unseenWindow && !argv.includes('--new-window')) {
       focusExistingWindow();
       return;
     }
@@ -1143,7 +1191,7 @@ if (termiusHelperArgIndex >= 0) {
         ]),
       );
     }
-    await createWindow();
+    await createWindow(undefined, openedByAgent(process.argv));
     // 윈도·리눅스는 앱이 꺼져 있을 때 누른 초대 링크를 처음 실행 인자로 준다(macOS 는 open-url 로 온다).
     const startupUrl = findProtocolUrl(process.argv);
     const startupLink = startupUrl ? classifyProtocolUrl(startupUrl) : null;
