@@ -43,7 +43,7 @@ func BuildSudoCommand(command, password string) (SudoInvocation, error) {
 	if password == "" {
 		return SudoInvocation{}, ErrSudoPasswordUnavailable
 	}
-	nonce, err := sudoNonce()
+	nonce, err := newNonce()
 	if err != nil {
 		return SudoInvocation{}, err
 	}
@@ -106,7 +106,7 @@ func CaptureAsRoot(
 	take func(context.Context) (string, *SudoAttempt),
 	headLimit, tailLimit int,
 ) (CapturedOutput, CapturedOutput, error) {
-	nonce, err := sudoNonce()
+	nonce, err := newNonce()
 	if err != nil {
 		return CapturedOutput{}, CapturedOutput{}, err
 	}
@@ -117,7 +117,7 @@ func CaptureAsRoot(
 	stream := OutputStreamFrom(ctx)
 	run := func(sudo string, stdin []byte, secret string) (CapturedOutput, CapturedOutput, bool, bool, error) {
 		gate := newSudoGate(stream, marker, secret)
-		stdout, stderr, runErr := capture(ctx, client, rootScript(sudo, ran, marker, command), stdin, headLimit, tailLimit, gate.writers())
+		stdout, stderr, runErr := capture(ctx, client, rootScript(sudo, ran, marker, command), sudo, stdin, headLimit, tailLimit, gate.writers())
 		gate.finish()
 		stdout, reached := stripCapturedMarker(stdout, ran)
 		stdout, started := stripCapturedMarker(stdout, marker)
@@ -189,8 +189,8 @@ func scrubSecret(output CapturedOutput, secret string) CapturedOutput {
 	return output
 }
 
-// sudoNonce 는 표식·구분자에 넣는 난수다. 명령 출력이나 비밀번호와 우연히 겹치지 않는다.
-func sudoNonce() (string, error) {
+// newNonce 는 표식·구분자에 넣는 난수다. 명령 출력이나 비밀번호와 우연히 겹치지 않는다.
+func newNonce() (string, error) {
 	random := make([]byte, 12)
 	if _, err := rand.Read(random); err != nil {
 		return "", err

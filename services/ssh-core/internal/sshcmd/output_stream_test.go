@@ -140,7 +140,8 @@ func TestCaptureAsRootStreamsOnlyTheCommandOutput(t *testing.T) {
 	}
 }
 
-// fakeRemote 는 exec 하나를 흉내 내는 SSH 서버다. run 이 그 채널에 쓰고, 받은 signal 요청은 signals 로 온다.
+// fakeRemote 는 exec 하나를 흉내 내는 SSH 서버다. run 이 그 채널에 쓰고, 받은 signal 요청은 signals 로 온다. 채널을 더 열어
+// 주지 않으므로(MaxSessions 1) 명령을 직접 찾아 멈추는 길은 없다 — 그 길은 stop_test.go 가 본다.
 type fakeRemote struct {
 	run func(channel ssh.Channel, signals <-chan string)
 	mu  sync.Mutex
@@ -198,7 +199,13 @@ func (f *fakeRemote) serve(raw net.Conn, config *ssh.ServerConfig) {
 	}
 	defer conn.Close()
 	go ssh.DiscardRequests(requests)
+	opened := false
 	for newChannel := range channels {
+		if opened {
+			_ = newChannel.Reject(ssh.ResourceShortage, "one session only")
+			continue
+		}
+		opened = true
 		channel, channelRequests, err := newChannel.Accept()
 		if err != nil {
 			continue
@@ -269,7 +276,7 @@ func TestCaptureStreamsOutputBeforeTheCommandEnds(t *testing.T) {
 	}
 }
 
-// 취소하면 먼저 멈추라는 신호를 보낸다. 그 신호로 원격 명령이 끝나면 멈춘 것을 확인한 것이다.
+// 명령을 직접 찾아 멈출 수 없는 서버에는 멈추라는 신호를 보낸다. 그 신호로 원격 명령이 끝나면 멈춘 것을 확인한 것이다.
 func TestCaptureSignalsTheCommandToStopWhenCancelled(t *testing.T) {
 	fake := &fakeRemote{run: func(channel ssh.Channel, signals <-chan string) {
 		_, _ = channel.Write([]byte("working\n"))

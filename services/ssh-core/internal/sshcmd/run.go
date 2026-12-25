@@ -3,7 +3,6 @@ package sshcmd
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -134,19 +133,17 @@ func openSession(client *ssh.Client, timeout time.Duration) (*ssh.Session, error
 // Capture 는 새 exec 채널에서 command 를 돌려 stdout·stderr 를 스트림마다 앞 headLimit 바이트, 끝
 // tailLimit 바이트, 정확한 전체 길이로 담는다(OutputCapture). 길이를 세므로 상한에 딱 맞은 출력과 잘린
 // 출력이 갈린다(CapturedOutput.Truncated). ctx 에 출력 스트림이 있으면(WithOutputStream) 출력을 그리로도 흘린다.
-// 취소·시간 초과면 원격 명령에 멈추라고 알린 뒤 이 채널만 닫는다(NewSession 을 기다리는 중이어도 그렇다).
+// 취소·시간 초과면 원격 명령을 멈춘 뒤 이 채널만 닫는다(NewSession 을 기다리는 중이어도 그렇다).
 func Capture(ctx context.Context, client *ssh.Client, command string, headLimit, tailLimit int) (CapturedOutput, CapturedOutput, error) {
-	return capture(ctx, client, command, nil, headLimit, tailLimit, streamWriters(ctx))
+	return capture(ctx, client, command, "", nil, headLimit, tailLimit, streamWriters(ctx))
 }
 
-// cancelGrace 는 취소·시간 초과 때 멈추라는 신호(SSH signal)를 보낸 뒤 원격 명령이 끝나기를 기다리는 시간이다. 신호를
-// 받은 명령은 대개 곧바로 끝나고 그 소식이 한 번 오가는 사이에 온다. 그 신호를 받지 않는 서버도 있다 — 그때는 이만큼만
-// 기다린 뒤 채널을 닫는다(예전과 같다: 명령은 돌다가 출력을 쓰려 할 때 끝날 수 있다). 취소한 쪽이 오래 기다리지 않게 짧게
-// 둔다.
+// cancelGrace 는 원격 명령을 직접 찾아 멈추지 못했을 때(stopRemote) 멈추라는 SSH 신호를 보내고 명령이 끝나기를 기다리는
+// 시간이다. 신호를 받은 명령은 대개 곧바로 끝나고 그 소식이 한 번 오가는 사이에 온다. 취소한 쪽이 오래 기다리지 않게 짧게 둔다.
 const cancelGrace = 500 * time.Millisecond
 
-// StoppedError 는 취소·시간 초과로 그만둔 명령이다. 문구는 그 원인(ctx 의 오류) 그대로다. Stopped 면 멈추라는 신호를
-// 보낸 뒤 원격 명령이 끝난 것까지 확인했다 — 아니면 원격에서 아직 돌고 있을 수 있다.
+// StoppedError 는 취소·시간 초과로 그만둔 명령이다. 문구는 그 원인(ctx 의 오류) 그대로다. Stopped 면 원격 명령이 끝난 것까지
+// 확인했거나 시작하지 않은 것이다 — 아니면 원격에서 아직 돌고 있을 수 있다.
 type StoppedError struct {
 	Cause   error
 	Stopped bool
@@ -156,13 +153,19 @@ func (e *StoppedError) Error() string { return e.Cause.Error() }
 func (e *StoppedError) Unwrap() error { return e.Cause }
 
 // capture 는 Capture 와 같되 원격 명령의 입력(stdin)을 줄 수 있고(nil 이면 입력은 곧바로 끝난다), 출력을 함께 흘릴
-// 쓰기(tee — stdout, stderr; nil 이면 안 흘린다)를 받는다.
-func capture(ctx context.Context, client *ssh.Client, command string, stdin []byte, headLimit, tailLimit int, tee [2]io.Writer) (CapturedOutput, CapturedOutput, error) {
+// 쓰기(tee — stdout, stderr; nil 이면 안 흘린다)를 받는다. command 가 root 로 도는 명령이면 sudo 는 그것을 띄운 sudo 다 —
+// 멈출 때도 그것으로 부른다.
+func capture(ctx context.Context, client *ssh.Client, command, sudo string, stdin []byte, headLimit, tailLimit int, tee [2]io.Writer) (CapturedOutput, CapturedOutput, error) {
 	if ctx.Err() != nil {
-		return CapturedOutput{}, CapturedOutput{}, ctx.Err()
+		return CapturedOutput{}, CapturedOutput{}, &StoppedError{Cause: ctx.Err(), Stopped: true}
+	}
+	mark, err := newNonce()
+	if err != nil {
+		return CapturedOutput{}, CapturedOutput{}, err
 	}
 	out, errout := NewOutputCapture(headLimit, tailLimit), NewOutputCapture(headLimit, tailLimit)
 	done := make(chan error, 1)
+	started := make(chan struct{})
 	go func() {
 		s, err := client.NewSession()
 		if err != nil {
@@ -171,43 +174,57 @@ func capture(ctx context.Context, client *ssh.Client, command string, stdin []by
 		}
 		defer s.Close()
 		if ctx.Err() != nil {
-			done <- ctx.Err()
+			done <- &StoppedError{Cause: ctx.Err(), Stopped: true}
 			return
 		}
-		finished := make(chan struct{})
-		stop := context.AfterFunc(ctx, func() {
-			// 먼저 멈추라고 알린다. 닫기만 하면 출력 없이 도는 명령(sleep 등)은 원격에 남는다.
-			_ = s.Signal(ssh.SIGTERM)
-			select {
-			case <-finished:
-			case <-time.After(cancelGrace):
-			}
+		finished := make(chan error, 1)
+		release := context.AfterFunc(ctx, func() {
+			done <- &StoppedError{Cause: ctx.Err(), Stopped: stopCommand(client, s, finished, mark, sudo, stdin)}
 			_ = s.Close()
 		})
-		defer stop()
+		close(started)
 		s.Stdout, s.Stderr = withTee(out, tee[0]), withTee(errout, tee[1])
 		if stdin != nil {
 			s.Stdin = bytes.NewReader(stdin)
 		}
-		err = s.Run(command)
-		close(finished)
-		done <- err
+		err = s.Run(stoppable(command, mark))
+		finished <- err
+		if release() {
+			done <- err
+		}
 	}()
-	var err error
 	select {
 	case err = <-done:
 	case <-ctx.Done():
-		// 멈추라는 신호를 보냈다(위 AfterFunc). 그 사이에 끝나면 원격 명령도 멈춘 것이다.
-		stopped := false
+		// 채널을 여는 중이었으면 짧게만 기다린다. 늦게 열려도 명령은 돌리지 않는다.
+		wait := cancelGrace
 		select {
-		case runErr := <-done:
-			var exitError *ssh.ExitError
-			stopped = errors.As(runErr, &exitError)
-		case <-time.After(cancelGrace + time.Second):
+		case <-started:
+			wait = stopLimit + cancelGrace + time.Second
+		default:
 		}
-		err = &StoppedError{Cause: ctx.Err(), Stopped: stopped}
+		select {
+		case err = <-done:
+		case <-time.After(wait):
+			err = &StoppedError{Cause: ctx.Err()}
+		}
 	}
 	return out.Snapshot(), errout.Snapshot(), err
+}
+
+// stopCommand 는 그만둔 명령을 멈추고, 끝난 것을 확인했는지 돌려준다.
+func stopCommand(client *ssh.Client, s *ssh.Session, finished <-chan error, mark, sudo string, stdin []byte) bool {
+	if stopped, found := stopRemote(client, mark, sudo, stdin); found {
+		return stopped
+	}
+	_ = s.Signal(ssh.SIGTERM)
+	select {
+	case err := <-finished:
+		// root 로 도는 명령은 바깥 셸이 끝나도 남을 수 있다.
+		return sudo == "" && exited(err)
+	case <-time.After(cancelGrace):
+		return false
+	}
 }
 
 func withTee(capture io.Writer, tee io.Writer) io.Writer {

@@ -279,8 +279,14 @@ func TestCaptureAsRootDoesNotRetryWhenTheFirstTryTimesOut(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("CaptureAsRoot() error = %v, want the deadline", err)
 	}
-	if asked || len(fake.calls()) != 1 {
-		t.Fatalf("asked=%v calls=%d", asked, len(fake.calls()))
+	tries := 0
+	for _, call := range fake.calls() {
+		if strings.Contains(call.command, "reboot") {
+			tries++
+		}
+	}
+	if asked || tries != 1 {
+		t.Fatalf("asked=%v tries=%d", asked, tries)
 	}
 }
 

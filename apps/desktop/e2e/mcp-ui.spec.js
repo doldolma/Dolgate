@@ -330,11 +330,12 @@ test.describe("MCP 화면", () => {
     await shot(page, "connect-light");
     await login.getByLabel("Password").fill("fixture");
     await login.getByRole("button", { name: "다시 시도", exact: true }).click();
-    // 테스트 서버는 받은 exec 줄을 그대로 돌려준다(ssh-core 가 sh -lc 로 감싼다).
+    // 테스트 서버는 받은 exec 줄을 그대로 돌려준다(ssh-core 가 sh -lc 로 감싸고, 나중에 찾아 멈출 표식을 단다).
+    const echoed = /dolgate-run-[0-9a-f]{24}\s+sh -lc \S*uname -a/;
     expect(await call).toMatchObject({
       state: "succeeded",
       exitCode: 0,
-      stdout: "sh -lc 'uname -a'",
+      stdout: expect.stringMatching(echoed),
     });
 
     // 끝난 작업은 한 줄로 접혀 있고, 누르면 출력이 나온다.
@@ -344,7 +345,7 @@ test.describe("MCP 화면", () => {
     await expect(row).toContainText("완료");
     await row.click();
     await expect(
-      page.locator("pre").filter({ hasText: "sh -lc 'uname -a'" }),
+      page.locator("pre").filter({ hasText: echoed }),
     ).toBeVisible();
     await expect(page.getByText("종료 코드 0")).toBeVisible();
     await shot(page, "activity-light");
