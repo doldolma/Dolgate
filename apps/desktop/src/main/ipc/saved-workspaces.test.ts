@@ -29,6 +29,7 @@ describe("saved workspace IPC", () => {
       savedWorkspaces: { list: vi.fn(), create: vi.fn(), rename: vi.fn(), moveToGroup: vi.fn(), remove: vi.fn() },
       syncOutbox: { upsertDeletion: vi.fn() },
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
       emitWorkspaceChanged: vi.fn(),
     } as any);
     const record = { id: "team-ws", name: "Deploy" };
@@ -69,6 +70,7 @@ describe("saved workspace IPC", () => {
         upsertDeletion: vi.fn(),
       },
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
     } as any);
     registerSavedWorkspacesIpcHandlers(ctx);
 
@@ -99,6 +101,7 @@ describe("saved workspace IPC", () => {
       },
       syncOutbox: { upsertDeletion: vi.fn() },
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
     } as any);
     registerSavedWorkspacesIpcHandlers(ctx);
 
@@ -131,6 +134,7 @@ describe("saved workspace IPC", () => {
       },
       syncOutbox: { upsertDeletion: vi.fn() },
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
       emitWorkspaceChanged: vi.fn(),
     } as any);
     registerSavedWorkspacesIpcHandlers(ctx);
@@ -161,6 +165,7 @@ describe("saved workspace IPC", () => {
       savedWorkspaces: { list: vi.fn().mockReturnValue([]) },
       syncOutbox: { upsertDeletion: vi.fn() },
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
       emitWorkspaceChanged: vi.fn(),
     } as any);
     registerSavedWorkspacesIpcHandlers(ctx);
@@ -199,7 +204,7 @@ describe("saved workspace IPC", () => {
       const team = { ...vault(["t1", "t2"]), memberPrefs: prefs() };
       const other = { ...vault(["o1"]), memberPrefs: prefs() };
       const ctx = withVaults(
-        { ...personal, queueSync: vi.fn(), emitWorkspaceChanged: vi.fn() },
+        { ...personal, queueSync: vi.fn(), pullFirst: async () => undefined, emitWorkspaceChanged: vi.fn() },
         { "team-1": team, "team-2": other },
       );
       registerSavedWorkspacesIpcHandlers(ctx as any);

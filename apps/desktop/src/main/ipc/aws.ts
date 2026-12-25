@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import type { AwsEc2HostRecord, AwsEcsHostRecord, MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 import { resolveListedVault } from "./listed-vault";
 import { runWithIpcSessionOwner } from "./session-owner";
 import { t } from '../i18n';
@@ -32,13 +33,6 @@ function resolveProfileVault(
     throw new Error(t("teams.notOnDevice"));
   }
   return { scope, vault: { teamId: scope.id, profiles: scope.awsProfiles } };
-}
-
-/** 팀 볼트의 호스트가 기억하는 프로필 이름(표시용)을 그 팀 프로필 목록에 맞춘다. */
-function refreshTeamHostProfileNames(scope: VaultScope): void {
-  scope.hosts.refreshAwsProfileNameCaches(
-    scope.awsProfiles.listMetadata().map(({ id, name }) => ({ id, name })),
-  );
 }
 
 export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
@@ -73,7 +67,8 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
     ctx.awsService.listExternalProfiles(),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.aws.createProfile,
     async (_event, input: AwsProfileCreateInput) => {
       const target = resolveProfileVault(ctx, input.vaultId);
@@ -110,23 +105,20 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
       ctx.awsService.getExternalProfileDetails(profileName),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.aws.importExternalProfiles,
     async (_event, input: { profileNames: string[] }) => {
       const result = await ctx.awsService.importExternalProfiles(input);
-      const updatedHosts = ctx.hosts.refreshAwsProfileNameCaches(
-        (await ctx.awsService.listProfiles())
-          .filter((profile) => profile.id)
-          .map((profile) => ({ id: profile.id!, name: profile.name }))
-      );
-      if (result.importedProfileNames.length > 0 || updatedHosts.length > 0) {
+      if (result.importedProfileNames.length > 0) {
         ctx.queueSync();
       }
       return result;
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.aws.updateProfile,
     async (_event, input: AwsProfileUpdateInput) => {
       // 팀 정적 프로필이면 키는 내 칸으로 간다(팀 저장소가 나눈다).
@@ -138,7 +130,8 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.aws.updateProfileRegion,
     async (_event, input: AwsProfileRegionUpdateInput) => {
       const target = resolveProfileVault(ctx, input.vaultId);
@@ -149,14 +142,18 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.aws.renameProfile,
     async (_event, input: AwsProfileRenameInput) => {
       const target = resolveProfileVault(ctx, input.vaultId);
       if (target) {
         // 팀 프로필의 이름이 바뀌면 그 팀 호스트가 보이는 프로필 이름도 따라간다.
         await ctx.awsService.renameProfile(input, target.vault);
-        refreshTeamHostProfileNames(target.scope);
+        const renamed = target.scope.awsProfiles.getMetadataByName(input.nextProfileName.trim());
+        if (renamed) {
+          target.scope.hosts.updateAwsProfileCache(renamed.id, renamed.name);
+        }
         ctx.queueSync();
         return;
       }
@@ -169,7 +166,8 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.aws.deleteProfile,
     async (_event, profileName: string, vaultId?: string | null) => {
       const target = resolveProfileVault(ctx, vaultId);
@@ -188,18 +186,16 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
           }
           throw error;
         }
-        refreshTeamHostProfileNames(target.scope);
+        if (id) {
+          target.scope.hosts.clearAwsProfileRefs(id);
+        }
         ctx.queueSync();
         return;
       }
       const details = await ctx.awsService.getProfileDetails(profileName);
       await ctx.awsService.deleteProfile(profileName);
-      ctx.hosts.refreshAwsProfileNameCaches(
-        (await ctx.awsService.listProfiles())
-          .filter((profile) => profile.id)
-          .map((profile) => ({ id: profile.id!, name: profile.name })),
-      );
       if (details.id) {
+        ctx.hosts.clearAwsProfileRefs(details.id);
         ctx.syncOutbox.upsertDeletion("awsProfiles", details.id);
       }
       ctx.queueSync();

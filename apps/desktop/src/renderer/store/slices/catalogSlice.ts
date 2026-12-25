@@ -166,6 +166,7 @@ export function createCatalogSlice(deps: SliceDeps): CatalogSlice {
     syncOperationalData,
     syncSyncedWorkspaceData,
     refreshHostAndKeychainState,
+    readHostForSave,
   } = services;
 
   // ── 볼트별 그룹 쓰기 ──
@@ -759,7 +760,7 @@ export function createCatalogSlice(deps: SliceDeps): CatalogSlice {
       await syncOperationalData(set);
     },
     moveHostToGroup: async (hostId, groupPath) => {
-      const current = get().hosts.find((host) => host.id === hostId);
+      const current = await readHostForSave(hostId);
       if (!current) {
         return;
       }

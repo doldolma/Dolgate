@@ -85,6 +85,7 @@ function createCoordinator(options: {
       options.installAuthorizedKey ??
       vi.fn().mockResolvedValue({ status: "installed" }),
     queueSync: vi.fn(),
+    pullFirst: vi.fn(async () => undefined),
   } as any;
 
   return {

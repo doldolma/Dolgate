@@ -28,7 +28,7 @@ describe('registerPersonalHistoryIpcHandlers', () => {
       setEnabled: vi.fn(),
       setDeviceExcluded: vi.fn(),
     };
-    registerPersonalHistoryIpcHandlers({ personalHistory: service as never });
+    registerPersonalHistoryIpcHandlers({ personalHistory: service as never, pullFirst: async () => undefined });
     const handler = (channel: string) => electronMocks.ipcHandlers.get(channel)!;
 
     await expect(handler(ipcChannels.personalHistory.getState)({})).resolves.toBe(STATE);
@@ -40,7 +40,7 @@ describe('registerPersonalHistoryIpcHandlers', () => {
 
   it('rejects malformed arguments instead of writing a broken setting', async () => {
     const service = { getState: vi.fn(), setEnabled: vi.fn(), setDeviceExcluded: vi.fn() };
-    registerPersonalHistoryIpcHandlers({ personalHistory: service as never });
+    registerPersonalHistoryIpcHandlers({ personalHistory: service as never, pullFirst: async () => undefined });
     const handler = (channel: string) => electronMocks.ipcHandlers.get(channel)!;
 
     await expect(handler(ipcChannels.personalHistory.setEnabled)({}, 'yes')).rejects.toThrow();

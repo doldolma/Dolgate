@@ -49,6 +49,7 @@ function setup(options: { window?: boolean } = {}) {
       endpointPrompt: (id: string) => prompts.get(id),
     },
     emitWorkspaceChanged,
+    pullFirst: async () => undefined,
   } as unknown as MainIpcContext;
   const tools = new DataTools(ctx, { startPortForward }, () => "owner");
   const job = (args: Partial<Args>) =>
@@ -161,6 +162,33 @@ describe("포트포워딩 도구", () => {
       message: "credentials_required",
       detail: { nextStep: expect.stringContaining("start this port forward there once") },
     });
+  });
+
+  // 화면의 저장(handleSave)과 같다 — 못 받은 채로 저장하면 다른 기기가 고친 것을 옛 내용으로 덮는다.
+  it("저장하는 작업은 못 받은 것을 먼저 받고, 그사이 그만두면 저장하지 않는다. 켜고 끄기는 기다리지 않는다", async () => {
+    const { tools, job } = setup();
+    const ctx = (tools as unknown as { ctx: { pullFirst: () => Promise<void> } }).ctx;
+    let received: () => void = () => undefined;
+    const pullFirst = vi.fn(() => new Promise<void>((resolve) => (received = resolve)));
+    ctx.pullFirst = pullFirst;
+
+    const deleting = tools.run(job({ action: "delete", ruleId: "r1" }));
+    await Promise.resolve();
+    expect(actions.remove).not.toHaveBeenCalled();
+    received();
+    await deleting;
+    expect(actions.remove).toHaveBeenCalledWith("r1");
+
+    actions.remove.mockClear();
+    const cancelled = job({ action: "delete", ruleId: "r1" });
+    const running = tools.run(cancelled).catch((error: unknown) => error);
+    cancelled.controller.abort();
+    received();
+    expect(await running).toMatchObject({ message: "cancelled" });
+    expect(actions.remove).not.toHaveBeenCalled();
+
+    await tools.run(job({ action: "stop", ruleId: "r1" }));
+    expect(pullFirst).toHaveBeenCalledTimes(2);
   });
 
   it("그만두면 켜던 포워딩도 끄고 취소로 끝낸다", async () => {
@@ -403,6 +431,7 @@ describe("호스트·그룹 도구", () => {
       },
       teams: { list: () => [] },
       emitWorkspaceChanged,
+      pullFirst: async () => undefined,
     } as unknown as MainIpcContext;
     // 화면의 삭제 함수처럼 저장소에서 뺀다(지우기 전에 본 호스트로 자격증명을 가르는지 보려고).
     saving.removeHosts.mockImplementation((ids: string[]) =>
@@ -977,6 +1006,7 @@ describe("스니펫 도구", () => {
         getScope: (id: string) => (id === "personal" ? scope : null),
       },
       emitWorkspaceChanged,
+      pullFirst: async () => undefined,
     } as unknown as MainIpcContext;
     const tools = new DataTools(ctx, {}, () => "owner");
     const job = (args: Partial<Args>) =>

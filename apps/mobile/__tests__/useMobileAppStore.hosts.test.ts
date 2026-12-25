@@ -696,7 +696,7 @@ describe("useMobileAppStore host mutations", () => {
         credentialMode: "preserve",
       }),
     ).rejects.toThrow("인증 방식을 변경할 때");
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(pushedPayloads()).toHaveLength(0);
   });
 
   it("rejects an empty replacement instead of silently unlinking the credential", async () => {
@@ -719,7 +719,7 @@ describe("useMobileAppStore host mutations", () => {
         credentialMode: "replace",
       }),
     ).rejects.toThrow("교체할 자격 증명");
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(pushedPayloads()).toHaveLength(0);
   });
 
   it("unlinks a credential from one host without deleting the shared secret", async () => {

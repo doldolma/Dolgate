@@ -19,7 +19,7 @@ export interface CertificateDecisionDeps {
   /** 사용자에게 물어보고 신뢰 여부를 받는다. */
   ask: (prompt: RdpCertificatePrompt) => Promise<boolean>;
   /** 사용자가 신뢰한 지문을 호스트에 기록한다. */
-  persist: (hostId: string, fingerprint: string) => void;
+  persist: (hostId: string, fingerprint: string) => void | Promise<void>;
 }
 
 export async function decideCertificate(
@@ -51,7 +51,7 @@ export async function decideCertificate(
   });
 
   if (accepted) {
-    deps.persist(host.hostId, certificate.fingerprint);
+    await deps.persist(host.hostId, certificate.fingerprint);
   }
 
   return accepted;

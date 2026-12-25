@@ -38,6 +38,7 @@ export const FAST_TIMING: Partial<SyncLoopTiming> = {
   watchTimeoutMs: 3_000,
   quickAnswerMs: 30,
   noWatchPollMs: 150,
+  noProgressMs: 50,
 };
 
 export class FakeSyncDevice {

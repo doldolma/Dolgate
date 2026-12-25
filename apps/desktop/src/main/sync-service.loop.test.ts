@@ -56,7 +56,7 @@ function host(label: string, updatedAt: string): HostRecord {
   } as unknown as HostRecord;
 }
 
-async function createHarness(serverOptions: FakeServerOptions = {}) {
+async function createHarness(serverOptions: FakeServerOptions = {}, options: { realSettings?: boolean } = {}) {
   process.env.DOLSSH_USER_DATA_DIR = tempDir;
   vi.resetModules();
   const stateStorageModule = await import("./state-storage");
@@ -93,6 +93,9 @@ async function createHarness(serverOptions: FakeServerOptions = {}) {
     }),
     clearSyncedTerminalPreferences: vi.fn(),
   };
+  const appSettings = new database.SettingsRepository({
+    getConfig: () => ({ sync: { serverUrl: CONTEXT.serverUrl } }),
+  } as never);
   const service = new SyncService(
     authService as never,
     new database.HostRepository(),
@@ -103,7 +106,7 @@ async function createHarness(serverOptions: FakeServerOptions = {}) {
     new database.KnownHostRepository(),
     new database.SecretMetadataRepository(),
     new database.AwsProfileRepository(),
-    settings as never,
+    (options.realSettings ? appSettings : settings) as never,
     { load: vi.fn(async () => null), save: vi.fn(), remove: vi.fn() } as never,
     new database.SyncOutboxRepository(),
     new database.TailnetRepository(),
@@ -137,6 +140,7 @@ async function createHarness(serverOptions: FakeServerOptions = {}) {
   return {
     database,
     service,
+    appSettings,
     authService,
     storage,
     server,
@@ -224,7 +228,7 @@ describe("데스크톱 개인 볼트 동기화", () => {
     expect(h.posts).toHaveLength(1);
   });
 
-  it("다시 켠 뒤 — 꺼져 있는 동안 고친 것은 받기 전에 올린다", async () => {
+  it("다시 켠 뒤 — 먼저 받고, 꺼져 있는 동안 고친 것을 올린다", async () => {
     const h = await createHarness();
     h.storage.updateState((state) => {
       state.data.hosts = [host("box", T1)];
@@ -242,8 +246,8 @@ describe("데스크톱 개인 볼트 동기화", () => {
 
     const firstPost = h.requests.indexOf("POST /sync");
     const firstPull = h.requests.indexOf("GET /sync");
-    expect(firstPost).toBeGreaterThanOrEqual(0);
-    expect(firstPull === -1 || firstPost < firstPull).toBe(true);
+    expect(firstPull).toBeGreaterThanOrEqual(0);
+    expect(firstPost).toBeGreaterThan(firstPull);
     expect(h.server.personal(CONTEXT.userId, "hosts", "h1")?.updated_at).toBe(T2);
     expect(h.localHost()?.label).toBe("edited");
   });
@@ -269,6 +273,104 @@ describe("데스크톱 개인 볼트 동기화", () => {
     h.service.pause();
     expect(h.server.personal(CONTEXT.userId, "hosts", "h1")?.updated_at).toBe(T3);
     expect(h.localHost()?.label).toBe("local");
+  });
+
+  // 저장(IPC)은 모두 pullFirst 뒤에 쓴다(ipc/handle-save.ts). 별표 하나만 눌러도 호스트가 통째로 올라가므로, 못 받은 채로 쓰면
+  // 다른 기기가 고친 메모까지 되돌아갔다(2026-12-24).
+  it("못 받은 것이 있을 때 저장하면, 먼저 받아서 다른 기기가 고친 메모가 남는다", async () => {
+    const h = await createHarness();
+    h.storage.updateState((state) => {
+      state.data.hosts = [host("box", T1)];
+    });
+    await h.service.bootstrap();
+    h.service.pause();
+    h.server.writePersonal(
+      CONTEXT.userId,
+      "hosts",
+      h.record({ ...host("box", T2), notes: { text: "다른 기기의 메모" } } as unknown as HostRecord),
+    );
+
+    void h.service.bootstrap();
+    await h.service.pullFirst();
+    new h.database.HostRepository().setFavorite("h1", true);
+    await h.service.bootstrap();
+    h.service.pause();
+
+    expect(h.localHost()).toMatchObject({ favorite: true, notes: { text: "다른 기기의 메모" } });
+    const { decodeEncryptedPayload } = await import("./sync-service");
+    const uploaded = h.server.personal(CONTEXT.userId, "hosts", "h1")!;
+    expect(decodeEncryptedPayload(uploaded.encrypted_payload, CONTEXT.vaultKeyBase64)).toMatchObject({
+      favorite: true,
+      notes: { text: "다른 기기의 메모" },
+    });
+  });
+
+  it("바뀐 것이 없는 저장은 올리지 않는다", async () => {
+    const h = await createHarness();
+    h.storage.updateState((state) => {
+      state.data.hosts = [host("box", T1)];
+    });
+    await h.service.bootstrap();
+    const postsBefore = h.posts.length;
+
+    const hosts = new h.database.HostRepository();
+    const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...draft } = h.localHost()! as unknown as Record<string, unknown>;
+    hosts.update("h1", draft as never);
+    hosts.setFavorite("h1", false);
+    hosts.setTerminalTheme("h1", null);
+    await h.service.bootstrap();
+    expect(h.localHost()?.updatedAt).toBe(T1);
+    expect(h.posts).toHaveLength(postsBefore);
+
+    // 하나라도 바뀌면 올린다.
+    hosts.update("h1", { ...draft, port: 2222 } as never);
+    await h.service.bootstrap();
+    h.service.pause();
+    expect(h.posts).toHaveLength(postsBefore + 1);
+  });
+
+  describe("전역 터미널 테마", () => {
+    const PICKED = { id: "global-terminal", globalTerminalThemeId: "dolssh-light", updatedAt: T1 };
+
+    // 기본값이 만든 시각을 달고 올라가, 새 기기에 로그인만 해도 다른 기기에서 고른 테마가 기본으로 돌아갔다.
+    it("새 기기는 기본 테마를 올리지 않고 계정에 있는 테마를 받는다", async () => {
+      const h = await createHarness({}, { realSettings: true });
+      h.server.writePersonal(CONTEXT.userId, "preferences", h.record(PICKED));
+
+      await h.service.bootstrap();
+      h.service.pause();
+
+      expect(h.appSettings.get().globalTerminalThemeId).toBe("dolssh-light");
+      expect(h.posts).toEqual([]);
+      expect(h.server.personal(CONTEXT.userId, "preferences", "global-terminal")?.updated_at).toBe(T1);
+    });
+
+    it("로그아웃했다 다시 들어와도 기본 테마로 덮지 않는다", async () => {
+      const h = await createHarness({}, { realSettings: true });
+      h.server.writePersonal(CONTEXT.userId, "preferences", h.record(PICKED));
+      await h.service.bootstrap();
+      await h.service.purgeSyncedCache();
+      expect(h.appSettings.get().globalTerminalThemeId).not.toBe("dolssh-light");
+
+      await h.service.bootstrap();
+      h.service.pause();
+
+      expect(h.appSettings.get().globalTerminalThemeId).toBe("dolssh-light");
+      expect(h.posts).toEqual([]);
+    });
+
+    it("이 기기에서 고른 테마는 올리고, 같은 것을 다시 고르면 올리지 않는다", async () => {
+      const h = await createHarness({}, { realSettings: true });
+      await h.service.bootstrap();
+      h.appSettings.update({ globalTerminalThemeId: "dolssh-light" });
+      await h.service.bootstrap();
+      expect(h.posts.map((post) => post.preferences?.map((entry) => entry.id))).toEqual([["global-terminal"]]);
+
+      h.appSettings.update({ globalTerminalThemeId: "dolssh-light" });
+      await h.service.bootstrap();
+      h.service.pause();
+      expect(h.posts).toHaveLength(1);
+    });
   });
 
   it("다른 기기가 지운 레코드는 로컬에서 지우고 다시 올리지 않는다", async () => {

@@ -1484,6 +1484,8 @@ export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelPr
   const hostTeamId = useAppStore((state) =>
     selectedHostId ? (state.vaultIndex?.teamIdByHostId?.[selectedHostId] ?? null) : null,
   );
+  // 동기화로 받을 때마다 새로 온다 — 다른 기기에서 바꾼 tailnet 이름도 바로 따라가게 다시 읽는 때로 쓴다.
+  const syncedHosts = useAppStore((state) => state.hosts);
   useEffect(() => {
     let cancelled = false;
     // 브리지가 없으면 listTailnets 가 동기적으로 던진다 — Promise 로 감싸야 .catch 가 잡는다.
@@ -1504,7 +1506,7 @@ export function HostDetailPanel({ hb, tmuxPrefixKey, active }: HostDetailPanelPr
     return () => {
       cancelled = true;
     };
-  }, [selectedHostId, hostTeamId]);
+  }, [selectedHostId, hostTeamId, syncedHosts]);
 
   // AWS 프로파일 이름은 설정에서 바뀔 수 있다. 레코드에 적힌 이름을 그대로 보여주면 이름을 바꾼
   // 뒤에도 옛 이름이 남아, 실제 접속(id 로 현재 이름을 찾는다)과 화면이 서로 다른 말을 한다.

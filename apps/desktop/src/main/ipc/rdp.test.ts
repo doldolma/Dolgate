@@ -158,6 +158,7 @@ function createHarness(
     },
     activityLogs: { append: vi.fn() },
     queueSync: vi.fn(),
+    pullFirst: vi.fn(async () => undefined),
     persistHostSpecificSecret: vi.fn(async () => null as string | null),
   };
 
@@ -1091,6 +1092,7 @@ describe("registerRdpIpcHandlers monitor spread", () => {
       },
       activityLogs: { append: vi.fn() },
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
     };
 
     const rdpManager = {

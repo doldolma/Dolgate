@@ -130,6 +130,8 @@ export function createMainIpcContext(
     // 팀 볼트에 쓴 것(팀 호스트 편집·팀 호스트의 내 즐겨찾기 등)은 그 팀으로 올린다.
     void teamSync.pushDirty();
   };
+  /** 저장 앞뒤에 부르는 것 — 먼저 받고, 저장하고, 올린다. */
+  const saving = { queueSync, pullFirst: () => syncService.pullFirst() };
   const portForwardLifecycleLogger = new PortForwardLifecycleLogger(
     activityLogs,
     // 팀 규칙의 이름도 기록에 남게 모든 볼트에서 찾는다.
@@ -143,7 +145,7 @@ export function createMainIpcContext(
     hosts,
     vaults,
     activityLogs,
-    queueSync,
+    ...saving,
     inspectCertificate: (certificateText) =>
       coreManager.inspectCertificate(certificateText),
   });
@@ -159,7 +161,7 @@ export function createMainIpcContext(
     hosts,
     vaults,
     awsService,
-    queueSync,
+    ...saving,
     emitSftpConnectionProgress: (event) => emitSftpConnectionProgress(event),
     isLocalOnly: () => authService.getState().status === "local-only",
   });
@@ -238,7 +240,7 @@ export function createMainIpcContext(
     localFiles,
     aiService,
     portForwardLifecycleLogger,
-    queueSync,
+    ...saving,
     getInitialBootstrapSnapshot:
       snapshotCoordinator.getInitialBootstrapSnapshot,
     getSyncedWorkspaceSnapshot: snapshotCoordinator.getSyncedWorkspaceSnapshot,
@@ -308,6 +310,7 @@ export function createMainIpcContext(
     describeHostTarget: hostCoordinator.describeHostTarget,
     buildHostKeyProbeResult: hostCoordinator.buildHostKeyProbeResult,
     loadAwsHostSshMetadataRecord: awsSftpCoordinator.loadHostSshMetadataRecord,
+    awsSshMetadataErrorOf: awsSftpCoordinator.sshMetadataErrorOf,
     normalizeEcsExecPermissionError:
       awsSftpCoordinator.normalizeEcsExecPermissionError,
     createEphemeralAwsSftpKeyPair:

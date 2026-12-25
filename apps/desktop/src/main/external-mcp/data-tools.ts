@@ -481,6 +481,11 @@ export class DataTools {
   async run(j: Job): Promise<Record<string, unknown>> {
     j.state = "running";
     try {
+      // 저장하는 작업은 못 받은 것을 먼저 받는다(화면의 저장과 같다). 그사이 그만뒀으면 저장하지 않는다.
+      if (j.args.action !== "start" && j.args.action !== "stop") {
+        await this.ctx.pullFirst();
+        if (j.controller.signal.aborted) throw new Fault("cancelled");
+      }
       if (j.name === "port_forward") return await this.portForward(j);
       if (j.name === "save_host") return await this.saveHost(j);
       if (j.name === "delete_host") return await this.deleteHosts(j);

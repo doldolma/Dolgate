@@ -29,6 +29,7 @@ import {
 } from "../rdp-monitor-layout";
 import { RdpMonitorWindows } from "../rdp-monitor-windows";
 import type { MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 import { hostPresenceGuard } from "./host-presence";
 import { PERSONAL_VAULT_ID } from "../vault-catalog";
 
@@ -79,7 +80,8 @@ export function registerRdpIpcHandlers(
           };
         },
         ask: runtime.askCertificate,
-        persist: (hostId, fingerprint) => {
+        persist: async (hostId, fingerprint) => {
+          await ctx.pullFirst();
           const host = ctx.vaults.getHost(hostId);
           if (!host || !isRdpHostRecord(host)) {
             return;
@@ -109,7 +111,8 @@ export function registerRdpIpcHandlers(
    * 해제한 뒤 다음 접속에서 서버 인증서를 다시 확인한다. 잘못 신뢰했을 때 호스트를 지우고 다시
    * 만드는 것 말고는 되돌릴 방법이 없던 것을 메꾼다.
    */
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.rdp.revokeCertificateTrust,
     async (event, hostId: string) => {
       const host = ctx.vaults.getHost(hostId);

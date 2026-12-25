@@ -121,6 +121,7 @@ beforeEach(async () => {
     coreManager: { mcpSessionListeners: new Set(), listPortForwardRuntimes: () => [] },
     activityLogs: { append: vi.fn() },
     queueSync: vi.fn(),
+    pullFirst: vi.fn(async () => undefined),
     emitWorkspaceChanged: vi.fn(),
   } as unknown as MainIpcContext);
 });

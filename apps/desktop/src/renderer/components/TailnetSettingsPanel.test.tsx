@@ -183,6 +183,51 @@ describe('TailnetSettingsPanel', () => {
     expect(screen.queryByRole('button', { name: '취소' })).not.toBeInTheDocument();
   });
 
+  // 옛 목록을 띄워 둔 채로 있으면, 다른 기기에서 바꾼 이름이 안 보이고 여기서 저장하는 것이 그 이름을 되돌린다.
+  it('동기화로 받은 이름을 바로 보여 준다', async () => {
+    const { rerender } = render(<TailnetSettingsPanel />);
+    expect(await screen.findByText('corp')).toBeInTheDocument();
+
+    mocks.listTailnets.mockResolvedValue([createRecord({ label: '다른 기기에서 바꾼 이름' })]);
+    // 동기화로 받으면 스토어가 호스트 목록을 새로 읽는다.
+    storeState.hosts = [];
+    rerender(<TailnetSettingsPanel />);
+
+    expect(await screen.findByText('다른 기기에서 바꾼 이름')).toBeInTheDocument();
+    expect(screen.queryByText('corp')).not.toBeInTheDocument();
+    expect(mocks.saveTailnet).not.toHaveBeenCalled();
+  });
+
+  // 계정은 기기마다 다를 수 있다. 다를 때마다 저장하면 두 기기가 설정 전체를 서로 되돌려 쓴다(2026-12-24).
+  it('붙은 계정이 적힌 것과 달라도 스스로 저장하지 않는다', async () => {
+    mocks.listTailnets.mockResolvedValue([
+      createRecord({ tailnetName: 'corp.ts.net', loginName: 'me@home' }),
+    ]);
+    putStatus({ id: 'net-1', state: 'running', tailnetName: 'corp.ts.net', loginName: 'me@work' });
+    render(<TailnetSettingsPanel />);
+
+    expect(await screen.findByText('corp')).toBeInTheDocument();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mocks.saveTailnet).not.toHaveBeenCalled();
+  });
+
+  it('처음 붙어 알게 된 tailnet 이름은 채워 넣는다', async () => {
+    putStatus({ id: 'net-1', state: 'running', tailnetName: 'corp.ts.net', loginName: 'me@home' });
+    mocks.saveTailnet.mockImplementation(async ({ record }: { record: TailnetRecord }) => {
+      mocks.listTailnets.mockResolvedValue([record]);
+      return record;
+    });
+    render(<TailnetSettingsPanel />);
+
+    await waitFor(() => {
+      expect(mocks.saveTailnet).toHaveBeenCalledWith({
+        record: expect.objectContaining({ id: 'net-1', label: 'corp', tailnetName: 'corp.ts.net', loginName: 'me@home' }),
+      });
+    });
+  });
+
   it('shows hosts that use the network without exposing backend diagnostics', async () => {
     storeState.hosts = [
       {

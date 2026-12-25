@@ -415,6 +415,96 @@ describe('폰 동기화 루프', () => {
     expect(fake.personal<HostRecord>('hosts', DEK_BASE64).map(host => host.label)).toEqual(['offline box']);
   });
 
+  // 저장은 받고 나서 한다(pull, 저장, push). 기록은 통째로 올리므로, 앱을 막 연 순간 옛 목록 위에 별표만 눌러도 다른 기기가 고친
+  // 메모까지 되돌아갔다(2026-12-24).
+  it('앱을 막 열어 아직 못 받았을 때 저장해도, 먼저 받아서 다른 기기가 고친 것이 남는다', async () => {
+    fake.writePersonal('hosts', 'h1', ssh('h1', 'old name', T0), T0, DEK_BASE64);
+    await sync();
+    // 뒤에 있던 동안 데스크톱이 이름과 메모를 고쳤다. 앱을 다시 열면 루프가 새로 서고, 아직 받기 전이다.
+    fake.writePersonal(
+      'hosts',
+      'h1',
+      ssh('h1', 'new name', T1, { notes: { text: 'desktop note' } } as Partial<SshHostRecord>),
+      T1,
+      DEK_BASE64,
+    );
+    bootApp();
+    expect(localHost('h1')?.label).toBe('old name');
+
+    await act(async () => {
+      await useMobileAppStore.getState().toggleHostFavorite('h1');
+    });
+    await flush();
+
+    const expected = { label: 'new name', favorite: true, notes: { text: 'desktop note' } };
+    expect(localHost('h1')).toMatchObject(expected);
+    expect(fake.personal<HostRecord>('hosts', DEK_BASE64)).toEqual([expect.objectContaining(expected)]);
+  });
+
+  it('접속 창을 띄운 사이 받은 것을, 거기서 고친 사용자 이름이 되돌리지 않는다', async () => {
+    fake.writePersonal('hosts', 'h1', ssh('h1', 'old name', T0), T0, DEK_BASE64);
+    await sync();
+    useMobileAppStore.setState({
+      pendingCredentialPrompt: {
+        hostId: 'h1',
+        hostLabel: 'old name',
+        authType: 'password',
+        message: null,
+        initialValue: {},
+        initialUsername: 'ubuntu',
+      },
+    });
+    bootApp();
+    fake.writePersonal('hosts', 'h1', ssh('h1', 'new name', T1), T1, DEK_BASE64);
+
+    await act(async () => {
+      await useMobileAppStore.getState().submitCredentialPrompt({ username: 'deploy', password: 'pw' });
+    });
+    await flush();
+
+    expect(fake.personal<SshHostRecord>('hosts', DEK_BASE64)).toEqual([
+      expect.objectContaining({ label: 'new name', username: 'deploy' }),
+    ]);
+  });
+
+  it('바꾸지 않고 저장한 호스트는 올리지 않는다', async () => {
+    fake.writePersonal('hosts', 'h1', ssh('h1', 'box', T0, { secretRef: 'secret-1' }), T0, DEK_BASE64);
+    fake.writePersonal(
+      'secrets',
+      'secret-1',
+      { secretRef: 'secret-1', label: 'box credentials', password: 'pw', updatedAt: T0 },
+      T0,
+      DEK_BASE64,
+    );
+    await sync();
+    const save = (patch: Record<string, unknown> = {}) =>
+      act(async () => {
+        await useMobileAppStore.getState().saveHost({
+          hostId: 'h1',
+          label: 'box',
+          hostname: 'h1.example.com',
+          port: 22,
+          username: 'ubuntu',
+          authType: 'password',
+          groupName: null,
+          tags: [],
+          ...patch,
+        } as Parameters<Store['saveHost']>[0]);
+      });
+
+    await save();
+    // 같은 비밀번호를 다시 넣은 것도 바뀐 것이 아니다.
+    await save({ credentialMode: 'replace', credentials: { password: 'pw' } });
+    await flush();
+    expect(fake.count('POST', '/sync')).toBe(0);
+    expect(localHost('h1')?.updatedAt).toBe(T0);
+
+    await save({ port: 2222 });
+    await flush();
+    expect(fake.count('POST', '/sync')).toBe(1);
+    expect(fake.personal<SshHostRecord>('hosts', DEK_BASE64)[0].port).toBe(2222);
+  });
+
   it('출시된 앱의 대기열은 지움 줄만 올리고 고침 줄은 버린다', async () => {
     fake.writePersonal('hosts', 'gone', ssh('gone', 'old', T0), T0, DEK_BASE64);
     const deletedAt = '2026-11-01T03:00:00.000Z';

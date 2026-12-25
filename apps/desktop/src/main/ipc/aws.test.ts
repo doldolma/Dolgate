@@ -30,7 +30,7 @@ describe("registerAwsIpcHandlers", () => {
     });
     const deleteProfile = vi.fn().mockResolvedValue(undefined);
     const listProfiles = vi.fn().mockResolvedValue([]);
-    const refreshAwsProfileNameCaches = vi.fn(() => []);
+    const clearAwsProfileRefs = vi.fn();
     const upsertDeletion = vi.fn();
     const queueSync = vi.fn();
 
@@ -63,8 +63,9 @@ describe("registerAwsIpcHandlers", () => {
         upsertDeletion,
       },
       queueSync,
+      pullFirst: async () => undefined,
       hosts: {
-        refreshAwsProfileNameCaches,
+        clearAwsProfileRefs,
         getById: vi.fn(),
       },
       assertAwsEcsHost: vi.fn(),
@@ -83,8 +84,7 @@ describe("registerAwsIpcHandlers", () => {
 
     expect(getProfileDetails).toHaveBeenCalledWith("default");
     expect(deleteProfile).toHaveBeenCalledWith("default");
-    expect(listProfiles).toHaveBeenCalledTimes(1);
-    expect(refreshAwsProfileNameCaches).toHaveBeenCalledWith([]);
+    expect(clearAwsProfileRefs).toHaveBeenCalledWith("profile-default");
     expect(upsertDeletion).toHaveBeenCalledWith("awsProfiles", "profile-default");
     expect(queueSync).toHaveBeenCalledTimes(1);
   });
@@ -176,14 +176,14 @@ describe("registerAwsIpcHandlers", () => {
         listMetadata: vi.fn(() => teamProfiles),
         getMetadataByName: vi.fn((name: string) => teamProfiles.find((profile) => profile.name === name) ?? null),
       },
-      hosts: { refreshAwsProfileNameCaches: vi.fn(() => []) },
+      hosts: { updateAwsProfileCache: vi.fn(), clearAwsProfileRefs: vi.fn() },
       syncOutbox: { upsertDeletion: vi.fn(), clear: vi.fn() },
     };
-    const personalHosts = { updateAwsProfileCache: vi.fn(), refreshAwsProfileNameCaches: vi.fn() };
+    const personalHosts = { updateAwsProfileCache: vi.fn(), clearAwsProfileRefs: vi.fn() };
     const personalOutbox = { upsertDeletion: vi.fn() };
     const queueSync = vi.fn();
     registerAwsIpcHandlers(
-      withVaults({ awsService, hosts: personalHosts, syncOutbox: personalOutbox, queueSync }, { "team-1": team }) as any,
+      withVaults({ awsService, hosts: personalHosts, syncOutbox: personalOutbox, queueSync, pullFirst: async () => undefined }, { "team-1": team }) as any,
     );
     const call = (channel: string, ...args: unknown[]) => handlers.get(channel)!({}, ...args);
     const vault = { teamId: "team-1", profiles: team.awsProfiles };
@@ -217,15 +217,15 @@ describe("registerAwsIpcHandlers", () => {
     });
     await call(ipcChannels.aws.renameProfile, { profileName: "prod", nextProfileName: "prod-team", vaultId: "team-1" });
     expect(awsService.renameProfile).toHaveBeenCalledWith(expect.objectContaining({ nextProfileName: "prod-team" }), vault);
-    expect(team.hosts.refreshAwsProfileNameCaches).toHaveBeenLastCalledWith([{ id: "t-1", name: "prod-team" }]);
+    expect(team.hosts.updateAwsProfileCache).toHaveBeenCalledWith("t-1", "prod-team");
     await call(ipcChannels.aws.deleteProfile, "prod-team", "team-1");
     expect(awsService.deleteProfile).toHaveBeenCalledWith("prod-team", vault);
-    expect(team.hosts.refreshAwsProfileNameCaches).toHaveBeenCalledTimes(2);
+    expect(team.hosts.clearAwsProfileRefs).toHaveBeenCalledWith("t-1");
     expect(team.syncOutbox.upsertDeletion).toHaveBeenCalledWith("awsProfiles", "t-1");
     expect(queueSync).toHaveBeenCalledTimes(5);
     // 개인 쪽은 건드리지 않고, 팀 이름 바꾸기·지우기는 상세(STS)를 다시 부르지 않는다.
     expect(personalHosts.updateAwsProfileCache).not.toHaveBeenCalled();
-    expect(personalHosts.refreshAwsProfileNameCaches).not.toHaveBeenCalled();
+    expect(personalHosts.clearAwsProfileRefs).not.toHaveBeenCalled();
     expect(personalOutbox.upsertDeletion).not.toHaveBeenCalled();
     expect(awsService.getProfileDetails).toHaveBeenCalledTimes(1);
 
@@ -307,6 +307,7 @@ describe("registerAwsIpcHandlers", () => {
         updateProfileRegion,
       },
       queueSync,
+      pullFirst: async () => undefined,
     }) as any);
 
     const handler = handlers.get(ipcChannels.aws.updateProfileRegion);

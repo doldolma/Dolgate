@@ -4,6 +4,7 @@ import { ipcChannels } from "../../common/ipc-channels";
 import { t } from "../i18n";
 import { PERSONAL_VAULT_ID } from "../vault-catalog";
 import type { MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 
 /** 창이 가리키는 호스트 id(로컬 창 빼고). 모양이 틀린 마디는 건너뛴다 — 검사는 저장소가 한다. */
 export function listWorkspaceHostIds(node: SavedWorkspaceNode | null | undefined): string[] {
@@ -50,7 +51,8 @@ export function registerSavedWorkspacesIpcHandlers(ctx: MainIpcContext): void {
     ctx.vaults.listWorkspaces(),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.savedWorkspaces.create,
     async (event, draft: SavedWorkspaceDraft, vaultId?: string) => {
       const record = ctx.vaults.createWorkspace(resolveWorkspaceVault(ctx, draft, vaultId), draft);
@@ -60,7 +62,8 @@ export function registerSavedWorkspacesIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.savedWorkspaces.rename,
     async (event, id: string, name: string) => {
       const record = ctx.vaults.renameWorkspace(id, name);
@@ -70,7 +73,8 @@ export function registerSavedWorkspacesIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.savedWorkspaces.moveToGroup,
     async (event, id: string, groupName: string | null) => {
       const record = ctx.vaults.moveWorkspaceToGroup(id, groupName);
@@ -80,7 +84,8 @@ export function registerSavedWorkspacesIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.savedWorkspaces.setFavorite,
     async (event, id: string, favorite: boolean) => {
       const record = ctx.vaults.setWorkspaceFavorite(id, favorite);
@@ -99,7 +104,8 @@ export function registerSavedWorkspacesIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.savedWorkspaces.remove,
     async (event, id: string) => {
       ctx.vaults.removeWorkspace(id);

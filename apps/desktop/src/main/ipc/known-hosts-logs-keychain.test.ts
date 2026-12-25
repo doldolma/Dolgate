@@ -78,6 +78,7 @@ function createContext() {
     persistSecret: vi.fn(),
     describeHostLabel: vi.fn(),
     queueSync: vi.fn(),
+    pullFirst: vi.fn(async () => undefined),
   }) as any;
 }
 

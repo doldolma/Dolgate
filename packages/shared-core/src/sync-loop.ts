@@ -1,8 +1,12 @@
-// 동기화 루프 — 감지 → 올리기 → 받기의 되풀이 하나. 데스크톱·폰, 개인·팀 볼트가 함께 쓴다.
+// 동기화 루프 — 감지 → 받기 → 올리기의 되풀이 하나. 데스크톱·폰, 개인·팀 볼트가 함께 쓴다.
 //
 // 볼트(개인, 팀마다 팀 칸·내 칸)마다 기억하는 것은 커서(받은 리비전)와 대기열(못 올린 로컬 변경)뿐이다. 한 볼트를 맞추는 일은
-// 대기열 올리기 → 커서 뒤에 바뀐 것 받기 → 적용(커서와 함께 저장)이다(처음 맞추는 볼트는 받기부터). 감지는 감시(GET /sync/watch?teams=) 하나다 — 서버가 주는
-// 리비전을 커서와 견줘 다른 볼트만 맞춘다. 팀 목록 리비전이 다르면 팀 목록(GET /teams)을 다시 읽는다.
+// 커서 뒤에 바뀐 것 받기 → 적용(커서와 함께 저장) → 대기열 올리기다. 감시로 다 받은 상태면 받기를 건너뛰고 바로 올린다. 감지는
+// 감시(GET /sync/watch?teams=) 하나다 — 서버가 주는 리비전을 커서와 견줘 다른 볼트만 맞춘다. 팀 목록 리비전이 다르면 팀 목록
+// (GET /teams)을 다시 읽는다.
+//
+// 저장도 같은 차례다(pull, 저장, push). 레코드는 통째로 올리고 나중에 쓴 쪽이 이기므로, 못 받은 것이 있는 채로 옛 내용 위에 저장하면
+// 다른 기기가 고친 것이 사라진다. 그래서 저장하는 곳은 먼저 pullBeforeSave 를 기다린다.
 //
 // 실패는 기다렸다(최대 1분) 처음부터 다시 — 모든 볼트와 팀 목록을 한 번 맞춘다. 멈추는 것은 로그인 만료·볼트 키 바뀜·앱이 낡음
 // 뿐이고, 팀에서 빠지면 팀 목록에서 사라진 것으로 안다. 옛 서버는 since·teams 값을 모르고 통째·개인만 답한다 — 같은 길로 받는다.
@@ -139,6 +143,12 @@ export interface SyncLoopTiming {
   quickAnswerMs: number;
   /** 감시를 모르는 아주 옛 서버(404)에서 받기 사이 간격. */
   noWatchPollMs: number;
+  /**
+   * '바뀜'이라고 해서 돌았는데 새로 받은 것이 없을 때, 또 돌기 전에 쉬는 시간. 서버(또는 앞단)가 어긋난 것이다(감시가 늘 '바뀜',
+   * 올린 것을 받기가 돌려주지 않음). 새로 받은 것이 있으면 쉬지 않는다 — 다른 기기가 연달아 고치는 동안 받기를 늦추면 그동안 옛
+   * 내용을 들고 있게 되고, 그 위에 저장한 것이 남의 수정을 덮는다.
+   */
+  noProgressMs: number;
 }
 
 export const SYNC_LOOP_TIMING: SyncLoopTiming = {
@@ -146,13 +156,8 @@ export const SYNC_LOOP_TIMING: SyncLoopTiming = {
   watchTimeoutMs: 45_000,
   quickAnswerMs: 1_000,
   noWatchPollMs: 30_000,
+  noProgressMs: 1_000,
 };
-
-/**
- * 감시를 기다리지 않고 판을 잇달아 돌아도 되는 수. 판을 마칠 때마다 또 맞출 것이 생기는 일이 이보다 길게 이어지면 서버(또는 앞단)가
- * 어긋난 것이다(올린 것을 받기가 돌려주지 않음, 감시가 늘 '바뀜') — 쉬지 않고 두드리지 않게 그 뒤로는 다시 하기 간격으로 쉰다.
- */
-const BACK_TO_BACK_PASSES = 3;
 
 export interface SyncLoopOptions extends SyncLoopPorts {
   /** 줄인 올리기 묶음 크기를 기억할 열쇠 — 서버 주소. */
@@ -174,6 +179,28 @@ export interface SyncLoop {
   wake(reason: SyncWakeReason, vault?: SyncVault): void;
   /** 할 일을 다 하고 감시를 기다리기 시작하면(또는 멈추면) 풀린다. 판이 실패하면 다시 하기를 기다리기 전에 풀린다. */
   settled(): Promise<void>;
+  /** 못 받은 것이 있으면 받을 때까지 기다린다. 다 받은 상태거나 멈춰 있으면 바로, 연결이 안 되면 그 판이 실패하는 대로 풀린다. */
+  catchUp(): Promise<void>;
+}
+
+/** 저장하기 전에 못 받은 것을 기다리는 상한 — 답이 없는 서버 때문에 저장이 멈추지 않게 한다. */
+const PULL_BEFORE_SAVE_MS = 2_000;
+
+/**
+ * 저장하기 전에 부른다(pull, 저장, push). 기록은 통째로 올리므로 옛 내용 위에 저장하면 다른 기기가 고친 것을 덮는다 — 못 받은
+ * 것이 있으면 먼저 받는다. 길어야 2초 기다리고, 그 뒤나 받지 못했을 때는 그대로 저장하게 둔다(이어지면 올라간다). starting 은
+ * 막 띄운 루프가 돌기 시작하기까지다.
+ */
+export async function pullBeforeSave(loop: SyncLoop | null, starting: Promise<unknown>): Promise<void> {
+  if (!loop) {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, PULL_BEFORE_SAVE_MS);
+  });
+  await Promise.race([starting.then(() => loop.catchUp()).catch(() => undefined), limit]);
+  clearTimeout(timer);
 }
 
 interface OpenTeam {
@@ -252,6 +279,16 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
   let interrupt: (() => void) | null = null;
   let settledWaiters: Array<() => void> = [];
   let isSettled = false;
+  /** 못 받은 것이 있거나 최신인지 모른다 — 막 띄웠음, 끊김, 다시 연결·앞으로 옴, 감시가 '바뀜'이라고 답함, 감시하지 않고 쉼. */
+  let behind = true;
+  /** 이 기기가 깨웠다(로컬 편집·다시 연결·앞으로 옴·저장 전 받기) — 다음 판은 쉬지 않고 돈다. */
+  let nudged = false;
+  /** 이번 판에서 새로 받은 것이 있다(볼트의 새 리비전, 바뀐 팀 목록). */
+  let advanced = false;
+  /** 이번 판에서 올리고 받았는데도 올릴 것이 남았다. */
+  let leftover = false;
+  /** 지금 모든 볼트를 맞추는 판이 도는 중이다. */
+  let coveringAll = false;
 
   function hasDirty(): boolean {
     return dirtyAll || dirtyTeams || dirtyVaults.size > 0;
@@ -260,6 +297,13 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
   function markVault(vault: SyncVault): void {
     dirtyVaults.set(syncVaultKey(vault), vault);
     editOnly.delete(syncVaultKey(vault));
+  }
+
+  function settled(): Promise<void> {
+    if (!running || (isSettled && !hasDirty())) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => settledWaiters.push(resolve));
   }
 
   /** 기다리는 쪽을 깨운다. 판이 실패했을 때도 부른다 — 다시 하기를 기다리는 동안 부른 쪽이 지금 상태(오류)를 보게. */
@@ -359,6 +403,7 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
       const open: OpenTeam = { writable: canEditTeamVault(team.role) };
       const before = openTeams.get(team.id);
       if (!before) {
+        advanced = true;
         if (!coversAll) {
           markVault({ kind: "team", teamId: team.id });
           markVault({ kind: "teamMine", teamId: team.id });
@@ -372,7 +417,11 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
       next.set(team.id, open);
     }
     openTeams = next;
-    teamsRevision = typeof body.teamsRevision === "number" ? body.teamsRevision : null;
+    const revision = typeof body.teamsRevision === "number" ? body.teamsRevision : null;
+    if (revision !== teamsRevision) {
+      advanced = true;
+    }
+    teamsRevision = revision;
   }
 
   async function sendBatch(vault: SyncVault, batch: Record<string, SyncRecord[]>): Promise<"sent" | "too-large"> {
@@ -513,6 +562,9 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
     if (forceFull.has(key) && !answer.full) throw new Error("Expected a full team snapshot");
     const changed = await options.applyRemote(vault, answer, writable(vault));
     forceFull.delete(key);
+    if (answer.cursor?.revision !== cursor?.revision) {
+      advanced = true;
+    }
     if (changed) {
       options.onChanged?.(vault);
     }
@@ -524,6 +576,7 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
     const vaults = all ? null : [...dirtyVaults.values()];
     const onlyEdited = all ? new Set<string>() : new Set(editOnly);
     const stateAfter = nextTeamsState;
+    const pullFirst = behind;
     dirtyAll = false;
     dirtyTeams = false;
     dirtyVaults.clear();
@@ -553,21 +606,27 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
           // 재시작 중 강등된 경우에도 서버 원본을 받기 전까지 미전송 변경을 보존한다.
           forceFull.add(syncVaultKey(vault));
         }
-        if ((await options.cursor(vault)) === null || forceFull.has(syncVaultKey(vault))) {
-          // 처음 맞추는 볼트는 받기부터 — 서버와 같은 로컬 레코드를 다시 올리지 않고, 서버가 더 새로운 것은 받는다.
+        const fresh = (await options.cursor(vault)) === null || forceFull.has(syncVaultKey(vault));
+        const received = pullFirst || fresh;
+        if (received) {
+          // 못 받은 것이 있거나 처음 맞추는 볼트는 받기부터 — 서버와 같은 로컬 레코드를 다시 올리지 않고, 서버가 더 새로운 것은 받는다.
           await pull(vault, alive);
-          await push(vault, alive);
-        } else if ((await push(vault, alive)) || !onlyEdited.has(syncVaultKey(vault))) {
+        }
+        const pushed = await push(vault, alive);
+        // 올렸으면 받는다(내 올리기가 되돌아온 것으로 커서를 잇는다). 처음 맞출 때는 방금 받은 통째를 또 받지 않는다.
+        if (pushed ? !fresh : !received && !onlyEdited.has(syncVaultKey(vault))) {
           await pull(vault, alive);
         }
         // 받은 통째 답에서 서버에 없던 로컬 레코드가 올릴 것이 됐는데 이 판에서 못 올렸다 — 다음 판에 올린다.
         if (alive() && (await options.outbox(vault)).length > 0) {
+          leftover = true;
           markVault(vault);
         }
       } catch (error) {
         if (error instanceof TeamGoneError) {
           // 팀에서 빠졌거나 팀이 지워졌다 — 팀 목록이 알려 준다(빠진 팀의 로컬 데이터는 applyTeams 가 지운다).
           dirtyTeams = true;
+          advanced = true;
           continue;
         }
         if (error instanceof OutdatedError) {
@@ -683,6 +742,7 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
     }
     if (response.status === 404) {
       // 감시를 모르는 아주 옛 서버 — 잠시 뒤 개인 볼트를 받는다(예전 30초 폴링).
+      behind = true;
       await pause(timing.noWatchPollMs);
       markVault(PERSONAL_VAULT);
       return "changed";
@@ -697,8 +757,10 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
     const alive = () => running && gen === generation;
     let failures = 0;
     let quickAnswers = 0;
-    /** 감시를 기다리지 않고 잇달아 돈 판의 수. 감시가 기다렸거나(그대로) 이 기기가 깨우면 0 이 된다. */
-    let passesInARow = 0;
+    /** 다음 판을 서버가 불렀다 — 감시가 '바뀜'이라고 했거나, 앞 판에 올리고도 남은 것이 있다. */
+    let called = false;
+    /** 서버가 불러 돈 앞 판이 헛돌았다(새로 받은 것이 없거나 올릴 것이 그대로다). 또 부르면 먼저 쉰다(noProgressMs). */
+    let stuck = false;
     const stopWith = (stop: SyncStop) => {
       if (alive()) {
         running = false;
@@ -712,17 +774,26 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
       try {
         if (hasDirty()) {
           isSettled = false;
-          if (passesInARow >= BACK_TO_BACK_PASSES) {
+          if (stuck && !nudged) {
             // 쉬는 동안 기다리던 쪽(settled)을 풀어 준다 — 판이 실패할 때와 같다(지금 동기화가 끝없이 기다리지 않게).
             releaseWaiters();
-            await pause(timing.retryMs[Math.min(passesInARow - BACK_TO_BACK_PASSES, timing.retryMs.length - 1)]);
+            await pause(timing.noProgressMs);
             if (!alive()) {
               break;
             }
           }
-          passesInARow += 1;
+          const byServer = called && !nudged;
+          nudged = false;
+          advanced = false;
+          leftover = false;
+          coveringAll = dirtyAll;
           await pass(alive);
+          coveringAll = false;
           failures = 0;
+          // 도는 사이 다시 깨웠으면(전부 다시) 아직 최신이 아니다.
+          behind = dirtyAll;
+          stuck = byServer && (leftover || !advanced);
+          called = leftover;
           if (!hasDirty() && alive()) {
             options.onIdle?.();
           }
@@ -731,9 +802,13 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
         releaseSettled();
         const started = Date.now();
         const outcome = await watchOnce();
-        if (outcome !== "changed") {
+        if (outcome === "changed") {
+          behind = true;
+          called = true;
+        }
+        if (outcome !== "changed" || Date.now() - started >= timing.quickAnswerMs) {
           // 감시가 기다렸거나 이 기기가 깨웠다 — 되풀이가 아니다.
-          passesInARow = 0;
+          stuck = false;
         }
         if (outcome !== "unchanged") {
           quickAnswers = 0;
@@ -743,7 +818,9 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
           // 서버(또는 앞단)가 기다려 주지 않는다 — 다음 감시를 늦춘다.
           const delay = timing.retryMs[Math.min(quickAnswers, timing.retryMs.length - 1)];
           quickAnswers += 1;
+          behind = true;
           await pause(Math.min(delay, timing.noWatchPollMs));
+          behind = dirtyAll;
         } else {
           quickAnswers = 0;
         }
@@ -758,8 +835,11 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
         if (!(error instanceof RetryTeamsError)) options.onError?.(error, null);
         const delay = timing.retryMs[Math.min(failures, timing.retryMs.length - 1)];
         failures += 1;
-        // 실패한 판 뒤에는 아래에서 쉰다 — 잇달아 돈 판으로 세지 않는다.
-        passesInARow = 0;
+        // 실패한 판 뒤에는 아래에서 쉰다 — 또 쉬지 않는다.
+        coveringAll = false;
+        called = false;
+        stuck = false;
+        behind = true;
         isSettled = false;
         releaseWaiters();
         await pause(delay);
@@ -785,6 +865,9 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
       nextTeamsState = null;
       outdated.clear();
       isSettled = false;
+      behind = true;
+      nudged = false;
+      coveringAll = false;
       void run(generation);
     },
     stop() {
@@ -807,17 +890,29 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
           dirtyVaults.set(key, vault);
           editOnly.add(key);
         }
-      } else {
+      } else if (reason !== "foreground" || !coveringAll) {
+        // 앞으로 왔을 때 이미 모두 맞추는 중이면 그 판으로 된다 — 그 뒤에 바뀐 것은 감시가 바로 알린다. 다시 연결(팀 관리 뒤에도
+        // 쓴다)은 그 판이 묻기 전의 일일 수 있어 늘 다시 맞춘다.
         dirtyAll = true;
+        behind = true;
       }
+      nudged = true;
       isSettled = false;
       interrupt?.();
     },
-    settled() {
-      if (!running || (isSettled && !hasDirty())) {
+    settled,
+    catchUp() {
+      if (!running || !behind) {
         return Promise.resolve();
       }
-      return new Promise((resolve) => settledWaiters.push(resolve));
+      if (interrupt) {
+        // 다시 하기를 기다리는 중이다 — 지금 받아 본다. 판이 도는 중이면 그것이 끝나기를 기다린다.
+        dirtyAll = true;
+        nudged = true;
+        isSettled = false;
+        interrupt();
+      }
+      return settled();
     },
   };
 }

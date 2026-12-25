@@ -159,6 +159,7 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
     recoverTerminalUploadTransfer,
     ensureTrustedHost,
     refreshHostAndKeychainState,
+    readHostForSave,
     promptForMissingUsername,
   } = services;
 
@@ -173,7 +174,7 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
               return;
             }
     
-            const currentHost = get().hosts.find((item) => item.id === pending.hostId);
+            const currentHost = await readHostForSave(pending.hostId);
             if (!currentHost || !isAwsEc2HostRecord(currentHost)) {
               set({ pendingAwsSftpConfigRetry: null });
               return;

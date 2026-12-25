@@ -740,6 +740,12 @@ export function normalizeDnsOverrideRecord(value: unknown): DnsOverrideRecord | 
   return record;
 }
 
+/**
+ * 사용자가 고른 적 없는 전역 터미널 테마의 시각. 이 시각이면 올리지 않고, 계정에 있는 것이 늘 이긴다 — 새 기기의 기본값이
+ * 만든 시각을 달고 올라가 다른 기기에서 고른 테마를 덮지 않게.
+ */
+export const GLOBAL_THEME_NEVER_PICKED = new Date(0).toISOString();
+
 function createDefaultStateFile(): DesktopStateFile {
   const timestamp = nowIso();
   const defaultTerminalFontFamily = resolveDefaultTerminalFontFamily();
@@ -783,7 +789,7 @@ function createDefaultStateFile(): DesktopStateFile {
     terminal: {
       globalThemeId: 'system',
       localThemeId: null,
-      globalThemeUpdatedAt: timestamp,
+      globalThemeUpdatedAt: GLOBAL_THEME_NEVER_PICKED,
       fontFamily: defaultTerminalFontFamily,
       fontSize: 13,
       scrollbackLines: 5000,

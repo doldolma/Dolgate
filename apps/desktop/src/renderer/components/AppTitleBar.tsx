@@ -591,7 +591,8 @@ function useTailnetPathLookup(
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [tailnetKey, teamKey]);
+    // hosts 는 동기화로 받을 때마다 새로 온다 — 다른 기기에서 바꾼 tailnet 이름도 바로 따라간다.
+  }, [tailnetKey, teamKey, hosts]);
 
   return useCallback(
     (host: HostRecord): TailnetPathInfo | null => {

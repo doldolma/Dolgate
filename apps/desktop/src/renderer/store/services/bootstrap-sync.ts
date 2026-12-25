@@ -81,11 +81,21 @@ export function createBootstrapSyncServices({ api }: SliceDeps) {
     } satisfies Partial<AppState>);
   };
 
+  /**
+   * 화면이 통째로 만들어 저장할 호스트의 지금 기록. 못 받은 것을 먼저 받고 메인에서 읽는다 — 화면의 사본으로 만들면 막 받은
+   * 다른 기기의 수정을 되돌린다.
+   */
+  const readHostForSave = async (hostId: string) => {
+    await api.sync.pullFirst().catch(() => undefined);
+    return (await api.hosts.list()).find((host) => host.id === hostId) ?? null;
+  };
+
   return {
     loadVaultIndex,
     loadTeamAvailability,
     syncOperationalData,
     syncSyncedWorkspaceData,
     refreshHostAndKeychainState,
+    readHostForSave,
   };
 }

@@ -158,6 +158,7 @@ function harness({ editable = true } = {}) {
     vaults,
     activityLogs: { append: vi.fn() },
     queueSync: vi.fn(),
+    pullFirst: vi.fn(async () => undefined),
   };
   registerImportIpcHandlers(ctx as never);
   const call = (channel: string, input: object) => handlers.get(channel)!({}, input);

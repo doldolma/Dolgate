@@ -11,6 +11,7 @@ import { isSshHostRecord } from "@shared";
 import { BrowserWindow, clipboard, ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import type { MainIpcContext, SshHostRecord } from "./context";
+import { handleSave } from "./handle-save";
 import { resolveListedVault } from "./listed-vault";
 import { t } from '../i18n';
 import { logMessage } from "../activity-log-message";
@@ -191,7 +192,8 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     return { ...input, tailnetId };
   };
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.knownHosts.trust,
     async (_event, rawInput: KnownHostTrustInput) => {
       const input = resolveTrustScope(rawInput);
@@ -213,7 +215,8 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.knownHosts.replace,
     async (_event, rawInput: KnownHostTrustInput) => {
       const input = resolveTrustScope(rawInput);
@@ -228,7 +231,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     },
   );
 
-  ipcMain.handle(ipcChannels.knownHosts.remove, async (_event, id: string) => {
+  handleSave(ctx, ipcChannels.knownHosts.remove, async (_event, id: string) => {
     // 그 기록이 든 볼트에서 지운다 — 팀 것은 멤버 모두가 다음 접속에서 다시 확인한다.
     const scope = ctx.vaults.scopeOfKnownHost(id);
     // 지움 기록을 먼저 남기므로 권한부터 본다(고칠 수 없는 팀이면 기록도 남기지 않는다).
@@ -357,11 +360,12 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
 
   // 여러 개를 한 번에 받는다(호스트를 지우며 안 쓰게 된 것, 안 쓰는 것 정리). 하나씩 부르면 지울 때마다 상태 쓰기·동기화·
   // 화면 새로 읽기가 한 바퀴씩 돌고, 그러다 화면이 죽으면 반쯤 지운 채 남았다. 볼트마다 모아 지운다.
-  ipcMain.handle(ipcChannels.keychain.remove, (_event, secretRefs: string[]) =>
+  handleSave(ctx, ipcChannels.keychain.remove, (_event, secretRefs: string[]) =>
     removeSavedCredentials(ctx, Array.isArray(secretRefs) ? secretRefs : []),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.keychain.update,
     async (_event, input: KeychainSecretUpdateInput) => {
       const vault = secretVaultOf(ctx, input.secretRef);
@@ -453,7 +457,8 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.keychain.cloneForHost,
     async (_event, input: KeychainSecretCloneInput) => {
       const host = ctx.vaults.getHost(input.hostId);

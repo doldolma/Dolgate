@@ -54,6 +54,7 @@ export function buildSyncBridge(
   return {
     bootstrap: () => ipcRenderer.invoke(ipcChannels.sync.bootstrap),
     pushDirty: () => ipcRenderer.invoke(ipcChannels.sync.pushDirty),
+    pullFirst: () => ipcRenderer.invoke(ipcChannels.sync.pullFirst),
     status: () => ipcRenderer.invoke(ipcChannels.sync.status),
     exportDecryptedSnapshot: () =>
       ipcRenderer.invoke(ipcChannels.sync.exportDecryptedSnapshot),

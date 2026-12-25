@@ -86,6 +86,7 @@ function createDependencies(): RegisterIpcDependencies {
     authService: {} as any,
     syncService: {
       pushDirty: vi.fn().mockResolvedValue(undefined),
+      pullFirst: vi.fn().mockResolvedValue(undefined),
     } as any,
     termiusImportService: {} as any,
     opensshImportService: {} as any,

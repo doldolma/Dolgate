@@ -50,6 +50,35 @@ describe("createAppStore catalog and settings", () => {
 
   // 여러 개를 지우는 확인 창이 하나씩 지우면, 지울 때마다 메인 왕복·목록 새로 읽기·화면 다시 그리기가 한 바퀴씩
   // 돈다. 호스트 169개에 1분이 걸렸고, 개발 빌드는 다시 그린 기록이 쌓여 렌더러가 메모리 부족으로 죽었다.
+  // 옮기기는 화면이 호스트를 통째로 만들어 저장한다. 화면의 사본으로 만들면 막 받은 다른 기기의 수정이 되돌아간다.
+  it("moves a host to a group on top of what other devices just changed", async () => {
+    const api = createMockApi();
+    const store = createAppStore(api);
+    await store.getState().bootstrap();
+    const shown = store.getState().hosts.find((host) => host.kind === "ssh")!;
+    const received = { ...shown, label: "renamed on another device", port: 2222 };
+    const steps: string[] = [];
+    api.sync.pullFirst = vi.fn(async () => {
+      steps.push("pull");
+    });
+    api.hosts.list = vi.fn(async () => {
+      steps.push("list");
+      return [received];
+    });
+    api.hosts.update = vi.fn(async (_id: string, draft: object) => {
+      steps.push("save");
+      return { ...received, ...draft };
+    }) as never;
+
+    await store.getState().moveHostToGroup(shown.id, "Moved");
+
+    expect(steps.slice(0, 3)).toEqual(["pull", "list", "save"]);
+    expect(api.hosts.update).toHaveBeenCalledWith(
+      shown.id,
+      expect.objectContaining({ label: "renamed on another device", port: 2222, groupName: "Moved" }),
+    );
+  });
+
   it("removes several hosts with one call and reads the lists back once", async () => {
     const api = createMockApi();
     const store = createAppStore(api);

@@ -423,7 +423,28 @@ describe('HostRepository', () => {
     });
   });
 
-  it('refreshes exact AWS profile names and clears invalid profile references', async () => {
+  it('접속하며 본 시각을 적어도 알려진 호스트를 올리지 않는다', async () => {
+    const { KnownHostRepository } = await loadRepositories();
+    const knownHosts = new KnownHostRepository();
+    const trusted = knownHosts.trust({
+      hostId: 'h1',
+      hostLabel: 'box',
+      host: '10.0.0.1',
+      port: 22,
+      algorithm: 'ssh-ed25519',
+      publicKeyBase64: 'AAAATEST',
+      fingerprintSha256: 'SHA256:test',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    knownHosts.touch('10.0.0.1', 22);
+
+    const [seen] = knownHosts.list();
+    expect(seen!.lastSeenAt > trusted.lastSeenAt).toBe(true);
+    expect(seen!.updatedAt).toBe(trusted.updatedAt);
+  });
+
+  it('AWS 프로필 이름은 이 기기에서만 맞추고, 연결은 프로필을 지울 때만 푼다', async () => {
     const { HostRepository } = await loadRepositories();
     const hosts = new HostRepository();
     const createAwsHost = (
@@ -452,28 +473,36 @@ describe('HostRepository', () => {
       awsEcsClusterName: 'test',
     });
 
-    const updated = hosts.refreshAwsProfileNameCaches([
+    const before = new Map(hosts.list().map((host) => [host.id, host.updatedAt]));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    hosts.refreshAwsProfileNameCaches([
       { id: 'profile-current', name: 'renamed-profile' },
       { id: 'profile-replacement', name: 'shared-name' },
     ]);
 
-    expect(updated.map((host) => host.id)).toEqual([
-      'valid-profile',
-      'deleted-profile',
-      'missing-profile-id',
-    ]);
     expect(hosts.getById('valid-profile')).toMatchObject({
       awsProfileId: 'profile-current',
       awsProfileName: 'renamed-profile',
     });
+    // 이 기기에 없는 프로필을 가리키는 연결은 그대로 둔다 — 비우면 그 프로필이 있는 기기의 연결까지 풀린다.
     expect(hosts.getById('deleted-profile')).toMatchObject({
-      awsProfileId: null,
-      awsProfileName: '',
+      awsProfileId: 'profile-deleted',
+      awsProfileName: 'shared-name',
     });
     expect(hosts.getById('missing-profile-id')).toMatchObject({
       awsProfileId: null,
-      awsProfileName: '',
+      awsProfileName: 'shared-name',
     });
+    // 화면에 보일 이름만 맞춘 것이라 올리지 않는다.
+    expect(new Map(hosts.list().map((host) => [host.id, host.updatedAt]))).toEqual(before);
+
+    // 프로필을 지운 기기만 그 프로필을 쓰던 호스트의 연결을 풀고 올린다.
+    hosts.clearAwsProfileRefs('profile-deleted');
+    expect(hosts.getById('deleted-profile')).toMatchObject({ awsProfileId: null, awsProfileName: '' });
+    expect(hosts.getById('deleted-profile')!.updatedAt > before.get('deleted-profile')!).toBe(true);
+    expect(hosts.getById('valid-profile')).toMatchObject({ awsProfileId: 'profile-current' });
+    expect(hosts.getById('missing-profile-id')!.updatedAt).toBe(before.get('missing-profile-id'));
   });
 
   it('공유를 껐다는 결정이 앱을 다시 켜도 살아남는다', async () => {

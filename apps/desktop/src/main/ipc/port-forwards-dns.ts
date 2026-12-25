@@ -26,6 +26,7 @@ import type {
   SftpCompatibleHostRecord,
   SshHostRecord,
 } from "./context";
+import { handleSave } from "./handle-save";
 import { resolveLocalAgentEndpoint } from "./agent-endpoint";
 import {
   collectHopSecretsToPersist,
@@ -611,7 +612,8 @@ export function registerPortForwardAndDnsIpcHandlers(
     async () => ctx.listResolvedDnsOverrides(),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.dnsOverrides.create,
     async (_event, draft: DnsOverrideDraft, vaultId?: string) => {
       const scope = scopeForNewDnsOverride(draft, vaultId);
@@ -641,7 +643,8 @@ export function registerPortForwardAndDnsIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.dnsOverrides.update,
     async (_event, id: string, draft: DnsOverrideDraft) => {
       const scope = ctx.vaults.scopeOfDnsOverride(id);
@@ -739,7 +742,8 @@ export function registerPortForwardAndDnsIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.dnsOverrides.remove,
     async (_event, id: string) => {
       const scope = ctx.vaults.scopeOfDnsOverride(id);
@@ -769,17 +773,20 @@ export function registerPortForwardAndDnsIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.portForwards.create,
     (_event, draft: PortForwardDraft) => actions.create(draft),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.portForwards.update,
     (_event, id: string, draft: PortForwardDraft) => actions.update(id, draft),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.portForwards.remove,
     (_event, id: string) => actions.remove(id),
   );

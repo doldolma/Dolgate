@@ -136,7 +136,7 @@ function pathsReferToSameDroppedItem(left: string, right: string): boolean {
 
 export function createSftpServices(deps: SliceDeps) {
   const { api, get } = deps;
-  const { refreshHostAndKeychainState } = createBootstrapSyncServices(deps);
+  const { refreshHostAndKeychainState, readHostForSave } = createBootstrapSyncServices(deps);
   const { promptForMissingUsername } = createSessionServices(deps);
   const { ensureTrustedHost, recoverFromChangedHostKey } =
     createTrustAuthServices(deps);
@@ -980,6 +980,7 @@ export function createSftpServices(deps: SliceDeps) {
     uploadFilesToHostPath,
     recoverTerminalUploadTransfer,
     refreshHostAndKeychainState,
+    readHostForSave,
     promptForMissingUsername,
     ensureTrustedHost,
     recoverFromChangedHostKey,

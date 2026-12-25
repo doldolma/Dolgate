@@ -547,6 +547,7 @@ describe("호스트 권한 규칙", () => {
     ];
     const context = {
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
       mcpHostRules: { list: () => [{ id: "host:h1" }], set },
       vaults: {
         getHost: (id: string) => hosts.find((h) => h.id === id) ?? null,
@@ -571,32 +572,32 @@ describe("호스트 권한 규칙", () => {
     return { context, set, replaceAll, call };
   }
 
-  it("호스트는 id 로, 그룹은 볼트와 경로로 받아 그 그룹의 id 에 묶는다", () => {
+  it("호스트는 id 로, 그룹은 볼트와 경로로 받아 그 그룹의 id 에 묶는다", async () => {
     const { set, call, context } = withRules();
-    expect(call({ target: "host", hostId: "h1", access: "block" })).toEqual([{ id: "host:h1" }]);
+    expect(await call({ target: "host", hostId: "h1", access: "block" })).toEqual([{ id: "host:h1" }]);
     expect(set).toHaveBeenCalledWith("host", "h1", "block");
-    call({ target: "group", vaultId: "personal", path: " prod ", access: "ask" });
+    await call({ target: "group", vaultId: "personal", path: " prod ", access: "ask" });
     expect(set).toHaveBeenCalledWith("group", "g-prod", "ask");
-    call({ target: "host", hostId: "h1", access: null });
+    await call({ target: "host", hostId: "h1", access: null });
     expect(set).toHaveBeenCalledWith("host", "h1", null);
     expect(context.queueSync).toHaveBeenCalledTimes(3);
     // 모르는 단계·없는 호스트·없는 볼트는 아무것도 하지 않는다.
-    call({ target: "host", hostId: "h1", access: "sometimes" });
-    call({ target: "host", hostId: "gone", access: "block" });
-    call({ target: "group", vaultId: "team-x", path: "prod", access: "block" });
+    await call({ target: "host", hostId: "h1", access: "sometimes" });
+    await call({ target: "host", hostId: "gone", access: "block" });
+    await call({ target: "group", vaultId: "team-x", path: "prod", access: "block" });
     expect(set).toHaveBeenCalledTimes(3);
   });
 
-  it("기록 없이 호스트 경로로만 있는 그룹은 고칠 수 있는 볼트면 기록으로 만들어 id 를 굳힌다", () => {
+  it("기록 없이 호스트 경로로만 있는 그룹은 고칠 수 있는 볼트면 기록으로 만들어 id 를 굳힌다", async () => {
     const editable = withRules();
-    editable.call({ target: "group", vaultId: "personal", path: "lab", access: "block" });
+    await editable.call({ target: "group", vaultId: "personal", path: "lab", access: "block" });
     const id = editable.set.mock.calls[0][1] as string;
     expect(id).toMatch(/^implicit-/);
     expect(editable.replaceAll).toHaveBeenCalledWith(
       expect.arrayContaining([expect.objectContaining({ id, path: "lab" })]),
     );
     const viewer = withRules({ editable: false });
-    viewer.call({ target: "group", vaultId: "personal", path: "lab", access: "block" });
+    await viewer.call({ target: "group", vaultId: "personal", path: "lab", access: "block" });
     expect(viewer.set).toHaveBeenCalledWith("group", id, "block");
     expect(viewer.replaceAll).not.toHaveBeenCalled();
   });

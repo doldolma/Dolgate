@@ -59,6 +59,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
         append: appendActivityLog,
       },
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
     }) as any);
 
     const handler = handlers.get(ipcChannels.dnsOverrides.setStaticActive);
@@ -124,6 +125,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
         append: vi.fn(),
       },
       queueSync: vi.fn(),
+      pullFirst: vi.fn(async () => undefined),
     }) as any);
 
     const handler = handlers.get(ipcChannels.dnsOverrides.setStaticActive);
@@ -426,6 +428,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
           },
           activityLogs: { append: vi.fn() },
           queueSync: vi.fn(),
+          pullFirst: vi.fn(async () => undefined),
         },
         { 'team-1': team },
       );

@@ -55,6 +55,7 @@ function createContext() {
       upsertDeletion: vi.fn(),
     },
     queueSync: vi.fn(),
+    pullFirst: vi.fn(async () => undefined),
     coreManager: {
       testTailnet: vi.fn<
         (

@@ -34,6 +34,7 @@ import {
   resolveCurrentXshellPasswordSecurityContext,
 } from "../xshell-password-decryptor";
 import type { MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 import { personalImportTarget, type ImportedSecret } from "./import-target";
 import { ensureExtension, writeFileAtomically } from "./save-file";
 import { t } from "../i18n";
@@ -182,7 +183,8 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.hostTransfer.commitImport,
     async (event, snapshotId: string) => {
       if (typeof snapshotId !== "string" || !snapshotId) {
@@ -289,7 +291,8 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.termius.importSelection,
     async (_event, input: TermiusImportSelectionInput) => {
       const snapshot = ctx.termiusImportService.getSnapshot(input.snapshotId);
@@ -322,7 +325,8 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.openssh.importSelection,
     async (_event, input: OpenSshImportSelectionInput) => {
       const snapshot = ctx.opensshImportService.getSnapshot(input.snapshotId);
@@ -452,7 +456,8 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.xshell.importSelection,
     async (_event, input: XshellImportSelectionInput) => {
       const snapshot = ctx.xshellImportService.getSnapshot(input.snapshotId);

@@ -182,8 +182,8 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
    * 그대로 쓰는데(기본 추정치일 수 있다) 그 사실이 어디에도 없었다 — 없는 사용자에게 EIC 로
    * 키를 밀면 AWS 는 성공을 주고 sshd 만 거부해서, 실패가 엉뚱한 모습으로 나타난다.
    *
-   * 호스트 레코드는 **지금 값**을 다시 읽는다. preflight 가 이번 접속에서 프로브를 다시 돌려
-   * `awsSshMetadataError` 를 갱신하므로, 핸들러 진입 때의 스냅샷은 이미 낡았을 수 있다.
+   * 호스트 레코드는 **지금 값**을 다시 읽는다. preflight 가 이번 접속에서 찾은 사용자명을 저장하므로, 핸들러 진입 때의
+   * 스냅샷은 이미 낡았을 수 있다. 프로브가 실패했는지는 이 실행의 기억에서 본다(레코드에는 적지 않는다).
    */
   const describeAwsFallback = (
     host: AwsEc2HostRecord,
@@ -192,7 +192,7 @@ export function registerSshIpcHandlers(ctx: MainIpcContext): void {
   ): AwsSessionFallback => {
     const current = ctx.vaults.getHost(host.id);
     const latest = current && isAwsEc2HostRecord(current) ? current : host;
-    const unverified = (latest.awsSshMetadataError ?? "").trim() !== "";
+    const unverified = ctx.awsSshMetadataErrorOf(host.id) !== null;
     const username = (latest.awsSshUsername ?? "").trim();
     return {
       reason,

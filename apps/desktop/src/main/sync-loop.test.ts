@@ -1,21 +1,24 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   applyMergeToSyncOutbox,
   enqueueSyncOutbox,
   mergeRemoteRecords,
   PERSONAL_VAULT,
+  pullBeforeSave,
   removeSentSyncOutbox,
   resetSyncPushBatchBytes,
   SyncRejectedError,
   SyncStopError,
   parseTeamList,
   SyncTooLargeError,
+  type SyncLoop,
+  type SyncLoopTiming,
   type SyncOutboxEntry,
   type SyncRecord,
   type SyncVault,
 } from "@shared";
 
-import { FakeSyncDevice, waitUntil } from "./sync-loop-device.test-support";
+import { FakeSyncDevice, FAST_TIMING, waitUntil } from "./sync-loop-device.test-support";
 import { FakeSyncServer } from "./sync-loop-server.test-support";
 
 /*
@@ -28,11 +31,13 @@ const team = (teamId: string): SyncVault => ({ kind: "team", teamId });
 const mine = (teamId: string): SyncVault => ({ kind: "teamMine", teamId });
 
 const devices: FakeSyncDevice[] = [];
-function device(server: FakeSyncServer, userId: string): FakeSyncDevice {
-  const created = new FakeSyncDevice(server, userId);
+function device(server: FakeSyncServer, userId: string, timing?: Partial<SyncLoopTiming>): FakeSyncDevice {
+  const created = new FakeSyncDevice(server, userId, timing);
   devices.push(created);
   return created;
 }
+/** 쉬면 안 되는 자리에서 쉬면 시험이 시간을 넘기게. 첫 감시는 팀 쪽 상태를 몰라 바로 답이 오므로 그 뒤만 짧게 쉰다. */
+const SLOW_RETRY: Partial<SyncLoopTiming> = { ...FAST_TIMING, retryMs: [20, 30_000], noProgressMs: 30_000 };
 
 async function startAll(...list: FakeSyncDevice[]): Promise<void> {
   for (const item of list) {
@@ -528,6 +533,7 @@ describe("동기화 루프", () => {
     const stale = new FakeSyncDevice(null, "u", undefined, {
       epoch: 1,
       send: async (request) => {
+        await sleep(1);
         const path = request.path.split("?")[0];
         if (path === "/sync" && request.method === "GET") {
           return { status: 200, etag: '"1"', body: { hosts: [] } };
@@ -542,9 +548,225 @@ describe("동기화 루프", () => {
     stale.edit(P, "hosts", "h1", "box");
     stale.loop.start();
     await sleep(500);
-    // 잇달아 세 판 뒤로는 20·40·80… ms 쉰다 — 0.5초에 스무 번을 넘지 않는다(안전장치가 없으면 수천 번).
+    // 헛돈 판마다 50ms 쉰다 — 0.5초에 스무 번을 넘지 않는다(안전장치가 없으면 수천 번).
     expect(posts).toBeGreaterThan(0);
     expect(posts).toBeLessThanOrEqual(20);
+  });
+
+  // 잇달아 세 번 받으면 다음 받기를 1초에서 60초까지 늦추던 때가 있었다. 그동안 옛 내용을 들고 있다가 그 위에 저장해, 다른
+  // 기기에서 막 고친 것을 통째로 되돌렸다(2026-12-24).
+  it("다른 기기가 연달아 고쳐도 받기를 늦추지 않는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u", SLOW_RETRY);
+    const b = device(server, "u", SLOW_RETRY);
+    await startAll(a, b);
+    for (let n = 1; n <= 12; n += 1) {
+      a.edit(P, "hosts", "h", `v${n}`);
+      await waitUntil(() => b.value(P, "hosts", "h") === `v${n}`, `b gets edit ${n} at once`, 1_000);
+    }
+  });
+
+  it("이 기기가 헛깨운 바로 뒤에도 남의 변경은 바로 받는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u", SLOW_RETRY);
+    const b = device(server, "u", { ...SLOW_RETRY, quickAnswerMs: 500 });
+    await startAll(a, b);
+    a.edit(P, "hosts", "h", "v1");
+    await waitUntil(() => b.value(P, "hosts", "h") === "v1", "b gets the first edit");
+    b.loop.wake("localEdit", P);
+    await b.loop.settled();
+    a.edit(P, "hosts", "h", "v2");
+    await waitUntil(() => b.value(P, "hosts", "h") === "v2", "b gets the next edit at once", 1_000);
+  });
+
+  it("'바뀌었다'고만 하고 새로 줄 것이 없는 서버에는 쉬어 가며 묻는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    let asked = 0;
+    const misled = new FakeSyncDevice(null, "u", undefined, {
+      epoch: 1,
+      send: async (request) => {
+        // 실제 왕복처럼 자리를 내준다 — 쉬지 않게 되면 시험이 멈추지 않고 실패하게.
+        await sleep(1);
+        if (request.path.startsWith("/sync/watch")) {
+          return { status: 200, etag: null, body: { revision: 999 } };
+        }
+        asked += 1;
+        return server.handle("u", request);
+      },
+    });
+    devices.push(misled);
+    misled.loop.start();
+    await sleep(500);
+    // 50ms 마다 한 판(팀 목록 한 번, 받기 한 번)이다. 쉬지 않으면 수천 번이 된다.
+    expect(asked).toBeGreaterThan(2);
+    expect(asked).toBeLessThanOrEqual(30);
+  });
+});
+
+/*
+ * 저장은 받고 나서 한다(pull, 저장, push). 기록은 통째로 올리므로, 못 받은 것이 있는 채로 옛 내용 위에 저장하면 다른 기기가
+ * 고친 것을 덮는다.
+ */
+describe("저장하기 전에 받기", () => {
+  it("끊겼다 이어진 순간 저장해도, 먼저 받고 풀려 다른 기기가 고친 것이 남는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u");
+    const b = device(server, "u", SLOW_RETRY);
+    await startAll(a, b);
+    a.edit(P, "hosts", "h", "old");
+    await waitUntil(() => b.value(P, "hosts", "h") === "old", "b has the host");
+    b.offline = true;
+    b.loop.wake("reconnect");
+    await waitUntil(() => b.errors.length > 1, "b loses the server");
+    a.edit(P, "hosts", "h", "new");
+    await waitUntil(() => server.personal("u", "hosts", "h")?.encrypted_payload.includes("new") ?? false, "the edit goes up");
+
+    b.offline = false;
+    // 다시 하기까지 30초가 남았지만 저장은 그것을 기다리지 않는다 — 지금 받는다.
+    await b.loop.catchUp();
+    expect(b.value(P, "hosts", "h")).toBe("new");
+  });
+
+  // 폰은 앱을 열 때마다 루프를 새로 띄우고 '앞으로 왔음'으로 또 깨운다. 겹쳐서 두 번 받으면 여는 순간의 저장이 그만큼 늦는다.
+  it("모두 받는 중에 앞으로 왔다고 깨워도 한 번만 받는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u");
+    a.edit(P, "hosts", "h", "value", { wake: false });
+    a.loop.start();
+    a.loop.wake("foreground");
+    await a.loop.catchUp();
+    expect(server.log.filter((entry) => entry.path === "/teams")).toHaveLength(1);
+    expect(server.personal("u", "hosts", "h")).toBeDefined();
+  });
+
+  // 팀을 만들거나 나간 뒤에 목록을 새로 읽는 길이다. 도는 판이 바뀌기 전 목록을 이미 받았을 수 있다.
+  it("모두 받는 중이라도 '다시 연결'로 깨우면 그 뒤에 다시 받는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u");
+    a.loop.start();
+    a.loop.wake("reconnect");
+    await a.loop.settled();
+    expect(server.log.filter((entry) => entry.path === "/teams")).toHaveLength(2);
+  });
+
+  it("다 받은 상태면 묻지 않고 바로 풀린다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u");
+    await startAll(a);
+    const mark = server.log.length;
+    await a.loop.catchUp();
+    expect(server.log.slice(mark)).toEqual([]);
+  });
+
+  it("서버가 바뀌었다고 알린 뒤에는 받을 때까지 기다린다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u");
+    let release: () => void = () => undefined;
+    let held = false;
+    const slow = new FakeSyncDevice(null, "u", undefined, {
+      epoch: 1,
+      send: async (request) => {
+        if (held && request.path.startsWith("/sync?")) {
+          await new Promise<void>((resolve) => (release = resolve));
+        }
+        return server.handle("u", request);
+      },
+    });
+    devices.push(slow);
+    await startAll(a, slow);
+    held = true;
+    a.edit(P, "hosts", "h", "new");
+    await waitUntil(() => server.log.some((entry) => entry.path === "/sync/watch" && entry.status === 200), "the watch says changed");
+    await sleep(20);
+    let saved = false;
+    const saving = slow.loop.catchUp().then(() => {
+      saved = true;
+    });
+    await sleep(30);
+    expect(saved).toBe(false);
+    held = false;
+    release();
+    await saving;
+    expect(slow.value(P, "hosts", "h")).toBe("new");
+  });
+
+  it("연결이 안 되면 그 판이 실패하는 대로, 멈춘 루프면 바로 풀린다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u", SLOW_RETRY);
+    await startAll(a);
+    a.offline = true;
+    a.loop.wake("reconnect");
+    await waitUntil(() => a.errors.length > 0, "offline");
+    await a.loop.catchUp();
+    a.loop.stop();
+    await a.loop.catchUp();
+  });
+
+  it("감시를 모르는 옛 서버는 물어야 아는 것이라, 저장할 때마다 먼저 받는다", async () => {
+    const server = new FakeSyncServer({ noWatch: true });
+    server.addUser("u");
+    const a = device(server, "u", { ...FAST_TIMING, noWatchPollMs: 30_000 });
+    const b = device(server, "u", { ...FAST_TIMING, noWatchPollMs: 30_000 });
+    await startAll(a, b);
+    a.edit(P, "hosts", "h", "new");
+    await waitUntil(() => server.personal("u", "hosts", "h") !== undefined, "the edit goes up");
+    await b.loop.catchUp();
+    expect(b.value(P, "hosts", "h")).toBe("new");
+  });
+
+  it("다시 이어지면 받고 나서 올린다 — 더 나중에 고친 남의 것을 옛것으로 덮으려 하지 않는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u");
+    const b = device(server, "u");
+    await startAll(a, b);
+    b.offline = true;
+    b.loop.wake("reconnect");
+    await waitUntil(() => b.errors.length > 0, "b is offline");
+    b.edit(P, "hosts", "mine", "offline edit");
+    b.edit(P, "hosts", "both", "earlier");
+    await sleep(5);
+    a.edit(P, "hosts", "both", "later");
+    await waitUntil(() => server.personal("u", "hosts", "both") !== undefined, "a's edit goes up");
+
+    const mark = server.log.length;
+    b.offline = false;
+    b.loop.wake("reconnect");
+    await b.loop.settled();
+    const steps = server.log.slice(mark).filter((entry) => entry.path === "/sync").map((entry) => entry.method);
+    expect(steps.slice(0, 2)).toEqual(["GET", "POST"]);
+    expect(b.value(P, "hosts", "both")).toBe("later");
+    expect(server.personal("u", "hosts", "both")?.encrypted_payload).toContain("later");
+    expect(server.personal("u", "hosts", "mine")?.encrypted_payload).toContain("offline edit");
+  });
+
+  it("답이 없는 서버 때문에 저장이 2초 넘게 멈추지 않는다", async () => {
+    vi.useFakeTimers();
+    try {
+      const stuck = { catchUp: () => new Promise<void>(() => undefined) } as unknown as SyncLoop;
+      let saved = 0;
+      void pullBeforeSave(stuck, Promise.resolve()).then(() => (saved += 1));
+      // 막 띄워 아직 돌지 않는 루프도 같다.
+      void pullBeforeSave(stuck, new Promise(() => undefined)).then(() => (saved += 1));
+      await vi.advanceTimersByTimeAsync(1_900);
+      expect(saved).toBe(0);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(saved).toBe(2);
+      // 받지 못해도 저장은 막지 않는다.
+      await pullBeforeSave(null, Promise.resolve());
+      await pullBeforeSave(stuck, Promise.reject(new Error("could not start")));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

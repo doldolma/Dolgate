@@ -4,6 +4,7 @@ import { ipcChannels } from "../../common/ipc-channels";
 import { t } from "../i18n";
 import { PERSONAL_VAULT_ID } from "../vault-catalog";
 import type { MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 
 /** 스니펫 저장·삭제. 화면(IPC)과 MCP 가 같은 함수를 쓴다. 쓰기는 그 스니펫이 든 볼트로 간다. */
 export function snippetActions(ctx: MainIpcContext) {
@@ -37,17 +38,19 @@ export function registerSnippetsIpcHandlers(ctx: MainIpcContext): void {
   // 목록은 모든 볼트의 스니펫이다 — 화면이 볼트 표로 묶는다.
   ipcMain.handle(ipcChannels.snippets.list, async () => ctx.vaults.listSnippets());
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.snippets.create,
     (_event, draft: SnippetDraft, vaultId?: string) => actions.create(draft, vaultId),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.snippets.update,
     (_event, id: string, draft: SnippetDraft) => actions.update(id, draft),
   );
 
-  ipcMain.handle(ipcChannels.snippets.remove, (_event, id: string) =>
+  handleSave(ctx, ipcChannels.snippets.remove, (_event, id: string) =>
     actions.remove(id),
   );
 }

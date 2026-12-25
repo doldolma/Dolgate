@@ -2,6 +2,7 @@ import {
   createSyncLoop,
   normalizeServerUrl,
   PERSONAL_VAULT,
+  pullBeforeSave,
   SYNC_DATA_FLOOR_HEADER,
   type ServerInfoRead,
   type SyncHttpRequest,
@@ -83,6 +84,8 @@ export interface MobileSync {
   /** 루프를 멈춘다(뒤로 감·로그아웃·잠금). 담아 둔 것은 그대로다. */
   stop(): void;
   wake(reason: SyncWakeReason, vault?: SyncVault): void;
+  /** 저장하기 전에 부른다 — 못 받은 것이 있으면 먼저 받는다(길어야 2초). 다 받은 상태거나 맞출 수 없으면 바로 풀린다. */
+  pullFirst(): Promise<void>;
   /** 로컬에서 개인 볼트를 고쳤다. */
   pushPersonal(): void;
   /** 지금 판을 마칠 때까지(실패하면 다시 하기를 기다리기 전까지) 기다린다. 루프가 없으면 바로 풀린다. */
@@ -260,6 +263,10 @@ export function createMobileSync(deps: MobileSyncDeps): MobileSync {
       // 올 때까지 남는다. 새로 띄운 루프는 첫 판에 모든 볼트를 맞춘다.
       ensure();
       loop?.wake(reason, vault);
+    },
+    pullFirst() {
+      ensure();
+      return pullBeforeSave(loop, starting);
     },
     pushPersonal() {
       ensure();

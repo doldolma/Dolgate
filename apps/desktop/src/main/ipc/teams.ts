@@ -19,6 +19,7 @@ import { getTeamInviteInbox } from "../team-invite-inbox";
 import type { TeamHostCredentials } from "../team-member-prefs";
 import { VaultCopyService } from "../vault-copy-service";
 import type { MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 import { clearRuntimeSecretCache } from "./coordinators/secret-coordinator";
 
 /**
@@ -80,13 +81,14 @@ export function registerTeamsIpcHandlers(ctx: MainIpcContext): void {
   ipcMain.handle(ipcChannels.teams.previewCopy, async (_event, request: VaultCopyRequest) =>
     vaultCopies.preview(request),
   );
-  ipcMain.handle(ipcChannels.teams.copy, async (_event, request: VaultCopyRequest) => vaultCopies.copy(request));
+  handleSave(ctx, ipcChannels.teams.copy, async (_event, request: VaultCopyRequest) => vaultCopies.copy(request));
 
   // 팀 호스트에 쓰는 내 자격 증명(멤버 개인 칸). 비밀값은 화면으로 돌려주지 않는다.
   ipcMain.handle(ipcChannels.teams.getMyCredentials, async (_event, hostId: string) =>
     summarizeMyCredentials(ctx.vaults.getMyHostCredentials(hostId)),
   );
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.teams.setMyCredentials,
     async (_event, hostId: string, credentials: MyHostCredentialsInput) => {
       ctx.vaults.setMyHostCredentials(
@@ -100,7 +102,7 @@ export function registerTeamsIpcHandlers(ctx: MainIpcContext): void {
       return summarizeMyCredentials(ctx.vaults.getMyHostCredentials(hostId));
     },
   );
-  ipcMain.handle(ipcChannels.teams.clearMyCredentials, async (_event, hostId: string) => {
+  handleSave(ctx, ipcChannels.teams.clearMyCredentials, async (_event, hostId: string) => {
     ctx.vaults.setMyHostCredentials(hostId, null);
     // 지웠는데 이 실행 동안 붙은 값으로 계속 붙으면 지운 것이 아니다 — 다음 접속은 다시 묻는다.
     clearRuntimeSecretCache(hostId);

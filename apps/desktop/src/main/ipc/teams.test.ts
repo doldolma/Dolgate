@@ -128,7 +128,7 @@ describe("teams IPC", () => {
     const vaults = { name: "catalog" };
     const append = vi.fn();
     const queueSync = vi.fn();
-    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append }, queueSync } as never);
+    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append }, queueSync, pullFirst: async () => undefined } as never);
     const request = {
       sourceVaultId: "personal",
       targetVaultId: "t1",
@@ -165,7 +165,7 @@ describe("teams IPC", () => {
     };
     const append = vi.fn();
     const queueSync = vi.fn();
-    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append }, queueSync } as never);
+    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append }, queueSync, pullFirst: async () => undefined } as never);
     const call = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)?.({}, ...args);
 
     await expect(call(ipcChannels.teams.getMyCredentials, "team-host")).resolves.toBeNull();
@@ -221,8 +221,8 @@ describe("teams IPC", () => {
         }),
         setHostLoginUsername: vi.fn(),
       };
-      const secrets = createSecretCoordinator({ vaults, queueSync: vi.fn(), activityLogs: { append: vi.fn() } } as never);
-      registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append: vi.fn() }, queueSync: vi.fn() } as never);
+      const secrets = createSecretCoordinator({ vaults, queueSync: vi.fn(), pullFirst: async () => undefined, activityLogs: { append: vi.fn() } } as never);
+      registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append: vi.fn() }, queueSync: vi.fn(), pullFirst: async () => undefined } as never);
       const call = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)?.({}, ...args);
       const passwordToConnectWith = async () => (await secrets.resolveSshAuth(teamHost)).secrets.password;
       return { secrets, call, passwordToConnectWith };
@@ -260,7 +260,7 @@ describe("teams IPC", () => {
         stored = credentials;
       }),
     };
-    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append: vi.fn() }, queueSync: vi.fn() } as never);
+    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append: vi.fn() }, queueSync: vi.fn(), pullFirst: async () => undefined } as never);
     const call = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)?.({}, ...args);
 
     // 이름만 고쳐도 비밀번호는 남는다 — 화면은 비밀값을 모른다.

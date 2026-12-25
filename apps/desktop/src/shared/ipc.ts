@@ -1774,6 +1774,8 @@ export interface DesktopApi {
      * 서버가 대기를 모르면 30초마다 'changed' 가 온다(live: false).
      */
     pushDirty: () => Promise<SyncStatus>;
+    /** 저장할 내용을 화면이 통째로 만들기 전에 — 못 받은 것을 받는다(길어야 2초). */
+    pullFirst: () => Promise<void>;
     status: () => Promise<SyncStatus>;
     exportDecryptedSnapshot: () => Promise<SyncPayloadV2>;
   };

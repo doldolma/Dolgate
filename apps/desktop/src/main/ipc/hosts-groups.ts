@@ -20,6 +20,7 @@ import { randomUUID } from "node:crypto";
 import { ipcMain, type WebContents } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import type { MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 import type { ChangeNotes } from "../database";
 import { t } from '../i18n';
 import { PERSONAL_VAULT_ID } from "../vault-catalog";
@@ -426,23 +427,26 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
   const actions = hostGroupActions(ctx);
   ipcMain.handle(ipcChannels.hosts.list, async () => ctx.vaults.listHosts());
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.hosts.create,
     (event, draft: HostDraft, secrets?: HostSecretInput, vaultId?: string | null) =>
       actions.createHost(draft, secrets, vaultId, event?.sender),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.hosts.update,
     (event, id: string, draft: HostDraft, secrets?: HostSecretInput) =>
       actions.updateHost(id, draft, secrets, event?.sender),
   );
 
-  ipcMain.handle(ipcChannels.hosts.remove, async (event, ids: string[]) => {
+  handleSave(ctx, ipcChannels.hosts.remove, async (event, ids: string[]) => {
     actions.removeHosts(Array.isArray(ids) ? ids : [], event?.sender);
   });
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.hosts.setFavorite,
     async (event, id: string, favorite: boolean) => {
       const record = ctx.vaults.setHostFavorite(id, favorite);
@@ -452,7 +456,8 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.hosts.setLoginUsername,
     async (event, id: string, username: string) => {
       const record = ctx.vaults.setHostLoginUsername(id, username);
@@ -462,7 +467,8 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.hosts.setTerminalTheme,
     async (event, id: string, terminalThemeId: TerminalThemeId | null) => {
       const record = ctx.vaults.setHostTerminalTheme(id, terminalThemeId);
@@ -472,7 +478,8 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.hosts.setDetectedOs,
     async (event, id: string, detectedOs: HostDetectedOs | null) => {
       const record = ctx.vaults.setHostDetectedOs(id, detectedOs);
@@ -495,11 +502,12 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
         : { ...(edited ?? { text: "" }), agentEdit: input.agentEdit };
     };
 
-  ipcMain.handle(ipcChannels.hosts.saveNotes, async (event, id: string, input: NotesInput) =>
+  handleSave(ctx, ipcChannels.hosts.saveNotes, async (event, id: string, input: NotesInput) =>
     actions.updateHostNotes(id, notesFromUser(input), event?.sender),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.groups.saveNotes,
     async (event, path: string, input: NotesInput, vaultId?: string | null) =>
       actions.updateGroupNotes(path, notesFromUser(input), vaultId, event?.sender),
@@ -509,13 +517,15 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
 
   const groupVault = actions.groupVault;
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.groups.create,
     (event, name: string, parentPath?: string | null, vaultId?: string | null) =>
       actions.createGroup(name, parentPath, vaultId, event?.sender),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.groups.remove,
     async (event, path: string, mode: GroupRemoveMode, vaultId?: string | null) => {
       const result = actions.removeGroup(path, mode, vaultId, event?.sender);
@@ -527,13 +537,15 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.groups.move,
     (event, path: string, targetParentPath: string | null, vaultId?: string | null) =>
       actions.moveGroup(path, targetParentPath, vaultId, event?.sender),
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.groups.setOrder,
     async (event, assignments: Array<{ id: string; sortRank: number }>, vaultId?: string | null) => {
       // 삭제가 아니므로 outbox 툼스톤은 없다 — create/move/rename 과 같이 queueSync 가
@@ -545,7 +557,8 @@ export function registerHostsGroupsIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.groups.rename,
     (event, path: string, name: string, vaultId?: string | null) =>
       actions.renameGroup(path, name, vaultId, event?.sender),

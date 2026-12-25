@@ -52,6 +52,7 @@ function createCoordinator(
       }),
     },
     queueSync: vi.fn(),
+    pullFirst: vi.fn(async () => undefined),
     emitSftpConnectionProgress: vi.fn(),
     isLocalOnly: () => false,
     ...overrides,
@@ -137,13 +138,7 @@ describe("AWS SFTP coordinator", () => {
       awsSshUsername: "ubuntu",
     });
 
-    expect(deps.hosts.update).toHaveBeenCalledWith(
-      "host-1",
-      expect.objectContaining({
-        awsSsmServerProxyEnabled: true,
-        awsSshMetadataStatus: "loading",
-      }),
-    );
+    expect(deps.hosts.update).toHaveBeenCalledOnce();
     expect(deps.hosts.update).toHaveBeenCalledWith(
       "host-1",
       expect.objectContaining({
@@ -151,6 +146,72 @@ describe("AWS SFTP coordinator", () => {
         awsSshMetadataStatus: "ready",
         awsSshUsername: "ubuntu",
       }),
+    );
+  });
+
+  // 붙을 때마다 도는 자동 저장이다. 묻는 데 몇 초가 걸려서, 묻기 전에 읽은 사본을 통째로 쓰면 그사이 고친 것이 되돌아간다.
+  it("puts only what AWS answered on the record as it is now, not on the copy it started from", async () => {
+    const { deps, coordinator, host } = createCoordinator({}, { awsPrivateIp: null, awsSshUsername: null });
+    let current = { ...host };
+    deps.hosts.getById.mockImplementation(() => current);
+    deps.hosts.update.mockImplementation((_id: string, draft: object) => (current = { ...current, ...draft }));
+    deps.awsService.describeEc2Instance.mockImplementation(async () => {
+      current = { ...current, label: "renamed on another device" };
+      return { availabilityZone: "ap-northeast-2a", name: "prod", platform: "linux", privateIp: "10.0.0.99", state: "running" };
+    });
+    deps.awsService.loadHostSshMetadata.mockImplementation(async () => {
+      current = { ...current, tags: ["edited meanwhile"] };
+      return { recommendedUsername: "ubuntu", sshPort: 2222 };
+    });
+
+    await expect(
+      coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true }),
+    ).resolves.toMatchObject({ awsPrivateIp: "10.0.0.99", awsSshUsername: "ubuntu", awsSshPort: 2222 });
+
+    expect(current).toMatchObject({
+      label: "renamed on another device",
+      tags: ["edited meanwhile"],
+      awsPrivateIp: "10.0.0.99",
+      awsSshUsername: "ubuntu",
+      awsSshPort: 2222,
+    });
+    expect(deps.pullFirst.mock.invocationCallOrder[0]).toBeLessThan(deps.hosts.update.mock.invocationCallOrder[0]);
+  });
+
+  // 확인하지 못한 것은 이 기기의 이번 일이다 — 적어 두면 그 기록이 다른 기기까지 올라간다.
+  it("tells this connection why the SSH check failed without saving it", async () => {
+    const { deps, coordinator, host } = createCoordinator();
+    deps.awsService.loadHostSshMetadata.mockRejectedValue(new Error("not authorized to perform: ssm:SendCommand"));
+    expect(coordinator.sshMetadataErrorOf("host-1")).toBeNull();
+
+    await expect(
+      coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true }),
+    ).resolves.toMatchObject({
+      awsSshUsername: "ubuntu",
+      awsSshMetadataStatus: "error",
+      awsSshMetadataError: "not authorized to perform: ssm:SendCommand",
+    });
+    expect(deps.hosts.update).not.toHaveBeenCalled();
+    expect(deps.queueSync).not.toHaveBeenCalled();
+    expect(coordinator.sshMetadataErrorOf("host-1")).toBe("not authorized to perform: ssm:SendCommand");
+
+    deps.awsService.loadHostSshMetadata.mockResolvedValue({ recommendedUsername: "ubuntu", sshPort: 22 });
+    await coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true });
+    expect(coordinator.sshMetadataErrorOf("host-1")).toBeNull();
+  });
+
+  it("saves the port it found and explains when no username could be found", async () => {
+    const { deps, coordinator, host } = createCoordinator({}, { awsSshUsername: null, awsSshMetadataStatus: "idle" });
+    deps.awsService.loadHostSshMetadata.mockResolvedValue({ recommendedUsername: null, sshPort: 2222 });
+
+    const result = await coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true });
+
+    expect(result).toMatchObject({ awsSshPort: 2222, awsSshMetadataStatus: "error" });
+    expect(result.awsSshMetadataError).toBeTruthy();
+    expect(deps.hosts.update).toHaveBeenCalledOnce();
+    expect(deps.hosts.update).toHaveBeenCalledWith(
+      "host-1",
+      expect.objectContaining({ awsSshPort: 2222, awsSshMetadataStatus: "idle", awsSshMetadataError: null }),
     );
   });
 

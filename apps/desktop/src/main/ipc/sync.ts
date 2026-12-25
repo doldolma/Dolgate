@@ -37,6 +37,7 @@ export function registerSyncIpcHandlers(ctx: MainIpcContext): void {
     }
   });
 
+  ipcMain.handle(ipcChannels.sync.pullFirst, () => ctx.pullFirst());
   ipcMain.handle(ipcChannels.sync.status, async () => ctx.syncService.getState());
   ipcMain.handle(ipcChannels.sync.exportDecryptedSnapshot, async () =>
     ctx.syncService.exportDecryptedSnapshot(),

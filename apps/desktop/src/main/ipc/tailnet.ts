@@ -10,6 +10,7 @@ import { ipcChannels } from "../../common/ipc-channels";
 import { t } from "../i18n";
 import { PERSONAL_VAULT_ID, type VaultScope } from "../vault-catalog";
 import type { MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 import { resolveListedVault } from "./listed-vault";
 
 /**
@@ -143,7 +144,8 @@ export function registerTailnetIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.tailnet.save,
     async (_event, input: TailnetSaveInput): Promise<TailnetRecord> => {
       // 팀 것도 키는 그 볼트에 둔다. 팀에 올리지 않는 것은 팀 동기화가 한다.
@@ -162,7 +164,8 @@ export function registerTailnetIpcHandlers(ctx: MainIpcContext): void {
     },
   );
 
-  ipcMain.handle(
+  handleSave(
+    ctx,
     ipcChannels.tailnet.remove,
     async (_event, id: string): Promise<void> => {
       // 설정을 지우기 전에 노드부터 정리한다. 순서가 반대면 컨트롤 플레인에 노드가 남는데

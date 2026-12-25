@@ -243,9 +243,11 @@ export function TailnetSettingsPanel() {
     setRecords(await listTailnets());
   }, []);
 
+  // 동기화로 받은 것도 바로 보인다 — 받을 때마다 스토어의 호스트 목록이 새로 온다. 옛 목록을 들고 있으면 여기서 저장하는
+  // 것이 다른 기기에서 바꾼 이름을 되돌린다.
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+  }, [refresh, hosts]);
 
   // 화면이 열려 있는 동안 실제로 무엇이 붙어 있는지 계속 읽어 온다.
   //
@@ -260,22 +262,14 @@ export function TailnetSettingsPanel() {
    * tailnet 이름·계정을 기록하기 전에 저장된 설정에는 이 값이 없다. 붙어 봐야 알 수 있는
    * 값이라 저장 시점에 소급할 수 없고, 그래서 붙었을 때 채운다.
    *
-   * 이미 다른 tailnet 이름이 적혀 있으면 덮어쓰지 않는다 — 그건 다른 계정으로 로그인했다는
-   * 뜻이고, 조용히 갱신해 버리면 경고할 근거가 사라진다.
+   * 이미 적혀 있으면 손대지 않는다. tailnet 이름이 다르면 다른 계정으로 로그인했다는 뜻이고, 조용히 갱신해 버리면
+   * 경고할 근거가 사라진다. 계정은 기기마다 다를 수 있어서, 다를 때마다 저장하면 기기들이 서로 제 것으로 덮어쓴다 —
+   * 붙어 있는 동안은 카드가 지금 계정을 보인다.
    */
   useEffect(() => {
     const stale = allRecords.filter((record) => {
       const status = statusById[record.id];
-      if (status?.state !== 'running' || !status.tailnetName) {
-        return false;
-      }
-      if (!record.tailnetName) {
-        return true;
-      }
-      return (
-        record.tailnetName === status.tailnetName &&
-        record.loginName !== status.loginName
-      );
+      return status?.state === 'running' && Boolean(status.tailnetName) && !record.tailnetName;
     });
     if (stale.length === 0) {
       return;

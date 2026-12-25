@@ -161,6 +161,7 @@ export function createSecretCoordinator(deps: {
   >;
   activityLogs: ActivityLogRepository;
   queueSync: () => void;
+  pullFirst: () => Promise<void>;
   inspectCertificate: (certificateText: string) => Promise<SshCertificateInfo>;
 }): SecretCoordinator {
   const {
@@ -170,6 +171,7 @@ export function createSecretCoordinator(deps: {
     vaults,
     activityLogs,
     queueSync,
+    pullFirst,
     inspectCertificate,
   } = deps;
 
@@ -429,16 +431,20 @@ export function createSecretCoordinator(deps: {
     secrets: HostSecretInput,
     typedUsername?: string | null,
   ): Promise<string | null> => {
-    // 사용자 이름을 먼저 둔다(기다리는 것 없이) — 화면은 "붙었다"를 받자마자 호스트 목록을 다시 읽는다.
+    const hasSecret = hasSecretValue(secrets);
+    if (hasSecret) {
+      // 붙은 값만 이 실행 동안 재연결에 다시 쓴다(위 resolveRuntimeSshSecrets).
+      writeRuntimeSecretCache(hostId, { password: secrets.password, passphrase: secrets.passphrase });
+    }
+    await pullFirst();
+    // 사용자 이름을 먼저 둔다 — 화면은 "붙었다"를 받자마자 호스트 목록을 다시 읽는다.
     if (typedUsername?.trim()) {
       vaults.setHostLoginUsername(hostId, typedUsername);
       queueSync();
     }
-    if (!hasSecretValue(secrets)) {
+    if (!hasSecret) {
       return null;
     }
-    // 붙은 값만 이 실행 동안 재연결에 다시 쓴다(위 resolveRuntimeSshSecrets).
-    writeRuntimeSecretCache(hostId, { password: secrets.password, passphrase: secrets.passphrase });
 
     // 팀 호스트에서 요청 창에 넣은 값은 내 자격 증명(멤버 개인 칸)에 둔다. 팀 호스트의 비밀값은 팀 모두의
     // 것이라 건드리지 않는다.

@@ -34,7 +34,7 @@ function vault(ids: string[]) {
 function setup() {
   const personal = vault(["snip-p"]);
   const team = { ...vault(["snip-t"]), memberPrefs: { read: () => ({ hosts: new Map(), workspaces: new Map() }) } };
-  const ctx = withVaults({ ...personal, queueSync: vi.fn() }, { "team-1": team });
+  const ctx = withVaults({ ...personal, queueSync: vi.fn(), pullFirst: async () => undefined }, { "team-1": team });
   registerSnippetsIpcHandlers(ctx as never);
   const call = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)?.({}, ...args);
   return { personal, team, ctx, call };

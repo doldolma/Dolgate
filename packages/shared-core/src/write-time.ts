@@ -15,3 +15,24 @@ export function writeTimeAfter(candidate: string, last: string | null | undefine
   const candidateMs = Date.parse(candidate);
   return Number.isFinite(candidateMs) && candidateMs > lastMs ? candidate : new Date(lastMs + 1).toISOString();
 }
+
+/**
+ * 시각(updatedAt)을 빼고 내용이 같은가. 없는 칸·null·빈 목록은 같다 — 옛 버전이 만든 레코드에는 뒤에 생긴 칸이 없다.
+ *
+ * 내용이 그대로인 저장은 시각도 그대로 둔다. 시각이 뒤로 가면 바뀐 것이 없는데도 올라가고, 그사이 다른 기기가 고친 것을 이긴다.
+ */
+export function sameRecordContent(left: object, right: object): boolean {
+  return contentOf(left) === contentOf(right);
+}
+
+function contentOf(record: object): string {
+  return JSON.stringify({ ...record, updatedAt: undefined }, (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return value;
+    }
+    const filled = Object.entries(value).filter(
+      ([, item]) => item !== null && item !== undefined && !(Array.isArray(item) && item.length === 0),
+    );
+    return Object.fromEntries(filled.sort(([a], [b]) => (a < b ? -1 : 1)));
+  });
+}

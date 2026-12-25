@@ -175,6 +175,8 @@ export interface MainIpcContext {
   localFiles: LocalFileService;
   portForwardLifecycleLogger: PortForwardLifecycleLogger;
   queueSync: () => void;
+  /** 저장하기 전에 못 받은 것을 받는다(길어야 2초). 다 받은 상태면 바로 풀린다. 저장 창구는 handleSave 가 부른다. */
+  pullFirst: () => Promise<void>;
   getInitialBootstrapSnapshot: (
     ownerWebContentsId?: number,
   ) => Promise<DesktopBootstrapSnapshot>;
@@ -375,6 +377,8 @@ export interface MainIpcContext {
   loadAwsHostSshMetadataRecord: (
     host: AwsEc2HostRecord,
   ) => Promise<AwsEc2HostRecord>;
+  /** 이번 실행에서 마지막으로 그 EC2 호스트의 SSH 설정을 확인하지 못한 이유. 확인했거나 해 본 적 없으면 null. */
+  awsSshMetadataErrorOf: (hostId: string) => string | null;
   normalizeEcsExecPermissionError: (error: unknown) => Error;
   createEphemeralAwsSftpKeyPair: () => {
     privateKeyPem: string;

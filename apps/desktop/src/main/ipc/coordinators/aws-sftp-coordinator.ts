@@ -75,6 +75,8 @@ export interface AwsSftpCoordinator {
     hostId: string,
   ) => AwsEc2HostRecord | null;
   loadHostSshMetadataRecord: (host: AwsEc2HostRecord) => Promise<AwsEc2HostRecord>;
+  /** 이번 실행에서 마지막으로 SSH 설정을 확인하지 못한 이유. 확인했거나 해 본 적 없으면 null. */
+  sshMetadataErrorOf: (hostId: string) => string | null;
   normalizeEcsExecPermissionError: (error: unknown) => Error;
   createEphemeralAwsSftpKeyPair: () => {
     privateKeyPem: string;
@@ -97,6 +99,7 @@ export function createAwsSftpCoordinator(deps: {
   vaults: VaultCatalog;
   awsService: AwsService;
   queueSync: () => void;
+  pullFirst: () => Promise<void>;
   emitSftpConnectionProgress: AwsConnectionProgressEmitter;
   /** 계정 없이 쓰는 중인지 보기 위한 것. 서버 프록시 경로는 계정이 있어야 열린다. */
   isLocalOnly: () => boolean;
@@ -106,9 +109,12 @@ export function createAwsSftpCoordinator(deps: {
     vaults,
     awsService,
     queueSync,
+    pullFirst,
     emitSftpConnectionProgress,
     isLocalOnly,
   } = deps;
+  /** SSH 설정을 확인하지 못한 호스트와 그 이유. 이 기기의 이번 일이라 레코드에 적지 않는다(다른 기기까지 올라간다). */
+  const sshMetadataErrors = new Map<string, string>();
   const awsSftpPreflightByEndpointId = new Map<
     string,
     AwsSftpPreflightCacheEntry
@@ -307,6 +313,29 @@ export function createAwsSftpCoordinator(deps: {
     return input.error instanceof Fault ? input.error : formatted;
   };
 
+  /**
+   * AWS 에서 찾은 값만 지금 레코드에 얹어 저장한다. 묻는 데 몇 초가 걸리므로, 묻기 전에 읽은 사본을 통째로 쓰면 그사이 고친
+   * 것(이 기기든 다른 기기든)을 덮는다.
+   */
+  const saveFound = async (
+    hostId: string,
+    found: (latest: AwsEc2HostRecord) => Partial<Extract<HostDraft, { kind: "aws-ec2" }>>,
+  ): Promise<AwsEc2HostRecord> => {
+    await pullFirst();
+    const latest = requireLatestHost(hostId);
+    const saved = vaults.updateHost(hostId, toAwsHostDraft(latest, found(latest)));
+    queueSync();
+    return saved as AwsEc2HostRecord;
+  };
+
+  const requireLatestHost = (hostId: string): AwsEc2HostRecord => {
+    const latest = vaults.getHost(hostId);
+    if (!latest || !isAwsEc2HostRecord(latest)) {
+      throw new Error("Host not found");
+    }
+    return latest;
+  };
+
   const hydrateHostForSftp = async (
     host: AwsEc2HostRecord,
   ): Promise<AwsEc2HostRecord> => {
@@ -331,46 +360,27 @@ export function createAwsSftpCoordinator(deps: {
       return host;
     }
 
-    const nextHost = vaults.updateHost(
-      host.id,
-      toAwsHostDraft(host, {
-        awsAvailabilityZone:
-          summary.availabilityZone ?? host.awsAvailabilityZone ?? null,
-        awsInstanceName:
-          summary.name || host.awsInstanceName || host.awsInstanceId,
-        awsPlatform: summary.platform ?? host.awsPlatform ?? null,
-        awsPrivateIp: summary.privateIp ?? host.awsPrivateIp ?? null,
-        awsState: summary.state ?? host.awsState ?? null,
-      }),
-    );
-    queueSync();
-    return nextHost as AwsEc2HostRecord;
+    return saveFound(host.id, (latest) => ({
+      awsAvailabilityZone:
+        summary.availabilityZone ?? latest.awsAvailabilityZone ?? null,
+      awsInstanceName:
+        summary.name || latest.awsInstanceName || latest.awsInstanceId,
+      awsPlatform: summary.platform ?? latest.awsPlatform ?? null,
+      awsPrivateIp: summary.privateIp ?? latest.awsPrivateIp ?? null,
+      awsState: summary.state ?? latest.awsState ?? null,
+    }));
   };
 
-  const shouldLoadAwsHostSshMetadata = (host: AwsEc2HostRecord): boolean =>
-    !host.awsSshUsername?.trim() ||
-    !Number.isInteger(host.awsSshPort) ||
-    (host.awsSshPort ?? 0) < 1 ||
-    (host.awsSshPort ?? 0) > 65535 ||
-    host.awsSshMetadataStatus === "loading" ||
-    host.awsSshMetadataStatus === "idle";
-
+  // 찾은 값만 저장한다. 확인하지 못한 것은 이번 연결에만 알린다(돌려주는 레코드와 sshMetadataErrorOf).
   const loadHostSshMetadataRecord = async (
     host: AwsEc2HostRecord,
   ): Promise<AwsEc2HostRecord> => {
-    const currentHost = shouldLoadAwsHostSshMetadata(host)
-      ? (vaults.updateHost(
-          host.id,
-          toAwsHostDraft(host, {
-            awsSshMetadataStatus: "loading",
-            awsSshMetadataError: null,
-          }),
-        ) as AwsEc2HostRecord)
-      : host;
-    queueSync();
-
+    const failed = (latest: AwsEc2HostRecord, message: string): AwsEc2HostRecord => {
+      sshMetadataErrors.set(host.id, message);
+      return { ...latest, awsSshMetadataStatus: "error", awsSshMetadataError: message };
+    };
     try {
-      const hydratedHost = await hydrateHostForSftp(currentHost);
+      const hydratedHost = await hydrateHostForSftp(host);
       const metadata = await awsService.loadHostSshMetadata({
         profileName: awsService.requireManagedProfileName(
           hydratedHost.awsProfileId,
@@ -379,42 +389,30 @@ export function createAwsSftpCoordinator(deps: {
         region: hydratedHost.awsRegion,
         instanceId: hydratedHost.awsInstanceId,
       });
-      const nextUsername =
-        metadata.recommendedUsername?.trim() ||
-        hydratedHost.awsSshUsername?.trim() ||
-        null;
-      const nextStatus = nextUsername ? "ready" : "error";
-      const nextError = nextUsername
-        ? null
-        : t("aws.ssh.noUserCandidates");
-      const nextHost = vaults.updateHost(
-        hydratedHost.id,
-        toAwsHostDraft(hydratedHost, {
-          awsSshUsername: nextUsername,
+      const saved = await saveFound(host.id, (latest) => {
+        const username =
+          metadata.recommendedUsername?.trim() || latest.awsSshUsername?.trim();
+        return {
           awsSshPort: metadata.sshPort,
-          awsSshMetadataStatus: nextStatus,
-          awsSshMetadataError: nextError,
-        }),
-      ) as AwsEc2HostRecord;
-      queueSync();
-      return nextHost;
-    } catch (error) {
-      const latestHost = vaults.getHost(host.id);
-      if (!latestHost || !isAwsEc2HostRecord(latestHost)) {
-        throw new Error("Host not found");
+          ...(username
+            ? {
+                awsSshUsername: username,
+                awsSshMetadataStatus: "ready",
+                awsSshMetadataError: null,
+              }
+            : {}),
+        };
+      });
+      if (!saved.awsSshUsername?.trim()) {
+        return failed(saved, t("aws.ssh.noUserCandidates"));
       }
-      const nextHost = vaults.updateHost(
-        latestHost.id,
-        toAwsHostDraft(latestHost, {
-          awsSshMetadataStatus: "error",
-          awsSshMetadataError:
-            error instanceof Error
-              ? error.message
-              : t("aws.ssh.configCheckFailed"),
-        }),
-      ) as AwsEc2HostRecord;
-      queueSync();
-      return nextHost;
+      sshMetadataErrors.delete(host.id);
+      return saved;
+    } catch (error) {
+      return failed(
+        requireLatestHost(host.id),
+        error instanceof Error ? error.message : t("aws.ssh.configCheckFailed"),
+      );
     }
   };
 
@@ -577,8 +575,7 @@ export function createAwsSftpCoordinator(deps: {
 
       // 지원하지 않는 플랫폼은 SSH 설정을 읽기 전에 걸러낸다. 아래 metadata 로드는
       // AWS-RunShellScript(Linux 전용)를 보내므로 Windows 에서는 "unsupported platform type"
-      // 으로 실패하는데, 그 실패가 호스트 레코드의 awsSshMetadataError 에 그대로 저장돼
-      // 편집 화면에 남는다 — 되지도 않는 호출을 하고 그 흔적까지 남길 이유가 없다.
+      // 으로 실패한다 — 되지도 않는 호출을 할 이유가 없다.
       // (platform 은 위 hydrateHostForSftp 가 이미 채워 놨다.)
       const disabledReason = getAwsEc2SftpDisabledMessage(refreshedHost);
       if (disabledReason) {
@@ -615,6 +612,7 @@ export function createAwsSftpCoordinator(deps: {
     clearPreflight,
     consumePreflight,
     loadHostSshMetadataRecord,
+    sshMetadataErrorOf: (hostId) => sshMetadataErrors.get(hostId) ?? null,
     normalizeEcsExecPermissionError,
     createEphemeralAwsSftpKeyPair,
     reserveLoopbackPort,

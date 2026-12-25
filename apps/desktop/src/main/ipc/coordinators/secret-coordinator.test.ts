@@ -18,6 +18,7 @@ function createCoordinator(overrides: Record<string, unknown> = {}) {
       append: vi.fn(),
     },
     queueSync: vi.fn(),
+    pullFirst: vi.fn(async () => undefined),
     inspectCertificate: vi.fn().mockResolvedValue({ status: "valid" }),
     ...overrides,
   } as any;

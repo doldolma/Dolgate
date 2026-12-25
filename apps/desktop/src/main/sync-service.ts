@@ -27,6 +27,7 @@ import type {
 } from "@shared";
 import {
   createSyncLoop,
+  pullBeforeSave,
   deriveSyncOutbox,
   firstLiveSyncRecord,
   isKnownHostKind,
@@ -71,7 +72,7 @@ import {
 } from './database';
 import { encodeSecretForStorage, SecretStore } from './secret-store';
 import { AuthService, type AuthSyncContext } from './auth-service';
-import { getDesktopStateStorage, normalizePersonalHistorySettings } from './state-storage';
+import { GLOBAL_THEME_NEVER_PICKED, getDesktopStateStorage, normalizePersonalHistorySettings } from './state-storage';
 import { forgetMcpHostRules, notifyMcpHostRulesChanged } from './mcp-host-rules';
 import { createDesktopServerInfoReader } from './server-info';
 import { isDeveloperModeOn } from './developer-mode';
@@ -611,6 +612,11 @@ export class SyncService {
     return this.state;
   }
 
+  /** 저장하기 전에 부른다 — 못 받은 것이 있으면 먼저 받는다(길어야 2초). 다 받은 상태거나 맞출 수 없으면 바로 풀린다. */
+  pullFirst(): Promise<void> {
+    return pullBeforeSave(this.loop, this.loopStarting);
+  }
+
   /** 팀 목록과 모든 볼트를 한 번 맞추고 기다린다(팀 관리 뒤). */
   async refreshTeams(): Promise<void> {
     const loop = this.ensureLoop();
@@ -632,14 +638,6 @@ export class SyncService {
     this.patchState({
       status: 'paused',
       errorMessage: errorMessage ?? null,
-    });
-    return this.state;
-  }
-
-  markLocalChangesPendingPush(): SyncStatus {
-    this.patchState({
-      pendingPush: true,
-      errorMessage: null
     });
     return this.state;
   }
@@ -1252,7 +1250,7 @@ export class SyncService {
           case 'preferences': {
             const preferences = value as TerminalPreferencesRecord | null;
             state.terminal.globalThemeId = preferences?.globalTerminalThemeId ?? 'system';
-            state.terminal.globalThemeUpdatedAt = preferences?.updatedAt ?? nowIso();
+            state.terminal.globalThemeUpdatedAt = preferences?.updatedAt ?? GLOBAL_THEME_NEVER_PICKED;
             break;
           }
           case 'historySettings': {
@@ -1416,8 +1414,11 @@ export class SyncService {
     }
     // auth key 를 포함한 페이로드를 올린다. 서버는 암호문만 보므로(E2EE) 키가 실려도 안전하다.
     for (const record of this.tailnets.listPayloads()) add('tailnets', record.id, record.updatedAt, record);
+    // 사용자가 고른 테마만 올린다.
     const preferences = this.settings.getSyncedTerminalPreferences();
-    add('preferences', preferences.id, preferences.updatedAt, preferences);
+    if (preferences.updatedAt !== GLOBAL_THEME_NEVER_PICKED) {
+      add('preferences', preferences.id, preferences.updatedAt, preferences);
+    }
     // 개인 기록·리플레이 동기화 설정 — 이 기기가 고르거나 받은 적이 있을 때만 올린다. 고른 적 없는 새 기기가 기본값(꺼짐)을
     // 더 새 시각으로 올려 계정 설정을 덮어쓰지 않게.
     const historySettings = this.stateStorage.getState().settings.personalHistory;

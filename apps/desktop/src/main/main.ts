@@ -656,26 +656,12 @@ if (termiusHelperArgIndex >= 0) {
     hostsOverrideManager.clearStaticOverrideStates();
     await hostsOverrideManager.clear();
   };
-  const reconcileAwsHostProfileReferences = async () => {
-    const updatedHosts = hostRepository.refreshAwsProfileNameCaches(
-      awsProfileRepository.listMetadata().map((profile) => ({
-        id: profile.id,
-        name: profile.name
-      }))
-    );
-    if (updatedHosts.length === 0) {
-      return;
-    }
-    broadcastWorkspaceChanged();
-    if (authService.getState().status === 'authenticated') {
-      void syncService.pushDirty().catch(() => undefined);
-      return;
-    }
-    syncService.markLocalChangesPendingPush();
+  const refreshAwsHostProfileNames = () => {
+    hostRepository.refreshAwsProfileNameCaches(awsProfileRepository.listMetadata());
   };
   syncService.setOnAppliedSnapshot(() => {
     void awsService.materializeManagedProfiles().catch(() => undefined);
-    void reconcileAwsHostProfileReferences().catch(() => undefined);
+    refreshAwsHostProfileNames();
     void rewriteDnsOverridesForCurrentState().catch(() => undefined);
     // 다른 기기에서 등록한 tailnet 이 동기화로 내려왔을 수 있다. 코어에 알려 주지 않으면
     // 그 tailnet 을 쓰는 호스트가 "is not configured" 로 실패한다.
@@ -1125,7 +1111,7 @@ if (termiusHelperArgIndex >= 0) {
     registerNotificationsIpcHandlers(notificationService);
     registerExternalMcp(mcpContext, { openWindow: () => createWindow() });
     await awsService.initializeManagedProfiles();
-    await reconcileAwsHostProfileReferences();
+    refreshAwsHostProfileNames();
     const openNewWindow = () => {
       void createWindow();
     };

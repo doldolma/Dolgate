@@ -63,7 +63,11 @@ import { createMobileSync, type MobileSync } from './mobile-sync';
 import { APP_VERSION } from '../lib/app-metadata';
 import { isMobileDeveloperModeOn } from '../lib/developer-mode';
 import { personalSyncRecordLabel, type StoredSyncPosition } from './personal-vault-sync';
-import { deletionTimesAfter, settleStampedRecords } from '../lib/write-times';
+import {
+  deletionTimesAfter,
+  settleEditedRecord,
+  settleStampedRecords,
+} from '../lib/write-times';
 import {
   createProxyAutocompleteExchange,
   type ProxyAutocompleteExchange,
@@ -4021,6 +4025,13 @@ export const useMobileAppStore = create<MobileAppState>()(
       // 이전에 다른 기기의 변경이 끼어 있다는 뜻이라, 들이면 다음 폴링이 304 로 그 변경들을 영영 건너뛴다. 바뀐 것만
       // 받기를 쓰는 동안은 들이지 않는다(다음 받기가 내 올리기의 메아리를 알아보고 적용을 건너뛴다).
       /**
+       * 저장할 레코드를 읽기 전에 부른다(pull, 저장, push). 기록은 통째로 올리므로, 못 받은 것이 있는 채로 옛 내용 위에
+       * 저장하면 다른 기기가 고친 것을 덮는다. 다 받은 상태면 바로 풀리고, 길어야 2초 기다린다.
+       */
+      const pullFirst = (): Promise<void> =>
+        mobileSync?.pullFirst() ?? Promise.resolve();
+
+      /**
        * 로컬을 먼저 바꾼 뒤 부른다 — 지움은 지움 대기열에 적고(고친 것은 '서버에 있는 시각' 표가 센다) 루프를 깨워 올린다.
        * 오프라인이면 남았다가 다시 닿으면 올라간다.
        */
@@ -4051,22 +4062,17 @@ export const useMobileAppStore = create<MobileAppState>()(
       ) => {
         // 고치는 것이면 그 레코드의 앞선 시각보다 뒤로 적는다 — 시계가 빠른 다른 기기가 쓴
         // 레코드에 지지 않게(그대로 적으면 서버가 받지 않고, 다음 받기가 편집을 덮는다).
-        const record: HostRecord = {
-          ...draftRecord,
-          updatedAt: writeTimeAfter(
-            draftRecord.updatedAt,
-            findPersonalHost(get(), draftRecord.id)?.updatedAt,
-          ),
-        };
-        const nextSecret: LoadedManagedSecretPayload | null = draftSecret
-          ? {
-              ...draftSecret,
-              updatedAt: writeTimeAfter(
-                draftSecret.updatedAt,
-                findPersonalSecret(get(), draftSecret.secretRef)?.updatedAt,
-              ),
-            }
+        const current = findPersonalHost(get(), draftRecord.id);
+        const currentSecret = draftSecret
+          ? findPersonalSecret(get(), draftSecret.secretRef)
+          : undefined;
+        const record = settleEditedRecord(draftRecord, current);
+        const nextSecret = draftSecret
+          ? settleEditedRecord(draftSecret, currentSecret)
           : null;
+        if (record === current && (!nextSecret || nextSecret === currentSecret)) {
+          return; // 바꾸지 않고 저장했다.
+        }
         const nextHosts = sortHosts([
           ...get().hosts.filter(host => host.id !== record.id),
           record,
@@ -4720,16 +4726,11 @@ export const useMobileAppStore = create<MobileAppState>()(
           host.tailnetId,
         );
         if (status === 'trusted') {
-          const refreshedRecord = buildKnownHostRecord(
-            info,
-            existing,
-            host.tailnetId,
-          );
+          // 본 시각만 적는다. 기기마다 다른 값이라 updatedAt 은 그대로 둔다 — 붙을 때마다 올리지 않게.
+          const lastSeenAt = new Date().toISOString();
           set(state => ({
-            knownHosts: sortKnownHosts(
-              state.knownHosts.map(record =>
-                record.id === refreshedRecord.id ? refreshedRecord : record,
-              ),
+            knownHosts: state.knownHosts.map(record =>
+              record.id === existing?.id ? { ...record, lastSeenAt } : record,
             ),
           }));
           return true;
@@ -4775,6 +4776,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           return false;
         }
 
+        await pullFirst();
         const trustedRecord = buildKnownHostRecord(
           info,
           existing,
@@ -4874,6 +4876,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           return;
         }
 
+        await pullFirst();
         // 개인 호스트만 여기서 저장한다 — 팀 호스트를 이 길로 쓰면 팀 것이 개인 볼트로 샌다.
         const host = findPersonalHost(get(), hostId);
         if (!host || !isSshHostRecord(host)) {
@@ -4881,14 +4884,16 @@ export const useMobileAppStore = create<MobileAppState>()(
         }
 
         const secretRef = host.secretRef ?? createLocalId('secret');
-        const merged = mergePromptedSecrets(
-          findPersonalSecret(get(), secretRef),
+        const savedSecret = findPersonalSecret(get(), secretRef);
+        const typedSecret = mergePromptedSecrets(
+          savedSecret,
           { ...host, secretRef },
           prompted,
         );
-        if (!merged) {
+        if (!typedSecret) {
           return;
         }
+        const merged = settleEditedRecord(typedSecret, savedSecret);
 
         const entries: SyncOutboxEntry[] = [
           { kind: 'secrets', id: secretRef, op: 'upsert' },
@@ -4940,7 +4945,10 @@ export const useMobileAppStore = create<MobileAppState>()(
        * 로컬 우선 + 아웃박스다 — 로그인·네트워크 없이도 고쳐지고, 이번 연결이 또 실패해도
        * 고쳐 넣은 값은 남는다(아니면 매번 같은 오타를 다시 친다).
        */
-      const applyHostUsername = (host: SshHostRecord, username: string) => {
+      const applyHostUsername = async (
+        host: SshHostRecord,
+        username: string,
+      ): Promise<void> => {
         if (username === host.username.trim()) {
           return;
         }
@@ -4954,13 +4962,15 @@ export const useMobileAppStore = create<MobileAppState>()(
           }));
           return;
         }
-        // 개인 호스트만 고친다 — 팀 호스트를 이 길로 쓰면 팀 것이 개인 볼트로 샌다.
+        await pullFirst();
+        // 개인 호스트만 고친다 — 팀 호스트를 이 길로 쓰면 팀 것이 개인 볼트로 샌다. 지금 레코드에 얹는다: 접속 경로가 든
+        // host 는 창을 띄우기 전에 읽은 사본이라, 그것을 쓰면 그사이 받은 것이 되돌아간다.
         const stored = findPersonalHost(get(), host.id);
-        if (!stored) {
+        if (!stored || !isSshHostRecord(stored)) {
           return;
         }
         const record: HostRecord = {
-          ...host,
+          ...stored,
           username,
           updatedAt: writeTimeAfter(new Date().toISOString(), stored.updatedAt),
         };
@@ -6273,6 +6283,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           }));
           return;
         }
+        await pullFirst();
         // 개인 호스트만 고정한다 — 팀 호스트를 이 길로 쓰면 팀 것이 개인 볼트로 샌다.
         const current = findPersonalHost(get(), hostId);
         if (!current || !isRdpHostRecord(current)) return;
@@ -9518,6 +9529,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             throw new Error(t('store.startupCommandTooLong'));
           }
 
+          await pullFirst();
           const now = new Date().toISOString();
           const existing = input.hostId
             ? findPersonalHost(get(), input.hostId)
@@ -9636,6 +9648,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           if (!get().secureStateReady) {
             throw new Error(getSecureStateLoadingMessage());
           }
+          await pullFirst();
           const existing = input.hostId
             ? findPersonalHost(get(), input.hostId)
             : undefined;
@@ -9835,6 +9848,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             }));
             return;
           }
+          await pullFirst();
           const host = findPersonalHost(get(), hostId);
           if (!host) {
             throw new Error(t('store.hostToEditNotFound'));
@@ -9860,6 +9874,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           hostId: string,
           enabled: boolean,
         ) => {
+          await pullFirst();
           const host = findPersonalHost(get(), hostId);
           if (!host || host.kind !== 'aws-ec2') {
             throw new Error(t('store.hostToEditNotFound'));
@@ -9881,6 +9896,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           enqueueAndDrain([{ kind: 'hosts', id: hostId, op: 'upsert' }]);
         },
         deleteHost: async (hostId: string) => {
+          await pullFirst();
           const host = findPersonalHost(get(), hostId);
           if (!host) {
             return;
@@ -9939,6 +9955,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           return created ? get().connectToHost(created.id) : null;
         },
         createGroup: async (name: string, parentPath: string | null) => {
+          await pullFirst();
           const timestamp = new Date().toISOString();
           const { groups, created } = createGroupIn(get().groups, {
             id: createLocalId('group'),
@@ -9951,6 +9968,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           enqueueAndDrain([{ kind: 'groups', id: created.id, op: 'upsert' }]);
         },
         renameGroup: async (path: string, name: string) => {
+          await pullFirst();
           const timestamp = new Date().toISOString();
           const before = get();
           const result = renameGroupIn(
@@ -10010,6 +10028,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           ]);
         },
         removeGroup: async (path: string, mode: GroupRemoveMode) => {
+          await pullFirst();
           const timestamp = new Date().toISOString();
           const before = get();
           const result = removeGroupFrom(
@@ -11466,7 +11485,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             throw new Error(t('credentialRetry.usernameRequired'));
           }
           if (host && isSshHostRecord(host)) {
-            applyHostUsername(host, username);
+            await applyHostUsername(host, username);
           }
           pendingCredentialResolver?.(input);
           pendingCredentialResolver = null;
@@ -11495,7 +11514,7 @@ export const useMobileAppStore = create<MobileAppState>()(
 
           // 사용자명은 **먼저 저장한다**(데스크톱과 같다). 다시 붙는 것이 또 실패해도 사용자가
           // 고쳐 넣은 값은 남아야 한다 — 아니면 매번 같은 오타를 다시 쳐야 한다.
-          applyHostUsername(host, username);
+          await applyHostUsername(host, username);
 
           // 비밀은 여기서 저장하지 않는다. 연결이 성공해야 저장하는 규칙을 그대로 탄다
           // (resolveHostCredentials → rememberPromptedSecret → commitPromptedSecret).

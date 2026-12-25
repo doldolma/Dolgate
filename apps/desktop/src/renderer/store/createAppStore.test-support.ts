@@ -255,6 +255,7 @@ export function createMockApi(): DesktopApi {
         pendingPush: false,
         errorMessage: null,
       }),
+      pullFirst: vi.fn().mockResolvedValue(undefined),
       status: vi.fn().mockResolvedValue({
         status: "ready",
         lastSuccessfulSyncAt: "2025-01-01T00:00:00.000Z",

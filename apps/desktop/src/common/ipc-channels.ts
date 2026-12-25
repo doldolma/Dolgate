@@ -24,6 +24,7 @@ export const ipcChannels = {
   sync: {
     bootstrap: 'sync:bootstrap',
     pushDirty: 'sync:push-dirty',
+    pullFirst: 'sync:pull-first',
     status: 'sync:status',
     exportDecryptedSnapshot: 'sync:export-decrypted-snapshot'
   },

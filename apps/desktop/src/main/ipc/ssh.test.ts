@@ -69,6 +69,7 @@ function createContext() {
       noteSessionConfigured: vi.fn(),
     },
     assertSshHost: vi.fn(),
+    awsSshMetadataErrorOf: vi.fn((): string | null => null),
     requireTrustedHostKey: vi.fn(),
     resolveTailnetRoute: vi.fn(() => ({})),
     requireTrustedHostKeys: trustedHostKeys,
@@ -702,10 +703,11 @@ describe("registerSshIpcHandlers", () => {
       awsRegion: "ap-northeast-2",
       awsInstanceId: "i-unverified",
       awsSshUsername: "ec2-user",
-      awsSshMetadataError:
-        "[SSM 명령 전송] ... not authorized to perform: ssm:SendCommand ...",
       awsSsmServerProxyEnabled: false,
     });
+    ctx.awsSshMetadataErrorOf.mockReturnValue(
+      "[SSM 명령 전송] ... not authorized to perform: ssm:SendCommand ...",
+    );
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildManagedSessionEnvSpec.mockReturnValue({ env: {}, unsetEnv: [] });
     ctx.awsService.shouldUseInProcessSsm.mockReturnValue(false);

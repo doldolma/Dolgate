@@ -28,6 +28,7 @@ import {
 } from "../../common/external-mcp";
 import { t } from "../i18n";
 import type { MainIpcContext } from "./context";
+import { handleSave } from "./handle-save";
 import { DesktopBackend, type McpWindows } from "../external-mcp/backend";
 import { McpRequestWindow } from "../external-mcp/request-window";
 import { createMcpService } from "../external-mcp/service";
@@ -318,7 +319,8 @@ export function registerExternalMcp(
   ipcMain.handle(ipcChannels.settings.mcpHostRules, (event) =>
     trusted(event) ? (mcpContext.mcpHostRules?.list() ?? []) : [],
   );
-  ipcMain.handle(
+  handleSave(
+    mcpContext,
     ipcChannels.settings.mcpSetHostRule,
     (event, input: McpHostRuleInput) => {
       if (!trusted(event)) return [];

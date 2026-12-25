@@ -117,6 +117,7 @@ import type { ActivityLogMessage } from './activity-log-message';
 import { DesktopConfigService } from './app-config';
 import { resolveDeveloperMode } from './developer-mode';
 import {
+  GLOBAL_THEME_NEVER_PICKED,
   getDesktopStateStorage,
   type DesktopStateFile,
   type StoredEncryptedValue,
@@ -125,7 +126,7 @@ import {
 import type { LocalHistoryOwner } from './local-history-scope';
 import { PERSONAL_VAULT_ROOT, type VaultRoot } from './vault-root';
 import { decodeSecretFromStorage, encodeSecretForStorage } from './secret-store';
-import { takeRemovedVaultWriteTime, vaultRecordWriteTime, writeTimeAfter } from './vault-write-times';
+import { sameRecordContent, takeRemovedVaultWriteTime, vaultRecordWriteTime, writeTimeAfter } from './vault-write-times';
 import { getServerUrlValidationMessage } from '../common/shared-messages';
 
 function nowIso(): string {
@@ -1389,49 +1390,36 @@ export class HostRepository {
     return updatedHosts;
   }
 
-  refreshAwsProfileNameCaches(
-    profiles: Array<{ id: string; name: string }>
-  ): HostRecord[] {
-    const byId = new Map(profiles.map((profile) => [profile.id, profile.name]));
-    const updatedHosts: HostRecord[] = [];
+  /** 지운 AWS 프로필을 쓰던 호스트의 연결을 푼다. */
+  clearAwsProfileRefs(profileId: string): void {
     const timestamp = nowIso();
+    stateStorage.updateState((state) => {
+      this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) =>
+        (entry.kind === 'aws-ec2' || entry.kind === 'aws-ecs') && entry.awsProfileId === profileId
+          ? { ...entry, awsProfileId: null, awsProfileName: '', updatedAt: timestamp }
+          : entry
+      );
+    });
+  }
 
+  /**
+   * 호스트에 적어 둔 AWS 프로필 이름을 이 기기의 지금 이름으로 맞춘다. 접속은 id 로 찾으므로 보이는 이름일 뿐이다 — 시각을
+   * 올리지 않아 동기화로 올라가지 않는다.
+   *
+   * 이 기기에 없는 프로필을 가리키면 그대로 둔다. 비워서 올리던 때는, 받기만 한 기기가 그 프로필이 있는 기기의 연결까지
+   * 풀었다(2026-12-24).
+   */
+  refreshAwsProfileNameCaches(profiles: Array<{ id: string; name: string }>): void {
+    const byId = new Map(profiles.map((profile) => [profile.id, profile.name]));
     stateStorage.updateState((state) => {
       this.root.edit(state).hosts = this.root.edit(state).hosts.map((entry) => {
-        if (entry.kind !== 'aws-ec2' && entry.kind !== 'aws-ecs') {
+        if ((entry.kind !== 'aws-ec2' && entry.kind !== 'aws-ecs') || !entry.awsProfileId) {
           return entry;
         }
-
-        const profileId = entry.awsProfileId ?? null;
-        const nextProfileName = profileId ? byId.get(profileId) : null;
-        if (!nextProfileName) {
-          if (profileId === null && entry.awsProfileName === '') {
-            return entry;
-          }
-          const nextRecord = {
-            ...entry,
-            awsProfileId: null,
-            awsProfileName: '',
-            updatedAt: timestamp
-          };
-          updatedHosts.push(nextRecord);
-          return nextRecord;
-        }
-        if (nextProfileName === entry.awsProfileName) {
-          return entry;
-        }
-
-        const nextRecord = {
-          ...entry,
-          awsProfileName: nextProfileName,
-          updatedAt: timestamp
-        };
-        updatedHosts.push(nextRecord);
-        return nextRecord;
+        const name = byId.get(entry.awsProfileId);
+        return name && name !== entry.awsProfileName ? { ...entry, awsProfileName: name } : entry;
       });
     });
-
-    return updatedHosts;
   }
 }
 
@@ -1687,6 +1675,7 @@ export class TailnetRepository {
   /** 설정을 저장한다. authKey 가 undefined 면 기존 키를 그대로 둔다(빈 문자열은 삭제). */
   save(record: TailnetRecord, authKey?: string): TailnetRecord {
     const now = new Date().toISOString();
+    const keyChanged = authKey !== undefined && authKey !== (this.readAuthKey(record.id) ?? '');
     stateStorage.updateState((state) => {
       if (authKey !== undefined) {
         if (authKey.length > 0) {
@@ -1715,6 +1704,10 @@ export class TailnetRepository {
         createdAt: existing?.createdAt ?? record.createdAt ?? now,
         updatedAt: now,
       };
+      // 바뀐 것이 없으면 시각도 그대로 둔다 — 키는 레코드 밖에 있어 vault-write-times.ts 가 대신 볼 수 없다.
+      if (existing && !keyChanged && sameRecordContent(next, existing)) {
+        next.updatedAt = existing.updatedAt;
+      }
 
       this.root.edit(state).tailnets = existing
         ? this.root.edit(state).tailnets.map((item) => (item.id === record.id ? next : item))
@@ -1902,7 +1895,7 @@ export class SettingsRepository {
   replaceSyncedTerminalPreferences(record: TerminalPreferencesRecord | null): void {
     stateStorage.updateState((state) => {
       state.terminal.globalThemeId = record?.globalTerminalThemeId ?? DEFAULT_GLOBAL_TERMINAL_THEME_ID;
-      state.terminal.globalThemeUpdatedAt = record?.updatedAt ?? nowIso();
+      state.terminal.globalThemeUpdatedAt = record?.updatedAt ?? GLOBAL_THEME_NEVER_PICKED;
     });
   }
 
@@ -2084,7 +2077,7 @@ export class SettingsRepository {
         state.settings.updatedAt = nowIso();
       }
 
-      if (input.globalTerminalThemeId) {
+      if (input.globalTerminalThemeId && input.globalTerminalThemeId !== state.terminal.globalThemeId) {
         state.terminal.globalThemeId = input.globalTerminalThemeId;
         // 동기화하는 설정이다 — 다른 기기 시계가 빨라도 지지 않게 있던 시각보다 뒤로(vault-write-times.ts).
         state.terminal.globalThemeUpdatedAt = writeTimeAfter(nowIso(), state.terminal.globalThemeUpdatedAt);
@@ -2796,6 +2789,7 @@ export class KnownHostRepository {
     return record;
   }
 
+  /** 접속하며 본 시각만 적는다. 기기마다 다른 값이라 updatedAt 은 그대로 둔다 — 붙을 때마다 올리지 않게. */
   touch(host: string, port: number, algorithm?: string, tailnetId?: string): void {
     const timestamp = nowIso();
     const scope = normalizeTailnetScope(tailnetId);
@@ -2809,11 +2803,7 @@ export class KnownHostRepository {
         ) {
           return entry;
         }
-        return {
-          ...entry,
-          lastSeenAt: timestamp,
-          updatedAt: timestamp
-        };
+        return { ...entry, lastSeenAt: timestamp };
       });
     });
   }
@@ -3077,6 +3067,10 @@ export class AwsProfileRepository {
       name: payload.name.trim(),
       updatedAt: previous !== undefined && updatedAt !== previous ? writeTimeAfter(updatedAt, previous) : updatedAt,
     };
+    const current = this.getPayloadById(payload.id);
+    if (current && sameRecordContent(nextPayload, current)) {
+      return current;
+    }
     const nextMetadata = this.toMetadata(nextPayload);
 
     stateStorage.updateState((state) => {

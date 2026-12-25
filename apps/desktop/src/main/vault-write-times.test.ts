@@ -129,7 +129,7 @@ describe("team vault write times", () => {
     editTeam((data) => {
       data.hosts = [
         ...data.hosts.map((record) =>
-          record.id === "old" ? { ...record, updatedAt: now } : { ...record, label: "decoration only" },
+          record.id === "old" ? { ...record, label: "mine", updatedAt: now } : { ...record, label: "decoration only" },
         ),
         { id: "new", updatedAt: now },
       ];
@@ -139,6 +139,58 @@ describe("team vault write times", () => {
     // 시각을 그대로 둔 쓰기는 올릴 뜻이 없다.
     expect(teamRecord("hosts", "same")).toMatchObject({ label: "decoration only", updatedAt: AHEAD });
     expect(teamRecord("hosts", "new")?.updatedAt).toBe(now);
+  });
+
+  // 고치지 않고 누른 저장이나 같은 값을 다시 적는 자동 저장이 시각을 새로 적으면, 바뀐 것이 없는데도 올라가고 그사이 다른
+  // 기기가 고친 것을 이긴다.
+  it("keeps the time when nothing but the time changed", async () => {
+    const { receive, editTeam, teamRecord } = await load();
+    // auth key·프로필 설정은 레코드 밖에 있다 — 레코드만 같다고 되돌리지 않는다(저장소가 따로 본다).
+    const sealed = new Set(["tailnets", "awsProfiles"]);
+    for (const [field] of TEAM_FIELDS) {
+      receive(field, { id: "same", label: "theirs", tags: [], updatedAt: PAST } as Timed);
+      receive(field, { id: "edited", label: "theirs", updatedAt: PAST });
+    }
+    const now = new Date().toISOString();
+    editTeam((data) => {
+      for (const [field] of TEAM_FIELDS) {
+        data[field] = data[field].map((record) =>
+          record.id === "same"
+            ? // 칸 차례가 다르거나, 없던 칸이 빈 값(null)으로 생긴 것은 바뀐 것이 아니다.
+              ({ updatedAt: now, notes: null, label: record.label, id: record.id } as Timed)
+            : { ...record, label: "mine", updatedAt: now },
+        );
+      }
+    });
+    for (const [field] of TEAM_FIELDS) {
+      expect(teamRecord(field, "same")?.updatedAt, field).toBe(sealed.has(field) ? now : PAST);
+      expect(teamRecord(field, "edited")?.updatedAt, field).toBe(now);
+    }
+  });
+
+  it("does not take a record edited in place for an unchanged one", async () => {
+    const { receive, editTeam, teamRecord } = await load();
+    receive("hosts", { id: "h", label: "theirs", updatedAt: PAST });
+    const now = new Date().toISOString();
+    editTeam((data) => {
+      data.hosts[0]!.label = "mine";
+      data.hosts[0]!.updatedAt = now;
+    });
+    expect(teamRecord("hosts", "h")?.updatedAt).toBe(now);
+  });
+
+  it("keeps the time of a tailnet saved as it was, and moves it when only the auth key changed", async () => {
+    const { database } = await load();
+    const tailnets = new database.TailnetRepository();
+    const saved = { ...tailnets.save({ id: "net", label: "corp", controlUrl: "", createdAt: PAST, updatedAt: PAST } as never, "tskey-a") };
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(tailnets.save({ ...saved, updatedAt: new Date().toISOString() }).updatedAt).toBe(saved.updatedAt);
+    expect(tailnets.save({ ...saved }, "tskey-a").updatedAt).toBe(saved.updatedAt);
+    expect(tailnets.save({ ...saved, label: "corp-2" }).updatedAt > saved.updatedAt).toBe(true);
+    const renamed = { ...tailnets.list()[0]! };
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(tailnets.save(renamed, "tskey-b").updatedAt > renamed.updatedAt).toBe(true);
   });
 
   it("returns the moved time on the record the repository hands back", async () => {
@@ -179,7 +231,7 @@ describe("team vault write times", () => {
     const now = new Date().toISOString();
     storage.updateState((state) => {
       const data = vaultRoot.PERSONAL_VAULT_ROOT.edit(state) as unknown as { hosts: Timed[] };
-      data.hosts = data.hosts.map((record) => ({ ...record, updatedAt: now }));
+      data.hosts = data.hosts.map((record) => ({ ...record, label: "mine", updatedAt: now }));
     });
 
     expect((storage.getState().data.hosts as unknown as Timed[])[0]?.updatedAt).toBe(AFTER_AHEAD);
@@ -208,12 +260,12 @@ describe("team vault write times", () => {
     const now = new Date().toISOString();
 
     editTeam((data) => {
-      data.groups = data.groups.map((record) => ({ ...record, updatedAt: now }));
+      data.groups = data.groups.map((record) => ({ ...record, label: "mine", updatedAt: now }));
       editTeam((inner) => {
-        inner.snippets = inner.snippets.map((record) => ({ ...record, updatedAt: now }));
+        inner.snippets = inner.snippets.map((record) => ({ ...record, label: "mine", updatedAt: now }));
       });
       // 안쪽 쓰기가 끝난 뒤에 고친 것도 바깥 쓰기가 끝날 때 맞춘다.
-      data.hosts = data.hosts.map((record) => ({ ...record, updatedAt: now }));
+      data.hosts = data.hosts.map((record) => ({ ...record, label: "mine", updatedAt: now }));
     });
 
     expect(teamRecord("groups", "g")?.updatedAt).toBe(AFTER_AHEAD);
@@ -229,10 +281,10 @@ describe("team vault write times", () => {
 
     storage.updateState((state) => {
       const first = root.edit(state) as unknown as Record<Field, Timed[]>;
-      first.hosts = first.hosts.map((record) => ({ ...record, updatedAt: now }));
+      first.hosts = first.hosts.map((record) => ({ ...record, label: "mine", updatedAt: now }));
       // 같은 쓰기에서 뿌리를 다시 불러도 처음 본 시각과 견준다.
       const again = root.edit(state) as unknown as Record<Field, Timed[]>;
-      again.groups = again.groups.map((record) => ({ ...record, updatedAt: now }));
+      again.groups = again.groups.map((record) => ({ ...record, label: "mine", updatedAt: now }));
     });
 
     expect(teamRecord("hosts", "h")?.updatedAt).toBe(AFTER_AHEAD);
@@ -258,7 +310,7 @@ describe("team vault write times", () => {
     receive("snippets", { id: "s", updatedAt: AHEAD });
     const now = new Date().toISOString();
     editTeam((data) => {
-      data.snippets = data.snippets.map((record) => ({ ...record, updatedAt: now }));
+      data.snippets = data.snippets.map((record) => ({ ...record, label: "mine", updatedAt: now }));
     });
     expect(teamRecord("snippets", "s")?.updatedAt).toBe(AFTER_AHEAD);
   });
@@ -328,6 +380,10 @@ describe("team secrets and AWS profiles", () => {
     await secrets.save(ref, JSON.stringify({ ...stored, password: "mine", updatedAt: new Date().toISOString() }));
     expect(await read()).toMatchObject({ password: "mine", updatedAt: AFTER_AHEAD });
 
+    // 내용이 그대로면 시각도 그대로다.
+    await secrets.save(ref, JSON.stringify({ ...stored, password: "mine", updatedAt: new Date().toISOString() }));
+    expect(await read()).toMatchObject({ password: "mine", updatedAt: AFTER_AHEAD });
+
     // 시각을 그대로 둔 저장, JSON 이 아닌 값은 그대로다.
     await secrets.save(ref, JSON.stringify({ ...stored, password: "again", updatedAt: AFTER_AHEAD }));
     expect(await read()).toMatchObject({ password: "again", updatedAt: AFTER_AHEAD });
@@ -360,7 +416,7 @@ describe("team secrets and AWS profiles", () => {
     const personal = new database.AwsProfileRepository();
     personal.upsert({ ...payload, id: "aws-mine", updatedAt: AHEAD } as never);
     const now = new Date().toISOString();
-    expect(personal.upsert({ ...payload, id: "aws-mine", updatedAt: now } as never).updatedAt).toBe(AFTER_AHEAD);
+    expect(personal.upsert({ ...payload, id: "aws-mine", name: "mine", updatedAt: now } as never).updatedAt).toBe(AFTER_AHEAD);
   });
 
   it("saves a personal secret after the time inside the stored one, and leaves tokens alone", async () => {
