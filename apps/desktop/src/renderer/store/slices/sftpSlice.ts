@@ -306,11 +306,17 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
                 connectionDiagnostic: null,
               }),
             })),
-    connectSftpHost: async (paneId, hostId) => {
+    connectSftpHost: async (paneId, hostId, options) => {
             const host = get().hosts.find((item) => item.id === hostId);
             if (!host) {
               return;
             }
+            const reconnect = options?.reconnect === true;
+            if (!reconnect) {
+              // 사람이 이 칸에 호스트를 열었다 — 앞 연결을 되살리려던 것이 남아 있으면 이 연결을 끊고 앞 호스트로 되돌린다.
+              cancelReconnect(paneId, "user-connect");
+            }
+            const showSftp = reconnect ? {} : { activeWorkspaceTab: "sftp" as const };
             if (
               promptForMissingUsername(set, get, {
                 hostId,
@@ -320,12 +326,17 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
             ) {
               return;
             }
+            // 이 칸에 있던 연결은 여기서 닫는다. 아래에서 칸을 비우고 나면 아무도 그 연결을 모른다.
+            const previousEndpoint = getPane(get(), paneId).endpoint;
+            if (previousEndpoint) {
+              await api.sftp.disconnect(previousEndpoint.id).catch(() => undefined);
+            }
             const awsHost = isAwsEc2HostRecord(host) ? host : null;
             if (awsHost) {
               const disabledReason = getAwsEc2SftpDisabledMessage(awsHost);
               if (disabledReason) {
                 set((state) => ({
-                  activeWorkspaceTab: "sftp",
+                  ...showSftp,
                   sftp: updatePaneState(state, paneId, {
                     ...getPane(state, paneId),
                     sourceKind: "host",
@@ -353,7 +364,7 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
                 }
               : null;
             set((state) => ({
-              activeWorkspaceTab: "sftp",
+              ...showSftp,
               pendingAwsSftpConfigRetry: null,
               sftp: updatePaneState(state, paneId, {
                 ...getPane(state, paneId),
@@ -401,6 +412,7 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
                 paneId,
                 hostId,
                 endpointId,
+                reconnect,
               });
             } catch (error) {
               const message =

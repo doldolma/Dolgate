@@ -8,7 +8,8 @@ import type { TeamRole } from "./team-roles";
  * - 볼트마다 리비전, 레코드마다 바뀐 리비전(지운 표시도 남긴다), 나중 시각이 이김(같은 시각이면 내용이 다를 때만 들어온 쪽).
  * - GET /sync·GET /teams/:id/sync 는 since 를 주면 그 뒤에 바뀐 것만, 아니면 통째. 개인은 볼트 세대가 다르면 통째.
  * - 감시(GET /sync/watch)는 ?teams= 를 주면 개인·팀 목록·팀마다 팀 칸·내 칸을 함께 기다린다.
- * - 옛 서버(old): since·teams 를 모르고 /teams 가 없다. 감시 없는 서버(noWatch): /sync/watch 가 404.
+ * - 옛 서버(old): since·teams 를 모르고 /teams 가 없다. 감시 없는 서버(noWatch): /sync/watch 가 404. 초까지만 돌려주는 서버
+ *   (secondsOnly, 1.9.5 까지): 저장은 밀리초로 하고 답의 시각은 초에서 자른다.
  * - 앞단 흉내: ETag 지우기(stripEtag), 본문 한도(bodyLimit → 413).
  */
 
@@ -45,6 +46,7 @@ interface ServerTeam {
 export interface FakeServerOptions {
   old?: boolean;
   noWatch?: boolean;
+  secondsOnly?: boolean;
   stripEtag?: boolean;
   /** 앞단이 If-None-Match 를 떼어 낸다 — 서버는 앱이 무엇을 아는지 모른다. */
   dropIfNoneMatch?: boolean;
@@ -98,10 +100,15 @@ function writeRecord(store: Map<string, Stored>, kind: string, incoming: SyncRec
   return true;
 }
 
-function byKind(stored: Iterable<Stored>): Record<string, SyncRecord[]> {
+function byKind(stored: Iterable<Stored>, secondsOnly = false): Record<string, SyncRecord[]> {
+  const cut = (at: string) => (secondsOnly ? `${new Date(at).toISOString().slice(0, 19)}Z` : at);
   const payload: Record<string, SyncRecord[]> = {};
-  for (const entry of stored) {
-    (payload[entry.kind] ??= []).push({ ...entry.record });
+  for (const { kind, record } of stored) {
+    (payload[kind] ??= []).push({
+      ...record,
+      updated_at: cut(record.updated_at),
+      deleted_at: record.deleted_at ? cut(record.deleted_at) : record.deleted_at,
+    });
   }
   return payload;
 }
@@ -305,9 +312,9 @@ export class FakeSyncServer {
         const epoch = Number(url.searchParams.get("epoch") || Number.NaN);
         const full = !Number.isFinite(since) || since > user.revision || epoch !== user.epoch;
         const records = full ? [...user.records.values()] : [...user.records.values()].filter((entry) => entry.change > since);
-        return json(200, { revision: user.revision, full, records: byKind(records) }, etagOf(user.revision));
+        return json(200, { revision: user.revision, full, records: byKind(records, this.options.secondsOnly) }, etagOf(user.revision));
       }
-      return json(200, byKind(user.records.values()), etagOf(user.revision));
+      return json(200, byKind(user.records.values(), this.options.secondsOnly), etagOf(user.revision));
     }
     if (path === "/sync" && request.method === "POST") {
       // 세대 헤더가 없으면 세대 없는 옛 볼트(v1)의 올리기다 — 서버의 v1 길처럼 받는다.

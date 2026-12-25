@@ -71,7 +71,9 @@ function runVite(configFile) {
   const viteScript = path.join(resolvePackageRoot("vite"), "bin", "vite.js");
   const result = spawnSync(nodeCommand, [viteScript, "build", "-c", configFile], {
     cwd: xtermRoot,
-    env: process.env,
+    // 산출물은 부른 쪽이 누구든 배포에 쓸 수 있어야 한다. 테스트(NODE_ENV=test)가 만든 것이 남으면 개발용 JSX 라, 그것으로 빌드한
+    // 배포 앱이 터미널을 여는 순간 꺼진다("undefined is not a function").
+    env: { ...process.env, NODE_ENV: "production" },
     stdio: "inherit",
     shell: false,
   });

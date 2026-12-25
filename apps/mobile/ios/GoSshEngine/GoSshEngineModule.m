@@ -192,6 +192,13 @@ RCT_EXTERN_METHOD(followOutput
                   : (RCTPromiseResolveBlock)resolve reject
                   : (RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(ackOutput
+                  : (NSString *)shellId listenerId
+                  : (nonnull NSNumber *)listenerId bytes
+                  : (nonnull NSNumber *)bytes resolve
+                  : (RCTPromiseResolveBlock)resolve reject
+                  : (RCTPromiseRejectBlock)reject)
+
 RCT_EXTERN_METHOD(unfollowOutput
                   : (NSString *)shellId listenerId
                   : (nonnull NSNumber *)listenerId resolve

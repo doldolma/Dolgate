@@ -87,6 +87,10 @@ import {
   terminalPasteSequence,
   type TerminalGestureEvent,
 } from '../lib/terminal-gestures';
+import {
+  createTerminalOutputGate,
+  type TerminalOutputGate,
+} from '../lib/terminal-output-gate';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type { MainTabParamList } from '../navigation/RootNavigator';
 import {
@@ -340,6 +344,9 @@ export function SessionScreen(): React.JSX.Element {
   const pasteSftpEntries = useMobileAppStore(state => state.pasteSftpEntries);
   const clearSftpCopyBuffer = useMobileAppStore(
     state => state.clearSftpCopyBuffer,
+  );
+  const cancelSftpTransfer = useMobileAppStore(
+    state => state.cancelSftpTransfer,
   );
   const writeToSession = useMobileAppStore(state => state.writeToSession);
   const subscribeToSessionTerminal = useMobileAppStore(
@@ -693,6 +700,18 @@ export function SessionScreen(): React.JSX.Element {
   const terminalVisible = Boolean(
     activeSession && renderedTerminalSession?.id === activeSession.id,
   );
+  // 터미널이 화면에 보이는가 — 앱 안의 다른 화면(Home 등)이나 다른 종류의 탭에 있으면 아니다. 구독(아래)이 이 값으로 화면을 기다릴지
+  // 정하므로 그보다 먼저 알린다.
+  const terminalOnScreen = isFocused && terminalVisible;
+  const terminalOnScreenRef = useRef(terminalOnScreen);
+  const terminalOutputGateRef = useRef<TerminalOutputGate | null>(null);
+  const [terminalRedraws, setTerminalRedraws] = useState(0);
+  useEffect(() => {
+    terminalOnScreenRef.current = terminalOnScreen;
+    if (terminalOutputGateRef.current?.setVisible(terminalOnScreen)) {
+      setTerminalRedraws(value => value + 1);
+    }
+  }, [terminalOnScreen]);
   const menuSession =
     liveSessions.find(session => session.id === menuSessionId) ?? null;
   const menuHost = menuSession
@@ -1236,6 +1255,11 @@ export function SessionScreen(): React.JSX.Element {
     }
 
     resetTerminalViewport(terminal);
+    const gate = createTerminalOutputGate(
+      (chunk, onDrawn) => terminal.write(chunk, onDrawn),
+      terminalOnScreenRef.current,
+    );
+    terminalOutputGateRef.current = gate;
     const unsubscribe = subscribeToSessionTerminal(renderedTerminalSessionId, {
       onReplay: chunks => {
         resetTerminalViewport(terminal);
@@ -1247,9 +1271,7 @@ export function SessionScreen(): React.JSX.Element {
         }
         focusRequestedTerminalInput(true);
       },
-      onData: chunk => {
-        terminal.write(chunk);
-      },
+      onData: gate.push,
     });
 
     return unsubscribe;
@@ -1260,6 +1282,7 @@ export function SessionScreen(): React.JSX.Element {
     subscribeToSessionTerminal,
     terminalReady,
     terminalVisible,
+    terminalRedraws,
     focusTerminal,
     focusRequestedTerminalInput,
   ]);
@@ -2045,6 +2068,7 @@ export function SessionScreen(): React.JSX.Element {
                   onCopy={paths => copySftpEntries(activeSftpSession.id, paths)}
                   onPaste={() => pasteSftpEntries(activeSftpSession.id)}
                   onClearCopy={clearSftpCopyBuffer}
+                  onCancelTransfer={cancelSftpTransfer}
                 />
               </View>
             ) : null}

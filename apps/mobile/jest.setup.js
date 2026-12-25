@@ -50,6 +50,7 @@ NativeModules.GoSshEngineModule = NativeModules.GoSshEngineModule ?? {
   getShellStats: jest.fn(async () => "{}"),
   getCurrentSeq: jest.fn(async () => 0),
   followOutput: jest.fn(async () => 1),
+  ackOutput: jest.fn(async () => undefined),
   unfollowOutput: jest.fn(async () => undefined),
   startSftp: jest.fn(async () => "test-sftp"),
   sftpList: jest.fn(async () => JSON.stringify({ path: ".", entries: [] })),

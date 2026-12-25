@@ -52,6 +52,11 @@ export function deriveSyncOutbox(
   return entries;
 }
 
+/** 서버 1.9.5 까지는 시각을 초까지만 돌려준다 — 내가 올린 시각을 초로 자른 것이면 같은 것이다(다르다고 보면 끝없이 다시 올린다). */
+function isCutToSeconds(at: number, sent: number): boolean {
+  return Math.floor(sent / 1000) * 1000 === at;
+}
+
 /** 받은 레코드의 시각을 표에 적는다. 통째 답이면 표를 그 답으로 갈아 끼운다(서버의 모든 것이다). */
 export function nextServerAt(
   serverAt: Readonly<Record<string, number>>,
@@ -62,7 +67,9 @@ export function nextServerAt(
     for (const record of records ?? []) {
       const at = timeOf(record.updated_at);
       if (at !== null) {
-        next[syncRecordKey(kind, record.id)] = at;
+        const key = syncRecordKey(kind, record.id);
+        const known = serverAt[key];
+        next[key] = known !== undefined && isCutToSeconds(at, known) ? known : at;
       }
     }
   }

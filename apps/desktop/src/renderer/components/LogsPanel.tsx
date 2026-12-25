@@ -40,6 +40,7 @@ import { resolveLogMessage } from '../lib/activity-log-message';
 import { getKeyboardLayoutSearchQueries } from '../lib/keyboard-layout-search';
 import { buildCsv, formatCsvTime, type CsvValue } from '../lib/csv';
 import { formatLogsRangeLabel, normalizeLogsAbsoluteRange, normalizeLogsRelativeRange } from '../lib/log-range';
+import { portForwardFailureMessage } from '../lib/port-forward-status';
 import { exportLogsCsv } from '../services/desktop/logs';
 import type { LogsAbsoluteRangeValue, LogsRelativeRangeValue } from '../store/types';
 import { LogsRangePickerDialog } from './LogsRangePickerDialog';
@@ -689,7 +690,7 @@ function getLogSearchText(log: ActivityLogRecord, translate: Translate): string 
       `${metadata.bindAddress}:${metadata.bindPort} -> ${metadata.targetSummary}`,
       getPortForwardTransportLabel(metadata.transport),
       getPortForwardStatusLabel(metadata.status),
-      metadata.endReason,
+      portForwardFailureMessage({ message: metadata.endReason ?? undefined }),
     );
   } else {
     // 그 밖의 기록은 일반 카드로 그려진다 — 거기 보이는 것은 문구·레벨·카테고리뿐이다.
@@ -758,7 +759,7 @@ function csvFieldsOf(log: ActivityLogRecord, translate: Translate): CsvFields {
       kind: `Port forward · ${getPortForwardTransportLabel(metadata.transport)}`,
       host: metadata.hostLabel,
       status: getPortForwardStatusLabel(metadata.status),
-      message: joined(metadata.ruleLabel, `${metadata.bindAddress}:${metadata.bindPort} -> ${metadata.targetSummary}`, metadata.endReason),
+      message: joined(metadata.ruleLabel, `${metadata.bindAddress}:${metadata.bindPort} -> ${metadata.targetSummary}`, portForwardFailureMessage({ message: metadata.endReason ?? undefined })),
       started: metadata.startedAt,
       ended: metadata.stoppedAt,
       durationMs: metadata.durationMs,
@@ -1596,7 +1597,12 @@ export function LogsPanel({
                     </div>
                   </div>
                   {portForwardLifecycleMetadata.endReason ? (
-                    <div className="mt-[0.7rem] rounded-[10px] bg-[color-mix(in_srgb,var(--surface-muted)_88%,transparent_12%)] px-[0.9rem] py-[0.7rem] text-[0.9rem] text-[var(--text-soft)]">{portForwardLifecycleMetadata.endReason}</div>
+                    <div
+                      title={portForwardLifecycleMetadata.endReason}
+                      className="mt-[0.7rem] rounded-[10px] bg-[color-mix(in_srgb,var(--surface-muted)_88%,transparent_12%)] px-[0.9rem] py-[0.7rem] text-[0.9rem] text-[var(--text-soft)]"
+                    >
+                      {portForwardFailureMessage({ message: portForwardLifecycleMetadata.endReason })}
+                    </div>
                   ) : null}
                 </CardMain>
               </Card>

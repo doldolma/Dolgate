@@ -293,7 +293,7 @@ export function registerReconnectHandlers(): void {
       if (!hostId) {
         return;
       }
-      await appStore.getState().connectSftpHost(paneId as SftpPaneId, hostId);
+      await appStore.getState().connectSftpHost(paneId as SftpPaneId, hostId, { reconnect: true });
     },
     renderGaveUp(paneId, info) {
       const id = paneId as SftpPaneId;

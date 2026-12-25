@@ -101,6 +101,14 @@ export class SyncHttpError extends Error {
   }
 }
 
+/** 요청의 답이 제때 오지 않아 끊었다 — 일시 실패와 같다. 글은 비워 둔다: 화면은 저마다의 '동기화하지 못했다' 문구를 쓴다. */
+export class SyncTimeoutError extends Error {
+  constructor() {
+    super("");
+    this.name = "SyncTimeoutError";
+  }
+}
+
 class TeamGoneError extends Error {}
 class RetryTeamsError extends Error {}
 class OutdatedError extends Error {}
@@ -139,6 +147,8 @@ export interface SyncLoopTiming {
   retryMs: readonly number[];
   /** 감시 요청 하나의 상한 — 서버 대기(20~30초)에 여유를 더했다. 넘으면 연결이 조용히 죽은 것으로 보고 다시 붙는다. */
   watchTimeoutMs: number;
+  /** 받기·올리기·팀 목록 요청 하나의 상한. 넘으면 끊고 다시 한다 — 답이 오지 않는 요청 하나가 동기화를 통째로 세우지 않게. */
+  requestTimeoutMs: number;
   /** 감시가 이보다 빨리, 바뀐 것 없이 끝나면 서버가 기다려 주지 않는 것이다 — 다음 감시를 늦춘다. */
   quickAnswerMs: number;
   /** 감시를 모르는 아주 옛 서버(404)에서 받기 사이 간격. */
@@ -154,6 +164,7 @@ export interface SyncLoopTiming {
 export const SYNC_LOOP_TIMING: SyncLoopTiming = {
   retryMs: [1_000, 2_000, 5_000, 15_000, 30_000, 60_000],
   watchTimeoutMs: 45_000,
+  requestTimeoutMs: 60_000,
   quickAnswerMs: 1_000,
   noWatchPollMs: 30_000,
   noProgressMs: 1_000,
@@ -182,6 +193,9 @@ export interface SyncLoop {
   /** 못 받은 것이 있으면 받을 때까지 기다린다. 다 받은 상태거나 멈춰 있으면 바로, 연결이 안 되면 그 판이 실패하는 대로 풀린다. */
   catchUp(): Promise<void>;
 }
+
+/** 요청 상한을 늘릴 때의 끝(처음 상한의 배수) — 1분이 5분까지 간다. */
+const REQUEST_LIMIT_GROWTH = 5;
 
 /** 저장하기 전에 못 받은 것을 기다리는 상한 — 답이 없는 서버 때문에 저장이 멈추지 않게 한다. */
 const PULL_BEFORE_SAVE_MS = 2_000;
@@ -289,6 +303,11 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
   let leftover = false;
   /** 지금 모든 볼트를 맞추는 판이 도는 중이다. */
   let coveringAll = false;
+  /**
+   * 상한을 넘긴 요청(방법·주소)마다 두 배로 늘려 둔 상한 — 죽은 연결이 아니라 느린 연결로 큰 것을 받는 중이었으면 다음에는 끝난다.
+   * 그 요청이 처음 상한 안에 끝나면 지운다. 요청마다 따로 둔다 — 함께 두면 작은 요청이 끝날 때마다 되돌아가 큰 것을 끝내 못 받는다.
+   */
+  const requestLimits = new Map<string, number>();
 
   function hasDirty(): boolean {
     return dirtyAll || dirtyTeams || dirtyVaults.size > 0;
@@ -369,7 +388,34 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
   }
 
   async function send(request: SyncHttpRequest): Promise<SyncHttpResponse> {
-    return options.send({ ...request, signal: request.signal ?? runAbort?.signal });
+    const controller = new AbortController();
+    const parent = runAbort?.signal;
+    const onParentAbort = () => controller.abort();
+    parent?.addEventListener("abort", onParentAbort);
+    if (parent?.aborted) {
+      controller.abort();
+    }
+    const place = `${request.method} ${request.path.split("?")[0]}`;
+    const limitMs = requestLimits.get(place) ?? timing.requestTimeoutMs;
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const overdue = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        requestLimits.set(place, Math.min(limitMs * 2, timing.requestTimeoutMs * REQUEST_LIMIT_GROWTH));
+        reject(new SyncTimeoutError());
+        controller.abort();
+      }, limitMs);
+    });
+    try {
+      const response = await Promise.race([options.send({ ...request, signal: controller.signal }), overdue]);
+      if (Date.now() - started < timing.requestTimeoutMs) {
+        requestLimits.delete(place);
+      }
+      return response;
+    } finally {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onParentAbort);
+    }
   }
 
   /** 팀 목록을 읽어 연다. coversAll 이면 이번 판이 모든 볼트를 돌므로 새로 연 팀을 따로 적지 않는다(같은 판에서 두 번 묻지 않게). */
@@ -762,12 +808,10 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
     /** 서버가 불러 돈 앞 판이 헛돌았다(새로 받은 것이 없거나 올릴 것이 그대로다). 또 부르면 먼저 쉰다(noProgressMs). */
     let stuck = false;
     const stopWith = (stop: SyncStop) => {
-      if (alive()) {
-        running = false;
-        generation += 1;
-        runAbort?.abort();
-        options.onStopped?.(stop);
-      }
+      running = false;
+      generation += 1;
+      runAbort?.abort();
+      options.onStopped?.(stop);
       releaseSettled();
     };
     while (alive()) {
@@ -788,6 +832,9 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
           leftover = false;
           coveringAll = dirtyAll;
           await pass(alive);
+          if (!alive()) {
+            break;
+          }
           coveringAll = false;
           failures = 0;
           // 도는 사이 다시 깨웠으면(전부 다시) 아직 최신이 아니다.
@@ -848,7 +895,8 @@ export function createSyncLoop(options: SyncLoopOptions): SyncLoop {
         nextTeamsState = null;
       }
     }
-    releaseSettled();
+    // 멈춘 쪽(stop, stopWith)이 기다리던 쪽을 이미 풀었다. 여기서 또 풀면, 멈추고 바로 다시 띄웠을 때 새 루프가 아직 다 맞추지
+    // 않았는데 끝난 것으로 알린다.
   }
 
   return {

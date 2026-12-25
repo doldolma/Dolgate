@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	"golang.org/x/crypto/ssh/agent"
 )
@@ -20,7 +21,7 @@ func dialLocalAgent(kind string, endpoint string) (agent.ExtendedAgent, io.Close
 	if kind == "windows-openssh-pipe" {
 		return nil, nil, fmt.Errorf("이 플랫폼에서 windows-openssh-pipe agent는 지원하지 않습니다")
 	}
-	conn, err := net.Dial("unix", endpoint)
+	conn, err := net.DialTimeout("unix", endpoint, 3*time.Second)
 	if err != nil {
 		return nil, nil, err
 	}

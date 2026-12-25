@@ -147,12 +147,18 @@ window.onload = () => {
 				if (!message || typeof message.type !== 'string') {
 					return;
 				}
-				const write = (bStr: string) => {
-					terminal.write(Base64.toUint8Array(bStr));
+				const write = (bStr: string, onParsed?: () => void) => {
+					terminal.write(Base64.toUint8Array(bStr), onParsed);
 				};
 				switch (message.type) {
 					case 'write': {
-						write(message.bStr);
+						const { id } = message;
+						write(
+							message.bStr,
+							id === undefined
+								? undefined
+								: () => postToHost({ type: 'written', id }),
+						);
 						break;
 					}
 					case 'writeMany': {

@@ -1370,6 +1370,8 @@ export class AwsService {
     Promise<AwsEcsServiceActionContext>
   >();
   private managedAwsSdkEnvQueue = Promise.resolve();
+  /** 마지막으로 펼친 프로필 파일의 내용. 달라지면 붙들고 있던 클라이언트를 버린다. */
+  private materializedProfiles: string | null = null;
   private readonly cloudWatchClientCache = new Map<string, CloudWatchClient>();
   private readonly cloudWatchLogsClientCache = new Map<string, CloudWatchLogsClient>();
   private readonly ecsClientCache = new Map<string, ECSClient>();
@@ -2027,29 +2029,22 @@ export class AwsService {
     await mkdir(this.awsProfileRootDir, { recursive: true });
     await mkdir(path.join(this.awsProfileRootDir, "sso", "cache"), { recursive: true });
     await mkdir(path.join(this.awsProfileRootDir, "cli", "cache"), { recursive: true });
-    await writeFile(
-      path.join(this.awsProfileRootDir, "config"),
-      configSections.length > 0 ? `${configSections.join("\n").trimEnd()}\n` : "",
-      "utf8",
-    );
-    await writeFile(
-      path.join(this.awsProfileRootDir, "credentials"),
-      credentialSections.length > 0 ? `${credentialSections.join("\n").trimEnd()}\n` : "",
-      "utf8",
-    );
+    const config = configSections.length > 0 ? `${configSections.join("\n").trimEnd()}\n` : "";
+    const credentials = credentialSections.length > 0 ? `${credentialSections.join("\n").trimEnd()}\n` : "";
+    await writeFile(path.join(this.awsProfileRootDir, "config"), config, "utf8");
+    await writeFile(path.join(this.awsProfileRootDir, "credentials"), credentials, "utf8");
+
+    // 프로필이 바뀌었다(여기서 고쳤든 다른 기기에서 왔든 이 길을 지난다). 붙들고 있던 클라이언트는 옛 키를 계속 쓴다 — SDK 는 기한이
+    // 없는 키를 한 번 읽고 다시 읽지 않는다. 다음 요청이 새로 만들게 버리고, 그 계정에서 받아 둔 목록도 함께 버린다.
+    const materialized = `${config}\u0000${credentials}`;
+    if (this.materializedProfiles !== materialized) {
+      this.materializedProfiles = materialized;
+      this.forgetAwsClients();
+    }
   }
 
-  async purgeManagedProfileArtifacts(): Promise<void> {
-    this.managedProfileArtifactsGeneration += 1;
-    const preparationHomeDirs = new Set([
-      ...this.inFlightSsoPreparationRoots,
-      ...[...this.pendingSsoPreparations.values()].map(
-        (preparation) => preparation.homeDir,
-      ),
-    ]);
-    this.profileRepository.replaceAll([]);
-    this.pendingSsoPreparations.clear();
-    this.inFlightSsoPreparationRoots.clear();
+  /** AWS 요청용 클라이언트와, 그것으로 받아 둔 목록을 버린다. */
+  private forgetAwsClients(): void {
     this.ecsServiceListCache.clear();
     this.ecsServiceListInFlight.clear();
     this.ecsTaskDefinitionCache.clear();
@@ -2063,6 +2058,20 @@ export class AwsService {
     this.ssmClientCache.clear();
     this.kmsClientCache.clear();
     this.ec2InstanceConnectClientCache.clear();
+  }
+
+  async purgeManagedProfileArtifacts(): Promise<void> {
+    this.managedProfileArtifactsGeneration += 1;
+    const preparationHomeDirs = new Set([
+      ...this.inFlightSsoPreparationRoots,
+      ...[...this.pendingSsoPreparations.values()].map(
+        (preparation) => preparation.homeDir,
+      ),
+    ]);
+    this.profileRepository.replaceAll([]);
+    this.pendingSsoPreparations.clear();
+    this.inFlightSsoPreparationRoots.clear();
+    this.forgetAwsClients();
     this.hasBackfilledManagedSsoCache = false;
 
     const cleanupResults = await Promise.allSettled([

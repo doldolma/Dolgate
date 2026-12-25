@@ -35,7 +35,7 @@ export function portForwardStatusTone(status?: string | null): StatusBadgeTone {
 }
 
 /**
- * 런타임 실패 문구를 사람이 읽는 문장으로. 포트 화면과 세션 패널이 같은 함수를 쓴다.
+ * 런타임 실패 문구를 사람이 읽는 문장으로. 포트 화면·세션 패널·Logs 가 같은 함수를 쓴다.
  *
  * 여기서 새로 분류하지 않는다 — 코어 원문을 코드로 가르는 일은 이미 shared-core 의
  * `getConnectionFailureReason` 이 하고(모바일과 공유), 문구는 데스크톱의
@@ -47,7 +47,7 @@ export function portForwardStatusTone(status?: string | null): StatusBadgeTone {
  * 무엇이 잘못됐는지 알 단서가 사라진다.
  */
 export function portForwardFailureMessage(
-  runtime?: PortForwardRuntimeRecord | null,
+  runtime?: Pick<PortForwardRuntimeRecord, 'message'> | null,
 ): string | null {
   const raw = runtime?.message?.trim();
   if (!raw) {

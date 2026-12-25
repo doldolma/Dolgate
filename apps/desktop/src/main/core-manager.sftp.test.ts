@@ -948,6 +948,37 @@ describe("CoreManager SFTP sessions", () => {
   });
 
   // 코어가 실은 점프 깊이를 Error 에 붙여 둔다 — 메인이 문구를 뜯지 않고 어느 홉이 거절했는지 안다.
+  // 기다리기를 그만두는 것과 코어가 그만두는 것은 다르다. 알리지 않으면 뒤늦게 붙은 연결이 시도할 때마다 하나씩 남는다.
+  it("tells the core to drop an SFTP connect the app stopped waiting for", async () => {
+    vi.useFakeTimers();
+    try {
+      const fakeProcess = createFakeChildProcess();
+      spawnMock.mockReturnValue(fakeProcess.child);
+      const manager = new CoreManager();
+      const connecting = manager.sftpConnect({
+        endpointId: "endpoint-slow",
+        host: "slow.example.com",
+        port: 22,
+        username: "ubuntu",
+        authType: "password",
+        trustedHostKeyBase64: "AAAATEST",
+        hostId: "host-1",
+        title: "Slow",
+      });
+      const failed = expect(connecting).rejects.toThrow("Timed out waiting for SSH core response: sftpConnect");
+      await waitForWriteCount(fakeProcess.writes, 1);
+      await vi.advanceTimersByTimeAsync(8_000);
+      await failed;
+
+      expect(decodeControlFrame(fakeProcess.writes.at(-1)!)).toMatchObject({
+        type: "sftpDisconnect",
+        endpointId: "endpoint-slow",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the core's jump depth on a failed SFTP connect", async () => {
     const fakeProcess = createFakeChildProcess();
     spawnMock.mockReturnValue(fakeProcess.child);

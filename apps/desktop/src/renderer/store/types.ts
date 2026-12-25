@@ -1536,7 +1536,8 @@ interface AppStateParts {
   /** vaultId 는 팀이 있을 때만 준다(그 볼트 안의 경로). 안 주면 볼트 없이 — 맨 위 또는 팀이 없을 때. */
   navigateSftpHostGroup: (paneId: SftpPaneId, path: string | null, vaultId?: string | null) => void;
   selectSftpHost: (paneId: SftpPaneId, hostId: string) => void;
-  connectSftpHost: (paneId: SftpPaneId, hostId: string) => Promise<void>;
+  /** reconnect: 끊겨서 저절로 다시 붙는 것이다 — 보던 화면을 SFTP 로 바꾸지 않는다. */
+  connectSftpHost: (paneId: SftpPaneId, hostId: string, options?: { reconnect?: boolean }) => Promise<void>;
   openSftpEntry: (paneId: SftpPaneId, entryPath: string) => Promise<void>;
   refreshSftpPane: (paneId: SftpPaneId) => Promise<void>;
   navigateSftpBack: (paneId: SftpPaneId) => Promise<void>;

@@ -36,6 +36,7 @@ interface LocalRecord {
 export const FAST_TIMING: Partial<SyncLoopTiming> = {
   retryMs: [20, 40, 80],
   watchTimeoutMs: 3_000,
+  requestTimeoutMs: 10_000,
   quickAnswerMs: 30,
   noWatchPollMs: 150,
   noProgressMs: 50,

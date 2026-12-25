@@ -68,11 +68,14 @@ func TestServiceFailRuntimeRemovesRuntimeAndEmitsError(t *testing.T) {
 		emitted = append(emitted, event)
 	})
 	listener := &stubListener{addr: stubAddr("127.0.0.1:9001")}
-	service.runtimes["rule-2"] = &runtimeHandle{
+	handle := &runtimeHandle{
 		listener: listener,
 	}
+	service.runtimes["rule-2"] = handle
 
-	service.failRuntime("rule-2", errors.New("accept local connection: boom"))
+	service.failRuntime("rule-2", handle, errors.New("accept local connection: boom"))
+	// 같은 끊김을 두 곳이 함께 알아채도 한 번만 알린다.
+	service.failRuntime("rule-2", handle, errors.New("connection reset: EOF"))
 
 	if !listener.closed {
 		t.Fatal("listener.closed = false, want true")

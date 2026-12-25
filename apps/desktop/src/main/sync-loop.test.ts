@@ -384,6 +384,45 @@ describe("동기화 루프", () => {
     await waitUntil(() => server.personal("u", "hosts", "h") !== undefined, "the edit still goes up");
   });
 
+  it("올리기의 답이 오지 않으면 상한까지만 기다렸다 다시 올리고, 그 뒤로 남의 변경도 받는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const a = device(server, "u", { ...FAST_TIMING, requestTimeoutMs: 200 });
+    const b = device(server, "u");
+    await startAll(a, b);
+    // 첫 올리기의 답만 끝내 오지 않는다(와이파이가 바뀌며 끊긴 연결).
+    server.beforeWrite = () => {
+      server.beforeWrite = null;
+      return new Promise<void>(() => undefined);
+    };
+
+    a.edit(P, "hosts", "mine", "x");
+    await waitUntil(() => server.personal("u", "hosts", "mine") !== undefined, "the second push gets through");
+    expect(a.errors.map((error) => (error as Error).name)).toEqual(["SyncTimeoutError"]);
+
+    b.edit(P, "hosts", "theirs", "y");
+    await waitUntil(() => a.value(P, "hosts", "theirs") === "y", "A keeps receiving");
+    expect(a.outbox(P)).toEqual([]);
+  });
+
+  it("느린 연결로 큰 것을 받는 중이면 상한을 늘려 끝내 받는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    server.writePersonal("u", "hosts", { id: "h", encrypted_payload: "p-1|big", updated_at: "2026-11-23T05:00:00.000Z" });
+    const a = device(server, "u", { ...FAST_TIMING, requestTimeoutMs: 200 });
+    const handle = server.handle.bind(server);
+    vi.spyOn(server, "handle").mockImplementation(async (user, request) => {
+      const response = await handle(user, request);
+      if (request.method === "GET" && request.path.startsWith("/sync?")) await sleep(500);
+      return response;
+    });
+
+    a.loop.start();
+    await waitUntil(() => a.value(P, "hosts", "h") === "big", "the slow pull finishes");
+    expect(a.errors.map((error) => (error as Error).name)).toEqual(["SyncTimeoutError", "SyncTimeoutError"]);
+    a.loop.stop();
+  });
+
   it("큰 올리기는 나눠 보내고, 하나만으로도 앞단 한도를 넘는 레코드는 알리고 대기열에서 뺀다", async () => {
     const server = new FakeSyncServer({ bodyLimit: 2_000 });
     server.addUser("u");
@@ -454,6 +493,44 @@ describe("동기화 루프", () => {
     a.offline = false;
     a.edit(P, "hosts", "after", "ok");
     await waitUntil(() => server.personal("u", "hosts", "after") !== undefined, "it recovers once back online");
+  });
+
+  // 계정을 바꾸거나 볼트를 다시 열 때다. 앞 판은 하던 저장을 마치고서야 끝나는데, 그 끝이 새 루프의 끝으로 알려지면 부른 쪽이 아직
+  // 받지 않은 상태를 본다.
+  it("멈추고 바로 다시 띄우면, 늦게 끝난 앞 판이 새 루프를 기다리는 쪽을 풀지 않는다", async () => {
+    const server = new FakeSyncServer();
+    server.addUser("u");
+    const writer = device(server, "u");
+    const reader = device(server, "u");
+    writer.edit(P, "hosts", "h1", "값");
+    await startAll(writer);
+    writer.loop.stop();
+
+    // 받기의 답을 하나씩 붙들어 둔다.
+    const held: Array<() => void> = [];
+    const handle = server.handle.bind(server);
+    server.handle = async (userId, request) => {
+      if (request.method === "GET" && /^\/sync(\?|$)/.test(request.path)) {
+        await new Promise<void>((resolve) => held.push(resolve));
+      }
+      return handle(userId, request);
+    };
+    reader.loop.start();
+    await waitUntil(() => held.length === 1, "the first pull");
+    reader.loop.stop();
+    reader.loop.start();
+    await waitUntil(() => held.length === 2, "the pull of the new loop");
+    let settled = false;
+    const waiting = reader.loop.settled().then(() => {
+      settled = true;
+    });
+
+    held[0]();
+    await sleep(30);
+    expect(settled).toBe(false);
+    held[1]();
+    await waiting;
+    expect(reader.value(P, "hosts", "h1")).toBe("값");
   });
 
   it("다시 이어진 뒤에는 쉬지 않고 끝까지 맞춘 다음에 기다리던 쪽을 푼다 — 실패한 판은 잇달아 돈 판으로 세지 않는다", async () => {

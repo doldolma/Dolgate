@@ -32,7 +32,13 @@ export type XtermInbound =
 	| { type: 'debug'; message: string };
 
 export type XtermWebViewHandle = {
-	write: (data: Uint8Array) => void; // bytes in (batched)
+	/**
+	 * Bytes in (batched). onWritten fires once the terminal has parsed them, so a
+	 * producer can hold off while the terminal is behind. It also fires when they
+	 * can no longer arrive (the page reloaded, crashed or went away): waiting for
+	 * those would stop the producer for good.
+	 */
+	write: (data: Uint8Array, onWritten?: () => void) => void;
 	// Efficiently write many chunks in one postMessage (for initial replay)
 	writeMany: (chunks: Uint8Array[]) => void;
 	flush: () => void; // force-flush outgoing writes
@@ -166,6 +172,22 @@ export const XtermJsWebView = React.forwardRef<
 	const bufRef = useRef<Uint8Array | null>(null);
 	const rafRef = useRef<number | null>(null);
 
+	// Callbacks of the bytes waiting in bufRef, and of the writes the page has not
+	// answered yet.
+	const bufferedCallbacksRef = useRef<(() => void)[]>([]);
+	const unansweredRef = useRef(new Map<number, (() => void)[]>());
+	const lastWriteIdRef = useRef(0);
+
+	const releaseWriters = useCallback(() => {
+		const callbacks = [
+			...[...unansweredRef.current.values()].flat(),
+			...bufferedCallbacksRef.current,
+		];
+		unansweredRef.current.clear();
+		bufferedCallbacksRef.current = [];
+		callbacks.forEach((callback) => callback());
+	}, []);
+
 	const flush = useCallback(() => {
 		if (!bufRef.current) return;
 		const bStr = binaryToBStr(bufRef.current);
@@ -174,7 +196,16 @@ export const XtermJsWebView = React.forwardRef<
 			cancelAnimationFrame(rafRef.current);
 			rafRef.current = null;
 		}
-		sendToWebView({ type: 'write', bStr });
+		const callbacks = bufferedCallbacksRef.current;
+		if (callbacks.length === 0) {
+			sendToWebView({ type: 'write', bStr });
+			return;
+		}
+		bufferedCallbacksRef.current = [];
+		lastWriteIdRef.current += 1;
+		const id = lastWriteIdRef.current;
+		unansweredRef.current.set(id, callbacks);
+		sendToWebView({ type: 'write', bStr, id });
 	}, [sendToWebView]);
 
 	const schedule = useCallback(() => {
@@ -186,8 +217,12 @@ export const XtermJsWebView = React.forwardRef<
 	}, [flush]);
 
 	const write = useCallback(
-		(data: Uint8Array) => {
-			if (!data || data.length === 0) return;
+		(data: Uint8Array, onWritten?: () => void) => {
+			if (!data || data.length === 0 || !webRef.current) {
+				onWritten?.();
+				return;
+			}
+			if (onWritten) bufferedCallbacksRef.current.push(onWritten);
 			if (!bufRef.current) {
 				bufRef.current = data;
 			} else {
@@ -219,8 +254,9 @@ export const XtermJsWebView = React.forwardRef<
 			if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
 			rafRef.current = null;
 			bufRef.current = null;
+			releaseWriters();
 		};
-	}, []);
+	}, [releaseWriters]);
 
 	const fit = useCallback(() => {
 		sendToWebView({ type: 'fit' });
@@ -300,7 +336,15 @@ export const XtermJsWebView = React.forwardRef<
 			try {
 				const msg: BridgeInboundMessage = JSON.parse(e.nativeEvent.data);
 				logger?.log?.(`received msg from webview: `, msg);
+				if (msg.type === 'written') {
+					const callbacks = unansweredRef.current.get(msg.id);
+					unansweredRef.current.delete(msg.id);
+					callbacks?.forEach((callback) => callback());
+					return;
+				}
 				if (msg.type === 'initialized') {
+					// A page that starts over never answers what the previous one was sent.
+					releaseWriters();
 					onInitialized?.();
 					autoFitFn();
 					setInitialized(true);
@@ -346,6 +390,7 @@ export const XtermJsWebView = React.forwardRef<
 			onLinkActivated,
 			onShellIntegration,
 			onCwd,
+			releaseWriters,
 		],
 	);
 
@@ -354,9 +399,10 @@ export const XtermJsWebView = React.forwardRef<
 	>(
 		(e) => {
 			logger?.warn?.('WebView Crashed on iOS! onContentProcessDidTerminate');
+			releaseWriters();
 			webViewOptions?.onContentProcessDidTerminate?.(e);
 		},
-		[logger, webViewOptions],
+		[logger, webViewOptions, releaseWriters],
 	);
 
 	const onRenderProcessGone = useCallback<
@@ -364,9 +410,10 @@ export const XtermJsWebView = React.forwardRef<
 	>(
 		(e) => {
 			logger?.warn?.('WebView Crashed on Android! onRenderProcessGone');
+			releaseWriters();
 			webViewOptions?.onRenderProcessGone?.(e);
 		},
-		[logger, webViewOptions],
+		[logger, webViewOptions, releaseWriters],
 	);
 
 	const onLoadEnd = useCallback<NonNullable<WebViewOptions['onLoadEnd']>>(

@@ -1,5 +1,5 @@
-// Package flowcontrol 는 데스크톱 화면이 아직 처리하지 못한 출력이 너무 쌓이면 그 세션의 출력 읽기를
-// 멈춘다.
+// Package flowcontrol 는 화면이 아직 처리하지 못한 출력이 너무 쌓이면 그 세션의 출력 읽기를 멈춘다.
+// 데스크톱과 폰이 함께 쓴다.
 //
 // 코어는 출력이 오는 대로 읽어 보내는데 화면(xterm)이 그리는 속도는 초당 25MB 남짓이다. 그보다
 // 빨리 쏟아지면 못 그린 출력이 렌더러에 쌓여 메모리가 GB 단위로 늘고, Ctrl+C 를 눌러도 쌓인 것을 다
@@ -10,7 +10,9 @@
 // 입력은 반대 방향이라 멈추지 않는다 — Ctrl+C 는 그대로 간다.
 //
 // 렌더러가 세션 출력을 구독하면 Start, 처리한 만큼 Ack, 구독을 끊으면 Stop 이 온다. 그 사이에만 센다.
-// 기본은 꺼져 있어서 렌더러가 없는 곳(모바일, 서버)과 흐름 제어를 쓰지 않는 세션 종류는 영향이 없다.
+// 기본은 꺼져 있어서 렌더러가 없는 곳(서버)과 흐름 제어를 쓰지 않는 세션 종류는 영향이 없다.
+//
+// 폰은 셸마다 하나를 두고 구독(화면, 화면 사본)을 저마다 센다(SentAll·WaitAll) — 가장 느린 쪽에 맞춘다.
 //
 // 창이 숨으면 SetHidden 이 온다. 숨은 창은 타이머가 1분에 한 번으로 줄어 ack 가 그만큼 뜸해지므로,
 // 그동안은 안전망(DefaultStallTimeout)을 재지 않고 멈춘 채 기다린다.
@@ -321,6 +323,33 @@ func stopTimer(timer *time.Timer) {
 	if timer != nil {
 		timer.Stop()
 	}
+}
+
+// SentAll 은 세고 있는 모든 구독에 같은 출력을 보냈다고 적는다.
+func (r *Registry) SentAll(n int) {
+	for _, sessionID := range r.sessionIDs() {
+		r.Sent(sessionID, n)
+	}
+}
+
+// WaitAll 은 세고 있는 구독이 모두 따라올 때까지 기다린다. 하나씩 기다려도 된다 — 모두 같은 출력을 받는다.
+func (r *Registry) WaitAll(closed <-chan struct{}) {
+	for _, sessionID := range r.sessionIDs() {
+		r.Wait(sessionID, closed)
+	}
+}
+
+func (r *Registry) sessionIDs() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := make([]string, 0, len(r.sessions))
+	for sessionID := range r.sessions {
+		ids = append(ids, sessionID)
+	}
+	return ids
 }
 
 // release 는 기다리는 쪽을 모두 깨운다. 여러 번 불러도 된다.

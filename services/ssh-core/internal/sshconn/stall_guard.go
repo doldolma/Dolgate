@@ -1,7 +1,9 @@
 package sshconn
 
 import (
+	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
@@ -36,13 +38,9 @@ const HandshakeApprovalTimeout = 5 * time.Minute
 // 핸드셰이크가 성공하면 Release 로 감시를 끈다. 끄지 않으면 세션의 평소 읽기가 10초마다 끊긴다 —
 // 세션 유지는 keepalive 가 담당한다.
 //
-// **점프 뒤의 홉에는 걸리지 않는다.** 그 홉의 conn 은 점프 연결 위의 SSH 채널이고, x/crypto 의
-// chanConn.SetReadDeadline 은 언제나 "deadline not supported" 를 돌려준다. 그래서 아래 SetDeadline
-// 은 조용히 실패하고 감시는 사실상 꺼진 상태가 된다 — 첫 홉(진짜 소켓, tailnet 포함)만 보호된다.
-//
-// 방치하는 이유: 그 구간이 멈춰도 사용자는 탭을 닫아 끊을 수 있고(ctx 취소가 conn 을 닫는다),
-// 타이머로 대신 재면 멀쩡한 연결을 우리가 끊는 새 위험이 생긴다. 자동 실패가 없을 뿐 막다른 곳은
-// 아니다. 바꾸려면 이 문단부터 지우면 된다.
+// **점프 뒤의 홉은 타이머로 잰다.** 그 홉의 conn 은 점프 연결 위의 SSH 채널이라 데드라인을 걸 수 없다
+// (x/crypto 는 언제나 "deadline not supported" 를 돌려준다). 그래서 같은 규칙의 타이머 하나를 대신 두고,
+// 다 되면 그 채널을 닫는다 — 없으면 포트만 열린 대상에서 끝없이 기다린다.
 type stallGuard struct {
 	timeout time.Duration
 
@@ -50,6 +48,11 @@ type stallGuard struct {
 	conn     net.Conn
 	paused   int
 	released bool
+	// watchdog 는 데드라인을 못 거는 conn 의 데드라인이다. 새로 걸 때마다 앞의 것을 무른다. armed 는 몇 번째로 건 것인지다 —
+	// 무르기 직전에 울린 타이머가 그 사이 진행한 연결을 닫지 않게 한다.
+	watchdog *time.Timer
+	armed    int
+	stalled  bool
 }
 
 func newStallGuard(timeout time.Duration) *stallGuard {
@@ -76,7 +79,7 @@ func (g *stallGuard) Pause() {
 	g.mu.Unlock()
 	if conn != nil {
 		// 기다리는 동안 데드라인을 지운다. 사람이 답하기까지의 침묵은 정지가 아니다.
-		_ = conn.SetDeadline(time.Time{})
+		g.setDeadline(conn, 0)
 	}
 }
 
@@ -106,7 +109,7 @@ func (g *stallGuard) Extend(timeout time.Duration) {
 	active := !g.released && g.paused == 0
 	g.mu.Unlock()
 	if conn != nil && active {
-		_ = conn.SetDeadline(time.Now().Add(effective))
+		g.setDeadline(conn, effective)
 	}
 }
 
@@ -117,7 +120,7 @@ func (g *stallGuard) Release() {
 	conn := g.conn
 	g.mu.Unlock()
 	if conn != nil {
-		_ = conn.SetDeadline(time.Time{})
+		g.setDeadline(conn, 0)
 	}
 }
 
@@ -130,7 +133,53 @@ func (g *stallGuard) arm(conn net.Conn) {
 	if !active {
 		return
 	}
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	g.setDeadline(conn, timeout)
+}
+
+// setDeadline 은 지금부터 limit 뒤를 데드라인으로 건다(0 이면 지운다). 데드라인을 못 거는 conn 이면 타이머로 대신한다.
+func (g *stallGuard) setDeadline(conn net.Conn, limit time.Duration) {
+	at := time.Time{}
+	if limit > 0 {
+		at = time.Now().Add(limit)
+	}
+	if conn.SetDeadline(at) == nil {
+		return
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.armed++
+	if g.watchdog != nil {
+		g.watchdog.Stop()
+		g.watchdog = nil
+	}
+	if limit <= 0 {
+		return
+	}
+	turn := g.armed
+	g.watchdog = time.AfterFunc(limit, func() {
+		g.mu.Lock()
+		expired := g.armed == turn && !g.released && g.paused == 0
+		g.stalled = g.stalled || expired
+		g.mu.Unlock()
+		if expired {
+			_ = conn.Close()
+		}
+	})
+}
+
+// explain 은 우리가 정지로 보고 닫아서 난 오류를 데드라인 만료로 바꾼다 — 닫힌 채널의 오류(EOF)로는 정지인지 끊김인지 알 수 없다.
+func (g *stallGuard) explain(err error) error {
+	if err == nil {
+		return nil
+	}
+	g.mu.Lock()
+	stalled := g.stalled
+	g.mu.Unlock()
+	if stalled {
+		return fmt.Errorf("no data from the server: %w", os.ErrDeadlineExceeded)
+	}
+	return err
 }
 
 // stallGuardConn 은 읽기·쓰기마다 데드라인을 다시 건다.
@@ -144,10 +193,12 @@ type stallGuardConn struct {
 
 func (c *stallGuardConn) Read(p []byte) (int, error) {
 	c.guard.arm(c.Conn)
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	return n, c.guard.explain(err)
 }
 
 func (c *stallGuardConn) Write(p []byte) (int, error) {
 	c.guard.arm(c.Conn)
-	return c.Conn.Write(p)
+	n, err := c.Conn.Write(p)
+	return n, c.guard.explain(err)
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -232,6 +233,12 @@ func (controller *transferPauseController) Resume() {
 	controller.resumeCh = nil
 }
 
+func (controller *transferPauseController) isPaused() bool {
+	controller.mu.Lock()
+	defer controller.mu.Unlock()
+	return controller.paused
+}
+
 func (controller *transferPauseController) Wait(ctx context.Context) error {
 	for {
 		controller.mu.Lock()
@@ -365,6 +372,12 @@ func annotateTransferItem(err error, itemName string) error {
 	}
 }
 
+// ErrorCode 는 파일 작업(목록·만들기·이름 바꾸기·지우기 등)이 실패한 원인 코드다. 앱은 이것으로 연결이 끊긴 것과 작업만 실패한 것을
+// 가른다.
+func ErrorCode(err error) string {
+	return classifyTransferErrorAt(err)
+}
+
 func classifyTransferError(err error) string {
 	return classifyTransferErrorAt(err)
 }
@@ -414,6 +427,10 @@ func classifyTransferErrorAt(err error, knownPaths ...string) string {
 	}
 	// pkg/sftp 는 연결을 잃으면 상태 패킷 없이 이 값을 준다.
 	if errors.Is(err, sftppkg.ErrSSHFxConnectionLost) || errors.Is(err, sftppkg.ErrSSHFxNoConnection) {
+		return transferErrorConnectionLost
+	}
+	// 연결이 닫히는 순간에 보내던 요청은 그 값 대신 EOF 나 "닫힌 연결" 로 끝난다.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
 		return transferErrorConnectionLost
 	}
 	if errors.Is(err, sftppkg.ErrSSHFxOpUnsupported) {
@@ -597,6 +614,12 @@ func (progress *transferProgress) addBytesCompleted(bytes int64) {
 	progress.mu.Lock()
 	progress.bytesCompleted += bytes
 	progress.mu.Unlock()
+}
+
+func (progress *transferProgress) completed() int64 {
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	return progress.bytesCompleted
 }
 
 func (progress *transferProgress) nextSnapshot(

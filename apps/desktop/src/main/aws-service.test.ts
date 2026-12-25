@@ -2736,6 +2736,36 @@ describe('AwsService team vault profiles', () => {
     await expect(readFile(path.join(rootDir, 'credentials'), 'utf8')).resolves.toBe(personalCredentials);
   });
 
+  // SDK 는 기한이 없는 키를 한 번 읽고 붙든다. 클라이언트를 그대로 두면 키를 고쳐도 앱을 다시 켤 때까지 옛 키로 요청한다.
+  it('uses the new key right after a profile key changes, and keeps its clients while nothing changes', async () => {
+    const rootDir = await createTempAwsProfileDir();
+    const service = createManagedAwsService(rootDir, []);
+    let accessKeyId = 'AKIAOLD';
+    service.setTeamProfileSource(() => [
+      { teamId: TEAM_ID, payloads: [managedStaticProfile('prod', { id: 'team:prod', accessKeyId, secretAccessKey: 's' })] },
+    ]);
+    await service.materializeManagedProfiles();
+    const name = teamAwsProfileName(TEAM_ID, 'prod');
+    const internals = service as unknown as Record<
+      'getEc2Client' | 'getEcsClient' | 'getSsmClient',
+      (profile: string, region: string) => { config: { credentials: () => Promise<{ accessKeyId: string }> } }
+    >;
+    const keyOf = async (client: 'getEc2Client' | 'getEcsClient' | 'getSsmClient') =>
+      (await internals[client](name, 'ap-northeast-2').config.credentials()).accessKeyId;
+    expect(await keyOf('getEc2Client')).toBe('AKIAOLD');
+    expect(await keyOf('getEcsClient')).toBe('AKIAOLD');
+
+    const before = internals.getEc2Client(name, 'ap-northeast-2');
+    await service.materializeManagedProfiles();
+    expect(internals.getEc2Client(name, 'ap-northeast-2')).toBe(before);
+
+    accessKeyId = 'AKIANEW';
+    await service.materializeManagedProfiles();
+    expect(await keyOf('getEc2Client')).toBe('AKIANEW');
+    expect(await keyOf('getEcsClient')).toBe('AKIANEW');
+    expect(await keyOf('getSsmClient')).toBe('AKIANEW');
+  });
+
   // 키를 빼고 공유한 팀 정적 프로필에 내 키도 없으면 키 줄을 쓰지 않는다 — 빈 키로 붙으려 하지 않게.
   it('writes no key lines for a team static profile that was shared without keys', async () => {
     const rootDir = await createTempAwsProfileDir();

@@ -555,7 +555,7 @@ export class TeamSyncService implements TeamVaultSyncPorts {
   }
 
   noteError(vault: TeamSyncVault, error: unknown): void {
-    this.statuses.set(vault.teamId, { state: "error", errorMessage: errorMessage(error) });
+    this.statuses.set(vault.teamId, { state: "error", errorMessage: errorMessage(error) || t("sync.fetchFailed") });
   }
 
   noteLoopStopped(): void {

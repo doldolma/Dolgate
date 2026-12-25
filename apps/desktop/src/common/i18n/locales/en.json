@@ -1248,6 +1248,8 @@
     "noOverwritePermission": "There is no permission to overwrite or delete the existing item.",
     "noWritePermission": "There is no permission to write to the target folder.",
     "noTransferPermission": "There is no permission to transfer files.",
+    "transferConnectionLost": "The connection to the server was lost before the transfer finished.",
+    "sftpFolderNotFound": "Folder not found: {{path}}",
     "partialCleanupFailed": "Cleaning up the previous SFTP partial files failed.",
     "sftpOwnedByOtherWindow": "This SFTP connection is in use by another window.",
     "sftpAttachUnavailable": "SFTP can't be opened on this connection.",

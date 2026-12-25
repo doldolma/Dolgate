@@ -48,7 +48,7 @@ import {
   resolveCredentialRetryProgress,
 } from "../utils";
 import { rememberConnectAttemptSecrets } from "../utils/connect-attempt-secrets";
-import { cancelReconnect } from "./reconnect-orchestrator";
+import { cancelReconnect, isReconnecting } from "./reconnect-orchestrator";
 import { t } from '../../i18n';
 
 type StoreSetter = SliceDeps["set"];
@@ -237,8 +237,9 @@ export function createSessionServices(deps: SliceDeps) {
           ),
           pendingConnectionAttempts: nextAttempts,
           // 복원 중인 pane 초기화는 사용자가 고른 pane이나 화면을 바꾸지 않는다. MCP 연결도 바꾸지 않는다 — 사람이
-          // 필요할 때만 앞으로 꺼낸다.
+          // 필요할 때만 앞으로 꺼낸다. 끊겨서 저절로 다시 붙는 탭도 그대로 둔다 — 다른 탭에 치던 글자가 이 서버로 들어간다.
           ...(mcpRequest ||
+          isReconnecting(tab.stableId) ||
           state.workspaces.some((workspace) => listWorkspaceSessionIds(workspace.layout).includes(sessionId))
             ? {}
             : activateSessionContextInState(state, sessionId)),

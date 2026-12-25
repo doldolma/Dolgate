@@ -221,6 +221,28 @@ function shouldAutoReconnectRemoteScreen(
   return !isRemoteScreenErrorFinal(message);
 }
 
+/** SFTP 작업이 연결이 끊겨 실패했는지. 원인 코드가 없으면(파일 작업의 오류가 아니면) 끊김으로 본다. */
+function isSftpDropCode(errorCode: unknown): boolean {
+  return (
+    typeof errorCode !== "string" ||
+    !errorCode ||
+    errorCode === "connection_lost" ||
+    errorCode === "timeout"
+  );
+}
+
+/**
+ * 붙는 중에 사람에게 물었다(OTP·승인) — 끊겨서 저절로 다시 붙던 것이면 true 다. 그때는 보던 화면을 바꾸지 않는다: 다른 탭에 치던
+ * 글자가 그 물음으로 들어간다. 되살리기도 여기서 끝낸다 — 두면 감시 시간(30초)이 지나 다시 붙으며, 답하기도 전에 새로 묻는다.
+ */
+function askedWhileReconnecting(key: string | undefined): boolean {
+  if (!key || !isReconnecting(key)) {
+    return false;
+  }
+  cancelReconnect(key, "asked-person");
+  return true;
+}
+
 // AWS SSM 세션 종료 메시지에서 종료 코드를 뽑는다(예: "AWS SSM session exited with code 1").
 const AWS_SSM_SESSION_EXIT_PATTERN =
   /AWS SSM session exited with code\s+(-?\d+)/i;
@@ -1574,12 +1596,13 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
                 .catch(() => undefined);
             }
 
+            const keepView = askedWhileReconnecting(portForwardRule.id);
             set((state) => ({
               // **이 이동은 남긴다.** 저장·시작은 화면을 옮기지 않지만(세션 패널에서도 하므로),
               // 대화형 인증은 다르다 — source 가 'portForward' 인 카드를 그리는 곳이 홈의 포트
               // 화면뿐이라(HomeShell 의 pendingInteractiveAuths 필터), 데려가지 않으면 사용자는
               // 답할 창구를 못 찾고 규칙이 "starting" 에 앉은 채로 끝난다.
-              homeSection: "portForwarding",
+              ...(keepView ? {} : { homeSection: "portForwarding" as const }),
               pendingInteractiveAuths:
                 currentHost === undefined
                   ? state.pendingInteractiveAuths
@@ -1719,6 +1742,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
                 .catch(() => undefined);
             }
 
+            const keepView = askedWhileReconnecting(vncTab?.stableId);
             set((state) => ({
               pendingInteractiveAuths: upsertPendingInteractiveAuth(
                 state.pendingInteractiveAuths,
@@ -1740,7 +1764,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
               ),
               // 카드가 이 탭 위에 뜨므로 그 탭으로 데려간다 — 다른 탭을 보고 있으면 코드를 넣을
               // 창이 있다는 것을 모른다.
-              ...activateSessionContextInState(state, vncTunnelSessionId),
+              ...(keepView ? {} : activateSessionContextInState(state, vncTunnelSessionId)),
             }));
 
             if (interactiveState.autoSubmitted) {
@@ -1837,8 +1861,9 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
               .catch(() => undefined);
           }
 
+          const keepView = askedWhileReconnecting(paneId);
           set((state) => ({
-            activeWorkspaceTab: "sftp",
+            ...(keepView ? {} : { activeWorkspaceTab: "sftp" as const }),
             pendingInteractiveAuths:
               hostId === null
                 ? state.pendingInteractiveAuths
@@ -1900,8 +1925,8 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
           event.type === "sftpSudoStatus"
         ) {
           // 자동 재연결 판별(set 이전). 드롭은 sftpError로 surface된다(Go SFTP엔
-          // keepalive 없음). 연결돼 있던 pane(endpoint 존재) 또는 진행 중 재연결의
-          // transient 에러면 백오프 재연결. 영구 오류는 제외.
+          // keepalive 없음). 연결돼 있던 pane(endpoint 존재)이 끊겼거나 진행 중 재연결이
+          // 실패했으면 백오프 재연결. 영구 오류는 제외.
           const sftpPaneId = resolveSftpPaneIdByEndpoint(get(), endpointId);
           // 메인이 까닭과 함께 닫았다(팀에서 빠짐). 그 호스트는 곧 사라지므로 되살리지 않고, 창을 호스트 고르기로
           // 돌려 까닭을 보인다 — 그대로 두면 끊긴 목록이 살아 있는 것처럼 남는다.
@@ -1949,13 +1974,18 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
                   "",
               ),
             ) === "permanent";
+          // 붙어 있는 칸에서 난 오류는 대개 파일 작업의 실패다(없는 폴더, 이미 있는 이름) — 코어가 원인 코드를 함께 준다. 그것까지
+          // 끊김으로 보면 시작 폴더가 없는 서버에 끝없이 새로 붙고, 보던 폴더가 지워지면 말없이 홈으로 돌아간다.
+          const sftpDropped = isSftpDropCode(
+            (event.payload as { errorCode?: unknown } | undefined)?.errorCode,
+          );
           const sftpWillReconnect =
             get().settings.autoReconnectEnabled &&
             sftpPaneId != null &&
             sftpReconnectHostId != null &&
             event.type === "sftpError" &&
             !sftpPermanent &&
-            (sftpPaneBefore?.endpoint != null || sftpActiveReconnect);
+            (sftpPaneBefore?.endpoint != null ? sftpDropped : sftpActiveReconnect);
 
           // 끝난 연결(끊김·오류)의 호스트 키 물음은 답할 대상이 없다 — OTP 와 같이 거둔다.
           const sftpEnded =
@@ -2083,6 +2113,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
             .catch(() => undefined);
         }
 
+        const keepView = askedWhileReconnecting(currentTab?.stableId);
         set((state) => {
           const currentTab = state.tabs.find(
             (tab) => tab.sessionId === sessionId,
@@ -2131,7 +2162,7 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
               hop: challenge.hop ?? null,
               },
             ),
-            ...activateSessionContextInState(state, sessionId),
+            ...(keepView ? {} : activateSessionContextInState(state, sessionId)),
           };
         });
 

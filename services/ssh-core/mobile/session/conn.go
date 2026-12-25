@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"dolssh/services/ssh-core/internal/autocomplete"
 	"dolssh/services/ssh-core/internal/shellintegration"
 	"dolssh/services/ssh-core/internal/sshcmd"
+	"dolssh/services/ssh-core/internal/sshconn"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -125,8 +127,10 @@ func (c *Conn) notifyDisconnected(callback func()) {
 // Info returns the connection's identity.
 func (c *Conn) Info() ConnInfo { return c.info }
 
-// StartShell opens a PTY-backed shell channel.
-func (c *Conn) StartShell(opts ShellOptions) (*Shell, error) {
+// StartShell opens a PTY-backed shell channel. Cancelling ctx while it opens, or a
+// server that never answers, ends the whole connection — nothing else unblocks
+// x/crypto's wait for the server.
+func (c *Conn) StartShell(ctx context.Context, opts ShellOptions) (*Shell, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -164,8 +168,12 @@ func (c *Conn) StartShell(opts ShellOptions) (*Shell, error) {
 		ConnectionID: c.info.ID,
 	}
 
+	opening := sshconn.WatchOpening(ctx, c, sshconn.OpenTimeout)
 	shell, err := startShell(c.client, info, opts, func() { c.forgetShell(channelID) })
-	if err != nil {
+	if err := opening.Finish(err); err != nil {
+		if shell != nil {
+			_ = shell.Close()
+		}
 		return nil, err
 	}
 

@@ -57,6 +57,10 @@ describe('prepare-runtime', () => {
     const output = `${result.stdout ?? ''}${result.stderr ?? ''}`;
     expect(output).not.toContain('Missing script');
     expect(result.status).toBe(0);
+    // 이 시험(NODE_ENV=test)이 남긴 산출물로 배포 앱을 빌드해도 돌아야 한다.
+    expect(
+      fs.readFileSync(path.join(webviewRoot, 'dist', 'index.js'), 'utf8'),
+    ).not.toContain('jsx-dev-runtime');
 
     // 산출물이 실제로 생겼는지. 종료 코드만 보면 "건너뛰었다" 와 구분되지 않는다.
     for (const relative of [

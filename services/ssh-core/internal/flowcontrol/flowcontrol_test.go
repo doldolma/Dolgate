@@ -370,3 +370,25 @@ func TestZeroByteAckKeepsAPausedSessionAlive(t *testing.T) {
 	registry.Ack("s1", 200)
 	requireReturns(t, done, "must resume")
 }
+
+// 폰은 셸 하나를 둘이 듣는다(화면, 화면 사본). 가장 느린 쪽에 맞춘다.
+func TestWaitAllFollowsTheSlowestSubscriber(t *testing.T) {
+	registry := NewWithLimits(100, 40, time.Hour)
+	registry.Start("screen")
+	registry.Start("copy")
+	registry.SentAll(150)
+	registry.Ack("copy", 150)
+
+	done := make(chan struct{})
+	go func() {
+		registry.WaitAll(nil)
+		close(done)
+	}()
+	requireBlocked(t, done, "went on past the slow subscriber")
+	registry.Ack("screen", 120)
+	requireReturns(t, done, "stayed blocked after everyone caught up")
+
+	var none *Registry
+	none.SentAll(1 << 30)
+	none.WaitAll(nil)
+}

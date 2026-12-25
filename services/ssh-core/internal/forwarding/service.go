@@ -303,12 +303,26 @@ func (s *Service) startWithClient(
 	case "local":
 		go s.runLocal(ctx, ruleID, handle, payload.TargetHost, payload.TargetPort)
 	case "remote":
-		go s.runRemote(ctx, ruleID, handle.listener, payload.TargetHost, payload.TargetPort)
+		go s.runRemote(ctx, ruleID, handle, payload.TargetHost, payload.TargetPort)
 	case "dynamic":
-		go s.runDynamic(ctx, ruleID, handle.listener, client)
+		go s.runDynamic(ctx, ruleID, handle, client)
 	}
+	go s.watchConnection(ctx, ruleID, handle)
 
 	return nil
+}
+
+// watchConnection 은 통로가 타고 있는 SSH 연결이 끊기면 포워딩을 실패로 끝낸다.
+//
+// 로컬 포트는 우리가 연 것이라 연결이 죽어도 열려 있다. 지켜보지 않으면 화면은 Running 인데 통로는 죽은 채로 남고, 앱의 자동
+// 재연결도 이 실패를 보고 시작하므로 다시 붙지 않는다.
+func (s *Service) watchConnection(ctx context.Context, ruleID string, handle *runtimeHandle) {
+	err := sshconn.WaitUntilLost(handle.client, ctx.Done())
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	// 앱이 아는 말을 앞에 둔다 — 원문(EOF 등)만으로는 무슨 일인지 알 수 없다.
+	s.failRuntime(ruleID, handle, fmt.Errorf("%s: %w", neterr.Reset, err))
 }
 
 // CancelInFlight 는 아직 붙는 중인 연결을 끊는다.
@@ -437,7 +451,7 @@ func (s *Service) runLocal(ctx context.Context, ruleID string, handle *runtimeHa
 			if ctx.Err() != nil {
 				return
 			}
-			s.failRuntime(ruleID, fmt.Errorf("accept local connection: %w", err))
+			s.failRuntime(ruleID, handle, fmt.Errorf("accept local connection: %w", err))
 			return
 		}
 
@@ -486,15 +500,16 @@ func (s *Service) runLocal(ctx context.Context, ruleID string, handle *runtimeHa
 	}
 }
 
-func (s *Service) runRemote(ctx context.Context, ruleID string, listener net.Listener, targetHost string, targetPort int) {
+func (s *Service) runRemote(ctx context.Context, ruleID string, handle *runtimeHandle, targetHost string, targetPort int) {
 	targetAddress := net.JoinHostPort(targetHost, strconv.Itoa(targetPort))
 	for {
-		conn, err := listener.Accept()
+		conn, err := handle.listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			s.failRuntime(ruleID, fmt.Errorf("accept remote connection: %w", err))
+			// 원격 포트는 이 연결로 받으므로, 받기가 실패하는 것은 연결이 끊긴 것이다.
+			s.failRuntime(ruleID, handle, fmt.Errorf("%s: accept remote connection: %w", neterr.Reset, err))
 			return
 		}
 
@@ -509,14 +524,14 @@ func (s *Service) runRemote(ctx context.Context, ruleID string, listener net.Lis
 	}
 }
 
-func (s *Service) runDynamic(ctx context.Context, ruleID string, listener net.Listener, client *ssh.Client) {
+func (s *Service) runDynamic(ctx context.Context, ruleID string, handle *runtimeHandle, client *ssh.Client) {
 	for {
-		conn, err := listener.Accept()
+		conn, err := handle.listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			s.failRuntime(ruleID, fmt.Errorf("accept dynamic connection: %w", err))
+			s.failRuntime(ruleID, handle, fmt.Errorf("accept dynamic connection: %w", err))
 			return
 		}
 
@@ -528,11 +543,19 @@ func (s *Service) runDynamic(ctx context.Context, ruleID string, listener net.Li
 	}
 }
 
-func (s *Service) failRuntime(ruleID string, err error) {
-	handle := s.removeRuntime(ruleID)
-	if handle != nil {
-		handle.close()
+// failRuntime 은 돌던 포워딩을 실패로 끝낸다. 연결이 끊기면 지켜보던 쪽과 받는 쪽이 함께 알아채므로, 먼저 온 하나만 알린다. 그 사이
+// 같은 규칙을 다시 시작했으면(다른 handle) 건드리지 않는다.
+func (s *Service) failRuntime(ruleID string, handle *runtimeHandle, err error) {
+	s.mu.Lock()
+	current := s.runtimes[ruleID] == handle
+	if current {
+		delete(s.runtimes, ruleID)
 	}
+	s.mu.Unlock()
+	if !current {
+		return
+	}
+	handle.close()
 	s.emit(protocol.Event{
 		Type:       protocol.EventPortForwardError,
 		EndpointID: ruleID,
@@ -580,11 +603,13 @@ func (h *runtimeHandle) close() {
 		for _, conn := range activeConns {
 			_ = conn.Close()
 		}
-		if h.listener != nil {
-			_ = h.listener.Close()
-		}
+		// 연결부터 닫는다. 원격 포워딩의 리스너는 닫을 때 서버의 답을 기다리는데, 답 없이 사라진 서버라면 정지가 끝나지 않는다.
+		// 연결이 닫히면 서버도 그 포트를 놓는다.
 		if h.client != nil {
 			_ = h.client.Close()
+		}
+		if h.listener != nil {
+			_ = h.listener.Close()
 		}
 	})
 }

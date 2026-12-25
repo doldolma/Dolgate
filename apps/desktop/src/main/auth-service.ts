@@ -334,6 +334,15 @@ type SessionRequestErrorKind =
   | "server"
   | "invalid-response";
 
+/** 세션 요청(로그인 교환·토큰 갱신) 하나의 상한. 답이 오지 않는 갱신을 기다리는 동안은 동기화도 함께 선다. */
+const SESSION_REQUEST_TIMEOUT_MS = 60_000;
+
+/** 세션 요청이 서버의 답 없이 끝난 까닭. 상한을 넘긴 것은 영어 원문 대신 닿지 못했다는 문구로 보인다. */
+function unansweredMessage(error: unknown): string {
+  const unreachable = t("auth.serverUnreachable");
+  return error instanceof Error && error.name === "TimeoutError" ? unreachable : toErrorMessage(error, unreachable);
+}
+
 class SessionRequestError extends Error {
   constructor(
     message: string,
@@ -2099,12 +2108,10 @@ export class AuthService {
         method: "POST",
         headers: this.buildAuthHeaders(),
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
-      throw new SessionRequestError(
-        toErrorMessage(error, t("auth.serverUnreachable")),
-        "network",
-      );
+      throw new SessionRequestError(unansweredMessage(error), "network");
     }
 
     if (!response.ok) {
@@ -2130,12 +2137,10 @@ export class AuthService {
         method: "POST",
         headers: this.buildAuthHeaders(),
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
-      throw new SessionRequestError(
-        toErrorMessage(error, t("auth.serverUnreachable")),
-        "network",
-      );
+      throw new SessionRequestError(unansweredMessage(error), "network");
     }
 
     if (!response.ok) {

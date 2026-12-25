@@ -25,6 +25,7 @@ import type {
 } from "./context";
 import { resolveLocalAgentEndpoint } from "./agent-endpoint";
 import { retryAwsSsmSshOperation } from "./coordinators/aws-ssm-ssh-retry";
+import { coreErrorCodesOf } from "../core-manager";
 import { HostGoneError } from "../host-gone-error";
 import { hostPresenceGuard } from "./host-presence";
 import {
@@ -487,7 +488,15 @@ export function registerSftpIpcHandlers(ctx: MainIpcContext): void {
     ipcChannels.sftp.list,
     async (event, input: SftpListInput) => {
       assertSftpEndpointAccess(ctx, event, input.endpointId);
-      return ctx.coreManager.sftpList(input);
+      try {
+        return await ctx.coreManager.sftpList(input);
+      } catch (error) {
+        // 없는 폴더(홈이 없는 계정, 보던 중 지워진 폴더)는 원문("file does not exist")에 어느 폴더인지가 없다.
+        if (coreErrorCodesOf(error).errorCode === "not_found") {
+          throw new Error(t("core.sftpFolderNotFound", { path: input.path }));
+        }
+        throw error;
+      }
     },
   );
 

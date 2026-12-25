@@ -757,7 +757,8 @@ interface SftpCopyBuffer {
 
 interface SessionTerminalSubscription {
   onReplay: (chunks: Uint8Array[]) => void;
-  onData: (chunk: Uint8Array) => void;
+  /** 다 그리면 풀리는 약속을 돌려준다. 그만큼만 서버에서 더 읽는다(출력이 끝없이 쏟아질 때 메모리가 차지 않게). */
+  onData: (chunk: Uint8Array) => void | Promise<void>;
 }
 
 // E2EE 볼트(v2)의 클라이언트 상태 머신.
@@ -1153,6 +1154,7 @@ interface MobileAppState {
   deleteSftpEntries: (sftpSessionId: string, paths: string[]) => Promise<void>;
   copySftpEntries: (sftpSessionId: string, paths: string[]) => void;
   pasteSftpEntries: (sftpSessionId: string) => Promise<void>;
+  cancelSftpTransfer: (transferId: string) => void;
   clearSftpCopyBuffer: () => void;
   // Remote Desktop (RDP/VNC) actions
   createRemoteDesktopSession: RemoteDesktopSlice['createRemoteDesktopSession'];
@@ -1276,9 +1278,9 @@ const terminalSubscriptionGenerations = new Map<string, number>();
 const pendingSessionConnections = new Set<string>();
 const pendingSftpConnections = new Set<string>();
 /**
- * 붙는 중인 터미널·SFTP 흐름을 밖에서 멈추는 길(세션 id 별) — 팀에서 빠질 때 쓴다. 아직 런타임이 없는 연결(호스트 키·자격
- * 증명 창이나 느린 서버를 기다리는 중)에는 런타임을 닫는 길이 닿지 않아, 창이 풀리면 셸을 열고 '연결됨'으로 덮었다. 흐름이
- * 시작할 때 걸고 끝날 때 뗀다.
+ * 붙는 중인 터미널·SFTP 흐름을 밖에서 멈추는 길(세션 id 별) — 탭을 닫을 때와 팀에서 빠질 때 쓴다. 아직 런타임이 없는 연결(호스트
+ * 키·자격 증명 창이나 느린 서버를 기다리는 중)에는 런타임을 닫는 길이 닿지 않아, 기다림이 풀리면 셸을 열고 '연결됨'으로
+ * 덮거나 탭도 없이 붙은 채 남았다. 흐름이 시작할 때 걸고 끝날 때 뗀다.
  */
 const connectAborts = new Map<string, () => void>();
 
@@ -1413,7 +1415,14 @@ function forgetVaultResetElsewhere(): void {
   vaultResetNoticedElsewhere = false;
   stopVaultReappearanceCheck();
 }
-let pendingServerKeyResolver: ((accepted: boolean) => void) | null = null;
+/**
+ * 답을 기다리는 서버 키 물음 — 온 차례대로다. 창은 하나라 맨 앞 것만 보이고, 답하면 다음 것이 나온다. 자리가 하나뿐이던 때에는
+ * 여러 서버에 한꺼번에 붙으면 뒤에 온 물음이 앞의 것을 덮어, 물어보지도 않은 연결이 끝없이 "연결 중"으로 남았다.
+ */
+let serverKeyQuestions: {
+  prompt: PendingServerKeyPromptState;
+  answer: (accepted: boolean) => void;
+}[] = [];
 let pendingCredentialResolver:
   | ((value: HostSecretInput | null) => void)
   | null = null;
@@ -2188,6 +2197,68 @@ function createSftpSessionRecord(
   };
 }
 
+/** 사용자가 전송을 취소했다. */
+class SftpTransferCancelledError extends Error {}
+
+/** 도는 전송을 취소하는 길(전송 줄 id 별). 줄을 올릴 때 걸고 끝날 때 뗀다. */
+const sftpTransferCancels = new Map<string, () => void>();
+
+/**
+ * 취소할 수 있는 연결. 취소하면 서버의 답을 기다리지 않고 바로 빠져나온다 — 취소가 가장 필요한 때가 서버가 멈춰 답이 없을 때다.
+ */
+function cancellableSftp(connection: MobileSftpConnection): {
+  connection: MobileSftpConnection;
+  cancel: () => void;
+  /** 서버로 보내던 쓰기가 끝날 때까지 기다린다. 그 전에 지우면 늦게 닿은 쓰기가 파일을 다시 만든다. */
+  settled: () => Promise<void>;
+} {
+  let cancelled = false;
+  let interrupt = () => {};
+  // 전송은 한 번에 하나씩 묻는다. 그 물음 하나만 붙들어 둔다 — 전송 내내 사는 약속 하나와 겨루게 하면(Promise.race) 받은
+  // 조각이 끝날 때까지 모두 메모리에 남는다.
+  const orCancelled = <T>(ask: () => Promise<T>) =>
+    new Promise<T>((resolve, reject) => {
+      interrupt = () => reject(new SftpTransferCancelledError());
+      if (cancelled) {
+        interrupt();
+        return;
+      }
+      ask().then(resolve, reject);
+    });
+  let writing: Promise<void> = Promise.resolve();
+  const write = (send: () => Promise<void>) =>
+    orCancelled(() => {
+      const sent = send();
+      writing = sent.catch(() => undefined);
+      return sent;
+    });
+  return {
+    cancel: () => {
+      cancelled = true;
+      interrupt();
+    },
+    settled: () => writing,
+    connection: {
+      ...connection,
+      listDirectory: path => orCancelled(() => connection.listDirectory(path)),
+      readFileChunk: (path, offset, length) =>
+        orCancelled(() => connection.readFileChunk(path, offset, length)),
+      writeFileChunk: (path, offset, data) =>
+        write(() => connection.writeFileChunk(path, offset, data)),
+      mkdir: path => write(() => connection.mkdir(path)),
+    },
+  };
+}
+
+/**
+ * 엔진이 알린 SFTP 실패. 서버가 답하지 않은 것만 읽을 수 있는 문구로 바꾼다 — 나머지는 원문이 유일한 단서라 그대로 둔다.
+ */
+function readableSftpError(error: unknown): unknown {
+  return error instanceof Error && /stopped answering/.test(error.message)
+    ? new Error(t('store.sftpNotAnswering'))
+    : error;
+}
+
 // Adapts an engine SFTP session to MobileSftpConnection, the port the file
 // browser and transfer loops already speak — the same port the AWS backend is
 // adapted to above. Doing it here keeps the ~25 call sites and the chunked
@@ -2195,13 +2266,17 @@ function createSftpSessionRecord(
 function wrapEngineSftpConnection(
   sftp: EngineSftpConnection,
 ): MobileSftpConnection {
+  const readable = <T>(answer: Promise<T>): Promise<T> =>
+    answer.catch((error: unknown) => {
+      throw readableSftpError(error);
+    });
   return {
     listDirectory: async path => {
-      const listing = await sftp.list(path);
+      const listing = await readable(sftp.list(path));
       return { path: listing.path, entries: listing.entries };
     },
     readFileChunk: async (path, offset, length) => {
-      const chunk = await sftp.readChunk(path, offset, length);
+      const chunk = await readable(sftp.readChunk(path, offset, length));
       const bytes = chunk.bytes;
       return {
         // The transfer loops advance by bytesRead, which the engine does not
@@ -2215,13 +2290,14 @@ function wrapEngineSftpConnection(
       };
     },
     writeFileChunk: (path, offset, data) =>
-      sftp.writeChunk(path, offset, new Uint8Array(data)),
-    mkdir: path => sftp.mkdir(path),
-    rename: (sourcePath, targetPath) => sftp.rename(sourcePath, targetPath),
-    chmod: (path, permissions) => sftp.chmod(path, permissions),
-    delete: path => sftp.remove(path),
-    readTextFile: path => sftp.readTextFile(path),
-    writeTextFile: request => sftp.writeTextFile(request),
+      readable(sftp.writeChunk(path, offset, new Uint8Array(data))),
+    mkdir: path => readable(sftp.mkdir(path)),
+    rename: (sourcePath, targetPath) =>
+      readable(sftp.rename(sourcePath, targetPath)),
+    chmod: (path, permissions) => readable(sftp.chmod(path, permissions)),
+    delete: path => readable(sftp.remove(path)),
+    readTextFile: path => readable(sftp.readTextFile(path)),
+    writeTextFile: request => readable(sftp.writeTextFile(request)),
     close: () => sftp.close(),
   };
 }
@@ -2371,7 +2447,8 @@ async function copyRemoteFile(
     );
     const bytes = Buffer.from(new Uint8Array(chunk.bytes));
     const bytesRead = chunk.bytesRead || bytes.byteLength;
-    if (bytesRead <= 0) {
+    // 빈 파일도 한 번은 쓴다 — 첫 쓰기가 파일을 만든다.
+    if (bytesRead <= 0 && offset > 0) {
       break;
     }
     await connection.writeFileChunk(
@@ -2394,32 +2471,37 @@ async function downloadRemoteEntryToDirectory(
   parentDirectoryUri: string,
   onProgress: (bytesTransferred: number) => void,
 ): Promise<number> {
-  if (entry.isDirectory) {
-    const childDirectory = await createDownloadDirectory(
-      parentDirectoryUri,
-      entry.name,
-    );
+  const created = entry.isDirectory
+    ? await createDownloadDirectory(parentDirectoryUri, entry.name)
+    : await createDownloadFile(parentDirectoryUri, entry.name);
+  try {
+    if (!entry.isDirectory) {
+      return await streamRemoteFileToLocalDocument(
+        connection,
+        entry.path,
+        created.uri,
+        onProgress,
+      );
+    }
     const listing = await listRemoteDirectory(connection, entry.path);
     let totalBytes = 0;
     for (const child of listing.entries) {
       totalBytes += await downloadRemoteEntryToDirectory(
         connection,
         child,
-        childDirectory.uri,
+        created.uri,
         bytesTransferred => onProgress(totalBytes + bytesTransferred),
       );
       onProgress(totalBytes);
     }
     return totalBytes;
+  } catch (error) {
+    // 취소한 것은 받다 만 채로 남기지 않는다.
+    if (error instanceof SftpTransferCancelledError) {
+      await deleteDownloadDestination(created.uri).catch(() => undefined);
+    }
+    throw error;
   }
-
-  const destination = await createDownloadFile(parentDirectoryUri, entry.name);
-  return streamRemoteFileToLocalDocument(
-    connection,
-    entry.path,
-    destination.uri,
-    onProgress,
-  );
 }
 
 async function resolveUniqueRemotePath(
@@ -2462,7 +2544,7 @@ async function copyRemoteEntryToPath(
 
 async function deleteRemoteEntryRecursive(
   connection: MobileSftpConnection,
-  entry: FileEntry,
+  entry: Pick<FileEntry, 'path' | 'isDirectory'>,
 ): Promise<void> {
   if (entry.isDirectory) {
     const listing = await listRemoteDirectory(connection, entry.path);
@@ -2903,6 +2985,32 @@ export const useMobileAppStore = create<MobileAppState>()(
         serverInfoReader.clear();
       };
 
+      /** 고른 서버 키 물음에 답하고 줄에서 뺀다. 남은 것이 있으면 그 맨 앞 것을 보인다. */
+      const answerServerKeyQuestions = (
+        accepted: boolean,
+        picks: (prompt: PendingServerKeyPromptState) => boolean,
+      ) => {
+        const answered = serverKeyQuestions.filter(({ prompt }) =>
+          picks(prompt),
+        );
+        serverKeyQuestions = serverKeyQuestions.filter(
+          ({ prompt }) => !picks(prompt),
+        );
+        set({ pendingServerKeyPrompt: serverKeyQuestions[0]?.prompt ?? null });
+        answered.forEach(({ answer }) => answer(accepted));
+      };
+
+      /** 보이는 서버 키 물음에 답한다. 같은 호스트가 같은 키를 또 물었으면(터미널과 SFTP 를 함께 열었을 때) 함께 답한다. */
+      const answerShownServerKey = (accepted: boolean) => {
+        const shown = serverKeyQuestions[0]?.prompt;
+        answerServerKeyQuestions(
+          accepted,
+          prompt =>
+            prompt.hostId === shown?.hostId &&
+            prompt.info.keyBase64 === shown.info.keyBase64,
+        );
+      };
+
       const clearPromptState = () => {
         const rdpCertificate = get().pendingRdpCertificatePrompt;
         if (rdpCertificate) {
@@ -2910,8 +3018,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             () => undefined,
           );
         }
-        pendingServerKeyResolver?.(false);
-        pendingServerKeyResolver = null;
+        answerServerKeyQuestions(false, () => true);
         pendingCredentialResolver?.(null);
         pendingCredentialResolver = null;
         pendingInteractiveAuthResolver?.(null);
@@ -4764,17 +4871,18 @@ export const useMobileAppStore = create<MobileAppState>()(
         if (recordId) {
           patchConnectionView(recordId, { hostKeyPrompted: true });
         }
-        const accepted = await new Promise<boolean>(resolve => {
-          pendingServerKeyResolver = resolve;
-          set({
-            pendingServerKeyPrompt: {
+        const accepted = await new Promise<boolean>(answer => {
+          serverKeyQuestions.push({
+            prompt: {
               hostId: host.id,
               hostLabel: host.label,
               status,
               info,
               existing,
             },
+            answer,
           });
+          set({ pendingServerKeyPrompt: serverKeyQuestions[0].prompt });
         });
 
         if (recordId) {
@@ -4802,9 +4910,18 @@ export const useMobileAppStore = create<MobileAppState>()(
         }
 
         await pullFirst();
+        // 묻는 사이 이미 남겼을 수 있다(같은 호스트의 다른 탭, 방금 받은 다른 기기의 것) — 같은 키를 두 번 남기지 않는다.
+        const latest = getKnownHostStatus(
+          personalKnownHosts(get()),
+          info,
+          host.tailnetId,
+        );
+        if (latest.status === 'trusted') {
+          return true;
+        }
         const trustedRecord = buildKnownHostRecord(
           info,
-          existing,
+          latest.existing,
           host.tailnetId,
         );
         const nextKnownHosts = sortKnownHosts(
@@ -5644,6 +5761,91 @@ export const useMobileAppStore = create<MobileAppState>()(
         }
       };
 
+      /** 전송 줄을 하나 올린다. 한 번에 고른 여러 개는 cancel 을 함께 쓴다 — 어느 줄에서 취소해도 모두 멈춘다. */
+      const addSftpTransfer = (
+        cancel: () => void,
+        record: Pick<
+          MobileSftpTransferRecord,
+          | 'sftpSessionId'
+          | 'direction'
+          | 'remotePath'
+          | 'localName'
+          | 'totalBytes'
+        >,
+      ): string => {
+        const id = createLocalId('sftp-transfer');
+        const now = new Date().toISOString();
+        sftpTransferCancels.set(id, cancel);
+        set(state => ({
+          sftpTransfers: [
+            ...state.sftpTransfers,
+            {
+              ...record,
+              id,
+              status: 'running',
+              bytesTransferred: 0,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+        }));
+        return id;
+      };
+
+      const patchSftpTransfers = (
+        ids: readonly string[],
+        patch: Partial<MobileSftpTransferRecord>,
+      ) => {
+        if (patch.status) {
+          ids.forEach(id => sftpTransferCancels.delete(id));
+        }
+        set(state => ({
+          sftpTransfers: ids.reduce(
+            (transfers, id) => patchSftpTransferRecord(transfers, id, patch),
+            state.sftpTransfers,
+          ),
+        }));
+      };
+
+      /** 전송이 멈춘 것을 남긴다 — 실패면 그 줄과 탭에 까닭도. 취소는 사용자가 한 일이라 오류로 알리지 않는다. */
+      const stopSftpTransfers = (
+        sftpSessionId: string,
+        ids: readonly string[],
+        error: unknown,
+        fallbackMessage: string,
+      ) => {
+        if (error instanceof SftpTransferCancelledError) {
+          patchSftpTransfers(ids, { status: 'cancelled' });
+          return;
+        }
+        const errorMessage =
+          error instanceof Error ? error.message : fallbackMessage;
+        patchSftpTransfers(ids, { status: 'error', errorMessage });
+        set(state => ({
+          sftpSessions: patchSftpSessionRecord(
+            state.sftpSessions,
+            sftpSessionId,
+            { errorMessage, lastEventAt: new Date().toISOString() },
+          ),
+        }));
+      };
+
+      /** 취소한 전송이 원격에 만들던 것을 뒤에서 지우고 목록을 다시 읽는다. 서버가 멈춰 있으면 지우지 못하고 남는다. */
+      const discardRemoteEntry = async (
+        sftpSessionId: string,
+        connection: MobileSftpConnection,
+        settled: () => Promise<void>,
+        entry: Pick<FileEntry, 'path' | 'isDirectory'>,
+      ) => {
+        try {
+          await settled();
+          await deleteRemoteEntryRecursive(connection, entry);
+        } catch {
+          return;
+        }
+        await refreshSftpDirectory(sftpSessionId);
+      };
+
       // SFTP 는 자격 증명·호스트 키·연결을 자기 것으로 여니 터미널 세션이 필요 없다.
       // 터미널 탭에서 열었을 때만 어디서 열렸는지를 sourceSessionId 로 남긴다.
       const openSftpForHostId = async (
@@ -5708,7 +5910,7 @@ export const useMobileAppStore = create<MobileAppState>()(
         pendingSftpConnections.add(sftpSessionRecord.id);
         let pendingConnection: MobileSftpConnection | null = null;
         let closedDuringConnect = false;
-        // 팀에서 빠져 밖에서 멈춘 것(closeTeamHostConnections). 이때는 아무 상태도 쓰지 않는다 — 닫은 쪽이 남긴 까닭이
+        // 밖에서 멈춘 것(탭 닫기, 팀에서 빠짐). 이때는 아무 상태도 쓰지 않는다 — 닫은 쪽이 남긴 상태와 까닭이
         // 남아야 한다. 끊김(closedDuringConnect)과 따로 두는 것은, 끊긴 뒤의 오류는 지금처럼 보여야 해서다.
         let aborted = false;
         const releaseAbort = registerConnectAbort(sftpSessionRecord.id, () => {
@@ -6995,13 +7197,8 @@ export const useMobileAppStore = create<MobileAppState>()(
        * 자격 증명·대화형 인증은 취소로 푼다(답을 기다리던 흐름이 그 자리에서 접는다). 인증이 깨진 뒤 다시 묻는 창도 닫는다.
        */
       const dismissConnectPromptsFor = (hostIds: ReadonlySet<string>) => {
+        answerServerKeyQuestions(false, prompt => hostIds.has(prompt.hostId));
         const state = get();
-        if (
-          state.pendingServerKeyPrompt &&
-          hostIds.has(state.pendingServerKeyPrompt.hostId)
-        ) {
-          void state.rejectServerKeyPrompt();
-        }
         if (
           state.pendingCredentialPrompt &&
           hostIds.has(state.pendingCredentialPrompt.hostId)
@@ -10374,6 +10571,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           return session.id;
         },
         disconnectSession: async (sessionId: string) => {
+          connectAborts.get(sessionId)?.();
           await cancelPendingTailnetConnection(sessionId);
           const runtime = runtimeSessions.get(sessionId);
           if (!runtime) {
@@ -10395,6 +10593,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           markSessionState(sessionId, 'closed');
         },
         removeSession: async (sessionId: string) => {
+          connectAborts.get(sessionId)?.();
           await cancelPendingTailnetConnection(sessionId);
           const runtime = runtimeSessions.get(sessionId);
 
@@ -10497,11 +10696,9 @@ export const useMobileAppStore = create<MobileAppState>()(
 
                 const listenerId = await shell.follow(
                   {
-                    onChunk: chunk => {
-                      if (isCurrent()) {
-                        handlers.onData(chunk.bytes);
-                      }
-                    },
+                    // 화면이 다 그릴 때까지 끝난 것이 아니다 — 엔진이 그만큼만 더 읽는다.
+                    onChunk: chunk =>
+                      isCurrent() ? handlers.onData(chunk.bytes) : undefined,
                   },
                   {
                     cursor: { mode: 'seq', seq: replay.nextSeq },
@@ -10773,6 +10970,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           set({ sftpEditor: null });
         },
         disconnectSftpSession: async (sftpSessionId: string) => {
+          connectAborts.get(sftpSessionId)?.();
           await cancelPendingTailnetConnection(sftpSessionId);
           set(state => ({
             sftpSessions: patchSftpSessionRecord(
@@ -10809,103 +11007,43 @@ export const useMobileAppStore = create<MobileAppState>()(
           const listingEntry = sftpSession.listing?.entries.find(
             entry => entry.path === remotePath,
           );
-          const now = new Date().toISOString();
-          const transferId = createLocalId('sftp-transfer');
-          set(state => ({
-            sftpTransfers: [
-              ...state.sftpTransfers,
-              {
-                id: transferId,
-                sftpSessionId,
-                direction: 'download',
-                remotePath,
-                localName: destination.name,
-                status: 'running',
-                bytesTransferred: 0,
-                totalBytes: listingEntry?.size ?? null,
-                createdAt: now,
-                updatedAt: now,
-              },
-            ],
-          }));
-
-          let offset = 0;
+          const { connection, cancel } = cancellableSftp(runtime.connection);
+          const transferId = addSftpTransfer(cancel, {
+            sftpSessionId,
+            direction: 'download',
+            remotePath,
+            localName: destination.name,
+            totalBytes: listingEntry?.size ?? null,
+          });
           try {
-            for (;;) {
-              const chunk = await runtime.connection.readFileChunk(
-                remotePath,
-                offset,
-                SFTP_TRANSFER_CHUNK_SIZE,
-              );
-              const bytes = Buffer.from(new Uint8Array(chunk.bytes));
-              const bytesRead = chunk.bytesRead || bytes.byteLength;
-              if (bytesRead <= 0) {
-                break;
-              }
-              await writeDownloadChunk(
-                destination.uri,
-                bytes.toString('base64'),
-                offset > 0,
-              );
-              offset += bytesRead;
-              set(state => ({
-                sftpTransfers: patchSftpTransferRecord(
-                  state.sftpTransfers,
-                  transferId,
-                  {
-                    bytesTransferred: offset,
-                    status: 'running',
-                  },
-                ),
-              }));
-              if (chunk.eof || bytesRead < SFTP_TRANSFER_CHUNK_SIZE) {
-                break;
-              }
-            }
+            const bytesTransferred = await streamRemoteFileToLocalDocument(
+              connection,
+              remotePath,
+              destination.uri,
+              bytes =>
+                patchSftpTransfers([transferId], { bytesTransferred: bytes }),
+            );
             const finalDestination = destination.requiresExport
               ? await finalizeDownloadDestination(
                   destination.uri,
                   destination.name,
                 )
               : destination;
-            set(state => ({
-              sftpTransfers: patchSftpTransferRecord(
-                state.sftpTransfers,
-                transferId,
-                {
-                  status: 'completed',
-                  bytesTransferred: offset,
-                  localName: finalDestination.name,
-                },
-              ),
-            }));
+            patchSftpTransfers([transferId], {
+              status: 'completed',
+              bytesTransferred,
+              localName: finalDestination.name,
+            });
           } catch (error) {
-            try {
-              await deleteDownloadDestination(destination.uri);
-            } catch {}
-            const message =
-              error instanceof Error
-                ? error.message
-                : t('store.downloadFailed');
-            set(state => ({
-              sftpTransfers: patchSftpTransferRecord(
-                state.sftpTransfers,
-                transferId,
-                {
-                  status: 'error',
-                  errorMessage: message,
-                  bytesTransferred: offset,
-                },
-              ),
-              sftpSessions: patchSftpSessionRecord(
-                state.sftpSessions,
-                sftpSessionId,
-                {
-                  errorMessage: message,
-                  lastEventAt: new Date().toISOString(),
-                },
-              ),
-            }));
+            stopSftpTransfers(
+              sftpSessionId,
+              [transferId],
+              error,
+              t('store.downloadFailed'),
+            );
+            await deleteDownloadDestination(destination.uri).catch(
+              () => undefined,
+            );
           }
         },
         downloadSftpEntries: async (
@@ -10927,150 +11065,76 @@ export const useMobileAppStore = create<MobileAppState>()(
             return;
           }
 
-          const pendingExportCompletions: Array<{
-            transferId: string;
-            bytesTransferred: number;
-          }> = [];
-
+          const { connection, cancel } = cancellableSftp(runtime.connection);
+          // 저장할 곳을 마지막에 고르는 기기(iOS)에서는 그때까지 끝난 것이 아니다. 다 받은 줄을 여기 모아 둔다.
+          const waitingForExport: string[] = [];
           for (const remotePath of remotePaths) {
             const entry = await resolveRemoteEntry(
               runtime.connection,
               remotePath,
               sftpSession.listing,
             );
-            const now = new Date().toISOString();
-            const transferId = createLocalId('sftp-transfer');
-            set(state => ({
-              sftpTransfers: [
-                ...state.sftpTransfers,
-                {
-                  id: transferId,
-                  sftpSessionId,
-                  direction: 'download',
-                  remotePath: entry.path,
-                  localName: entry.name,
-                  status: 'running',
-                  bytesTransferred: 0,
-                  totalBytes: entry.isDirectory ? null : entry.size,
-                  createdAt: now,
-                  updatedAt: now,
-                },
-              ],
-            }));
-
+            const transferId = addSftpTransfer(cancel, {
+              sftpSessionId,
+              direction: 'download',
+              remotePath: entry.path,
+              localName: entry.name,
+              totalBytes: entry.isDirectory ? null : entry.size,
+            });
             try {
               const bytesTransferred = await downloadRemoteEntryToDirectory(
-                runtime.connection,
+                connection,
                 entry,
                 destinationDirectory.uri,
-                nextBytesTransferred => {
-                  set(state => ({
-                    sftpTransfers: patchSftpTransferRecord(
-                      state.sftpTransfers,
-                      transferId,
-                      {
-                        bytesTransferred: nextBytesTransferred,
-                        status: 'running',
-                      },
-                    ),
-                  }));
-                },
+                bytes =>
+                  patchSftpTransfers([transferId], { bytesTransferred: bytes }),
               );
               if (destinationDirectory.requiresExport) {
-                pendingExportCompletions.push({
-                  transferId,
+                patchSftpTransfers([transferId], { bytesTransferred });
+                waitingForExport.push(transferId);
+              } else {
+                patchSftpTransfers([transferId], {
+                  status: 'completed',
                   bytesTransferred,
                 });
-              } else {
-                set(state => ({
-                  sftpTransfers: patchSftpTransferRecord(
-                    state.sftpTransfers,
-                    transferId,
-                    {
-                      status: 'completed',
-                      bytesTransferred,
-                    },
-                  ),
-                }));
               }
             } catch (error) {
-              const message =
-                error instanceof Error
-                  ? error.message
-                  : t('store.downloadFailed');
-              set(state => ({
-                sftpTransfers: patchSftpTransferRecord(
-                  state.sftpTransfers,
-                  transferId,
-                  {
-                    status: 'error',
-                    errorMessage: message,
-                  },
-                ),
-                sftpSessions: patchSftpSessionRecord(
-                  state.sftpSessions,
-                  sftpSessionId,
-                  {
-                    errorMessage: message,
-                    lastEventAt: new Date().toISOString(),
-                  },
-                ),
-              }));
+              stopSftpTransfers(
+                sftpSessionId,
+                [transferId],
+                error,
+                t('store.downloadFailed'),
+              );
+              if (error instanceof SftpTransferCancelledError) {
+                // 남은 것은 시작하지 않는다. 아직 저장할 곳을 고르지 않은 것은 함께 버린다.
+                patchSftpTransfers(waitingForExport, { status: 'cancelled' });
+                if (destinationDirectory.requiresExport) {
+                  await deleteDownloadDestination(
+                    destinationDirectory.uri,
+                  ).catch(() => undefined);
+                }
+                return;
+              }
             }
           }
 
-          if (
-            destinationDirectory.requiresExport &&
-            pendingExportCompletions.length > 0
-          ) {
+          if (waitingForExport.length > 0) {
             try {
               await finalizeDownloadDestination(
                 destinationDirectory.uri,
                 destinationDirectory.name,
               );
-              set(state => ({
-                sftpTransfers: pendingExportCompletions.reduce(
-                  (nextTransfers, completion) =>
-                    patchSftpTransferRecord(
-                      nextTransfers,
-                      completion.transferId,
-                      {
-                        status: 'completed',
-                        bytesTransferred: completion.bytesTransferred,
-                      },
-                    ),
-                  state.sftpTransfers,
-                ),
-              }));
+              patchSftpTransfers(waitingForExport, { status: 'completed' });
             } catch (error) {
-              try {
-                await deleteDownloadDestination(destinationDirectory.uri);
-              } catch {}
-              const message =
-                error instanceof Error ? error.message : t('store.saveFailed');
-              set(state => ({
-                sftpTransfers: pendingExportCompletions.reduce(
-                  (nextTransfers, completion) =>
-                    patchSftpTransferRecord(
-                      nextTransfers,
-                      completion.transferId,
-                      {
-                        status: 'error',
-                        errorMessage: message,
-                        bytesTransferred: completion.bytesTransferred,
-                      },
-                    ),
-                  state.sftpTransfers,
-                ),
-                sftpSessions: patchSftpSessionRecord(
-                  state.sftpSessions,
-                  sftpSessionId,
-                  {
-                    errorMessage: message,
-                    lastEventAt: new Date().toISOString(),
-                  },
-                ),
-              }));
+              stopSftpTransfers(
+                sftpSessionId,
+                waitingForExport,
+                error,
+                t('store.saveFailed'),
+              );
+              await deleteDownloadDestination(destinationDirectory.uri).catch(
+                () => undefined,
+              );
             }
           }
         },
@@ -11092,25 +11156,16 @@ export const useMobileAppStore = create<MobileAppState>()(
             sftpSession.currentPath,
             pickedFile.name,
           );
-          const now = new Date().toISOString();
-          const transferId = createLocalId('sftp-transfer');
-          set(state => ({
-            sftpTransfers: [
-              ...state.sftpTransfers,
-              {
-                id: transferId,
-                sftpSessionId,
-                direction: 'upload',
-                remotePath,
-                localName: pickedFile.name,
-                status: 'running',
-                bytesTransferred: 0,
-                totalBytes: pickedFile.size ?? null,
-                createdAt: now,
-                updatedAt: now,
-              },
-            ],
-          }));
+          const { connection, cancel, settled } = cancellableSftp(
+            runtime.connection,
+          );
+          const transferId = addSftpTransfer(cancel, {
+            sftpSessionId,
+            direction: 'upload',
+            remotePath,
+            localName: pickedFile.name,
+            totalBytes: pickedFile.size ?? null,
+          });
 
           let offset = 0;
           try {
@@ -11120,11 +11175,12 @@ export const useMobileAppStore = create<MobileAppState>()(
                 offset,
                 SFTP_TRANSFER_CHUNK_SIZE,
               );
-              if (chunk.bytesRead <= 0) {
+              // 빈 파일도 한 번은 보낸다 — 첫 조각이 파일을 만들고, 이미 있던 파일이면 옛 내용을 비운다.
+              if (chunk.bytesRead <= 0 && offset > 0) {
                 break;
               }
               const bytes = Buffer.from(chunk.base64, 'base64');
-              await runtime.connection.writeFileChunk(
+              await connection.writeFileChunk(
                 remotePath,
                 offset,
                 bytes.buffer.slice(
@@ -11133,53 +11189,33 @@ export const useMobileAppStore = create<MobileAppState>()(
                 ),
               );
               offset += chunk.bytesRead;
-              set(state => ({
-                sftpTransfers: patchSftpTransferRecord(
-                  state.sftpTransfers,
-                  transferId,
-                  {
-                    bytesTransferred: offset,
-                    status: 'running',
-                  },
-                ),
-              }));
+              patchSftpTransfers([transferId], { bytesTransferred: offset });
               if (chunk.bytesRead < SFTP_TRANSFER_CHUNK_SIZE) {
                 break;
               }
             }
-            set(state => ({
-              sftpTransfers: patchSftpTransferRecord(
-                state.sftpTransfers,
-                transferId,
-                {
-                  status: 'completed',
-                  bytesTransferred: offset,
-                },
-              ),
-            }));
+            patchSftpTransfers([transferId], {
+              status: 'completed',
+              bytesTransferred: offset,
+            });
             await refreshSftpDirectory(sftpSessionId, sftpSession.currentPath);
           } catch (error) {
-            const message =
-              error instanceof Error ? error.message : t('store.uploadFailed');
-            set(state => ({
-              sftpTransfers: patchSftpTransferRecord(
-                state.sftpTransfers,
-                transferId,
-                {
-                  status: 'error',
-                  errorMessage: message,
-                  bytesTransferred: offset,
-                },
-              ),
-              sftpSessions: patchSftpSessionRecord(
-                state.sftpSessions,
-                sftpSessionId,
-                {
-                  errorMessage: message,
-                  lastEventAt: new Date().toISOString(),
-                },
-              ),
-            }));
+            stopSftpTransfers(
+              sftpSessionId,
+              [transferId],
+              error,
+              t('store.uploadFailed'),
+            );
+            // 같은 이름이 전부터 있었으면 지우지 않는다 — 우리가 만든 파일이 아니다.
+            const existedBefore = sftpSession.listing?.entries.some(
+              entry => entry.name === pickedFile.name,
+            );
+            if (error instanceof SftpTransferCancelledError && !existedBefore) {
+              void discardRemoteEntry(sftpSessionId, runtime.connection, settled, {
+                path: remotePath,
+                isDirectory: false,
+              });
+            }
           }
         },
         createSftpDirectory: async (sftpSessionId: string, name: string) => {
@@ -11313,97 +11349,66 @@ export const useMobileAppStore = create<MobileAppState>()(
             return;
           }
 
+          const { connection, cancel, settled } = cancellableSftp(
+            runtime.connection,
+          );
           for (const entry of copyBuffer.entries) {
             const targetPath = await resolveUniqueRemotePath(
               runtime.connection,
               sftpSession.currentPath,
               entry.name,
             );
-            const now = new Date().toISOString();
-            const transferId = createLocalId('sftp-transfer');
-            set(state => ({
-              sftpTransfers: [
-                ...state.sftpTransfers,
-                {
-                  id: transferId,
-                  sftpSessionId,
-                  direction: 'copy',
-                  remotePath: entry.path,
-                  localName: remoteBasename(targetPath) || entry.name,
-                  status: 'running',
-                  bytesTransferred: 0,
-                  totalBytes: null,
-                  createdAt: now,
-                  updatedAt: now,
-                },
-              ],
-            }));
-
+            const transferId = addSftpTransfer(cancel, {
+              sftpSessionId,
+              direction: 'copy',
+              remotePath: entry.path,
+              localName: remoteBasename(targetPath) || entry.name,
+              totalBytes: null,
+            });
             try {
               const bytesTransferred = await copyRemoteEntryToPath(
-                runtime.connection,
+                connection,
                 entry,
                 targetPath,
-                nextBytesTransferred => {
-                  set(state => ({
-                    sftpTransfers: patchSftpTransferRecord(
-                      state.sftpTransfers,
-                      transferId,
-                      {
-                        bytesTransferred: nextBytesTransferred,
-                        status: 'running',
-                      },
-                    ),
-                  }));
-                },
+                bytes =>
+                  patchSftpTransfers([transferId], { bytesTransferred: bytes }),
               );
-              set(state => ({
-                sftpTransfers: patchSftpTransferRecord(
-                  state.sftpTransfers,
-                  transferId,
-                  {
-                    status: 'completed',
-                    bytesTransferred,
-                  },
-                ),
-              }));
+              patchSftpTransfers([transferId], {
+                status: 'completed',
+                bytesTransferred,
+              });
             } catch (error) {
-              const message =
-                error instanceof Error ? error.message : t('store.copyFailed');
-              set(state => ({
-                sftpTransfers: patchSftpTransferRecord(
-                  state.sftpTransfers,
-                  transferId,
-                  {
-                    status: 'error',
-                    errorMessage: message,
-                  },
-                ),
-                sftpSessions: patchSftpSessionRecord(
-                  state.sftpSessions,
+              stopSftpTransfers(
+                sftpSessionId,
+                [transferId],
+                error,
+                t('store.copyFailed'),
+              );
+              if (error instanceof SftpTransferCancelledError) {
+                // 남은 것은 시작하지 않는다. 새로 지은 이름이라 만들던 것을 지워도 남의 것이 아니다.
+                void discardRemoteEntry(
                   sftpSessionId,
-                  {
-                    errorMessage: message,
-                    lastEventAt: new Date().toISOString(),
-                  },
-                ),
-              }));
+                  runtime.connection,
+                  settled,
+                  { path: targetPath, isDirectory: entry.isDirectory },
+                );
+                return;
+              }
             }
           }
           await refreshSftpDirectory(sftpSessionId, sftpSession.currentPath);
+        },
+        cancelSftpTransfer: (transferId: string) => {
+          sftpTransferCancels.get(transferId)?.();
         },
         clearSftpCopyBuffer: () => {
           set({ sftpCopyBuffer: null });
         },
         acceptServerKeyPrompt: async () => {
-          pendingServerKeyResolver?.(true);
-          pendingServerKeyResolver = null;
-          set({ pendingServerKeyPrompt: null });
+          answerShownServerKey(true);
         },
         rejectServerKeyPrompt: async () => {
-          pendingServerKeyResolver?.(false);
-          pendingServerKeyResolver = null;
-          set({ pendingServerKeyPrompt: null });
+          answerShownServerKey(false);
         },
         acceptRdpCertificatePrompt: async () => {
           const prompt = get().pendingRdpCertificatePrompt;
@@ -11691,7 +11696,8 @@ export function resetMobileStoreRuntimeForTests(): void {
     );
     useMobileAppStore.setState({ pendingRdpCertificatePrompt: null });
   }
-  pendingServerKeyResolver = null;
+  serverKeyQuestions = [];
+  sftpTransferCancels.clear();
   pendingCredentialResolver = null;
   pendingStartupCommandResolver = null;
   startupVarsBySession.clear();

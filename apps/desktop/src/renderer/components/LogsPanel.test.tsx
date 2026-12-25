@@ -637,6 +637,40 @@ describe('LogsPanel', () => {
     expect(screen.getByText('5분 0초')).toBeInTheDocument();
   });
 
+  // 끊긴 까닭은 포트 화면과 같은 문구로 보인다. 원문은 단서라 툴팁에 남긴다.
+  it('says in words why a port forward dropped, and finds it by those words', () => {
+    const raw = 'connection reset: the SSH server stopped answering';
+    const { container } = render(
+      <LogsPanel
+        logs={[
+          createPortForwardLifecycleLog({
+            ruleId: 'rule-1',
+            ruleLabel: 'DB 터널',
+            hostId: 'host-1',
+            hostLabel: 'Bastion',
+            transport: 'ssh',
+            mode: 'local',
+            bindAddress: '127.0.0.1',
+            bindPort: 15432,
+            targetSummary: 'db.internal:5432',
+            startedAt: '2026-12-25T00:00:00.000Z',
+            stoppedAt: '2026-12-25T00:03:00.000Z',
+            durationMs: 180000,
+            status: 'error',
+            endReason: raw,
+          })
+        ]}
+        onClear={vi.fn().mockResolvedValue(undefined)}
+        onOpenReplay={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    expect(screen.getByText(/연결이 중간에 끊겼습니다/)).toHaveAttribute('title', raw);
+    expect(screen.queryByText(raw)).not.toBeInTheDocument();
+    fireEvent.change(container.querySelector('input[type="search"], input[type="text"]')!, { target: { value: '중간에 끊겼' } });
+    expect(screen.getByText('DB 터널')).toBeInTheDocument();
+  });
+
   it('renders SFTP lifecycle rows as a single summary card', () => {
     render(
       <LogsPanel

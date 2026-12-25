@@ -117,7 +117,7 @@ func (e *Engine) StartAwsSsmShell(
 		sessionID:   request.ID,
 		createdAtMs: float64(time.Now().UnixMilli()),
 		ring:        ring,
-		fan:         newOutputFan(ring),
+		fan:         newOutputFan(ring, nil),
 	}
 
 	// 매니저는 데스크톱과 같은 것을 쓴다. 이벤트는 종료 판정에만 쓰고, 화면에 필요한 출력은

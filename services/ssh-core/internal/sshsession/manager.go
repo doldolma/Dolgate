@@ -118,6 +118,8 @@ type ManagerConfig struct {
 	// 실패 횟수다(OpenSSH의 ServerAliveCountMax에 해당). 단발 네트워크 블립으로 멀쩡한
 	// 세션을 죽이는 오탐을 막는다. 0 이하면 기본값을 쓴다.
 	SSHKeepAliveMaxFailures int
+	// OpenTimeout 은 로그인한 뒤 셸이 열리기를 기다리는 최대 시간이다.
+	OpenTimeout time.Duration
 	// SSHKeepAliveProbeTimeout은 keepalive probe 한 번의 응답을 기다리는 최대 시간이다.
 	// 커널 TCP 타임아웃에 끌려가지 않고 간격 기반으로 실패를 감지하기 위함이다.
 	SSHKeepAliveProbeTimeout time.Duration
@@ -148,6 +150,7 @@ var defaultManagerConfig = ManagerConfig{
 	SSHKeepAliveInterval:     10 * time.Second,
 	SSHKeepAliveMaxFailures:  3,
 	SSHKeepAliveProbeTimeout: 10 * time.Second,
+	OpenTimeout:              sshconn.OpenTimeout,
 }
 
 // 종료 사유 — ClosedPayload.Reason으로 renderer에 전달돼 자동 재연결 판단에 쓰인다.
@@ -194,6 +197,9 @@ func NewManagerWithConfig(emit EventEmitter, stream StreamEmitter, config Manage
 	}
 	if config.SSHKeepAliveMaxFailures <= 0 {
 		config.SSHKeepAliveMaxFailures = defaultManagerConfig.SSHKeepAliveMaxFailures
+	}
+	if config.OpenTimeout <= 0 {
+		config.OpenTimeout = defaultManagerConfig.OpenTimeout
 	}
 	if config.SSHKeepAliveProbeTimeout == 0 {
 		config.SSHKeepAliveProbeTimeout = defaultManagerConfig.SSHKeepAliveProbeTimeout
@@ -282,79 +288,14 @@ func (m *Manager) Connect(sessionID, requestID string, payload protocol.ConnectP
 		}
 		return nil
 	}
-	session, err := client.NewSession()
-	if err != nil {
-		client.Close()
-		return fmt.Errorf("session creation failed: %w", err)
+	// 셸이 열리기까지 서버의 답을 여러 번 기다린다. 답하지 않는 서버에 끝없이 매달리지 않고, 그 사이 탭을 닫으면 연결까지 닫는다.
+	opening := sshconn.WatchOpening(ctx, client, m.config.OpenTimeout)
+	opened, err := m.openShell(sessionID, requestID, client, payload)
+	if err := opening.Finish(err); err != nil {
+		_ = client.Close()
+		return err
 	}
-
-	stdin, err := session.StdinPipe()
-	if err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("stdin pipe failed: %w", err)
-	}
-
-	stdout, err := session.StdoutPipe()
-	if err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("stdout pipe failed: %w", err)
-	}
-
-	stderr, err := session.StderrPipe()
-	if err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("stderr pipe failed: %w", err)
-	}
-
-	modes := ssh.TerminalModes{
-		ssh.ECHO:          1,
-		ssh.TTY_OP_ISPEED: 14400,
-		ssh.TTY_OP_OSPEED: 14400,
-	}
-
-	rows := payload.Rows
-	if rows <= 0 {
-		rows = 32
-	}
-	cols := payload.Cols
-	if cols <= 0 {
-		cols = 120
-	}
-
-	if err := session.RequestPty("xterm-256color", rows, cols, modes); err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("pty request failed: %w", err)
-	}
-
-	// 환경변수 주입: SSH SetEnv를 먼저 시도한다(서버 AcceptEnv 허용 시 무가시 적용).
-	// 서버가 거부한 변수는 export 폴백 목록에 모아 Shell 시작 후 PTY로 주입한다.
-	var envFallback []protocol.EnvVar
-	for _, envVar := range payload.Env {
-		if envVar.Key == "" {
-			continue
-		}
-		if err := session.Setenv(envVar.Key, envVar.Value); err != nil {
-			envFallback = append(envFallback, envVar)
-		}
-	}
-
-	m.setupAgentForwarding(sessionID, requestID, client, session, payload)
-
-	if payload.Command != "" {
-		if err := session.Start(payload.Command); err != nil {
-			session.Close()
-			client.Close()
-			return fmt.Errorf("command start failed: %w", err)
-		}
-	} else if err := session.Shell(); err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("shell start failed: %w", err)
-	}
+	session, stdin, stdout, stderr, envFallback := opened.session, opened.stdin, opened.stdout, opened.stderr, opened.envFallback
 
 	handle := &sessionHandle{
 		client:       client,
@@ -421,6 +362,72 @@ func (m *Manager) Connect(sessionID, requestID string, payload protocol.ConnectP
 	}
 
 	return nil
+}
+
+// openedShell 은 열린 셸(또는 명령)과 그 입출력이다. envFallback 은 서버가 SetEnv 를 거부해 셸에 직접 넣을 변수들이다.
+type openedShell struct {
+	session     *ssh.Session
+	stdin       io.WriteCloser
+	stdout      io.Reader
+	stderr      io.Reader
+	envFallback []protocol.EnvVar
+}
+
+// openShell 은 로그인한 연결 위에 셸(payload.Command 가 있으면 그 명령)을 연다. 실패하면 부른 쪽이 연결을 닫는다.
+func (m *Manager) openShell(sessionID, requestID string, client *ssh.Client, payload protocol.ConnectPayload) (openedShell, error) {
+	session, err := client.NewSession()
+	if err != nil {
+		return openedShell{}, fmt.Errorf("session creation failed: %w", err)
+	}
+	opened := openedShell{session: session}
+	if opened.stdin, err = session.StdinPipe(); err != nil {
+		return openedShell{}, fmt.Errorf("stdin pipe failed: %w", err)
+	}
+	if opened.stdout, err = session.StdoutPipe(); err != nil {
+		return openedShell{}, fmt.Errorf("stdout pipe failed: %w", err)
+	}
+	if opened.stderr, err = session.StderrPipe(); err != nil {
+		return openedShell{}, fmt.Errorf("stderr pipe failed: %w", err)
+	}
+
+	modes := ssh.TerminalModes{
+		ssh.ECHO:          1,
+		ssh.TTY_OP_ISPEED: 14400,
+		ssh.TTY_OP_OSPEED: 14400,
+	}
+	rows := payload.Rows
+	if rows <= 0 {
+		rows = 32
+	}
+	cols := payload.Cols
+	if cols <= 0 {
+		cols = 120
+	}
+	if err := session.RequestPty("xterm-256color", rows, cols, modes); err != nil {
+		return openedShell{}, fmt.Errorf("pty request failed: %w", err)
+	}
+
+	// 환경변수 주입: SSH SetEnv를 먼저 시도한다(서버 AcceptEnv 허용 시 무가시 적용).
+	// 서버가 거부한 변수는 export 폴백 목록에 모아 Shell 시작 후 PTY로 주입한다.
+	for _, envVar := range payload.Env {
+		if envVar.Key == "" {
+			continue
+		}
+		if err := session.Setenv(envVar.Key, envVar.Value); err != nil {
+			opened.envFallback = append(opened.envFallback, envVar)
+		}
+	}
+
+	m.setupAgentForwarding(sessionID, requestID, client, session, payload)
+
+	if payload.Command != "" {
+		if err := session.Start(payload.Command); err != nil {
+			return openedShell{}, fmt.Errorf("command start failed: %w", err)
+		}
+	} else if err := session.Shell(); err != nil {
+		return openedShell{}, fmt.Errorf("shell start failed: %w", err)
+	}
+	return opened, nil
 }
 
 // RespondKeyboardInteractive 는 사용자의 답을 전달한다.

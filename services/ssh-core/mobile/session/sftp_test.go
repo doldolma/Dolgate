@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,7 +37,7 @@ func newSFTP(t *testing.T) (*SFTP, string) {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 
-	sftp, err := conn.StartSFTP()
+	sftp, err := conn.StartSFTP(context.Background())
 	if err != nil {
 		t.Fatalf("start sftp: %v", err)
 	}
@@ -351,6 +352,36 @@ func TestSFTPWriteChunkAssemblesAnUpload(t *testing.T) {
 	}
 }
 
+// 같은 이름의 더 긴 파일 위에 올리면 뒤쪽에 옛 내용이 남아, 새것과 옛것이 섞인 파일이 됐다.
+func TestSFTPUploadReplacesALongerFile(t *testing.T) {
+	sftp, dir := newSFTP(t)
+
+	for _, upload := range [][]string{{"new"}, {"first,", "second"}, {""}} {
+		remote := filepath.Join(dir, "config.txt")
+		if err := os.WriteFile(remote, []byte("OLD-OLD-OLD-OLD-OLD"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		offset := 0
+		for _, chunk := range upload {
+			if err := sftp.WriteChunk(remote, int64(offset), []byte(chunk)); err != nil {
+				t.Fatalf("write chunk %q: %v", chunk, err)
+			}
+			offset += len(chunk)
+		}
+		got, err := os.ReadFile(remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := strings.Join(upload, ""); string(got) != want {
+			t.Errorf("uploading %q left %q", want, got)
+		}
+		// 파일을 새로 만드는 것이 아니라 내용만 바꾼다 — 권한은 그대로다.
+		if info, err := os.Stat(remote); err != nil || info.Mode().Perm() != 0o640 {
+			t.Errorf("mode after the upload: %v (%v)", info.Mode().Perm(), err)
+		}
+	}
+}
+
 func TestSFTPMkdirRenameRemove(t *testing.T) {
 	sftp, dir := newSFTP(t)
 
@@ -459,7 +490,7 @@ func TestStartSFTPFailsOnClosedConnection(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	if _, err := conn.StartSFTP(); err == nil {
+	if _, err := conn.StartSFTP(context.Background()); err == nil {
 		t.Error("expected StartSFTP to fail on a closed connection")
 	}
 }
@@ -473,13 +504,13 @@ func TestSFTPCoexistsWithAShell(t *testing.T) {
 	}
 	defer conn.Close()
 
-	shell, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	shell, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start shell: %v", err)
 	}
 	defer shell.Close()
 
-	sftp, err := conn.StartSFTP()
+	sftp, err := conn.StartSFTP(context.Background())
 	if err != nil {
 		t.Fatalf("start sftp: %v", err)
 	}

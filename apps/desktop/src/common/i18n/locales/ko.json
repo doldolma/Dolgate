@@ -1248,6 +1248,8 @@
     "noOverwritePermission": "기존 항목을 덮어쓰거나 삭제할 권한이 없습니다.",
     "noWritePermission": "대상 폴더에 쓸 권한이 없습니다.",
     "noTransferPermission": "파일을 전송할 권한이 없습니다.",
+    "transferConnectionLost": "서버와의 연결이 끊겨 전송을 마치지 못했습니다.",
+    "sftpFolderNotFound": "폴더를 찾을 수 없습니다: {{path}}",
     "partialCleanupFailed": "이전 SFTP partial 파일 정리에 실패했습니다.",
     "sftpOwnedByOtherWindow": "다른 창에서 사용 중인 SFTP 연결입니다.",
     "sftpAttachUnavailable": "이 연결 위에서는 SFTP를 열 수 없습니다.",

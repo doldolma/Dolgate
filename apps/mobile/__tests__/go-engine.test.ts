@@ -20,6 +20,7 @@ const mockNative = {
   getShellStats: jest.fn(),
   getCurrentSeq: jest.fn(),
   followOutput: jest.fn(),
+  ackOutput: jest.fn(),
   unfollowOutput: jest.fn(),
   configureTailnets: jest.fn(),
   startTailnet: jest.fn(),
@@ -142,6 +143,7 @@ beforeEach(() => {
     info: JSON.stringify({ channelId: 1 }),
   });
   mockNative.followOutput.mockResolvedValue(7);
+  mockNative.ackOutput.mockResolvedValue(undefined);
 });
 
 describe('connect', () => {
@@ -748,6 +750,59 @@ describe('shell output', () => {
     });
 
     expect(onChunk).not.toHaveBeenCalled();
+  });
+
+  // 끝없는 출력에 폰이 꺼지지 않게 하는 신호다. 처리하지 않은 것을 처리했다고 알리면 엔진이 계속 읽어 메모리가 찬다.
+  it('reports output to the engine only once the handler is done with it', async () => {
+    const shell = await openShell();
+    const drawn: Array<() => void> = [];
+    let tellId!: (id: number) => void;
+    mockNative.followOutput.mockReturnValueOnce(
+      new Promise<number>(resolve => {
+        tellId = resolve;
+      }),
+    );
+    const following = shell.follow(
+      { onChunk: () => new Promise<void>(resolve => drawn.push(resolve)) },
+      { cursor: { mode: 'live' } },
+    );
+    const emit = (bytes: number) =>
+      emitNative('GoSshEngine:chunk', {
+        shellId: 'conn-1#1',
+        subscriptionToken: lastToken(),
+        seq: 1,
+        tMs: 0,
+        stream: 1,
+        dataBase64: fromByteArray(new Uint8Array(bytes)),
+      });
+    const settle = async () => {
+      for (let index = 0; index < 10; index += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    // 구독 번호를 알기 전에 온 것도 잊지 않는다.
+    emit(70_000);
+    drawn[0]();
+    await settle();
+    expect(mockNative.ackOutput).not.toHaveBeenCalled();
+    tellId(7);
+    await following;
+    expect(mockNative.ackOutput.mock.calls).toEqual([['conn-1#1', 7, 70_000]]);
+
+    // 그리는 중인 것은 알리지 않는다.
+    emit(100_000);
+    await settle();
+    expect(mockNative.ackOutput).toHaveBeenCalledTimes(1);
+    drawn[1]();
+    await settle();
+    expect(mockNative.ackOutput).toHaveBeenLastCalledWith('conn-1#1', 7, 100_000);
+
+    // 타자처럼 조금씩 오는 것은 모아서 알린다.
+    emit(10);
+    drawn[2]();
+    await settle();
+    expect(mockNative.ackOutput).toHaveBeenCalledTimes(2);
   });
 
   it('stops delivering after unfollow', async () => {

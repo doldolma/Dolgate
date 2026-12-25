@@ -505,7 +505,7 @@ class GoSshEngineModule(
           .readBuffer(cursorMode.toLong(), seq.toLong(), tailBytes.toLong(), timeMs, maxBytes.toLong())
 
       Arguments.createMap().apply {
-        putString("dataBase64", Base64.encodeToString(result.data(), Base64.NO_WRAP))
+        putString("dataBase64", encodeBytes(result.data()))
         putDouble("nextSeq", result.nextSeq().toDouble())
         putBoolean("hasDropped", result.hasDropped())
         if (result.hasDropped()) {
@@ -551,6 +551,15 @@ class GoSshEngineModule(
         )
       shellListeners[shellId]?.add(listenerId)
       listenerId.toDouble()
+    }
+  }
+
+  /** Tells the engine how much of a subscription's output the app has dealt with. */
+  @ReactMethod
+  fun ackOutput(shellId: String, listenerId: Double, bytes: Double, promise: Promise) {
+    onWorker(promise) {
+      shells[shellId]?.shell?.ackOutput(listenerId.toLong(), bytes.toLong())
+      null
     }
   }
 
@@ -606,7 +615,7 @@ class GoSshEngineModule(
     onWorker(promise) {
       val result = requireSftp(sftpId).readChunk(path, offset.toLong(), length.toLong())
       Arguments.createMap().apply {
-        putString("dataBase64", Base64.encodeToString(result.data(), Base64.NO_WRAP))
+        putString("dataBase64", encodeBytes(result.data()))
         putBoolean("eof", result.eof())
       }
     }
@@ -793,6 +802,13 @@ class GoSshEngineModule(
       )
     }
   }
+
+  /**
+   * Go hands an empty byte slice over as null. Reading an empty file, the end of a file, or a shell that has
+   * printed nothing yet all return one.
+   */
+  private fun encodeBytes(bytes: ByteArray?): String =
+    Base64.encodeToString(bytes ?: ByteArray(0), Base64.NO_WRAP)
 
   private fun requireConnection(connectionId: String): Conn =
     connections[connectionId]

@@ -228,6 +228,29 @@ describe("데스크톱 개인 볼트 동기화", () => {
     expect(h.posts).toHaveLength(1);
   });
 
+  it("시각을 초까지만 돌려주는 옛 서버(1.9.5 까지)에도 고친 것을 한 번만 올리고, 다른 기기가 고친 것은 받는다", async () => {
+    const h = await createHarness({ old: true, secondsOnly: true });
+    const edited = "2026-11-20T01:00:00.123Z";
+    h.storage.updateState((state) => {
+      state.data.hosts = [host("box", edited)];
+    });
+
+    await h.service.bootstrap();
+    await h.service.bootstrap();
+    expect(h.posts).toHaveLength(1);
+    expect(h.position().serverAt["hosts\0h1"]).toBe(Date.parse(edited));
+
+    h.server.writePersonal(CONTEXT.userId, "hosts", h.record(host("other", T2)));
+    await h.service.bootstrap();
+    expect(h.localHost()?.label).toBe("other");
+    // 이력을 모르는 앱 대신 적은 이력은 올라가지만, 호스트를 다시 올리지는 않는다.
+    expect(h.posts.flatMap((post) => post.hosts ?? [])).toHaveLength(1);
+    const sent = h.posts.length;
+    await h.service.bootstrap();
+    h.service.pause();
+    expect(h.posts).toHaveLength(sent);
+  });
+
   it("다시 켠 뒤 — 먼저 받고, 꺼져 있는 동안 고친 것을 올린다", async () => {
     const h = await createHarness();
     h.storage.updateState((state) => {

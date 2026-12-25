@@ -6,6 +6,7 @@ import (
 
 	"dolssh/services/ssh-core/internal/neterr"
 	"dolssh/services/ssh-core/internal/protocol"
+	"dolssh/services/ssh-core/internal/sftp"
 	"dolssh/services/ssh-core/internal/sshconn"
 )
 
@@ -188,8 +189,27 @@ func (router *frameRouter) run(frame protocol.Frame) {
 				Message:   neterr.Normalize(err).Error(),
 				Failure:   neterr.Code(err),
 				JumpDepth: sshconn.JumpDepth(err),
+				ErrorCode: fileOperationErrorCode(frame, err),
 			},
 		})
+	}
+}
+
+// fileOperationErrorCode 는 SFTP 파일 작업의 실패 원인이다. 앱은 SFTP 의 모든 실패를 같은 이벤트로 받으므로, 이것이 없으면 이름이
+// 겹쳐 못 만든 폴더와 끊긴 연결을 구분하지 못하고 다시 붙는다. 붙는 명령의 실패에는 붙이지 않는다.
+func fileOperationErrorCode(frame protocol.Frame, err error) string {
+	switch frameCommand(frame) {
+	case protocol.CommandSFTPMkdir,
+		protocol.CommandSFTPRename,
+		protocol.CommandSFTPChmod,
+		protocol.CommandSFTPChown,
+		protocol.CommandSFTPListPrincipals,
+		protocol.CommandSFTPDelete,
+		protocol.CommandSFTPReadFile,
+		protocol.CommandSFTPWriteFile:
+		return sftp.ErrorCode(err)
+	default:
+		return ""
 	}
 }
 

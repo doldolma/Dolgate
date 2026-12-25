@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Modal,
@@ -16,6 +16,9 @@ interface ServerKeyPromptModalProps {
   onReject: () => void;
 }
 
+/** 물음이 바뀐 뒤 이만큼은 누름을 받지 않는다. */
+const ANSWER_GUARD_MS = 500;
+
 export function ServerKeyPromptModal({
   prompt,
   onAccept,
@@ -24,12 +27,24 @@ export function ServerKeyPromptModal({
   const palette = useMobilePalette();
   const { t: translate } = useTranslation();
 
+  // 여러 서버가 한꺼번에 물으면 창은 그대로 있고 내용만 다음 서버로 바뀐다. 두 번 누른 손가락이 읽지도 않은 키를 받아들이지
+  // 않게, 바뀐 직후의 누름은 받지 않는다.
+  const changedAt = useRef(0);
+  useEffect(() => {
+    changedAt.current = Date.now();
+  }, [prompt]);
+  const answer = (send: () => void) => () => {
+    if (Date.now() - changedAt.current >= ANSWER_GUARD_MS) {
+      send();
+    }
+  };
+
   return (
     <Modal
       animationType="fade"
       transparent
       visible={Boolean(prompt)}
-      onRequestClose={onReject}
+      onRequestClose={answer(onReject)}
     >
       <View
         style={[
@@ -101,7 +116,7 @@ export function ServerKeyPromptModal({
 
           <View style={styles.actions}>
             <Pressable
-              onPress={onReject}
+              onPress={answer(onReject)}
               style={[
                 styles.secondaryButton,
                 {
@@ -115,7 +130,7 @@ export function ServerKeyPromptModal({
               </Text>
             </Pressable>
             <Pressable
-              onPress={onAccept}
+              onPress={answer(onAccept)}
               style={[
                 styles.primaryButton,
                 {

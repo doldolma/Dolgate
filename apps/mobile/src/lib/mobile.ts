@@ -670,10 +670,13 @@ export async function fetchExchangeSession(
   return { ...session, issuerServerUrl: normalizeServerUrl(serverUrl) };
 }
 
+/** 토큰 갱신 하나의 상한. 답이 오지 않는 갱신을 기다리는 동안은 동기화도 함께 선다. */
+const SESSION_REFRESH_TIMEOUT_MS = 60_000;
+
 export async function refreshAuthSession(
   serverUrl: string,
   session: AuthSession,
-  options?: FetchRequestOptions,
+  options: FetchRequestOptions = { timeoutMs: SESSION_REFRESH_TIMEOUT_MS },
 ): Promise<IssuedAuthSession> {
   // 갱신 토큰은 그 세션을 준 서버에만 보낸다(IssuedAuthSession 주석).
   if (!isSessionServer(session, serverUrl)) {

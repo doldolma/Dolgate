@@ -48,6 +48,7 @@ interface SftpBrowserViewProps {
   onCopy: (paths: string[]) => void;
   onPaste: () => Promise<void>;
   onClearCopy: () => void;
+  onCancelTransfer: (transferId: string) => void;
 }
 
 export function SftpBrowserView({
@@ -68,6 +69,7 @@ export function SftpBrowserView({
   onCopy,
   onPaste,
   onClearCopy,
+  onCancelTransfer,
 }: SftpBrowserViewProps): React.JSX.Element {
   const { t: translate } = useTranslation();
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -326,16 +328,31 @@ export function SftpBrowserView({
           ]}
         >
           {activeTransfers.slice(-2).map(transfer => (
-            <Text
-              key={transfer.id}
-              numberOfLines={1}
-              style={[styles.transferText, { color: palette.mutedText }]}
-            >
-              {formatTransferDirection(transfer.direction)} ·{' '}
-              {transfer.localName} ·{' '}
-              {transfer.bytesTransferred.toLocaleString(getFormatLocale())} bytes
-              {transfer.status === 'error' ? ` · ${transfer.errorMessage}` : ''}
-            </Text>
+            <View key={transfer.id} style={styles.transferRow}>
+              <Text
+                numberOfLines={1}
+                style={[styles.transferText, { color: palette.mutedText }]}
+              >
+                {formatTransferDirection(transfer.direction)} ·{' '}
+                {transfer.localName} ·{' '}
+                {transfer.bytesTransferred.toLocaleString(getFormatLocale())}{' '}
+                bytes
+                {transfer.status === 'error'
+                  ? ` · ${transfer.errorMessage}`
+                  : ''}
+              </Text>
+              {transfer.status === 'running' ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={translate("sftp.cancelTransfer")}
+                  hitSlop={8}
+                  onPress={() => onCancelTransfer(transfer.id)}
+                  style={styles.transferCancelButton}
+                >
+                  <Ionicons name="close" size={18} color={palette.mutedText} />
+                </Pressable>
+              ) : null}
+            </View>
           ))}
         </View>
       ) : null}
@@ -956,9 +973,21 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
     gap: 3,
   },
+  transferRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
   transferText: {
+    flex: 1,
     fontSize: 11,
     fontWeight: '600',
+  },
+  transferCancelButton: {
+    width: 30,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   pasteStrip: {
     marginHorizontal: 10,

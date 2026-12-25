@@ -64,7 +64,12 @@ export type EngineDroppedRange = {
 };
 
 export type EngineOutputHandler = {
-  onChunk: (chunk: EngineChunk) => void;
+  /**
+   * Return a promise when dealing with the chunk takes longer than the call (a
+   * terminal still has to draw it). The engine stops reading from the server
+   * while too much of what it handed over is unfinished.
+   */
+  onChunk: (chunk: EngineChunk) => void | Promise<void>;
   onDropped?: (range: EngineDroppedRange) => void;
 };
 

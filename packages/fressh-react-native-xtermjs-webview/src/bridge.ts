@@ -15,11 +15,14 @@ export type BridgeInboundMessage =
 	| { type: 'linkActivated'; uri: string }
 	| { type: 'shellIntegration'; marker: string; command?: string }
 	| { type: 'cwd'; value: string }
+	/** xterm has finished parsing the write that carried this id. */
+	| { type: 'written'; id: number }
 	| { type: 'debug'; message: string };
 
 // Messages injected from React Native into the WebView (xterm page)
 export type BridgeOutboundMessage =
-	| { type: 'write'; bStr: string }
+	/** With an id, the page answers with 'written' once xterm has parsed it. */
+	| { type: 'write'; bStr: string; id?: number }
 	| { type: 'writeMany'; chunks: string[] }
 	| { type: 'resize'; cols: number; rows: number }
 	| { type: 'fit' }

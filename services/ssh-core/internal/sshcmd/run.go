@@ -59,7 +59,7 @@ func RunWithInputWithTimeout(
 	stdin []byte,
 	timeout time.Duration,
 ) ([]byte, []byte, error) {
-	session, err := client.NewSession()
+	session, err := openSession(client, timeout)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,6 +98,36 @@ func RunWithInputWithTimeout(
 		_ = session.Close()
 		err = fmt.Errorf("command timed out after %s", timeout)
 		return stdout.Bytes(), stderr.Bytes(), err
+	}
+}
+
+// openSession 은 보조 채널을 연다. 채널을 열어 달라는 말에도 답하지 않는 서버가 있어, timeout(0 이하면 없음)을 넘기면 끝낸다 —
+// 늦게 열린 채널은 닫는다.
+func openSession(client *ssh.Client, timeout time.Duration) (*ssh.Session, error) {
+	if timeout <= 0 {
+		return client.NewSession()
+	}
+	type result struct {
+		session *ssh.Session
+		err     error
+	}
+	opened := make(chan result, 1)
+	go func() {
+		session, err := client.NewSession()
+		opened <- result{session, err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case done := <-opened:
+		return done.session, done.err
+	case <-timer.C:
+		go func() {
+			if late := <-opened; late.session != nil {
+				_ = late.session.Close()
+			}
+		}()
+		return nil, fmt.Errorf("the server did not open a channel within %s", timeout)
 	}
 }
 

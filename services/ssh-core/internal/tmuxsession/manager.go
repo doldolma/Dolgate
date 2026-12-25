@@ -424,6 +424,9 @@ func NewManagerWithConfig(emit EventEmitter, stream StreamEmitter, config sshses
 	if config.SSHKeepAliveMaxFailures <= 0 {
 		config.SSHKeepAliveMaxFailures = 3
 	}
+	if config.OpenTimeout <= 0 {
+		config.OpenTimeout = sshconn.OpenTimeout
+	}
 	if config.SSHKeepAliveProbeTimeout == 0 {
 		config.SSHKeepAliveProbeTimeout = 10 * time.Second
 	}
@@ -483,55 +486,12 @@ func (m *Manager) Connect(sessionID, requestID string, payload coretypes.Connect
 		return err
 	}
 
-	session, err := client.NewSession()
-	if err != nil {
-		client.Close()
-		return fmt.Errorf("session creation failed: %w", err)
-	}
-	stdin, err := session.StdinPipe()
-	if err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("stdin pipe failed: %w", err)
-	}
-	stdout, err := session.StdoutPipe()
-	if err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("stdout pipe failed: %w", err)
-	}
-
-	cols, rows := payload.Cols, payload.Rows
-	if cols <= 0 {
-		cols = 120
-	}
-	if rows <= 0 {
-		rows = 32
-	}
-	modes := ssh.TerminalModes{
-		ssh.ECHO:          1,
-		ssh.TTY_OP_ISPEED: 14400,
-		ssh.TTY_OP_OSPEED: 14400,
-	}
-	if err := session.RequestPty("xterm-256color", rows, cols, modes); err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("pty request failed: %w", err)
-	}
-
-	command := payload.Command
-	if command == "" {
-		// 기존 세션이 있으면 그것(가장 최근)에 attach 하고, 없을 때만 'dolgate'를 만든다.
-		// 고정 이름으로만 attach 하면 사용자가 rename-session(Ctrl-b $) 으로 이름을 바꿨을 때
-		// 재접속 시 옛 이름을 못 찾아 중복 세션이 생긴다. attach 우선이면 이름이 바뀌어도 잇는다.
-		// control-mode attach 실패는 "%exit"를 stdout에 남길 수 있어, 세션이 없는 첫 연결에서
-		// 탭이 정상 종료처럼 닫힌다. control mode 진입 전 일반 tmux 명령으로 세션 존재만 확인한다.
-		command = defaultControlCommand
-	}
-	if err := session.Start(command); err != nil {
-		session.Close()
-		client.Close()
-		return fmt.Errorf("tmux start failed: %w", err)
+	// 터미널 세션과 같다 — 답하지 않는 서버에 끝없이 매달리지 않고, 여는 사이 탭을 닫으면 연결까지 닫는다.
+	opening := sshconn.WatchOpening(ctx, client, m.config.OpenTimeout)
+	session, stdin, stdout, err := openControl(client, payload)
+	if err := opening.Finish(err); err != nil {
+		_ = client.Close()
+		return err
 	}
 
 	// 입력 인코더/리사이즈 방언이 쓸 tmux 버전. 렌더러가 알려주면(일반 경로: SSH 접속 후
@@ -579,6 +539,52 @@ func (m *Manager) Connect(sessionID, requestID string, payload coretypes.Connect
 	// 원격 tmux 세션 목록도 1회 조회해 emit(푸터 세션 메뉴 초기 채움). 보조 exec 채널.
 	go m.emitSessions(handle)
 	return nil
+}
+
+// openControl 은 로그인한 연결 위에서 tmux control mode 를 시작한다. 실패하면 부른 쪽이 연결을 닫는다.
+func openControl(client *ssh.Client, payload coretypes.ConnectPayload) (*ssh.Session, io.WriteCloser, io.Reader, error) {
+	session, err := client.NewSession()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("session creation failed: %w", err)
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("stdin pipe failed: %w", err)
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("stdout pipe failed: %w", err)
+	}
+
+	cols, rows := payload.Cols, payload.Rows
+	if cols <= 0 {
+		cols = 120
+	}
+	if rows <= 0 {
+		rows = 32
+	}
+	modes := ssh.TerminalModes{
+		ssh.ECHO:          1,
+		ssh.TTY_OP_ISPEED: 14400,
+		ssh.TTY_OP_OSPEED: 14400,
+	}
+	if err := session.RequestPty("xterm-256color", rows, cols, modes); err != nil {
+		return nil, nil, nil, fmt.Errorf("pty request failed: %w", err)
+	}
+
+	command := payload.Command
+	if command == "" {
+		// 기존 세션이 있으면 그것(가장 최근)에 attach 하고, 없을 때만 'dolgate'를 만든다.
+		// 고정 이름으로만 attach 하면 사용자가 rename-session(Ctrl-b $) 으로 이름을 바꿨을 때
+		// 재접속 시 옛 이름을 못 찾아 중복 세션이 생긴다. attach 우선이면 이름이 바뀌어도 잇는다.
+		// control-mode attach 실패는 "%exit"를 stdout에 남길 수 있어, 세션이 없는 첫 연결에서
+		// 탭이 정상 종료처럼 닫힌다. control mode 진입 전 일반 tmux 명령으로 세션 존재만 확인한다.
+		command = defaultControlCommand
+	}
+	if err := session.Start(command); err != nil {
+		return nil, nil, nil, fmt.Errorf("tmux start failed: %w", err)
+	}
+	return session, stdin, stdout, nil
 }
 
 func (m *Manager) stream(handle *controlHandle, reader io.Reader) {

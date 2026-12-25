@@ -1263,6 +1263,62 @@ describe('SessionScreen', () => {
     });
   });
 
+  // 안 보이는 WebView 는 그리기를 멈춘다. 다른 화면에 있는 동안에도 기다리면 서버에서 돌던 명령까지 멈춘다.
+  it('does not hold the output back while another screen is open, and redraws on return only if some was skipped', async () => {
+    type Handlers = Parameters<
+      ReturnType<typeof useMobileAppStore.getState>['subscribeToSessionTerminal']
+    >[1];
+    const subscribed: Handlers[] = [];
+    act(() => {
+      useMobileAppStore.setState({
+        subscribeToSessionTerminal: jest.fn((_id, handlers) => {
+          subscribed.push(handlers);
+          return () => undefined;
+        }),
+      });
+    });
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    const show = (focused: boolean) =>
+      act(async () => {
+        mockScreenFocused = focused;
+        tree!.update(<SessionScreen />);
+      });
+    // 화면은 끝내 그리지 않는다(write 의 콜백을 부르지 않는 가짜).
+    const push = async (bytes: number) => {
+      let done = false;
+      void Promise.resolve(
+        subscribed[subscribed.length - 1].onData(new Uint8Array(bytes)),
+      ).then(() => {
+        done = true;
+      });
+      await act(async () => undefined);
+      return () => done;
+    };
+    const subscriptions = subscribed.length;
+
+    const seen = await push(10);
+    expect(seen()).toBe(false);
+    await show(false);
+    expect(seen()).toBe(true);
+    expect((await push(10))()).toBe(true);
+    await show(true);
+    expect(subscribed).toHaveLength(subscriptions);
+
+    await show(false);
+    for (let index = 0; index < 8; index += 1) {
+      expect((await push(64 * 1024))()).toBe(true);
+    }
+    await show(true);
+    expect(subscribed).toHaveLength(subscriptions + 1);
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
   /**
    * 트립와이어 — 출력이 흐를 때 세션 레코드가 갱신되는 것만으로 **터미널에 아무 일도
    * 일어나지 않아야 한다.**
@@ -2506,6 +2562,80 @@ describe('SessionScreen', () => {
         .props.onPress();
     });
     expect(pasteSftpEntries).toHaveBeenCalledWith('sftp-1');
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  // 전송이 도는 동안 다른 버튼은 모두 잠긴다. 취소만은 눌려야 한다.
+  it('cancels a running transfer from its row, and offers nothing on a failed one', async () => {
+    const cancelSftpTransfer = jest.fn();
+    const now = new Date().toISOString();
+    const transfer = {
+      sftpSessionId: 'sftp-1',
+      direction: 'upload' as const,
+      remotePath: '/home/a.bin',
+      bytesTransferred: 10,
+      createdAt: now,
+      updatedAt: now,
+    };
+    act(() => {
+      useMobileAppStore.setState({
+        sftpSessions: [
+          {
+            id: 'sftp-1',
+            hostId: 'host-1',
+            title: 'Files',
+            status: 'connected',
+            currentPath: '/home',
+            listing: { path: '/home', entries: [] },
+            errorMessage: null,
+            lastEventAt: now,
+            lastConnectedAt: now,
+            lastDisconnectedAt: null,
+          },
+        ],
+        activeConnectionTab: { kind: 'sftp', id: 'sftp-1' },
+        sftpTransfers: [
+          {
+            ...transfer,
+            id: 'failed',
+            localName: 'old.bin',
+            status: 'error',
+            errorMessage: 'no space',
+          },
+          {
+            ...transfer,
+            id: 'running',
+            localName: 'a.bin',
+            status: 'running',
+          },
+        ],
+        uploadSftpFile: jest.fn(() => new Promise<void>(() => undefined)),
+        cancelSftpTransfer,
+      });
+    });
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    await act(async () => {
+      tree!.root.findByProps({ accessibilityLabel: '업로드' }).props.onPress();
+    });
+
+    const cancels = tree!.root.findAll(
+      node =>
+        node.props.accessibilityLabel === '전송 취소' &&
+        typeof node.props.onPress === 'function',
+      { deep: false },
+    );
+    expect(cancels).toHaveLength(1);
+    expect(cancels[0].props.disabled).toBeFalsy();
+    await act(async () => {
+      cancels[0].props.onPress();
+    });
+    expect(cancelSftpTransfer).toHaveBeenCalledWith('running');
 
     await act(async () => {
       tree!.unmount();

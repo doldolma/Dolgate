@@ -21,6 +21,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	sftppkg "github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -72,6 +73,15 @@ const (
 	StderrReply   = "on-stderr"
 )
 
+// FloodTrigger makes the fake shell print without end until it receives Ctrl+C,
+// which it answers with FloodStopped.
+const (
+	FloodTrigger = "FLOOD\n"
+	FloodStopped = "^C stopped\n"
+
+	ctrlC = 0x03
+)
+
 // PtyRequest is the pty-req payload, laid out per RFC 4254 section 6.2.
 type PtyRequest struct {
 	Term     string
@@ -116,6 +126,8 @@ type Server struct {
 	ptyReqs  []PtyRequest
 	winReqs  []WindowChange
 	accepted []net.Conn
+
+	flooded atomic.Int64
 }
 
 // NewServer starts a fixture on a loopback port.
@@ -385,7 +397,7 @@ func (s *Server) serveSession(channel ssh.Channel, requests <-chan *ssh.Request)
 			if s.shellIntegrationShell != "" {
 				go runShellIntegrationFixture(channel, s.shellIntegrationShell)
 			} else {
-				go runEchoShell(channel)
+				go s.runEchoShell(channel)
 			}
 
 		case "subsystem":
@@ -469,15 +481,21 @@ func shellProbeReply(shell string) string {
 	return autocomplete.ShellProbeReplyPrefix + fields + "\a"
 }
 
-// runEchoShell echoes complete lines back on stdout, except for the stderr
-// trigger. Working line-at-a-time keeps assertions simple.
-func runEchoShell(channel ssh.Channel) {
+// runEchoShell echoes complete lines back on stdout, except for the stderr and
+// flood triggers. Working line-at-a-time keeps assertions simple.
+func (s *Server) runEchoShell(channel ssh.Channel) {
 	defer channel.Close()
 
 	buf := make([]byte, 4096)
 	pending := make([]byte, 0, 64)
+	var stopFlood chan struct{}
 	for {
 		n, err := channel.Read(buf)
+		if stopFlood != nil && bytes.IndexByte(buf[:n], ctrlC) >= 0 {
+			close(stopFlood)
+			stopFlood = nil
+			continue
+		}
 		if n > 0 {
 			pending = append(pending, buf[:n]...)
 			for {
@@ -491,6 +509,11 @@ func runEchoShell(channel ssh.Channel) {
 					_, _ = channel.Stderr().Write([]byte(StderrReply))
 					continue
 				}
+				if string(line) == FloodTrigger {
+					stopFlood = make(chan struct{})
+					go s.flood(channel, stopFlood)
+					continue
+				}
 				_, _ = channel.Write(line)
 			}
 		}
@@ -499,3 +522,25 @@ func runEchoShell(channel ssh.Channel) {
 		}
 	}
 }
+
+// flood prints without end, the way `yes` does, until stop is closed.
+func (s *Server) flood(channel ssh.Channel, stop <-chan struct{}) {
+	block := bytes.Repeat([]byte("y\n"), 4<<10)
+	for {
+		select {
+		case <-stop:
+			_, _ = channel.Write([]byte(FloodStopped))
+			return
+		default:
+		}
+		n, err := channel.Write(block)
+		s.flooded.Add(int64(n))
+		if err != nil {
+			return
+		}
+	}
+}
+
+// Flooded reports how many bytes a flood has managed to push out so far. The
+// program writing them blocks once the SSH window is full.
+func (s *Server) Flooded() int64 { return s.flooded.Load() }

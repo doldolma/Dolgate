@@ -14,6 +14,7 @@ vi.mock("electron", () => ({
 
 import { connectSftpEndpoint, registerSftpIpcHandlers } from "./sftp";
 import { withVaults } from "../vault-catalog.test-support";
+import { withCoreErrorCodes } from "../core-manager";
 import { HostGoneError } from "../host-gone-error";
 
 function createAwsHost(overrides = {}) {
@@ -159,6 +160,20 @@ describe("registerSftpIpcHandlers", () => {
     expect(ctx.coreManager.sftpConnect).toHaveBeenCalledWith(expect.objectContaining({ username: "bob" }));
     expect(ctx.persistHostSpecificSecret).toHaveBeenCalledWith("ssh-host-1", "Files", { password: "pw" }, "bob");
     expect(ctx.emitWorkspaceChanged).toHaveBeenCalled();
+  });
+
+  // 원문("file does not exist")은 어느 폴더인지 말하지 않는다. 홈이 없는 계정이나 보던 중 지워진 폴더에서 그 폴더를 알려 준다.
+  it("names the folder when it does not exist, and leaves other listing errors as they are", async () => {
+    const ctx = createContext({ id: "ssh-host-1", kind: "ssh", label: "Files" } as never);
+    const missing = withCoreErrorCodes(new Error("file does not exist"), { errorCode: "not_found" });
+    const denied = withCoreErrorCodes(new Error("permission denied"), { errorCode: "permission_denied" });
+    ctx.coreManager.sftpList = vi.fn().mockRejectedValueOnce(missing).mockRejectedValueOnce(denied);
+    registerSftpIpcHandlers(ctx);
+    const list = () =>
+      ipcHandlers.get(ipcChannels.sftp.list)?.({ sender: { id: 41 } }, { endpointId: "e1", path: "/home/gone" });
+
+    await expect(list()).rejects.toThrow("/home/gone");
+    await expect(list()).rejects.toThrow("permission denied");
   });
 
   describe("jump chains", () => {

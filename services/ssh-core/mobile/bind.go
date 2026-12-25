@@ -372,6 +372,7 @@ func (e *Engine) Connect(
 
 	return &Conn{
 		conn:        session.Adopt(client, opts),
+		begin:       func() (context.Context, func()) { return e.dialer.Begin(request.ID) },
 		defaultRows: payload.Rows,
 		defaultCols: payload.Cols,
 	}, nil
@@ -406,7 +407,8 @@ func (e *Engine) RespondHostKeyTrust(challengeID string, trust bool) error {
 	return e.hostTrust.Respond(challengeID, trust)
 }
 
-// CancelConnect cuts a connection that is still being opened.
+// CancelConnect cuts a connection that is still being opened — including one that
+// is logged in but whose shell or SFTP session the server has not opened yet.
 //
 // Both halves are needed. Cancelling the context unblocks the machine-side waits
 // (dial, handshake), and closing the challenges unblocks a wait for a person —
@@ -426,6 +428,10 @@ func millis(value int) time.Duration {
 // Conn is a handle to an established connection.
 type Conn struct {
 	conn *session.Conn
+	// begin registers work on this connection under its id, the way the dial
+	// itself was, so CancelConnect also reaches a shell or SFTP session that is
+	// still being opened.
+	begin func() (context.Context, func())
 	// Geometry from the connect payload, used when shell options omit it.
 	defaultRows int
 	defaultCols int
@@ -513,21 +519,32 @@ func (c *Conn) StartShell(optionsJSON string, onClosed ShellClosedCallback) (*Sh
 		opts.OnClosed = func(channelID uint32) { onClosed.OnShellClosed(int64(channelID)) }
 	}
 
-	shell, err := c.conn.StartShell(opts)
+	ctx, finish := c.beginOpening()
+	defer finish()
+	shell, err := c.conn.StartShell(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &Shell{shell: shell, conn: c.conn, fan: newOutputFan(shell.Ring())}, nil
+	return &Shell{shell: shell, conn: c.conn, fan: newOutputFan(shell.Ring(), shell.Flow())}, nil
 }
 
 // StartSFTP opens a file-transfer session on the connection. A shell and an
 // SFTP session can be open at the same time; they share one transport.
 func (c *Conn) StartSFTP() (*SFTPSession, error) {
-	sftp, err := c.conn.StartSFTP()
+	ctx, finish := c.beginOpening()
+	defer finish()
+	sftp, err := c.conn.StartSFTP(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return &SFTPSession{sftp: sftp}, nil
+}
+
+func (c *Conn) beginOpening() (context.Context, func()) {
+	if c.begin == nil {
+		return context.Background(), func() {}
+	}
+	return c.begin()
 }
 
 // Close ends every shell on the connection and then the connection.
@@ -841,6 +858,10 @@ func (s *Shell) ReadBuffer(cursorMode int, seq int64, tailBytes int64, timeMs fl
 func (s *Shell) AddListener(listener Listener, cursorMode int, seq int64, tailBytes int64, timeMs float64, coalesceMs int) int64 {
 	return s.fan.addListener(listener, cursorMode, seq, tailBytes, timeMs, coalesceMs)
 }
+
+// AckOutput reports that a listener has dealt with n bytes of what it was given.
+// The shell reads on only while every listener keeps up.
+func (s *Shell) AckOutput(listenerID int64, n int64) { s.fan.ack(listenerID, n) }
 
 // RemoveListener stops a listener. It returns once no further callback can
 // arrive, and is safe to call with an unknown id.

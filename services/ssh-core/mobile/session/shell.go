@@ -14,6 +14,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"dolssh/services/ssh-core/internal/autocomplete"
+	"dolssh/services/ssh-core/internal/flowcontrol"
 	"dolssh/services/ssh-core/internal/shellintegration"
 	"dolssh/services/ssh-core/mobile/ringbuf"
 )
@@ -25,6 +26,13 @@ var ErrShellClosed = errors.New("shell session is closed")
 // appended immediately rather than buffered further: the ring is what absorbs
 // bursts, and holding bytes back here would only add latency to the terminal.
 const readBufferBytes = 32 * 1024
+
+// flowStallTimeout is how long the output may stay held back without the app
+// reporting any progress before it is let go. In effect never: a terminal view
+// in a backgrounded app draws nothing, so silence is normal there, and letting
+// go after two minutes filled the app's memory behind the user's back. A view
+// that goes away for good is reported by the app itself.
+const flowStallTimeout = 24 * time.Hour
 
 // ShellOptions configures a shell channel. Zero values take defaults.
 type ShellOptions struct {
@@ -78,6 +86,11 @@ type ShellInfo struct {
 type Shell struct {
 	info ShellInfo
 	ring *ringbuf.Ring
+	// flow holds the readers back while the app has not caught up with what it
+	// was already given. The ring bounds what the engine keeps, not what is
+	// queued on the way to the screen: a command that never stops printing filled
+	// the app's memory until the OS killed it.
+	flow *flowcontrol.Registry
 
 	session *ssh.Session
 	stdin   io.WriteCloser
@@ -96,6 +109,8 @@ type Shell struct {
 
 	readers   sync.WaitGroup
 	closeOnce sync.Once
+	// closing releases readers that are being held back when the shell is closed.
+	closing   chan struct{}
 	finishOne sync.Once
 	done      chan struct{}
 	onClosed  func(channelID uint32)
@@ -127,6 +142,9 @@ func (s *Shell) Info() ShellInfo { return s.info }
 
 // Ring exposes the output history, for reads and for following live output.
 func (s *Shell) Ring() *ringbuf.Ring { return s.ring }
+
+// Flow counts, per listener, the output the app has not dealt with yet.
+func (s *Shell) Flow() *flowcontrol.Registry { return s.flow }
 
 // Done is closed once the channel has ended and all output has been stored.
 func (s *Shell) Done() <-chan struct{} { return s.done }
@@ -242,6 +260,7 @@ func (s *Shell) Close() error {
 		s.installGate.Disarm()
 		s.reinjectGate.Disarm()
 		s.shellProbe.Disarm()
+		close(s.closing)
 		// Closing the session ends the channel, which lands the output readers
 		// on EOF and lets the lifecycle goroutine finish normally.
 		if closeErr := s.session.Close(); closeErr != nil && !isClosedErr(closeErr) {
@@ -257,6 +276,8 @@ func (s *Shell) pump(reader io.Reader, stream ringbuf.StreamKind) {
 
 	buf := make([]byte, readBufferBytes)
 	for {
+		// What is not read stays in the SSH window, so the remote program waits.
+		s.flow.WaitAll(s.closing)
 		n, err := reader.Read(buf)
 		if n > 0 {
 			// Append copies, so reusing buf across reads is safe.
@@ -264,6 +285,7 @@ func (s *Shell) pump(reader io.Reader, stream ringbuf.StreamKind) {
 			chunk = s.filterShellIntegrationOutput(chunk)
 			if len(chunk) > 0 {
 				s.ring.Append(stream, chunk)
+				s.flow.SentAll(len(chunk))
 			}
 		}
 		if err != nil {
@@ -452,8 +474,10 @@ func startShell(client *ssh.Client, info ShellInfo, opts ShellOptions, detach fu
 		info:                       info,
 		ring:                       ringbuf.New(opts.RingCapacityBytes, opts.MaxChunkBytes),
 		session:                    sshSession,
+		flow:                       flowcontrol.NewWithLimits(flowcontrol.DefaultHighWatermark, flowcontrol.DefaultLowWatermark, flowStallTimeout),
 		stdin:                      stdin,
 		done:                       make(chan struct{}),
+		closing:                    make(chan struct{}),
 		onClosed:                   opts.OnClosed,
 		detach:                     detach,
 		onIntegrationShellDetected: opts.OnIntegrationShellDetected,

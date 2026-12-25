@@ -188,7 +188,7 @@ func TestGenerateEphemeralSshKey(t *testing.T) {
 // 되는 식으로 갈리므로 여기서 직접 본다.
 func TestOutputFanReplaysAndFollows(t *testing.T) {
 	ring := ringbuf.New(1<<20, 64<<10)
-	fan := newOutputFan(ring)
+	fan := newOutputFan(ring, nil)
 
 	// 구독 전에 쌓인 것도 재생돼야 한다 — 화면을 다시 열 때가 이 경우다.
 	ring.Append(ringbuf.StreamStdout, []byte("before"))

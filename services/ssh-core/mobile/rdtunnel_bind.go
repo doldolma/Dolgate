@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 
+	"dolssh/services/ssh-core/internal/sshconn"
 	"dolssh/services/ssh-core/internal/sshdial"
 	"dolssh/services/ssh-core/pkg/coretypes"
 )
@@ -255,7 +256,7 @@ func (d *sshRDDialer) DialTarget(ctx context.Context) (net.Conn, error) {
 	}
 	// Open a direct-tcpip channel to the VNC/RDP endpoint.
 	addr := net.JoinHostPort(d.targetHost, fmt.Sprintf("%d", d.targetPort))
-	conn, err := client.Dial("tcp", addr)
+	conn, err := sshconn.DialThrough(dialCtx, client, addr, sshconn.DefaultConfig.TCPDialTimeout)
 	if err != nil {
 		_ = client.Close()
 		return nil, fmt.Errorf("rdtunnel/ssh: forward to %s: %w", addr, err)

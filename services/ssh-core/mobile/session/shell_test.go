@@ -147,7 +147,7 @@ func TestInitialShellIntegrationFallsBackToPTYProbeWhenExecIsRejected(t *testing
 	t.Cleanup(func() { _ = server.Close() })
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	shell, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start shell: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestDisabledShellIntegrationNeverTypesIntoTheShell(t *testing.T) {
 	t.Cleanup(func() { _ = server.Close() })
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{
+	shell, err := conn.StartShell(context.Background(), ShellOptions{
 		Term:                    TerminalXterm256,
 		DisableShellIntegration: true,
 	})
@@ -290,7 +290,7 @@ func TestShellEchoRoundTripThroughRing(t *testing.T) {
 	server := newTestServer(t)
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	shell, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start shell: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestShellRequestsMobilePtyDefaults(t *testing.T) {
 	server := newTestServer(t)
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	shell, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start shell: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestShellHonoursExplicitGeometryAndModes(t *testing.T) {
 	server := newTestServer(t)
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{
+	shell, err := conn.StartShell(context.Background(), ShellOptions{
 		Term:        TerminalVT220,
 		Rows:        40,
 		Cols:        132,
@@ -381,7 +381,7 @@ func TestShellResizeSendsWindowChange(t *testing.T) {
 	server := newTestServer(t)
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	shell, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start shell: %v", err)
 	}
@@ -408,7 +408,7 @@ func TestShellSeparatesStdoutAndStderr(t *testing.T) {
 	server := newTestServer(t)
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	shell, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start shell: %v", err)
 	}
@@ -449,7 +449,7 @@ func TestShellFollowDeliversLiveOutput(t *testing.T) {
 	server := newTestServer(t)
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	shell, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start shell: %v", err)
 	}
@@ -493,7 +493,7 @@ func TestShellCloseFiresOnClosedOnce(t *testing.T) {
 	conn := dialTestConn(t, server)
 
 	closedCh := make(chan uint32, 4)
-	shell, err := conn.StartShell(ShellOptions{
+	shell, err := conn.StartShell(context.Background(), ShellOptions{
 		Term: TerminalXterm256,
 		OnClosed: func(channelID uint32) {
 			closedCh <- channelID
@@ -548,7 +548,7 @@ func TestShellEndsWhenRemoteClosesChannel(t *testing.T) {
 	server := newTestServer(t)
 	conn := dialTestConn(t, server)
 
-	shell, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	shell, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start shell: %v", err)
 	}
@@ -585,11 +585,11 @@ func TestConnCloseEndsShellsAndIsIdempotent(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 
-	first, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	first, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start first shell: %v", err)
 	}
-	second, err := conn.StartShell(ShellOptions{Term: TerminalXterm256})
+	second, err := conn.StartShell(context.Background(), ShellOptions{Term: TerminalXterm256})
 	if err != nil {
 		t.Fatalf("start second shell: %v", err)
 	}
@@ -612,7 +612,7 @@ func TestConnCloseEndsShellsAndIsIdempotent(t *testing.T) {
 		}
 	}
 
-	if _, err := conn.StartShell(ShellOptions{}); err != ErrConnClosed {
+	if _, err := conn.StartShell(context.Background(), ShellOptions{}); err != ErrConnClosed {
 		t.Errorf("StartShell after close returned %v, want ErrConnClosed", err)
 	}
 	if _, _, err := conn.RunCompletion("printf ignored"); err != ErrConnClosed {

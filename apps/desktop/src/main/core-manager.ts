@@ -1052,6 +1052,9 @@ function getTransferFailureSummary(input: {
     }
     return t("core.noTransferPermission");
   }
+  if (input.errorCode === "connection_lost") {
+    return t("core.transferConnectionLost");
+  }
 
   return input.fallbackMessage ?? t("core.transferFailed");
 }
@@ -1087,6 +1090,14 @@ export function coreErrorCodesOf(error: unknown): { errorCode?: string; failure?
     errorCode: typeof value?.coreErrorCode === "string" ? value.coreErrorCode : undefined,
     failure: typeof value?.coreFailure === "string" ? value.coreFailure : undefined,
   };
+}
+
+/** 코어의 답이 제때 오지 않아 기다리기를 그만둔 것. 코어는 아직 그 일을 하는 중일 수 있다. */
+class CoreResponseTimeoutError extends Error {
+  constructor(requestType: string) {
+    super(`Timed out waiting for SSH core response: ${requestType}`);
+    this.name = "CoreResponseTimeoutError";
+  }
 }
 
 export function withCoreErrorCodes(error: Error, payload: Record<string, unknown>): Error {
@@ -3847,6 +3858,10 @@ export class CoreManager {
         this.finalizeSftpLifecycle(endpointId, "closed", connecting.notice);
         throw new HostGoneError(connecting.notice);
       }
+      if (error instanceof CoreResponseTimeoutError) {
+        // 기다리기를 그만둔 것뿐이라 코어는 아직 붙는 중이다. 끊지 않으면 뒤늦게 붙은 연결이 앱이 꺼질 때까지 남는다.
+        void this.cancelConnectingEndpoint("sftp", endpointId);
+      }
       this.finalizeSftpLifecycle(endpointId, "error", toErrorMessage(error));
       throw error;
     } finally {
@@ -6248,9 +6263,7 @@ export class CoreManager {
       const armTimeout = (ms: number): NodeJS.Timeout =>
         setTimeout(() => {
           this.pendingResponses.delete(request.id);
-          reject(
-            new Error(`Timed out waiting for SSH core response: ${request.type}`),
-          );
+          reject(new CoreResponseTimeoutError(request.type));
         }, ms);
 
       this.pendingResponses.set(request.id, {

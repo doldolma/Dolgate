@@ -235,6 +235,7 @@ export type MobileSftpTransferStatus =
   | "pending"
   | "running"
   | "completed"
+  | "cancelled"
   | "error";
 
 export interface MobileSftpTransferRecord {

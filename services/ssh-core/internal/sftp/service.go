@@ -19,6 +19,7 @@ import (
 	"dolssh/services/ssh-core/internal/inflight"
 	"dolssh/services/ssh-core/internal/neterr"
 	"dolssh/services/ssh-core/internal/protocol"
+	"dolssh/services/ssh-core/internal/sftpclient"
 	"dolssh/services/ssh-core/internal/sftpedit"
 	"dolssh/services/ssh-core/internal/sshcmd"
 	"dolssh/services/ssh-core/internal/sshconn"
@@ -28,8 +29,10 @@ import (
 type EventEmitter func(protocol.Event)
 
 type endpointHandle struct {
-	client       *ssh.Client
-	sftp         *sftppkg.Client
+	client *ssh.Client
+	sftp   *sftppkg.Client
+	// wire 는 같은 SFTP 를 서버가 마지막으로 답한 때와 함께 든 것이다.
+	wire         *sftpclient.Client
 	rootPath     string
 	sudoStatus   string
 	sudoPassword string
@@ -43,6 +46,8 @@ type endpointHandle struct {
 
 type transferHandle struct {
 	cancel          context.CancelFunc
+	outlet          *transferOutlet
+	ledger          *transferLedger
 	pauseController *transferPauseController
 	progress        *transferProgress
 	reporter        *transferProgressReporter
@@ -258,22 +263,18 @@ func (s *Service) Connect(endpointID, requestID string, payload protocol.SFTPCon
 		return err
 	}
 
-	sftpClient, err := sftppkg.NewClient(
-		client,
-		sftppkg.UseConcurrentReads(true),
-		sftppkg.UseConcurrentWrites(true),
-		sftppkg.MaxConcurrentRequestsPerFile(transferConcurrentRequestsPerFile),
-	)
-	if err != nil {
+	// 로그인은 됐는데 SFTP 가 답하지 않는 서버가 있다. 끝없이 매달리지 않고, 여는 사이 그만두면 연결까지 닫는다.
+	opening := sshconn.WatchOpening(ctx, client, sshconn.OpenTimeout)
+	wire, rootPath, homeResolved, err := openSFTP(client)
+	if err := opening.Finish(err); err != nil {
 		_ = client.Close()
-		return fmt.Errorf("sftp client creation failed: %w", err)
+		return err
 	}
-
-	rootPath, homeResolved := resolveHome(sftpClient.RealPath)
 
 	handle := &endpointHandle{
 		client:     client,
-		sftp:       sftpClient,
+		sftp:       wire.Client,
+		wire:       wire,
 		rootPath:   rootPath,
 		sudoStatus: "probing",
 	}
@@ -304,20 +305,14 @@ func (s *Service) Connect(endpointID, requestID string, payload protocol.SFTPCon
 // 연결은 세션의 것이라 이 SFTP 를 닫아도 연결은 둔다. 세션이 닫히면(closed) 이 SFTP 도 정리하고
 // sftpDisconnected 를 알린다. sudo 저장(편집기)은 쓰지 않으므로 살펴보지 않는다.
 func (s *Service) Attach(endpointID, requestID string, client *ssh.Client, closed <-chan struct{}) error {
-	sftpClient, err := sftppkg.NewClient(
-		client,
-		sftppkg.UseConcurrentReads(true),
-		sftppkg.UseConcurrentWrites(true),
-		sftppkg.MaxConcurrentRequestsPerFile(transferConcurrentRequestsPerFile),
-	)
+	wire, rootPath, homeResolved, err := openSFTPOnSession(client, closed)
 	if err != nil {
-		return fmt.Errorf("sftp client creation failed: %w", err)
+		return err
 	}
-
-	rootPath, homeResolved := resolveHome(sftpClient.RealPath)
 	handle := &endpointHandle{
 		client:     client,
-		sftp:       sftpClient,
+		sftp:       wire.Client,
+		wire:       wire,
 		rootPath:   rootPath,
 		sudoStatus: "unavailable",
 		borrowed:   true,
@@ -327,7 +322,7 @@ func (s *Service) Attach(endpointID, requestID string, client *ssh.Client, close
 	s.mu.Lock()
 	if _, exists := s.endpoints[endpointID]; exists {
 		s.mu.Unlock()
-		_ = sftpClient.Close()
+		_ = wire.Close()
 		return fmt.Errorf("sftp endpoint %s is already open", endpointID)
 	}
 	s.endpoints[endpointID] = handle
@@ -360,6 +355,51 @@ func (s *Service) Attach(endpointID, requestID string, client *ssh.Client, close
 	return nil
 }
 
+// openSFTP 는 연결 위에 SFTP 를 열고 시작 폴더를 묻는다. 상한은 부르는 쪽이 건다.
+func openSFTP(client *ssh.Client) (*sftpclient.Client, string, bool, error) {
+	wire, err := sftpclient.Open(
+		client,
+		sftppkg.UseConcurrentReads(true),
+		sftppkg.UseConcurrentWrites(true),
+		sftppkg.MaxConcurrentRequestsPerFile(transferConcurrentRequestsPerFile),
+	)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("sftp client creation failed: %w", err)
+	}
+	rootPath, homeResolved := resolveHome(wire.RealPath)
+	return wire, rootPath, homeResolved, nil
+}
+
+// openSFTPOnSession 은 터미널 세션의 연결 위에 SFTP 를 연다. 그 연결은 닫을 수 없으므로 상한을 넘기면 기다리기만 그만둔다 — 늦게
+// 열린 SFTP 는 닫는다.
+func openSFTPOnSession(client *ssh.Client, closed <-chan struct{}) (*sftpclient.Client, string, bool, error) {
+	type opened struct {
+		wire         *sftpclient.Client
+		rootPath     string
+		homeResolved bool
+		err          error
+	}
+	answered := make(chan opened, 1)
+	go func() {
+		wire, rootPath, homeResolved, err := openSFTP(client)
+		answered <- opened{wire, rootPath, homeResolved, err}
+	}()
+	timer := time.NewTimer(sshconn.OpenTimeout)
+	defer timer.Stop()
+	select {
+	case result := <-answered:
+		return result.wire, result.rootPath, result.homeResolved, result.err
+	case <-closed:
+	case <-timer.C:
+	}
+	go func() {
+		if late := <-answered; late.wire != nil {
+			_ = late.wire.Close()
+		}
+	}()
+	return nil, "", false, fmt.Errorf("sftp client creation failed: the server did not answer: %w", os.ErrDeadlineExceeded)
+}
+
 // resolveHome 은 서버가 "." 으로 알려 주는 SFTP 홈이다. 알려 주지 못하면 "/" 에서 시작하되 그것을 홈이라고
 // 하지는 않는다(resolved=false) — 홈이 진짜 "/" 인 서버(chroot 된 NAS 등)와 구분해야 한다.
 func resolveHome(realPath func(string) (string, error)) (string, bool) {
@@ -369,9 +409,13 @@ func resolveHome(realPath func(string) (string, error)) (string, bool) {
 	return "/", false
 }
 
-// CancelInFlight 는 아직 붙는 중인 연결을 끊는다(forwarding 과 같은 이유).
+// CancelInFlight 는 아직 붙는 중인 연결을 끊는다(forwarding 과 같은 이유). 이미 붙은 것이면 연결을 닫는다 — 끊기는 같은 끝점의 앞
+// 작업(목록 읽기 등) 뒤에 줄을 서는데, 답 없는 서버를 기다리는 작업은 연결이 닫혀야 끝난다.
 func (s *Service) CancelInFlight(endpointID string) {
 	s.starting.Cancel(endpointID)
+	if handle, err := s.getEndpoint(endpointID); err == nil {
+		handle.close()
+	}
 }
 
 func (s *Service) Disconnect(endpointID, requestID string) error {
@@ -853,12 +897,13 @@ func buildSudoInstallCommand(prefix, mode, stagePath, targetPath string) string 
 
 func (s *Service) StartTransfer(jobID string, payload protocol.SFTPTransferStartPayload) error {
 	ctx, cancel := context.WithCancel(context.Background())
+	outlet := &transferOutlet{emit: s.emit}
 	progress := newTransferProgress(time.Now())
 	pauseController := newTransferPauseController()
 	reporter := newTransferProgressReporter(
 		jobID,
 		progress,
-		s.emitTransferEvent,
+		outlet.send,
 		time.Now,
 	)
 	cleanupTracker := newTransferCleanupTracker(func(targetPath string) {
@@ -869,17 +914,31 @@ func (s *Service) StartTransfer(jobID string, payload protocol.SFTPTransferStart
 		_ = targetFS.Remove(targetPath)
 	})
 
-	s.mu.Lock()
-	s.transfers[jobID] = &transferHandle{
+	handle := &transferHandle{
 		cancel:          cancel,
+		outlet:          outlet,
+		ledger:          newTransferLedger(payload.Items),
 		pauseController: pauseController,
 		progress:        progress,
 		reporter:        reporter,
 		cleanup:         cleanupTracker,
 	}
+	remotes := make([]*endpointHandle, 0, 2)
+	for _, endpoint := range []protocol.TransferEndpointPayload{payload.Source, payload.Target} {
+		if remote, err := s.getEndpoint(endpoint.EndpointID); endpoint.Kind == "remote" && err == nil {
+			remotes = append(remotes, remote)
+		}
+	}
+	s.mu.Lock()
+	s.transfers[jobID] = handle
 	s.mu.Unlock()
 
-	go s.runTransfer(ctx, jobID, payload, pauseController, progress, reporter, cleanupTracker)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runTransfer(ctx, jobID, payload, handle)
+	}()
+	go s.watchTransfer(ctx, jobID, handle, remotes, done, defaultTransferWatchTiming)
 	return nil
 }
 
@@ -921,30 +980,26 @@ func (s *Service) runTransfer(
 	ctx context.Context,
 	jobID string,
 	payload protocol.SFTPTransferStartPayload,
-	pauseController *transferPauseController,
-	progress *transferProgress,
-	reporter *transferProgressReporter,
-	cleanupTracker *transferCleanupTracker,
+	handle *transferHandle,
 ) {
+	pauseController, progress, reporter, cleanupTracker, ledger := handle.pauseController, handle.progress, handle.reporter, handle.cleanup, handle.ledger
 	defer s.removeTransfer(jobID)
 	defer cleanupTracker.CleanupAll()
 
 	sourceFS, err := s.resolveAccessor(payload.Source)
 	if err != nil {
-		s.emitTransferFailed(jobID, err)
+		s.emitTransferFailed(jobID, handle.outlet.send, err)
 		return
 	}
 
 	targetFS, err := s.resolveAccessor(payload.Target)
 	if err != nil {
-		s.emitTransferFailed(jobID, err)
+		s.emitTransferFailed(jobID, handle.outlet.send, err)
 		return
 	}
 
 	metadataOptions := resolveTransferMetadataOptions(payload.PreserveMetadata)
-	failedItems := make([]protocol.TransferFailedItemPayload, 0)
-	completedItems := 0
-	for _, item := range payload.Items {
+	for index, item := range payload.Items {
 		if payload.ConflictResolution == "exclusive" {
 			// 원인을 버리지 않는다 — 없는 파일과 권한 없음, 디렉터리를 에이전트가 구분해야 다음 수를 둔다.
 			info, err := sourceFS.Stat(item.Path)
@@ -952,7 +1007,7 @@ func (s *Service) runTransfer(
 				err = requireRegularFile(info, item.Path)
 			}
 			if err != nil {
-				s.emitTransferFailed(jobID, annotateTransferItem(annotateTransferError("source_stat", item.Path, err), item.Name))
+				s.emitTransferFailed(jobID, handle.outlet.send, annotateTransferItem(annotateTransferError("source_stat", item.Path, err), item.Name))
 				return
 			}
 			progress.bytesTotal += info.Size()
@@ -969,7 +1024,7 @@ func (s *Service) runTransfer(
 				)
 				return
 			}
-			failedItems = append(failedItems, toTransferFailedItem(item, annotateTransferItem(sizeErr, item.Name)))
+			ledger.fail(index, sizeErr)
 			continue
 		}
 		progress.bytesTotal += size
@@ -977,8 +1032,8 @@ func (s *Service) runTransfer(
 
 	reporter.emitRunning("", "", true)
 
-	for _, item := range payload.Items {
-		if containsFailedTransferItem(failedItems, item) {
+	for index, item := range payload.Items {
+		if ledger.isSettled(index) {
 			continue
 		}
 		if err := pauseController.Wait(ctx); err != nil {
@@ -1014,15 +1069,15 @@ func (s *Service) runTransfer(
 				)
 				return
 			}
-			failedItems = append(failedItems, toTransferFailedItem(item, annotateTransferItem(err, item.Name)))
+			ledger.fail(index, err)
 			continue
 		}
-		completedItems += 1
+		ledger.complete(index)
 	}
 
-	if len(failedItems) > 0 {
+	if failedItems, completedItems := ledger.result(); len(failedItems) > 0 {
 		cleanupTracker.CleanupAll()
-		s.emitTransferFailedItems(jobID, failedItems, completedItems)
+		s.emitTransferFailedItems(jobID, handle.outlet.send, failedItems, completedItems)
 		return
 	}
 	reporter.emitTerminal(protocol.EventSFTPTransferCompleted, "completed", "", "")
@@ -1117,11 +1172,7 @@ func (s *Service) copyPath(
 	)
 }
 
-func (s *Service) emitTransferEvent(event protocol.Event) {
-	s.emit(event)
-}
-
-func (s *Service) emitTransferFailed(jobID string, err error) {
+func (s *Service) emitTransferFailed(jobID string, send EventEmitter, err error) {
 	payload := protocol.SFTPTransferProgressPayload{
 		Status:        "failed",
 		Message:       err.Error(),
@@ -1139,7 +1190,7 @@ func (s *Service) emitTransferFailed(jobID string, err error) {
 			payload.Message = transferErr.Detail
 		}
 	}
-	s.emitTransferEvent(protocol.Event{
+	send(protocol.Event{
 		Type:    protocol.EventSFTPTransferFailed,
 		JobID:   jobID,
 		Payload: payload,
@@ -1148,6 +1199,7 @@ func (s *Service) emitTransferFailed(jobID string, err error) {
 
 func (s *Service) emitTransferFailedItems(
 	jobID string,
+	send EventEmitter,
 	failedItems []protocol.TransferFailedItemPayload,
 	completedItems int,
 ) {
@@ -1170,7 +1222,7 @@ func (s *Service) emitTransferFailedItems(
 		payload.ErrorPath = first.ErrorPath
 		payload.ErrorItemName = first.Item.Name
 	}
-	s.emitTransferEvent(protocol.Event{
+	send(protocol.Event{
 		Type:    protocol.EventSFTPTransferFailed,
 		JobID:   jobID,
 		Payload: payload,
@@ -1209,15 +1261,6 @@ func toTransferFailedItem(item protocol.TransferItemPayload, err error) protocol
 	return failed
 }
 
-func containsFailedTransferItem(items []protocol.TransferFailedItemPayload, item protocol.TransferItemPayload) bool {
-	for _, failed := range items {
-		if failed.Item.Path == item.Path && failed.Item.Name == item.Name {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Service) resolveAccessor(endpoint protocol.TransferEndpointPayload) (filesystemAccessor, error) {
 	switch endpoint.Kind {
 	case "local":
@@ -1238,7 +1281,8 @@ func (s *Service) getEndpoint(endpointID string) (*endpointHandle, error) {
 	defer s.mu.RUnlock()
 	handle, ok := s.endpoints[endpointID]
 	if !ok {
-		return nil, fmt.Errorf("endpoint %s not found", endpointID)
+		// 코어가 다시 떴거나 이미 닫힌 끝점이다 — 앱에는 연결이 없는 것과 같다.
+		return nil, fmt.Errorf("endpoint %s not found: %w", endpointID, sftppkg.ErrSSHFxNoConnection)
 	}
 	return handle, nil
 }
@@ -1276,9 +1320,14 @@ func (s *Service) removeTransfer(jobID string) {
 
 func (handle *endpointHandle) close() {
 	handle.closer.Do(func() {
-		_ = handle.sftp.Close()
+		// 내 연결이면 연결부터 닫는다. SFTP 부터 닫으면 서버가 채널을 닫아 주기를 기다리는데, 멈춘 서버라면 연결이 남는다.
 		if !handle.borrowed {
 			_ = handle.client.Close()
+		}
+		if handle.wire != nil {
+			_ = handle.wire.Close()
+		} else if handle.sftp != nil {
+			_ = handle.sftp.Close()
 		}
 		if handle.done != nil {
 			close(handle.done)

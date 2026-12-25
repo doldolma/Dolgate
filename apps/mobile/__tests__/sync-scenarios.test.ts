@@ -137,8 +137,9 @@ let pushBlocked = false;
 let pullBlocked = false;
 
 /** 서버를 새로 띄운다(빈 서버). 앱의 fetch 는 그 서버로 간다. */
-function startServer(): void {
+function startServer(serverOptions?: FakeSync['server']['options']): void {
   fake = installFakeSync({
+    serverOptions,
     routes: (url, init) => {
       const method = (init?.method ?? 'GET').toUpperCase();
       // 당기기가 막히면 끊긴 것이다(서버에 닿지 않는다). 밀기만 막히면 올리기만 실패한다.
@@ -362,6 +363,20 @@ describe('sync survives the awkward orders', () => {
     expect(server.liveIds('secrets')).toEqual([secretRef]);
     expect(useMobileAppStore.getState().syncOutbox).toEqual([]);
     expect(localSecretPassword(secretRef)).toBe('hunter2');
+  });
+
+  it('시각을 초까지만 돌려주는 옛 서버(1.9.5 까지)에도 저장한 것을 한 번만 올린다', async () => {
+    startServer({ old: true, secondsOnly: true });
+    await addHostWithPassword('old', 'hunter2');
+    await settle();
+    const pushes = fake.count('POST', '/sync');
+    expect(server.liveIds('hosts')).toEqual(localHostIds());
+
+    await sync();
+    await sync();
+
+    expect(fake.count('POST', '/sync')).toBe(pushes);
+    expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(false);
   });
 
   it('밀기만 막히고 당기기가 되는 동안에도 로컬이 남는다', async () => {

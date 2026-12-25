@@ -418,6 +418,8 @@ export function createSftpServices(deps: SliceDeps) {
       secrets?: HostSecretInput;
       /** 이번 시도에서 요청 창에 넣은 점프 호스트의 값(점프 호스트 id → 값). */
       jumpSecrets?: Record<string, HostSecretInput>;
+      /** 끊겨서 저절로 다시 붙는 것이다 — 보던 화면을 바꾸지 않는다. */
+      reconnect?: boolean;
     },
   ): Promise<boolean> => {
     const pane = getPane(get(), input.paneId);
@@ -425,7 +427,7 @@ export function createSftpServices(deps: SliceDeps) {
       await api.sftp.disconnect(pane.endpoint.id);
     }
     set((state) => ({
-      activeWorkspaceTab: "sftp",
+      ...(input.reconnect ? {} : { activeWorkspaceTab: "sftp" as const }),
       sftp: updatePaneState(state, input.paneId, {
         ...getPane(state, input.paneId),
         sourceKind: "host",

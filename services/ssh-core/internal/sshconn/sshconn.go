@@ -136,6 +136,8 @@ type Config struct {
 	// 연결해 서명을 위임한다. config가 점프 체인 재귀에 전파되므로 모든 홉이 같은 로컬 agent를 쓴다.
 	AuthAgentEndpointKind string
 	AuthAgentEndpoint     string
+	// agentWait 는 에이전트의 답을 기다리는 규칙이다. DialClient 가 홉마다 채운다.
+	agentWait agentWait
 	// Dial 이 설정되면 직접 TCP 대신 이것으로 raw 연결을 연다(tailnet 경유).
 	//
 	// config 는 점프 체인 재귀에 전파되므로, 점프가 있으면 베스천까지만 이 경로로 가고
@@ -379,6 +381,7 @@ func DialClient(
 		}
 	}
 
+	config.agentWait = agentWait{ctx: ctx, guard: guard}
 	authMethods, cleanupAuth, err := resolveAuthMethods(target, config, guardedResponder)
 	if err != nil {
 		return nil, err
@@ -458,7 +461,7 @@ func DialClient(
 			return nil, wrapJumpHopError(err)
 		}
 		reportProgress(ProgressConnecting)
-		rawConn, err = jumpClient.Dial("tcp", addr)
+		rawConn, err = DialThrough(ctx, jumpClient, addr, config.TCPDialTimeout)
 		if err != nil {
 			reportProgress(ProgressFailed)
 			_ = jumpClient.Close()
@@ -604,7 +607,7 @@ func ProbeHostKey(
 		}
 		defer jumpClient.Close()
 		reportTarget(ProgressConnecting)
-		rawConn, err = jumpClient.Dial("tcp", addr)
+		rawConn, err = DialThrough(ctx, jumpClient, addr, config.TCPDialTimeout)
 		if err != nil {
 			reportTarget(ProgressFailed)
 			return HostKeyProbeResult{}, fmt.Errorf("dial through jump host: %w", err)
@@ -651,7 +654,10 @@ func ProbeHostKey(
 		Timeout: config.TCPDialTimeout,
 	}
 
-	_, _, _, err := ssh.NewClientConn(rawConn, addr, clientConfig)
+	// 포트만 열려 있고 말이 없는 대상에서 끝없이 기다리지 않게 — DialClient 와 같은 감시다.
+	guard := newStallGuard(config.HandshakeStallTimeout)
+	defer guard.Release()
+	_, _, _, err := ssh.NewClientConn(guard.Wrap(rawConn), addr, clientConfig)
 	if result.PublicKeyBase64 != "" {
 		reportTarget(ProgressConnected)
 		return result, nil
@@ -1093,8 +1099,11 @@ func resolveAuthMethods(target Target, config Config, responder InteractiveRespo
 		if err != nil {
 			return nil, noop, fmt.Errorf("ssh-agent connection failed: %w", err)
 		}
-		signers, err := ag.Signers()
-		if err != nil {
+		var signers []ssh.Signer
+		if err := config.agentWait.ask(closer, agentListTimeout, func() (listErr error) {
+			signers, listErr = ag.Signers()
+			return listErr
+		}); err != nil {
 			_ = closer.Close()
 			return nil, noop, fmt.Errorf("ssh-agent key listing failed: %w", err)
 		}
@@ -1103,7 +1112,7 @@ func resolveAuthMethods(target Target, config Config, responder InteractiveRespo
 			return nil, noop, fmt.Errorf("ssh-agent has no keys")
 		}
 		return []ssh.AuthMethod{
-			ssh.PublicKeys(signers...),
+			ssh.PublicKeys(config.agentWait.approvals(closer, signers)...),
 			resolvePasswordPromptAuthMethod(responder, hopOf(target)),
 			resolveKeyboardInteractiveAuthMethod(responder, target.Password, config.Banner, hopOf(target), nil),
 		}, func() { _ = closer.Close() }, nil

@@ -781,6 +781,27 @@ final class GoSshEngineModule: RCTEventEmitter {
     }
   }
 
+  /// Tells the engine how much of a subscription's output the app has dealt with.
+  @objc(ackOutput:listenerId:bytes:resolve:reject:)
+  func ackOutput(
+    shellId: String,
+    listenerId: NSNumber,
+    bytes: NSNumber,
+    resolve: @escaping RCTPromiseResolveBlock,
+    reject: @escaping RCTPromiseRejectBlock
+  ) {
+    onWorker(resolve, reject) { [weak self] in
+      guard let self else { return nil }
+
+      self.registryLock.lock()
+      let shell = self.shells[shellId]?.shell
+      self.registryLock.unlock()
+
+      shell?.ackOutput(listenerId.int64Value, n: bytes.int64Value)
+      return nil
+    }
+  }
+
   @objc(unfollowOutput:listenerId:resolve:reject:)
   func unfollowOutput(
     shellId: String,

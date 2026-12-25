@@ -152,6 +152,7 @@ type GoSshEngineNativeModule = NativeModule & {
     timeMs: number,
     coalesceMs: number,
   ): Promise<number>;
+  ackOutput(shellId: string, listenerId: number, bytes: number): Promise<void>;
   unfollowOutput(shellId: string, listenerId: number): Promise<void>;
   startSftp(connectionId: string): Promise<string>;
   sftpList(sftpId: string, path: string): Promise<string>;
@@ -748,6 +749,13 @@ export async function runWithGoConnectionEvents<T>(
 
 let nextSubscriptionToken = 0;
 
+/**
+ * How much finished output is collected before the engine is told. Far below the
+ * amount it may have outstanding (internal/flowcontrol), so holding this much
+ * back never stops the output, and typing costs no extra bridge calls.
+ */
+const OUTPUT_ACK_BYTES = 64 * 1024;
+
 class GoShell implements EngineShell {
   private readonly tokensByListenerId = new Map<number, string>();
 
@@ -796,7 +804,29 @@ class GoShell implements EngineShell {
     // the subscription can emit its first replay chunk.
     nextSubscriptionToken += 1;
     const token = `${this.id}~sub${nextSubscriptionToken}`;
-    events.registerOutput(token, handler);
+    let ackTo: number | null = null;
+    let finishedBytes = 0;
+    const finished = (bytes: number) => {
+      finishedBytes += bytes;
+      if (ackTo === null || finishedBytes < OUTPUT_ACK_BYTES) {
+        return;
+      }
+      const ackBytes = finishedBytes;
+      finishedBytes = 0;
+      requireNative()
+        .ackOutput(this.id, ackTo, ackBytes)
+        .catch(() => undefined);
+    };
+    events.registerOutput(token, {
+      ...handler,
+      onChunk: async chunk => {
+        try {
+          await handler.onChunk(chunk);
+        } finally {
+          finished(chunk.bytes.length);
+        }
+      },
+    });
 
     try {
       const listenerId = await requireNative().followOutput(
@@ -809,6 +839,8 @@ class GoShell implements EngineShell {
         options.coalesceMs ?? 0,
       );
       this.tokensByListenerId.set(listenerId, token);
+      ackTo = listenerId;
+      finished(0);
       return listenerId;
     } catch (error) {
       events.unregisterOutput(token);
