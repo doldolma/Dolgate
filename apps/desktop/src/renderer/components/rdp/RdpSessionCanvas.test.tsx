@@ -1,4 +1,4 @@
-import { render } from "@testing-library/react";
+import { render, within } from "@testing-library/react";
 import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RdpSessionEvent } from "@shared";
@@ -21,7 +21,7 @@ vi.mock("../../services/desktop/rdp", () => ({
   subscribeRdpAudio: () => () => {},
 }));
 
-const { sendRdpInput, setRdpKeyboardCapture } = await import(
+const { sendRdpInput, setRdpKeyboardCapture, trustRdpCertificate } = await import(
   "../../services/desktop/rdp"
 );
 
@@ -266,46 +266,79 @@ describe("RdpSessionCanvas certificate prompt once the session ends", () => {
       certificate: { fingerprint: "AA:BB", subject: "CN=win", issuer: "CN=win", notAfter: "2027-01-01" },
     }) as never;
 
+  const pending = () => appStore.getState().pendingRdpCertificatePrompts;
+  const ask = (sessionId: string) => emit({ type: "certificatePrompt", sessionId, prompt: promptFor(sessionId) } as never);
+
   afterEach(() => {
-    act(() => appStore.getState().setPendingRdpCertificatePrompt(null));
+    act(() => appStore.setState({ pendingRdpCertificatePrompts: {} }));
   });
 
   it("takes this session's prompt down when it closes", () => {
     render(<RdpSessionCanvas sessionId="s1" visible />);
-    emit({ type: "certificatePrompt", sessionId: "s1", prompt: promptFor("s1") } as never);
-    expect(appStore.getState().pendingRdpCertificatePrompt).not.toBeNull();
+    ask("s1");
+    expect(pending()).toHaveProperty("s1");
 
     emit({ type: "closed", sessionId: "s1", graceful: true, notice: "팀에서 빠져 이 연결을 닫았습니다." } as never);
-    expect(appStore.getState().pendingRdpCertificatePrompt).toBeNull();
-  });
-
-  it("leaves another session's prompt alone", () => {
-    render(<RdpSessionCanvas sessionId="s1" visible />);
-    act(() => appStore.getState().setPendingRdpCertificatePrompt(promptFor("s2")));
-
-    emit({ type: "closed", sessionId: "s1" } as never);
-    expect(appStore.getState().pendingRdpCertificatePrompt).toMatchObject({ sessionId: "s2" });
+    expect(pending()).toEqual({});
   });
 
   // 탭을 닫으면(캔버스가 내려감) 엔진의 닫힘은 늦게 온다 — 그때 거둔다. 두면 다음 RDP 탭에 남의 물음이 겹쳐 떴다(실제 앱).
   it("takes its prompt down when the tab closes", () => {
     const view = render(<RdpSessionCanvas sessionId="s1" visible />);
-    emit({ type: "certificatePrompt", sessionId: "s1", prompt: promptFor("s1") } as never);
+    ask("s1");
 
     view.unmount();
-    expect(appStore.getState().pendingRdpCertificatePrompt).toBeNull();
+    expect(pending()).toEqual({});
   });
 
-  it("keeps another session's prompt when this tab closes", () => {
-    const view = render(<RdpSessionCanvas sessionId="s1" visible />);
-    act(() => appStore.getState().setPendingRdpCertificatePrompt(promptFor("s2")));
+  // 물음 자리가 하나뿐이라, 뒤에 온 물음이나 다른 세션의 연결이 앞 물음을 지웠다 — 답할 수 없어 3분 뒤에 실패했다.
+  describe("while another session is connecting", () => {
+    function renderBoth() {
+      const first = render(<RdpSessionCanvas sessionId="s1" visible />);
+      const second = render(<RdpSessionCanvas sessionId="s2" visible />);
+      ask("s1");
+      ask("s2");
+      const button = (view: typeof first) => within(view.container).queryByRole("button", { name: "신뢰하고 연결" });
+      return { first, second, button };
+    }
 
-    view.unmount();
-    expect(appStore.getState().pendingRdpCertificatePrompt).toMatchObject({ sessionId: "s2" });
+    it("asks in both tabs, and answers only the one that was clicked", () => {
+      const { first, second, button } = renderBoth();
+      expect(button(first)).not.toBeNull();
+      expect(button(second)).not.toBeNull();
+
+      act(() => button(first)!.click());
+
+      expect(vi.mocked(trustRdpCertificate).mock.calls).toEqual([["s1", true]]);
+      expect(button(first)).toBeNull();
+      expect(button(second)).not.toBeNull();
+    });
+
+    it.each([
+      ["connects", { type: "connected", sessionId: "s2", payload: { ...(CONNECTED as object), sessionId: "s2" } }],
+      ["fails", { type: "error", sessionId: "s2", message: "refused" }],
+      ["closes", { type: "closed", sessionId: "s2" }],
+    ])("keeps the question of this tab when the other one %s", (_what, event) => {
+      const { first, second, button } = renderBoth();
+
+      emit(event as never);
+
+      expect(button(first)).not.toBeNull();
+      expect(button(second)).toBeNull();
+    });
+
+    it("keeps the question of this tab when the other tab is closed", () => {
+      const { first, second, button } = renderBoth();
+
+      second.unmount();
+
+      expect(button(first)).not.toBeNull();
+      expect(Object.keys(pending())).toEqual(["s1"]);
+    });
   });
 
   it("draws only its own session's prompt", () => {
-    act(() => appStore.getState().setPendingRdpCertificatePrompt(promptFor("s2")));
+    act(() => appStore.getState().setPendingRdpCertificatePrompt("s2", promptFor("s2")));
     const { container } = render(<RdpSessionCanvas sessionId="s1" visible />);
 
     expect(container.textContent).not.toContain("AA:BB");

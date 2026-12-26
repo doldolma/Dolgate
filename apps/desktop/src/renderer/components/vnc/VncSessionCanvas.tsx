@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { VncConnectedPayload, VncInputEvent, VncSessionEvent } from '@shared';
 
 import { cn } from '../../lib/cn';
+import { rdpKeyboardCaptureAttributes } from '../../lib/rdp-keyboard-focus';
 import { createWheelAccumulator, takeWheelNotches } from '../../lib/wheel';
 import {
   clearVncCapabilities,
@@ -10,6 +11,7 @@ import {
 } from '../../lib/vnc-capability-registry';
 import { subscribeVncEvents, sendVncInput } from '../../services/desktop/vnc';
 import { scancodeFor } from '../rdp/scancodes';
+import { useRdpKeyboardCapture } from '../rdp/useRdpKeyboardCapture';
 import { keysymFromEvent, keysymsFromComposedText } from './keysym';
 import { useVncCanvas } from './useVncCanvas';
 import { useVncAutoResize } from './useVncAutoResize';
@@ -28,6 +30,9 @@ interface VncSessionCanvasProps {
   /** 화면만 보고 입력은 보내지 않는다. 운영 중인 콘솔을 실수로 클릭하는 것을 막는 용도다. */
   viewOnly?: boolean;
 }
+
+/** 조합 키(Shift·Ctrl·Alt·Cmd)의 keysym. */
+const MODIFIER_KEYSYMS = [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xfe03, 0xffeb, 0xffec];
 
 /** 원격 데스크톱 좌표로 환산한다. 캔버스는 비율을 유지한 채 축소돼 있을 수 있다. */
 function toDesktopPoint(
@@ -141,6 +146,10 @@ export function VncSessionCanvas({
   const inputEnabledRef = useRef(inputEnabled);
   inputEnabledRef.current = inputEnabled;
 
+  // 원격이 키를 받는 동안에는 우리 앱 단축키(Ctrl+W·Ctrl+Tab 등)를 비켜 준다(RDP 와 같은 규칙). 안 그러면 원격 창이 아니라
+  // 이 탭이 닫힌다. 보기 전용이거나 끊긴 화면에서는 원격이 받지 않으므로 단축키를 그대로 둔다.
+  const keyboardCapture = useRdpKeyboardCapture(inputEnabled);
+
   const send = (events: VncInputEvent[]) => {
     if (!inputEnabledRef.current || events.length === 0) {
       return;
@@ -195,6 +204,8 @@ export function VncSessionCanvas({
       <canvas
         ref={canvasRef}
         tabIndex={0}
+        // 렌더러 안의 단축키(Ctrl+T 등)는 이 표시를 보고 비켜 준다.
+        {...(inputEnabled ? rdpKeyboardCaptureAttributes : {})}
         className={cn(
           'max-h-full max-w-full object-contain outline-none',
           error && 'hidden',
@@ -283,9 +294,18 @@ export function VncSessionCanvas({
           event.preventDefault();
           // 스캔코드를 함께 싣는다. 쓸지 말지는 코어가 협상 결과로 판단한다 — 서버가 QEMU 확장
           // 키를 쓰지 않으면 keysym 만 나간다. RDP 와 같은 표라 여기서 그대로 가져다 쓴다.
-          send([
-            { kind: 'key', keysym, pressed: true, keycode: scancodeFor(event.code) ?? 0 },
-          ]);
+          const key = { kind: 'key' as const, keysym, keycode: scancodeFor(event.code) ?? 0 };
+          const events: VncInputEvent[] = [{ ...key, pressed: true }];
+          // 맥은 Cmd 를 누르고 있는 동안 다른 키를 떼도 keyup 을 주지 않는다. 그대로 두면 원격은 그 키가 계속 눌린 줄
+          // 알아서, 다음에 칠 때 안 먹을 수 있다. 그래서 누르자마자 떼어 준다. 조합 키는 keyup 이 온다.
+          if (
+            document.documentElement.dataset.platform === 'darwin' &&
+            event.metaKey &&
+            !MODIFIER_KEYSYMS.includes(keysym)
+          ) {
+            events.push({ ...key, pressed: false });
+          }
+          send(events);
         }}
         onKeyUp={(event) => {
           const keysym = keysymFromEvent(event);
@@ -307,11 +327,13 @@ export function VncSessionCanvas({
           }
           send(events);
         }}
+        onFocus={keyboardCapture.onFocus}
         onBlur={() => {
+          keyboardCapture.onBlur();
           // 포커스를 잃을 때 눌려 있던 조합 키를 떼어 준다. 안 그러면 원격이 Shift 를 계속 눌린
           // 것으로 보고 그 뒤 입력이 전부 대문자가 된다.
           send(
-            [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xfe03, 0xffeb, 0xffec].map((keysym) => ({
+            MODIFIER_KEYSYMS.map((keysym) => ({
               kind: 'key' as const,
               keysym,
               pressed: false,

@@ -191,10 +191,11 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
       })),
     // RDP 서버 인증서 확인. 프롬프트를 그리는 곳과 그동안 자기를 내려야 하는 곳이 형제라
     // 여기에 둔다(types.ts 주석 참고).
-    pendingRdpCertificatePrompt: null,
-    setPendingRdpCertificatePrompt: (prompt) => {
-      set({ pendingRdpCertificatePrompt: prompt });
-    },
+    pendingRdpCertificatePrompts: {},
+    setPendingRdpCertificatePrompt: (sessionId, prompt) =>
+      set(({ pendingRdpCertificatePrompts: { [sessionId]: _previous, ...others } }) => ({
+        pendingRdpCertificatePrompts: prompt ? { ...others, [sessionId]: prompt } : others,
+      })),
     // 포트 포워딩 편집기의 열기 의도. 모달을 그리는 것은 AppModals 의 한 인스턴스뿐이다
     // (types.ts 의 portForwardEditor 주석 참고).
     portForwardEditor: null,

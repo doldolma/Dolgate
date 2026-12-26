@@ -21,6 +21,8 @@ export interface RendererRecoveryOptions {
    * 때도 부른다 — 사용자가 직접 다시 불러와도 새 화면은 그것을 모른다.
    */
   release: (webContentsId: number) => void;
+  /** 화면이 새로 불러와졌을 때(새로고침) 놓을 것. */
+  releaseOnReload?: (webContentsId: number) => void;
   onGone?: (details: RendererGoneDetails, outcome: "reloaded" | "gave-up") => void;
 }
 
@@ -31,6 +33,8 @@ export function installRendererRecovery(
   const webContents = window.webContents;
   const webContentsId = webContents.id;
   const reloadedAt: number[] = [];
+  // 화면이 정말 바뀐 뒤에만 온다. 이동을 시작할 때(did-start-navigation) 놓으면 메일 링크처럼 화면이 그대로인 이동에도 끊긴다.
+  webContents.on("did-navigate", () => options.releaseOnReload?.(webContentsId));
   webContents.on("render-process-gone", (_event, { reason, exitCode }) => {
     // 창을 닫으면서 끝난 것이다.
     if (reason === "clean-exit" || window.isDestroyed()) {

@@ -1,6 +1,8 @@
 import {
   isAwsEc2HostRecord,
+  isRdpHostRecord,
   isSshHostRecord,
+  isVncHostRecord,
   isWarpgateSshHostRecord,
 } from "@shared";
 
@@ -87,6 +89,18 @@ export function resolveConnectingProgress(
     return createConnectionProgress(
       "connecting",
       t('connectProgress.serialConnecting', { label: host.label }),
+    );
+  }
+  if (isRdpHostRecord(host)) {
+    return createConnectionProgress(
+      "connecting",
+      t('connectProgress.rdpConnecting', { label: host.label }),
+    );
+  }
+  if (isVncHostRecord(host)) {
+    return createConnectionProgress(
+      "connecting",
+      t('connectProgress.vncConnecting', { label: host.label }),
     );
   }
   return createConnectionProgress(

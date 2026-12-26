@@ -156,6 +156,9 @@ export class VncManager {
 
   constructor(private readonly options: VncManagerOptions) {}
 
+  /** 세션이 끝났다. 쓰던 통로(SSH 터널·tailnet 포워드)는 그것을 연 쪽(ipc/vnc.ts)이 닫는다. */
+  onSessionClosed: ((sessionId: string) => void) | null = null;
+
   describeSession(sessionId: string): VncConnectedPayload | null {
     return this.connectedBySession.get(sessionId) ?? null;
   }
@@ -439,6 +442,7 @@ export class VncManager {
         // 채로 영구히 남는다.
         this.finalizeLifecycle(sessionId, "error", `VNC core exited (code ${code ?? "unknown"})`);
         this.emitEvent({ type: "closed", sessionId });
+        this.onSessionClosed?.(sessionId);
       }
       this.lifecycleBySession.clear();
       this.sessions.clear();
@@ -652,6 +656,7 @@ export class VncManager {
         this.finalizeLifecycle(sessionId, "closed", null);
         this.lifecycleBySession.delete(sessionId);
         this.emitEvent({ type: "closed", sessionId });
+        this.onSessionClosed?.(sessionId);
         return;
       }
       default:

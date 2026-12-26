@@ -5,6 +5,7 @@ import { resolveConnectionFailurePresentation } from '../../store/utils';
 import { acquireTailnetWatch } from '../../services/desktop/tailnet-watch';
 import { ConnectionStatusOverlay } from '../ConnectionStatusOverlay';
 import { resolveConnectionStages, stageSubjectFromTab } from '../terminal-workspace/connectionStages';
+import { resolveTailnetLoginRejectedGuidance } from '../terminal-workspace/terminalSessionHelpers';
 import { useTranslation } from 'react-i18next';
 
 interface RdpConnectionOverlayProps {
@@ -43,7 +44,9 @@ export function RdpConnectionOverlay({ sessionId }: RdpConnectionOverlayProps) {
   // 둘 다 pane 을 덮는데 이쪽이 나중에 렌더되는 형제라 위에 깔린다. 배경이 반투명이라 아래
   // 프롬프트가 비쳐 "두 창이 겹쳐" 보이고, 재시도 버튼이 있는 상태에서는 클릭도 막는다.
   // 사용자가 지금 해야 할 일은 프롬프트 하나이므로 그것만 남긴다.
-  const certificatePrompt = useAppStore((state) => state.pendingRdpCertificatePrompt);
+  const askingCertificate = useAppStore((state) =>
+    Boolean(state.pendingRdpCertificatePrompts[sessionId]),
+  );
 
   // 아직 붙지 못한 tailnet 세션인 동안만 상태를 읽는다. 붙은 연결에는 이 왕복이 얹히지 않는다.
   //
@@ -79,8 +82,7 @@ export function RdpConnectionOverlay({ sessionId }: RdpConnectionOverlayProps) {
     // 붙었으면 화면을 가리지 않는다.
     return null;
   }
-  if (certificatePrompt?.sessionId === sessionId) {
-    // 다른 세션의 프롬프트라면 이 오버레이는 그대로 보여야 한다 — 그래서 세션까지 대조한다.
+  if (askingCertificate) {
     return null;
   }
 
@@ -96,14 +98,16 @@ export function RdpConnectionOverlay({ sessionId }: RdpConnectionOverlayProps) {
    *
    * 진행 중 문구는 우리가 만든 단계 설명이라 손대지 않는다.
    */
-  const message =
-    failed && rawMessage
-      ? resolveConnectionFailurePresentation(rawMessage, {
+  const failureMessage = () =>
+    tailnetStatus?.loginError?.trim()
+      ? // Tailscale 로그인이 거부됐으면 할 일까지 말한다 — 터미널 창과 같은 문구다.
+        resolveTailnetLoginRejectedGuidance(tailnetStatus.usesAuthKey ?? null).message
+      : resolveConnectionFailurePresentation(rawMessage, {
           // **코드를 함께 넘긴다.** 문구만으로는 판정할 수 없는 실패가 있다 — RFB 의 거부
           // 사유는 서버가 정하는 문장이고, 코어가 프로토콜에서 읽은 코드만이 원인을 안다.
           failure: tab.errorFailure,
-        }).message
-      : rawMessage;
+        }).message;
+  const message = failed && rawMessage ? failureMessage() : rawMessage;
 
   return (
     <ConnectionStatusOverlay

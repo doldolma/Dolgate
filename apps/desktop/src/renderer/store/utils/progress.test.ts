@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { HostRecord } from "@shared";
 import {
+  resolveConnectingProgress,
   resolveCredentialRetryKind,
   resolveCredentialRetryProgress,
   resolveErrorProgress,
@@ -30,6 +31,16 @@ describe("progress utils", () => {
       stage: "host-key-check",
       message: "Alpha 호스트 키를 확인하는 중입니다.",
     });
+  });
+
+  // RDP·VNC 를 여는 동안에도 "SSH 세션을 연결하는 중" 이라고 나왔다.
+  it("names the kind of session being connected", () => {
+    const messageFor = (kind: "ssh" | "rdp" | "vnc") =>
+      resolveConnectingProgress({ ...sshHost(), kind } as HostRecord).message;
+
+    expect(messageFor("ssh")).toBe("Alpha SSH 세션을 연결하는 중입니다.");
+    expect(messageFor("rdp")).toBe("Alpha RDP 세션을 연결하는 중입니다.");
+    expect(messageFor("vnc")).toBe("Alpha VNC 세션을 연결하는 중입니다.");
   });
 
   it("marks credential retry prompts as retryable dialogs", () => {

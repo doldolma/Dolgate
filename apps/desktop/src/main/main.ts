@@ -392,14 +392,22 @@ if (termiusHelperArgIndex >= 0) {
   // 모니터 창도 같다. 새 화면이 되찾지 못하는 것(RDP·VNC 세션, SFTP, 컨테이너)은 먼저 놓는다. 터미널 세션은 남겨 둔다 —
   // 새 화면이 탭으로 되찾는다.
   app.on('browser-window-created', (_event, window) => {
+    const windowId = window.id;
+    // 창을 새로고침해도 RDP·VNC 세션은 놓는다 — 탭만 사라지고 창을 닫을 때까지 원격에 붙어 있었다.
+    const releaseRemoteScreens = (webContentsId: number) => {
+      rdpManager.forgetWatcher(webContentsId);
+      rdpManager.disconnectSessionsOwnedBy(webContentsId);
+      vncManager.forgetWatcher(webContentsId);
+      vncManager.disconnectSessionsOwnedBy(webContentsId);
+      // 원격 화면에 포커스를 둔 채였으면 blur 가 오지 않는다. 지우지 않으면 앱 단축키가 죽은 채로 남는다.
+      forgetRdpKeyboardCapture(windowId);
+    };
     installRendererRecovery(window, {
       release: (webContentsId) => {
-        rdpManager.forgetWatcher(webContentsId);
-        rdpManager.disconnectSessionsOwnedBy(webContentsId);
-        vncManager.forgetWatcher(webContentsId);
-        vncManager.disconnectSessionsOwnedBy(webContentsId);
+        releaseRemoteScreens(webContentsId);
         coreManager.releaseRendererResources(webContentsId);
       },
+      releaseOnReload: releaseRemoteScreens,
       onGone: ({ reason, exitCode }, outcome) => {
         appendActivityLog({
           level: outcome === 'reloaded' ? 'warn' : 'error',

@@ -11,6 +11,7 @@ import { useAppStore } from '../../store/appStore';
 import { resolveConnectionFailurePresentation } from '../../store/utils';
 import { ConnectionStatusOverlay } from '../ConnectionStatusOverlay';
 import { resolveConnectionStages, stageSubjectFromTab } from '../terminal-workspace/connectionStages';
+import { resolveTailnetLoginRejectedGuidance } from '../terminal-workspace/terminalSessionHelpers';
 
 interface VncConnectionOverlayProps {
   sessionId: string;
@@ -118,14 +119,16 @@ export function VncConnectionOverlay({ sessionId }: VncConnectionOverlayProps) {
    *
    * 진행 중 문구는 우리가 만든 단계 설명이라 손대지 않는다.
    */
-  const message =
-    failed && rawMessage
-      ? resolveConnectionFailurePresentation(rawMessage, {
+  const failureMessage = () =>
+    tailnetStatus?.loginError?.trim()
+      ? // Tailscale 로그인이 거부됐으면 할 일까지 말한다 — 터미널 창과 같은 문구다.
+        resolveTailnetLoginRejectedGuidance(tailnetStatus.usesAuthKey ?? null).message
+      : resolveConnectionFailurePresentation(rawMessage, {
           // **코드를 함께 넘긴다.** 문구만으로는 판정할 수 없는 실패가 있다 — RFB 의 거부
           // 사유는 서버가 정하는 문장이고, 코어가 프로토콜에서 읽은 코드만이 원인을 안다.
           failure: tab.errorFailure,
-        }).message
-      : rawMessage;
+        }).message;
+  const message = failed && rawMessage ? failureMessage() : rawMessage;
   /**
    * 지금 열어야 할 인증 링크.
    *

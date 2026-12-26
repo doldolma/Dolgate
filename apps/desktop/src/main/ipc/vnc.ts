@@ -163,6 +163,8 @@ export function registerVncIpcHandlers(
     // 실패해도 삼킨다 — 이미 죽은 터널을 닫는 것이 세션 정리를 막아서는 안 된다.
     void ctx.coreManager.stopPortForward(forward.ruleId).catch(() => undefined);
   };
+  // 화면이 끊기를 부르지 않고 끝나는 길(창을 닫음·새로고침·서버가 끊음)에서도 통로를 닫는다(RDP 와 같다).
+  vncManager.onSessionClosed = closeForward;
 
   ipcMain.handle(
     ipcChannels.vnc.connect,

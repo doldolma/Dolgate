@@ -3220,6 +3220,8 @@
     "ssmStarting": "Starting the SSM session for {{label}}.",
     "warpgateConnecting": "Connecting the Warpgate SSH session for {{label}}.",
     "serialConnecting": "Connecting the serial session for {{label}}.",
+    "rdpConnecting": "Connecting the RDP session for {{label}}.",
+    "vncConnecting": "Connecting the VNC session for {{label}}.",
     "sshConnecting": "Connecting the SSH session for {{label}}.",
     "localStarting": "Starting the local terminal.",
     "waitingFirstOutput": "Waiting for the first output from the remote shell on {{label}}.",

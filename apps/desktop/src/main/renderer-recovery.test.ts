@@ -101,3 +101,20 @@ describe("installRendererRecovery", () => {
     expect(second.webContents.reload).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("a window that is reloaded", () => {
+  // 새 화면은 RDP·VNC 세션을 모른다. 탭만 사라지고 창을 닫을 때까지 원격에 붙어 있었다.
+  it("lets go of what the new page cannot take back", () => {
+    const window = createWindow();
+    const release = vi.fn();
+    const releaseOnReload = vi.fn();
+    installRendererRecovery(window as never, { release, releaseOnReload });
+
+    window.webContents.emit("did-navigate");
+
+    expect(releaseOnReload).toHaveBeenCalledWith(7);
+    // 나머지(SFTP·컨테이너)는 화면 프로세스가 죽었을 때만 놓는다.
+    expect(release).not.toHaveBeenCalled();
+    expect(window.webContents.reload).not.toHaveBeenCalled();
+  });
+});

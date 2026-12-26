@@ -1,6 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { HostRecord } from "@shared";
 import { createAppStore } from "./createAppStore";
 import { createMockApi, flushMicrotasks } from "./createAppStore.test-support";
+import {
+  __resetReconnectOrchestratorForTest,
+  registerReconnectHandler,
+  scheduleReconnect,
+} from "./services/reconnect-orchestrator";
 
 /**
  * tailnet 을 경유하는 호스트는 연결 전에 노드를 올려야 하고, 그동안 무엇을 기다리는지 연결
@@ -405,5 +411,97 @@ describe("tailnet readiness before connecting", () => {
       .getState()
       .tabs.find((item) => item.hostId === "host-1")?.connectionProgress?.message;
     expect(message).toContain("연결하는 중");
+  });
+});
+
+/**
+ * RDP·VNC 도 붙기 전에 같은 관문을 지난다. 그 실패를 받는 자리가 없어서 auth key 가 틀리면 탭이 '연결 중'에 멈춰 있었다 — SSH 는
+ * 까닭과 함께 오류로 끝난다.
+ */
+describe("tailnet readiness before a remote screen", () => {
+  const dates = { createdAt: "2025-01-01T00:00:00.000Z", updatedAt: "2025-01-01T00:00:00.000Z" };
+  const refused = {
+    id: "net-1",
+    state: "stopped" as const,
+    error: "tailnet: the control plane rejected this login: invalid key",
+    loginError: "invalid key",
+  };
+  const RDP = { id: "screen", kind: "rdp", label: "Win", hostname: "win", port: 3389, tailnetId: "net-1", ...dates };
+  const VNC = { id: "screen", kind: "vnc", label: "Mac", hostname: "mac", port: 5900, tailnetId: "net-1", ...dates };
+  // 화면 호스트는 LAN 주소고, Tailscale 은 그 앞의 SSH 호스트가 쓴다.
+  const TUNNELED_VNC = { ...VNC, hostname: "127.0.0.1", tailnetId: null, sshTunnelHostId: "gate" };
+  const GATE = {
+    id: "gate",
+    kind: "ssh",
+    label: "Gate",
+    hostname: "gate",
+    port: 22,
+    username: "ops",
+    authType: "agent",
+    tailnetId: "net-1",
+    ...dates,
+  };
+  const screens = [
+    { name: "RDP", kind: "rdp" as const, hosts: [RDP] },
+    { name: "VNC", kind: "vnc" as const, hosts: [VNC] },
+    { name: "SSH 터널을 거치는 VNC", kind: "vnc" as const, hosts: [TUNNELED_VNC, GATE] },
+  ];
+
+  function seed(hosts: object[]) {
+    const api = createMockApi();
+    vi.mocked(api.tailnet.list).mockResolvedValue([{ id: "net-1", label: "회사망", ...dates }]);
+    const store = createAppStore(api);
+    store.setState({ hosts: hosts as HostRecord[] });
+    return { api, store, tab: () => store.getState().tabs.find((item) => item.hostId === "screen") };
+  }
+
+  it.each(screens)("$name: 실패하면 까닭과 함께 끝나고, 같은 탭에서 다시 시도할 수 있다", async ({ kind, hosts }) => {
+    const { api, store, tab } = seed(hosts);
+    vi.mocked(api.tailnet.test).mockResolvedValue(refused);
+
+    await store.getState().connectHost("screen", 120, 32);
+
+    expect(tab()?.status).toBe("error");
+    expect(tab()?.errorMessage).toBe(refused.error);
+    expect(tab()?.connectionProgress?.retryable).toBe(true);
+    expect(api[kind].connect).not.toHaveBeenCalled();
+
+    // 키를 고친 뒤 Retry.
+    vi.mocked(api.tailnet.test).mockResolvedValue({ id: "net-1", state: "running", ready: true });
+    const { retryRdpConnection, retryVncConnection } = store.getState();
+    await (kind === "rdp" ? retryRdpConnection : retryVncConnection)(tab()!.sessionId);
+
+    expect(store.getState().tabs).toHaveLength(1);
+    expect(tab()?.status).toBe("connected");
+  });
+
+  describe("자동 재연결 중", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      __resetReconnectOrchestratorForTest();
+    });
+    afterEach(() => {
+      __resetReconnectOrchestratorForTest();
+      vi.useRealTimers();
+    });
+
+    // 실패를 삼키면 엔진은 결과를 모른 채 감시 시간(30초)까지 기다린다 — 노트북을 깨운 뒤 화면이 그만큼 늦게 돌아온다.
+    it.each(screens)("$name: 실패를 알려 다음 시도를 바로 잡는다", async ({ kind, hosts }) => {
+      const { api, store, tab } = seed(hosts);
+      vi.mocked(api.tailnet.test).mockResolvedValue({ id: "net-1", state: "running", ready: true });
+      await store.getState().connectHost("screen", 120, 32);
+      expect(tab()?.status).toBe("connected");
+
+      const attempts = vi.fn(async () => {
+        const { retryRdpConnection, retryVncConnection } = store.getState();
+        await (kind === "rdp" ? retryRdpConnection : retryVncConnection)(tab()!.sessionId);
+      });
+      registerReconnectHandler(kind, { renderScheduled: vi.fn(), perform: attempts, renderGaveUp: vi.fn() });
+      vi.mocked(api.tailnet.test).mockResolvedValue({ id: "net-1", state: "starting", error: "no answer" });
+      scheduleReconnect({ kind, key: tab()!.stableId });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(attempts.mock.calls.length).toBeGreaterThan(1);
+    });
   });
 });

@@ -137,6 +137,7 @@ describe("registerVncIpcHandlers when the host leaves its vault while connecting
     };
     const vncManager = {
       onRemoteClipboardText: null as ((text: string) => void) | null,
+      onSessionClosed: null as ((sessionId: string) => void) | null,
       sendClipboardText: vi.fn(),
       watchSession: vi.fn(),
       unwatchSession: vi.fn(),
@@ -220,6 +221,19 @@ describe("registerVncIpcHandlers when the host leaves its vault while connecting
     await expect(pending).rejects.toThrow("Host not found");
     expect(harness.vncManager.connect).not.toHaveBeenCalled();
     expect(harness.ctx.coreManager.closeTailnetForward).toHaveBeenCalledWith("sess-v");
+  });
+
+  // 창을 닫거나 새로고침하면 화면이 끊기를 부르지 않는다 — 메인이 세션을 끊어도 SSH 터널은 앱을 끌 때까지 남았다.
+  it("closes the tunnel when the session ends without the window asking", async () => {
+    const tunneled = createConnectHarness({ sshTunnelHostId: "gw-1" });
+    await tunneled.connect();
+    tunneled.vncManager.onSessionClosed?.("sess-v");
+    expect(tunneled.ctx.coreManager.stopPortForward).toHaveBeenCalledWith("vnc:sess-v");
+
+    const overTailnet = createConnectHarness({ tailnetId: "net-a" });
+    await overTailnet.connect();
+    overTailnet.vncManager.onSessionClosed?.("sess-v");
+    expect(overTailnet.ctx.coreManager.closeTailnetForward).toHaveBeenCalledWith("sess-v");
   });
 });
 

@@ -188,6 +188,23 @@ describe("VncConnectionOverlay", () => {
 
   // 로그인 링크가 있으면 사용자가 할 일은 브라우저로 돌아가는 것뿐이다. 감추면 할 수 있는 일을
   // 못 찾는다 — 실패로 앉은 화면에서도 보여준다.
+  // 코어의 영어 원문이 그대로 보였다. 경유 호스트의 tailnet 이 거부된 것도 같다.
+  it.each([
+    ["VNC 호스트", { tailnetId: "net-a" }, []],
+    ["경유 SSH 호스트", { sshTunnelHostId: "gate" }, [gateHost({ tailnetId: "net-a" })]],
+  ])("%s의 Tailscale 이 인증키를 거부하면 할 일을 말한다", (_name, host, extraHosts) => {
+    const errorMessage = "tailnet: the control plane rejected this login: invalid authkey";
+    seed({ status: "error", errorMessage }, host, extraHosts);
+    state.tailnetStatuses = {
+      "net-a": { id: "net-a", state: "stopped", loginError: "invalid authkey", usesAuthKey: true },
+    };
+
+    render(<VncConnectionOverlay sessionId="vnc-1" />);
+
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("Tailscale 인증키가 거부됐습니다.");
+    expect(screen.getByRole("alertdialog")).not.toHaveTextContent("control plane");
+  });
+
   it("tailnet 로그인 링크를 다시 열 수 있다", () => {
     seed({ status: "connecting" }, { tailnetId: "net-a" });
     state.tailnetStatuses = {

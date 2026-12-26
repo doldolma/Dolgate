@@ -650,6 +650,25 @@ describe("VncManager", () => {
   });
 });
 
+// 세션이 쓰던 통로(SSH 터널·Tailscale 포워드)는 연 쪽이 닫는다. 화면이 끊기를 부르지 않는 길(창을 닫음·새로고침)에서는 이 알림뿐이다.
+describe("telling the tunnel owner that a session ended", () => {
+  it("reports a session the core closed, and every session when the core dies", () => {
+    const core = fakeCore();
+    const manager = managerWith(core, []);
+    const ended = vi.fn();
+    manager.onSessionClosed = ended;
+    for (const sessionId of ["sess-1", "sess-2"]) {
+      void manager.connect({ sessionId, host: "h", port: 5900 }).catch(() => undefined);
+    }
+
+    core.emit(encodeControlFrameOf({ type: "closed", sessionId: "sess-1" }));
+    expect(ended.mock.calls).toEqual([["sess-1"]]);
+
+    core.exit(1);
+    expect(ended.mock.calls).toEqual([["sess-1"], ["sess-2"]]);
+  });
+});
+
 // 코어가 죽은 직후의 틈 — 메인이 그 죽음(exit)을 처리하기 전에는 stdin 이 아직 쓸 수 있는 것으로 보여 요청이 써지고, 그 쓰기가
 // EPIPE 로 실패한다. 받지 않으면 잡히지 않은 예외가 되어 Electron 기본 알림 창이 메인을 멈췄다(실제 앱, 2026-11-02 — ssh-core 가
 // 죽은 직후 RDP 통로 정리가 쓰다가).

@@ -868,6 +868,29 @@ export function createSessionServices(deps: SliceDeps) {
     }
   };
 
+  /**
+   * RDP·VNC 가 코어에 붙기 전에 하는 준비(Tailscale 연결·경유 호스트 확인). 실패하면 탭을 까닭과 함께 끝낸다 — SSH 와 같다.
+   *
+   * 자동 재연결의 시도였으면 다시 던진다. 삼키면 재연결 엔진이 결과를 모른 채 감시 시간(30초)까지 기다린다.
+   */
+  const prepareRemoteScreen = async (
+    set: StoreSetter,
+    get: StoreGetter,
+    sessionId: string,
+    prepare: () => Promise<boolean>,
+  ): Promise<boolean> => {
+    try {
+      return await prepare();
+    } catch (error) {
+      markSessionError(set, sessionId, error instanceof Error ? error.message : String(error));
+      const stableId = get().tabs.find((tab) => tab.sessionId === sessionId)?.stableId;
+      if (stableId && isReconnecting(stableId)) {
+        throw error;
+      }
+      return false;
+    }
+  };
+
   // RDP 는 터미널 세션 기계(재연결·tmux·홉·셸 통합)를 타지 않는다. 탭 하나를 만들고 코어에
   // 붙이는 게 전부라, startSessionConnectionFlow 에 분기를 흩뿌리는 대신 별도 경로로 둔다.
   /**
@@ -975,10 +998,9 @@ export function createSessionServices(deps: SliceDeps) {
     // "연결할 수 없음" 으로만 본다. 진행 상황은 이 세션의 오버레이에 그대로 나온다.
     //
     // SSH 의 신뢰 체인(호스트 키 probe)은 타지 않는다 — RDP 는 인증서 TOFU 를 메인이 따로 한다.
-    const tailnetReady = await ensureTailnetReady(set, {
-      hostId: host.id,
-      sessionId,
-    });
+    const tailnetReady = await prepareRemoteScreen(set, get, sessionId, () =>
+      ensureTailnetReady(set, { hostId: host.id, sessionId }),
+    );
     if (!tailnetReady) {
       return;
     }
@@ -1105,10 +1127,9 @@ export function createSessionServices(deps: SliceDeps) {
     );
 
     // tailnet 을 경유하는 호스트는 노드가 먼저 올라와 있어야 한다(RDP 와 같은 이유).
-    const tailnetReady = await ensureTailnetReady(set, {
-      hostId: host.id,
-      sessionId,
-    });
+    const tailnetReady = await prepareRemoteScreen(set, get, sessionId, () =>
+      ensureTailnetReady(set, { hostId: host.id, sessionId }),
+    );
     if (!tailnetReady) {
       return;
     }
@@ -1123,11 +1144,13 @@ export function createSessionServices(deps: SliceDeps) {
     // 'vnc'). false 면 프롬프트가 떴다는 뜻이라 여기서 멈춘다 — 수락하면 그쪽에서 다시 부른다.
     const tunnelHostId = isVncHostRecord(host) ? host.sshTunnelHostId?.trim() : null;
     if (tunnelHostId) {
-      const trusted = await ensureTrustedHost(set, {
-        hostId: tunnelHostId,
-        sessionId,
-        action: { kind: "vnc", hostId: host.id },
-      });
+      const trusted = await prepareRemoteScreen(set, get, sessionId, () =>
+        ensureTrustedHost(set, {
+          hostId: tunnelHostId,
+          sessionId,
+          action: { kind: "vnc", hostId: host.id },
+        }),
+      );
       if (!trusted) {
         return;
       }

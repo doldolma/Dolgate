@@ -3220,6 +3220,8 @@
     "ssmStarting": "{{label}} SSM 세션을 시작하는 중입니다.",
     "warpgateConnecting": "{{label}} Warpgate SSH 세션을 연결하는 중입니다.",
     "serialConnecting": "{{label}} Serial 세션을 연결하는 중입니다.",
+    "rdpConnecting": "{{label}} RDP 세션을 연결하는 중입니다.",
+    "vncConnecting": "{{label}} VNC 세션을 연결하는 중입니다.",
     "sshConnecting": "{{label}} SSH 세션을 연결하는 중입니다.",
     "localStarting": "로컬 터미널을 시작하는 중입니다.",
     "waitingFirstOutput": "{{label}} 원격 셸이 첫 출력을 보내는 중입니다.",

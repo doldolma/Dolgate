@@ -40,7 +40,7 @@ describe('RdpConnectionOverlay', () => {
       hosts: [],
       tabs: [],
       tailnetStatuses: {},
-      pendingRdpCertificatePrompt: null,
+      pendingRdpCertificatePrompts: {},
     });
   });
 
@@ -79,6 +79,19 @@ describe('RdpConnectionOverlay', () => {
     expect(screen.getByText('connect: TCP connect: refused')).toBeTruthy();
   });
 
+  // 코어의 영어 원문이 그대로 보였다. SSH 창과 같은 문구로, 무엇을 하면 되는지까지 말한다.
+  it('says what to do when Tailscale refused the auth key', () => {
+    seedTab({ status: 'error', errorMessage: 'tailnet: the control plane rejected this login: invalid authkey' });
+    appStore.setState({
+      tailnetStatuses: { 'net-a': { id: 'net-a', state: 'stopped', loginError: 'invalid authkey', usesAuthKey: true } },
+    });
+
+    render(<RdpConnectionOverlay sessionId="rdp-s1" />);
+
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('Tailscale 인증키가 거부됐습니다.');
+    expect(screen.getByRole('alertdialog')).not.toHaveTextContent('control plane');
+  });
+
   // 팀에서 빠져 앱이 닫은 세션 — 다시 붙을 호스트가 없으니 다시 시도를 두지 않고 까닭만 보인다.
   it('offers no retry for a session the app closed with a reason', () => {
     seedTab({
@@ -100,17 +113,19 @@ describe('RdpConnectionOverlay', () => {
   it('인증서 확인 중에는 물러난다', () => {
     seedTab({ status: 'connecting' });
     appStore.setState({
-      pendingRdpCertificatePrompt: {
-        sessionId: 'rdp-s1',
-        hostLabel: 'Win Box',
-        status: 'unknown',
-        certificate: {
-          fingerprint: 'AA:BB',
-          subject: 'CN=winbox',
-          issuer: 'CN=winbox',
-          notAfter: '2027-01-01T00:00:00Z',
-        },
-      } as never,
+      pendingRdpCertificatePrompts: {
+        'rdp-s1': {
+          sessionId: 'rdp-s1',
+          hostLabel: 'Win Box',
+          status: 'unknown',
+          certificate: {
+            fingerprint: 'AA:BB',
+            subject: 'CN=winbox',
+            issuer: 'CN=winbox',
+            notAfter: '2027-01-01T00:00:00Z',
+          },
+        } as never,
+      },
     });
 
     const { container } = render(<RdpConnectionOverlay sessionId="rdp-s1" />);
@@ -122,17 +137,19 @@ describe('RdpConnectionOverlay', () => {
   it('다른 세션의 인증서 확인에는 그대로 남는다', () => {
     seedTab({ status: 'connecting' });
     appStore.setState({
-      pendingRdpCertificatePrompt: {
-        sessionId: 'rdp-other',
-        hostLabel: 'Other',
-        status: 'unknown',
-        certificate: {
-          fingerprint: 'CC:DD',
-          subject: 'CN=other',
-          issuer: 'CN=other',
-          notAfter: '2027-01-01T00:00:00Z',
-        },
-      } as never,
+      pendingRdpCertificatePrompts: {
+        'rdp-other': {
+          sessionId: 'rdp-other',
+          hostLabel: 'Other',
+          status: 'unknown',
+          certificate: {
+            fingerprint: 'CC:DD',
+            subject: 'CN=other',
+            issuer: 'CN=other',
+            notAfter: '2027-01-01T00:00:00Z',
+          },
+        } as never,
+      },
     });
 
     render(<RdpConnectionOverlay sessionId="rdp-s1" />);
