@@ -20,6 +20,7 @@ import { APP_VERSION } from "../lib/app-metadata";
 import {
   DEVELOPER_MODE_TAP_GAP_MS,
   DEVELOPER_MODE_TAPS,
+  hasMobileDeveloperMode,
   isMobileDeveloperModeOn,
 } from "../lib/developer-mode";
 import { IosEdgeSwipeBack } from "../components/IosEdgeSwipeBack";
@@ -698,7 +699,7 @@ function SettingsContent({
           icon="information-circle-outline"
           label={translate("settings.version")}
           value={APP_VERSION}
-          onPress={onVersionTap}
+          onPress={hasMobileDeveloperMode() ? onVersionTap : undefined}
         />
         {developerMode ? (
           <SettingsRow

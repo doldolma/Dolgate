@@ -307,6 +307,40 @@ describe("SettingsScreen server save navigation", () => {
     });
   });
 
+  // 앱스토어는 숨긴 기능을 받지 않는다 — 아이폰 배포판의 버전 행은 누를 수 없는 글자다.
+  it("leaves no way to developer mode in an iPhone release build", async () => {
+    const devGlobal = globalThis as { __DEV__?: boolean };
+    const originalDev = devGlobal.__DEV__;
+    devGlobal.__DEV__ = false;
+    try {
+      useMobileAppStore.setState({
+        auth: createAuthenticatedState(),
+        settings: { ...createDefaultMobileSettings(), developerMode: true },
+      });
+      const renderReleaseBuild = async (os: "ios" | "android") => {
+        setPlatformOs(os);
+        let tree: renderer.ReactTestRenderer;
+        await act(async () => {
+          tree = renderer.create(<SettingsScreen />);
+        });
+        const text = collectText(tree!.root);
+        const versionPressable = tree!.root
+          .findAll((node) => typeof node.props.onPress === "function")
+          .some((node) => collectText(node).includes(APP_VERSION));
+        await act(async () => {
+          tree!.unmount();
+        });
+        expect(text).toContain(APP_VERSION);
+        return { versionPressable, developerMode: text.includes("개발자 모드") };
+      };
+
+      expect(await renderReleaseBuild("ios")).toEqual({ versionPressable: false, developerMode: false });
+      expect(await renderReleaseBuild("android")).toEqual({ versionPressable: true, developerMode: true });
+    } finally {
+      devGlobal.__DEV__ = originalDev;
+    }
+  });
+
   // 개발자 모드 — 켜진 폰에서만 실험 중인 팀 기능이 보인다. 켜는 길은 버전을 잇달아 7번 누르는 것뿐이다.
   it("turns developer mode on with seven quick taps on the version, shows it, and turns it off from its row", async () => {
     useMobileAppStore.setState({
