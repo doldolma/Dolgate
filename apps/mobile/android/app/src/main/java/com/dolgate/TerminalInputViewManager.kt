@@ -177,6 +177,14 @@ class TerminalInputEditText(
 
   override fun onCheckIsTextEditor(): Boolean = true
 
+  override fun onDetachedFromWindow() {
+    // 이 뷰만 사라지면 글자판이 받을 곳 없이 화면에 남는다.
+    if (isInputFocused && softKeyboardEnabled) {
+      hideKeyboard()
+    }
+    super.onDetachedFromWindow()
+  }
+
   override fun performLongClick(): Boolean = false
 
   override fun onSelectionChanged(selStart: Int, selEnd: Int) {

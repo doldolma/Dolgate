@@ -271,12 +271,18 @@ describe("RootNavigator auth gating", () => {
 
     // 라벨 텍스트는 트리에 남는다(display:none 은 스타일이다). 그래서 스타일로 단정한다.
     expect(hasHiddenTabBar(tree!)).toBe(true);
+    // 아이폰은 시계도 감춘다. scene 을 쓰는 앱에서는 <StatusBar> 가 듣지 않아 화면이 정한다.
+    const isClockHidden = () =>
+      tree!.root.findAll((node) => node.props.statusBarHidden !== undefined)[0]?.props
+        .statusBarHidden;
+    expect(isClockHidden()).toBe(true);
 
     // 전체화면을 끄면 다시 나온다 — 숨김이 단방향이면 나갈 길이 없어진다.
     await act(async () => {
       useMobileAppStore.setState({ remoteDesktopImmersive: false });
     });
     expect(hasHiddenTabBar(tree!)).toBe(false);
+    expect(isClockHidden()).toBe(false);
 
     // 키보드가 뜨면 숨되, 화면에 없는 키보드의 알림(펼친 iPhone Duo 를 돌릴 때 iOS 가 보낸다)에는 그대로 있어야 한다.
     const windowHeight = Dimensions.get("window").height;

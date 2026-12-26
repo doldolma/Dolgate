@@ -218,6 +218,12 @@ class RemoteDesktopTextureView(context: Context) : TextureView(context),
         renderHandler?.post {
             if (generation != surfaceGeneration || !surfaceReady) return@post
             GLES20.glViewport(0, 0, width, height)
+            // 지금 그리는 것은 크기가 바뀌기 전에 빌려 둔 버퍼로 나간다. 한 번 더 그려야 새 크기로 나온다 — 그러지 않으면 원격
+            // 화면이 바뀔 때까지 그림이 찌그러지거나 검은 채로 멈춰 있다.
+            if (canRenderRealFrame()) {
+                drawRealFrame(forcePresent = true, cursorChanged = false)
+                presentRequested.set(true)
+            }
             scheduleRealFrame()
         }
     }

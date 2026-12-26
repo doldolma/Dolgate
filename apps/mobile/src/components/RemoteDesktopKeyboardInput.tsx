@@ -10,7 +10,14 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 import {
   shiftedCharacterFor,
   shortcutCharacterFor,
@@ -301,6 +308,9 @@ export function RemoteDesktopKeyboardInput({
     [endComposition, releaseAllModifiers, tapKey],
   );
 
+  // 폰을 가로로 눕히면 글자판과 이 줄이 화면을 거의 다 쓴다. 남은 자리에 맞추면 원격 그림이 너무 작아지므로 그때만 겹쳐 둔다.
+  const overlaid = useWindowDimensions().height < 500;
+
   if (!visible) return null;
 
   return (
@@ -313,6 +323,7 @@ export function RemoteDesktopKeyboardInput({
       // 생기지 않고, 배경도 인셋까지 덮어 바가 바닥에 붙어 보인다.
       style={[
         styles.container,
+        overlaid && styles.overlaid,
         {
           paddingBottom: 6 + (insets?.bottom ?? 0),
           paddingLeft: insets?.left ?? 0,
@@ -397,18 +408,20 @@ export function RemoteDesktopKeyboardInput({
 }
 
 const styles = StyleSheet.create({
+  // 원격 화면 아래에 이어 놓인다. 겹쳐 놓으면 원격 그림의 아래쪽(작업 표시줄)이 이 줄에 가린다.
   container: {
-    // 바가 스스로 바닥에 붙는다. 감싸는 상자를 두지 않으므로 프레임과 내용이 어긋날 자리가
-    // 없다 — 모든 버튼이 이 상자 안에 있다.
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
+    // 겹칠 때만 주면 안 된다. 이 값이 생기거나 없어질 때 안의 입력 뷰가 다시 붙어, 폰을 돌리면 키보드가 닫힌다.
     zIndex: 6,
     backgroundColor: 'rgba(20, 20, 40, 0.95)',
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: '#3a3a5a',
     paddingTop: 6,
+  },
+  overlaid: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
   },
   modifierRow: {
     flexDirection: 'row',

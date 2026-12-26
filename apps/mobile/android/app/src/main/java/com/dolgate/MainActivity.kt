@@ -52,7 +52,8 @@ class MainActivity : ReactActivity() {
   @RequiresApi(Build.VERSION_CODES.R)
   private fun announceKeyboardResize() {
     val root = window.decorView
-    var shownHeight: Int? = null
+    val watch = KeyboardHeightWatch()
+    val settle = Runnable { watch.settle()?.let { sendKeyboardShown(root, it) } }
     root.viewTreeObserver.addOnGlobalLayoutListener {
       val insets = root.rootWindowInsets ?: return@addOnGlobalLayoutListener
       val height =
@@ -62,10 +63,14 @@ class MainActivity : ReactActivity() {
           } else {
             null
           }
-      if (height != null && shownHeight != null && height != shownHeight) {
-        sendKeyboardShown(root, height)
+      val changed = watch.measure(root.width to root.height, height)
+      if (changed != null) {
+        sendKeyboardShown(root, changed)
       }
-      shownHeight = height
+      root.removeCallbacks(settle)
+      if (watch.unsettled) {
+        root.postDelayed(settle, KEYBOARD_TURN_WAIT_MS)
+      }
     }
   }
 
@@ -92,5 +97,10 @@ class MainActivity : ReactActivity() {
     // can read it consistently after the app is resumed from the browser.
     setIntent(intent)
     super.onNewIntent(intent)
+  }
+
+  private companion object {
+    /** 폰을 돌린 뒤 키보드가 새 방향으로 다시 서기를 기다리는 시간. */
+    const val KEYBOARD_TURN_WAIT_MS = 600L
   }
 }

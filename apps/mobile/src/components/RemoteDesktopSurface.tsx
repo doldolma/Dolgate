@@ -172,6 +172,9 @@ export function RemoteDesktopSurface({
     }),
     [contextInsets?.bottom, contextInsets?.left, contextInsets?.right],
   );
+  // 전체화면이면 이 화면이 맨 위까지 닿는다. 카메라가 있는 폰에서는 그 아래로 내려야 툴바와, 접었을 때 남는 손잡이가 보인다 —
+  // 손잡이는 카메라 구멍보다 작아 통째로 가려지고, 그러면 전체화면에서 나갈 길이 없다.
+  const topInset = immersive ? (contextInsets?.top ?? 0) : 0;
   const prevActiveRef = useRef(isActiveTab);
   const [viewport, setViewport] = useState({ width: 0, height: 0 });
   const [keyboardVisible, setKeyboardVisible] = useState(false);
@@ -888,7 +891,11 @@ export function RemoteDesktopSurface({
         ) : null}
 
         {clipboardNotice ? (
-          <View pointerEvents="none" style={styles.clipboardNotice}>
+          <View
+            pointerEvents="none"
+            // 툴바 바로 아래. 화면 맨 아래는 키보드 바가 쓴다.
+            style={[styles.clipboardNotice, { top: topInset + 60 }]}
+          >
             <Text style={styles.clipboardNoticeText}>{clipboardNotice}</Text>
           </View>
         ) : null}
@@ -914,7 +921,12 @@ export function RemoteDesktopSurface({
           <View pointerEvents="box-none" style={styles.overlay}>
             <ScrollView
               style={styles.overlayScroll}
-              contentContainerStyle={styles.overlayContent}
+              // 툴바가 이 위에 떠 있다(zIndex 5). 그만큼 비워 두지 않으면 상태 문구를 덮는다 —
+              // 가로에서는 그 한 줄이 "왜 못 붙었는지" 인 경우가 많다.
+              contentContainerStyle={[
+                styles.overlayContent,
+                { paddingTop: topInset + 56 },
+              ]}
               // 세로 공간이 모자랄 때만 스크롤한다. 남을 때는 가운데에 그대로 둔다(overlayContent).
               // centerContent 는 쓰지 않는다 — iOS 에서 그 여백이 지워지지 않아, 이 스크롤 영역을
               // 물려받는 세션 탭과 단축키 줄이 오른쪽으로 밀린다.
@@ -980,7 +992,10 @@ export function RemoteDesktopSurface({
         ) : null}
       </View>
 
-      <View style={styles.toolbarOverlay} pointerEvents="box-none">
+      <View
+        style={[styles.toolbarOverlay, { top: topInset + 8 }]}
+        pointerEvents="box-none"
+      >
         {toolbarCollapsed ? (
           <Pressable
             onPress={() => setToolbarCollapsed(false)}
@@ -1130,8 +1145,6 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 12,
     right: 12,
-    // 툴바 바로 아래. 화면 맨 아래는 키보드 바가 쓴다.
-    top: 60,
     zIndex: 7,
     paddingHorizontal: 10,
     paddingVertical: 6,
@@ -1165,7 +1178,6 @@ const styles = StyleSheet.create({
   },
   toolbarOverlay: {
     position: 'absolute',
-    top: 8,
     left: 8,
     right: 8,
     zIndex: 5,
@@ -1209,9 +1221,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
     paddingHorizontal: 20,
-    // 툴바가 이 위에 떠 있다(zIndex 5). 그만큼 비워 두지 않으면 상태 문구를 덮는다 —
-    // 가로에서는 그 한 줄이 "왜 못 붙었는지" 인 경우가 많다.
-    paddingTop: 56,
     paddingBottom: 20,
   },
   protocolBadge: {

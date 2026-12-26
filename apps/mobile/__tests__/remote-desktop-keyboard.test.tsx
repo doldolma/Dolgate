@@ -1,4 +1,5 @@
 import React from 'react';
+import { Dimensions, StyleSheet } from 'react-native';
 import renderer, { act } from 'react-test-renderer';
 import { RemoteDesktopKeyboardInput } from '../src/components/RemoteDesktopKeyboardInput';
 import type { NativeTerminalInputEvent } from '../src/lib/terminal-input';
@@ -101,6 +102,23 @@ describe('RemoteDesktopKeyboardInput', () => {
     });
     expect(capturedOnInput).toBeInstanceOf(Function);
     await act(async () => ctx!.tree.unmount());
+  });
+
+  // 겹쳐 놓으면 원격 그림의 아래쪽이 가린다. 가로로 누운 폰에서는 자리가 없어 겹친다.
+  it('세로에서는 원격 화면 아래에 이어 놓이고, 가로로 누운 폰에서만 겹친다', async () => {
+    const original = { window: Dimensions.get('window'), screen: Dimensions.get('screen') };
+    for (const [width, height, position] of [
+      [411, 914, undefined],
+      [914, 411, 'absolute'],
+    ] as const) {
+      const window = { ...original.window, width, height };
+      act(() => Dimensions.set({ window, screen: window }));
+      const rdp = await open('rdp');
+      const bar = rdp.ctx.tree.root.findAll(node => typeof node.props.onTouchEnd === 'function')[0];
+      expect(StyleSheet.flatten(bar.props.style).position).toBe(position);
+      await rdp.close();
+    }
+    act(() => Dimensions.set(original));
   });
 
   // 바 버튼과 네이티브 special-key 가 같은 경로를 쓴다 — 하나만 고쳐져 어긋나지 않게.
@@ -248,7 +266,7 @@ describe('RemoteDesktopKeyboardInput 배치', () => {
       : [];
   }
 
-  it('안전영역을 바 자신의 패딩으로 넣고 바닥에 붙는다', async () => {
+  it('안전영역을 바 자신의 패딩으로 넣는다', async () => {
     let tree: renderer.ReactTestRenderer;
     await act(async () => {
       tree = renderer.create(
@@ -263,13 +281,11 @@ describe('RemoteDesktopKeyboardInput 배치', () => {
       );
     });
 
-    // 바깥 상자가 하나뿐이어야 한다 — 그 상자가 위치와 인셋을 모두 들고 있다.
+    // 바깥 상자가 하나뿐이어야 한다 — 그 상자가 인셋을 들고 있다.
     const root = tree!.root.findAll(node => typeof node.type === 'string', {
       deep: true,
     })[0];
     const style = Object.assign({}, ...flatten(root.props.style));
-    expect(style.position).toBe('absolute');
-    expect(style.bottom).toBe(0);
     expect(style.paddingBottom).toBe(27);
     expect(style.paddingLeft).toBe(44);
     expect(style.paddingRight).toBe(44);

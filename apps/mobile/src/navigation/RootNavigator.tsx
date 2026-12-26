@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import {
   createNativeStackNavigator,
+  type NativeStackNavigationOptions,
 } from "@react-navigation/native-stack";
 import { useTheme } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -161,13 +162,28 @@ function MainTabs(): React.JSX.Element {
   );
 }
 
+/**
+ * 아이폰의 상태 표시줄(시계·와이파이). scene 을 쓰는 앱에서는 React Native 의 <StatusBar> 가 듣지 않아 화면에 정해 준다.
+ * 안드로이드는 AppRoot 가 한다.
+ */
+function useStatusBarOptions(): NativeStackNavigationOptions {
+  const { dark } = useTheme();
+  // 원격 데스크톱 전체화면에서는 시계까지 감춘다.
+  const immersive = useMobileAppStore(state => state.remoteDesktopImmersive);
+  return Platform.OS === "ios"
+    ? { statusBarStyle: dark ? "light" : "dark", statusBarHidden: immersive }
+    : {};
+}
+
 function UnauthenticatedNavigator(): React.JSX.Element {
   const { t: translate } = useTranslation();
   const { colors } = useTheme();
+  const statusBar = useStatusBarOptions();
 
   return (
     <AuthStack.Navigator
       screenOptions={{
+        ...statusBar,
         headerStyle: {
           backgroundColor: colors.card,
         },
@@ -240,9 +256,10 @@ export function RootNavigator({
 function AuthenticatedNavigator(): React.JSX.Element {
   const { t: translate } = useTranslation();
   const { colors } = useTheme();
+  const statusBar = useStatusBarOptions();
 
   return (
-    <RootStack.Navigator screenOptions={{ headerShown: false }}>
+    <RootStack.Navigator screenOptions={{ ...statusBar, headerShown: false }}>
       <RootStack.Screen name="Main" component={MainTabs} />
       <RootStack.Screen
         name="HostForm"

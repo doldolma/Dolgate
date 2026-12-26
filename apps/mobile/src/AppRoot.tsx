@@ -4,6 +4,7 @@ import {
   ActivityIndicator,
   Alert,
   Linking,
+  Platform,
   StatusBar,
   StyleSheet,
   Text,
@@ -155,12 +156,14 @@ export function AppRoot(): React.JSX.Element {
     <GestureHandlerRootView style={styles.gestureRoot}>
       <SafeAreaProvider>
         {/* 원격 데스크톱 전체화면에서는 상태바까지 감춘다 — 가로에서 세로 픽셀이 귀하고,
-            상태바만 남으면 "꽉 찬 화면" 이 아니라 어중간해 보인다. */}
-        <StatusBar
-          barStyle={barStyle}
-          backgroundColor={palette.background}
-          hidden={remoteDesktopImmersive}
-        />
+            상태바만 남으면 "꽉 찬 화면" 이 아니라 어중간해 보인다. 아이폰은 RootNavigator 가 한다. */}
+        {Platform.OS === "android" ? (
+          <StatusBar
+            barStyle={barStyle}
+            backgroundColor={palette.background}
+            hidden={remoteDesktopImmersive}
+          />
+        ) : null}
         <NavigationContainer theme={navigationTheme}>
           {!hydrated || !authGateResolved ? (
             <View

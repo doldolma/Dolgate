@@ -9,6 +9,7 @@ import { Buffer } from 'buffer';
 import {
   ActivityIndicator,
   BackHandler,
+  Dimensions,
   Keyboard,
   Modal,
   Platform,
@@ -1111,7 +1112,15 @@ export function SessionScreen(): React.JSX.Element {
       endCoordinates?: { height?: number };
     }) => {
       setKeyboardShown(true);
-      setKeyboardInset(event?.endCoordinates?.height ?? 0);
+      // 안드로이드에서 키보드를 연 채로 가로로 돌리면 키보드 자리를 비우지 않는다(getKeyboardDockInset). 그때 온 높이는 쓰지
+      // 않는 값인데, 받아 두면 세로로 돌아왔을 때 맞지 않아 화면이 한 번 더 움직인다.
+      if (
+        !isAndroid ||
+        Dimensions.get('window').height >=
+          keyboardClosedViewportHeightRef.current
+      ) {
+        setKeyboardInset(event?.endCoordinates?.height ?? 0);
+      }
       if (isAndroid) {
         setInputFocused(true);
         directTerminalInputSuppressedRef.current = true;

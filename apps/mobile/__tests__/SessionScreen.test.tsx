@@ -3141,6 +3141,68 @@ describe('SessionScreen', () => {
     });
   });
 
+  // 가로에서는 키보드 자리를 비우지 않는다. 그때 온 높이를 받아 두면 돌아왔을 때 화면이 한 번 더 움직인다.
+  it('returns to portrait in one step when an Android phone is turned with the keyboard open', async () => {
+    setPlatformOs('android');
+    const original = {
+      window: Dimensions.get('window'),
+      screen: Dimensions.get('screen'),
+    };
+    const turn = (width: number, height: number) => {
+      const window = { ...original.window, width, height };
+      Dimensions.set({ window, screen: window });
+    };
+    const showKeyboard = (height: number) =>
+      emitKeyboardEvent('keyboardDidShow', { endCoordinates: { height } });
+    act(() => {
+      turn(411, 914);
+      useMobileAppStore.setState({
+        remoteDesktopSessions: [
+          {
+            id: 'rd-turn',
+            hostId: 'host-1',
+            protocol: 'vnc',
+            title: 'VNC',
+            status: 'connected',
+            inputMode: 'trackpad',
+            scaleMode: 'fit',
+            errorMessage: null,
+            openedAt: '2024-01-01T00:00:02.000Z',
+            lastEventAt: '2024-01-01T00:00:02.000Z',
+            lastConnectedAt: null,
+            lastDisconnectedAt: null,
+          },
+        ],
+        activeConnectionTab: { kind: 'vnc', id: 'rd-turn' },
+      });
+    });
+    let tree!: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+    });
+    const readPaddingBottom = () =>
+      StyleSheet.flatten(
+        tree.root.findByProps({ testID: 'session-screen-body' }).props.style,
+      ).paddingBottom;
+
+    await act(async () => showKeyboard(288));
+    const portrait = readPaddingBottom();
+
+    await act(async () => turn(914, 411));
+    const landscape = readPaddingBottom();
+    expect(landscape).toBeLessThan(portrait);
+    await act(async () => showKeyboard(213));
+    expect(readPaddingBottom()).toBe(landscape);
+
+    await act(async () => turn(411, 914));
+    expect(readPaddingBottom()).toBe(portrait);
+    await act(async () => showKeyboard(288));
+    expect(readPaddingBottom()).toBe(portrait);
+
+    await act(async () => tree.unmount());
+    act(() => Dimensions.set(original));
+  });
+
   it.each(['rdp', 'vnc'] as const)(
     'unlocks orientation only while the focused %s tab is active',
     async protocol => {

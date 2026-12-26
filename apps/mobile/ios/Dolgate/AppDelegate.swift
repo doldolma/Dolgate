@@ -308,7 +308,10 @@ private final class RootViewController: UIViewController {
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
-    if #available(iOS 27.1, *) {
+    // 전체화면이라 시계를 감춘 동안에는 재지 않는다. 카메라만 남아서 시계가 오른쪽에만 서는 화면으로 보인다.
+    if #available(iOS 27.1, *),
+       view.window?.windowScene?.statusBarManager?.isStatusBarHidden == false
+    {
       StatusAreaModule.update(StatusArea(in: view))
     }
   }
