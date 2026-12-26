@@ -56,7 +56,6 @@ export {
   resolveTerminalRuntimeWebglEnabled,
   SESSION_SHARE_CHAT_TOAST_LIMIT,
   SESSION_SHARE_CHAT_TOAST_TTL_MS,
-  shouldOpenTerminalSearch,
   shouldShowSessionOverlay,
 } from './terminal-workspace/terminalSessionHelpers';
 import { useTranslation } from 'react-i18next';
@@ -674,6 +673,11 @@ export function TerminalWorkspace({
     const visible = visibleSessionIds.has(tab.sessionId);
     const isWorkspacePane = Boolean(activeWorkspace && placement);
     const rectStyle = placement ? toPercentRectStyle(placement.rect) : undefined;
+    const active = activeWorkspace
+      ? activeWorkspace.activeSessionId === tab.sessionId
+      : activeSessionId === tab.sessionId;
+    // 홈 같은 다른 화면을 보는 동안에는 아니다. 돌아왔을 때 다시 참이 되어 원격 화면이 포커스를 가져온다.
+    const watching = active && viewActivationKey !== null;
 
     return {
       // stableId 만으로 key 를 잡는다(워크스페이스/스탠드얼론 suffix 금지). suffix 를
@@ -768,6 +772,7 @@ export function TerminalWorkspace({
           <VncSessionCanvas
             sessionId={tab.sessionId}
             visible={visible}
+            active={watching}
             viewOnly={vncHostFor(hosts, tab)?.viewOnly === true}
           />
           {/* 연결 진행·실패·재연결을 pane 위에 덮는다. 이게 없으면 끊긴 세션에서 다시 시도할
@@ -786,6 +791,7 @@ export function TerminalWorkspace({
           <RdpSessionCanvas
             sessionId={tab.sessionId}
             visible={visible}
+            active={watching}
             audio={rdpHostFor(hosts, tab)?.audioEnabled !== false}
             microphone={rdpHostFor(hosts, tab)?.microphoneEnabled === true}
             camera={rdpHostFor(hosts, tab)?.cameraEnabled === true}
@@ -802,11 +808,7 @@ export function TerminalWorkspace({
           tmuxCell={tmuxCellBySessionId.get(tab.sessionId)}
           title={tab.title}
           visible={visible}
-          active={
-            activeWorkspace
-              ? activeWorkspace.activeSessionId === tab.sessionId
-              : activeSessionId === tab.sessionId
-          }
+          active={active}
           isPrimaryTmuxOverlayPane={
             !tab.tmux ||
             tmuxOverlayPrimary.get(tab.tmux.controlSessionId) === tab.sessionId

@@ -1,6 +1,6 @@
 /**
- * Dedicated remote keyboard input. VNC uses keysyms; RDP uses PS/2 set-1
- * scancodes for physical/special keys and Unicode events for composed text.
+ * 원격 화면(RDP·VNC)의 키보드. 무엇을 보낼지의 규칙은 데스크톱과 같다(shared-core 의 remote-keys.ts) — 그냥 치면 글자,
+ * 조합 키를 켜고 치면 키다.
  */
 
 import React, {
@@ -11,21 +11,22 @@ import React, {
   useState,
 } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
-import type { RemoteDesktopProtocol } from '@dolssh/shared-core';
+import {
+  shiftedCharacterFor,
+  shortcutCharacterFor,
+  usKeystrokeFor,
+  type RemoteDesktopProtocol,
+} from '@dolssh/shared-core';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useTranslation } from 'react-i18next';
 import {
-  keyToKeysym,
-  MODIFIER_KEYSYMS,
+  characterKey,
+  MODIFIER_KEYS,
+  sendRemoteKey,
+  specialKey,
   type ModifierKey,
-} from '../lib/vnc-keysym';
-import {
-  characterToRdpKeystroke,
-  keyToRdpScancode,
-  RDP_MODIFIER_SCANCODES,
-  RDP_SPECIAL_KEY_SCANCODES,
-  textToUnicodeCodepoints,
-} from '../lib/rdp-keyboard';
+  type RemoteKey,
+} from '../lib/remote-key';
 import {
   TerminalInputView,
   type TerminalInputViewHandle,
@@ -44,61 +45,20 @@ export interface RemoteDesktopKeyboardInputProps {
   insets?: { bottom: number; left: number; right: number };
 }
 
+/** 바의 특수키 버튼. `key` 는 네이티브 입력 뷰가 쓰는 이름이다(remote-key.ts). */
 const SPECIAL_KEYS: Array<{ label: string; key: string }> = [
-  { label: 'Esc', key: 'Escape' },
-  { label: 'Tab', key: 'Tab' },
-  { label: '←', key: 'ArrowLeft' },
-  { label: '↑', key: 'ArrowUp' },
-  { label: '↓', key: 'ArrowDown' },
-  { label: '→', key: 'ArrowRight' },
-  { label: 'Del', key: 'Delete' },
-  { label: 'Home', key: 'Home' },
-  { label: 'End', key: 'End' },
-  { label: 'PgUp', key: 'PageUp' },
-  { label: 'PgDn', key: 'PageDown' },
+  { label: 'Esc', key: 'escape' },
+  { label: 'Tab', key: 'tab' },
+  { label: '←', key: 'arrowLeft' },
+  { label: '↑', key: 'arrowUp' },
+  { label: '↓', key: 'arrowDown' },
+  { label: '→', key: 'arrowRight' },
+  { label: 'Del', key: 'delete' },
+  { label: 'Home', key: 'home' },
+  { label: 'End', key: 'end' },
+  { label: 'PgUp', key: 'pageUp' },
+  { label: 'PgDn', key: 'pageDown' },
 ];
-
-/**
- * 네이티브 입력 뷰의 특수키 이름(터미널 용어) → VNC keysym 조회에 쓰는 DOM 키 이름.
- *
- * 두 이름 체계를 한 곳에서만 잇는다. 여러 곳에서 각자 변환하면 하나만 고쳐지는 순간 어긋난다.
- */
-/** 바 버튼의 DOM 키 이름 → 네이티브 입력 뷰와 같은 특수키 이름. 경로를 하나로 모은다. */
-const BAR_KEY_NAMES: Readonly<Record<string, string>> = {
-  Meta: 'meta',
-  Escape: 'escape',
-  Tab: 'tab',
-  Enter: 'enter',
-  Backspace: 'backspace',
-  Delete: 'delete',
-  ArrowUp: 'arrowUp',
-  ArrowDown: 'arrowDown',
-  ArrowLeft: 'arrowLeft',
-  ArrowRight: 'arrowRight',
-  Home: 'home',
-  End: 'end',
-  PageUp: 'pageUp',
-  PageDown: 'pageDown',
-};
-
-const VNC_SPECIAL_KEY_NAMES: Readonly<Record<string, string>> = {
-  // 수정키 줄의 meta 는 Meta_L 을 보내지만, 한 번 눌러 떼는 이 키는 물리 윈도우키와 같은
-  // Super_L 이어야 한다 — 리눅스 데스크톱의 단축키가 거기 걸려 있다.
-  meta: 'Super',
-  escape: 'Escape',
-  tab: 'Tab',
-  enter: 'Enter',
-  backspace: 'Backspace',
-  delete: 'Delete',
-  arrowUp: 'ArrowUp',
-  arrowDown: 'ArrowDown',
-  arrowLeft: 'ArrowLeft',
-  arrowRight: 'ArrowRight',
-  home: 'Home',
-  end: 'End',
-  pageUp: 'PageUp',
-  pageDown: 'PageDown',
-};
 
 const EMPTY_MODIFIERS: Record<ModifierKey, boolean> = {
   ctrl: false,
@@ -119,16 +79,20 @@ export function RemoteDesktopKeyboardInput({
   const nativeInputRef = useRef<TerminalInputViewHandle | null>(null);
   /** 값이 바뀔 때마다 네이티브 뷰가 포커스를 다시 잡는다. */
   const [focusToken, setFocusToken] = useState(0);
-  const [modifiers, setModifiers] = useState<Record<ModifierKey, boolean>>({
-    ...EMPTY_MODIFIERS,
-  });
-  const modifiersRef = useRef(modifiers);
+  /**
+   * 값이 바뀔 때마다 네이티브 뷰가 글을 비우고 조합하던 한글을 끝낸다. 글자가 아닌 키를 보낼 때 부른다 — 조합이 이어지면
+   * 다음에 누른 키가 앞 글자를 고치는 것으로 온다. (`setBuffer` 명령은 아이폰 네이티브까지 가지 않는다.)
+   */
+  const [clearToken, setClearToken] = useState(0);
+  const endComposition = useCallback(
+    () => setClearToken(value => value + 1),
+    [],
+  );
+  const [modifiers, setModifiers] = useState(EMPTY_MODIFIERS);
+  /** 지금 켜 둔 조합 키. 화면이 다시 그려지기 전에 다음 글자가 올 수 있어 여기서 바로 바꾼다. */
+  const modifiersRef = useRef(EMPTY_MODIFIERS);
   const protocolRef = useRef(protocol);
   const onKeyEventRef = useRef(onKeyEvent);
-
-  useEffect(() => {
-    modifiersRef.current = modifiers;
-  }, [modifiers]);
 
   /**
    * 네이티브 입력에 포커스를 요청한다.
@@ -178,13 +142,9 @@ export function RemoteDesktopKeyboardInput({
     onKeyEventRef.current = onKeyEvent;
   }, [onKeyEvent]);
 
-  const sendModifier = useCallback(
-    (mod: ModifierKey, pressed: boolean) => {
-      if (protocol === 'rdp') {
-        onKeyEvent(0, pressed, RDP_MODIFIER_SCANCODES[mod]);
-      } else {
-        onKeyEvent(MODIFIER_KEYSYMS[mod], pressed, 0);
-      }
+  const sendKey = useCallback(
+    (key: RemoteKey, pressed: boolean) => {
+      sendRemoteKey(protocol, onKeyEvent, key, pressed);
     },
     [onKeyEvent, protocol],
   );
@@ -193,39 +153,44 @@ export function RemoteDesktopKeyboardInput({
     () => () => {
       for (const mod of Object.keys(modifiersRef.current) as ModifierKey[]) {
         if (!modifiersRef.current[mod]) continue;
-        if (protocolRef.current === 'rdp') {
-          onKeyEventRef.current(0, false, RDP_MODIFIER_SCANCODES[mod]);
-        } else {
-          onKeyEventRef.current(MODIFIER_KEYSYMS[mod], false, 0);
-        }
+        sendRemoteKey(
+          protocolRef.current,
+          onKeyEventRef.current,
+          MODIFIER_KEYS[mod],
+          false,
+        );
       }
     },
     [],
   );
 
-  const toggleModifier = useCallback(
-    (mod: ModifierKey) => {
-      setModifiers(prev => {
-        const next = { ...prev, [mod]: !prev[mod] };
-        sendModifier(mod, next[mod]);
-        return next;
-      });
+  const applyModifiers = useCallback(
+    (next: Record<ModifierKey, boolean>) => {
+      const before = modifiersRef.current;
+      modifiersRef.current = next;
+      setModifiers(next);
+      for (const mod of Object.keys(next) as ModifierKey[]) {
+        if (next[mod] !== before[mod]) sendKey(MODIFIER_KEYS[mod], next[mod]);
+      }
     },
-    [sendModifier],
+    [sendKey],
   );
 
-  const releaseAllModifiers = useCallback(() => {
-    setModifiers(prev => {
-      let released = false;
-      for (const mod of Object.keys(prev) as ModifierKey[]) {
-        if (prev[mod]) {
-          sendModifier(mod, false);
-          released = true;
-        }
-      }
-      return released ? { ...EMPTY_MODIFIERS } : prev;
-    });
-  }, [sendModifier]);
+  const toggleModifier = useCallback(
+    (mod: ModifierKey) => {
+      endComposition();
+      applyModifiers({
+        ...modifiersRef.current,
+        [mod]: !modifiersRef.current[mod],
+      });
+    },
+    [applyModifiers, endComposition],
+  );
+
+  const releaseAllModifiers = useCallback(
+    () => applyModifiers(EMPTY_MODIFIERS),
+    [applyModifiers],
+  );
 
   useEffect(() => {
     if (!visible) releaseAllModifiers();
@@ -236,71 +201,55 @@ export function RemoteDesktopKeyboardInput({
     onDismiss();
   }, [onDismiss, releaseAllModifiers]);
 
-  /**
-   * 원격에 글자 하나를 보낸다. 스캔코드가 있으면 그 길로, 없으면 유니코드로.
-   *
-   * 둘 다 동작한다. 스캔코드를 먼저 쓰는 것은 modifier 와 같은 경로를 쓰기 때문이다 —
-   * 유니코드 이벤트에는 Ctrl·Alt 개념이 없어서 조합키를 실을 수 없다.
-   */
-  /**
-   * 특수키 하나를 보낸다. `ctrl` 이면 Ctrl 로 감싼다.
-   *
-   * 바의 특수키 버튼과 네이티브 입력의 `special-key` 가 같은 길을 쓴다 — 두 곳이 각자 매핑을
-   * 들고 있으면 하나만 고쳐지는 순간 어긋난다.
-   */
-  const sendSpecialKey = useCallback(
-    (key: string, ctrl: boolean) => {
-      if (protocol === 'rdp') {
-        const scancode =
-          RDP_SPECIAL_KEY_SCANCODES[key] ?? keyToRdpScancode(key);
-        if (scancode === null || scancode === undefined) return;
-        if (ctrl) onKeyEvent(0, true, RDP_MODIFIER_SCANCODES.ctrl);
-        onKeyEvent(0, true, scancode);
-        onKeyEvent(0, false, scancode);
-        if (ctrl) onKeyEvent(0, false, RDP_MODIFIER_SCANCODES.ctrl);
-        return;
-      }
-
-      const keysym = keyToKeysym(VNC_SPECIAL_KEY_NAMES[key] ?? key);
-      if (keysym === null) return;
-      if (ctrl) onKeyEvent(MODIFIER_KEYSYMS.ctrl, true, 0);
-      onKeyEvent(keysym, true, 0);
-      onKeyEvent(keysym, false, 0);
-      if (ctrl) onKeyEvent(MODIFIER_KEYSYMS.ctrl, false, 0);
+  /** 키 하나를 눌렀다 뗀다. `wrap` 은 그동안 같이 눌러 둘 조합 키다. */
+  const tapKey = useCallback(
+    (key: RemoteKey, wrap?: ModifierKey) => {
+      // **이미 켜 둔 조합 키로는 감싸지 않는다.** 감싸면 우리가 뗄 때 그것까지 풀려서, 화면에는 켜져 있는데 원격은 놓은
+      // 상태가 된다.
+      const modifier =
+        wrap && !modifiersRef.current[wrap] ? MODIFIER_KEYS[wrap] : null;
+      if (modifier) sendKey(modifier, true);
+      sendKey(key, true);
+      sendKey(key, false);
+      if (modifier) sendKey(modifier, false);
     },
-    [onKeyEvent, protocol],
+    [sendKey],
   );
 
+  /** 원격에 글자 하나를 넣는다. 조합 키를 켜 두었으면 글자가 아니라 그 키를 누른다. */
   const sendCharacter = useCallback(
     (character: string) => {
-      if (protocol === 'rdp') {
-        const stroke = characterToRdpKeystroke(character);
-        if (stroke) {
-          // **끈적이는 Shift 가 이미 눌려 있으면 감싸지 않는다.**
-          //
-          // 감싸면 우리가 보낸 shift-up 이 그 modifier 까지 풀어 버린다 — UI 는 Shift 가 켜져
-          // 있다고 보여주는데 원격은 놓은 상태가 되어, 그다음 글자부터 조용히 소문자가 된다.
-          const wrapShift = stroke.shift && !modifiersRef.current.shift;
-          if (wrapShift) onKeyEvent(0, true, RDP_MODIFIER_SCANCODES.shift);
-          onKeyEvent(0, true, stroke.scancode);
-          onKeyEvent(0, false, stroke.scancode);
-          if (wrapShift) onKeyEvent(0, false, RDP_MODIFIER_SCANCODES.shift);
-          return;
-        }
-        for (const codepoint of textToUnicodeCodepoints(character)) {
+      if (character === '\n' || character === '\t') {
+        tapKey(specialKey(character === '\n' ? 'enter' : 'tab'));
+        return;
+      }
+      const held = modifiersRef.current;
+      const shortcut = held.ctrl || held.alt || held.meta;
+      // 한글 자판이면 그 자리의 영문 키다(ㅊ → c).
+      const typed = shortcut ? shortcutCharacterFor(character) : character;
+
+      if (protocol === 'vnc') {
+        tapKey(characterKey(held.shift ? shiftedCharacterFor(typed) : typed));
+      } else {
+        // 글자로 보내야 원격이 한글 상태여도 영문이 그대로 들어간다. 스페이스는 단추를 누르거나 화면을 넘기는 데도 쓰는
+        // 키라 키로 보낸다.
+        const keystroke =
+          shortcut || held.shift || typed === ' ' ? usKeystrokeFor(typed) : null;
+        if (keystroke) {
+          tapKey(characterKey(typed), keystroke.shift ? 'shift' : undefined);
+        } else {
+          const codepoint = character.codePointAt(0)!;
           onUnicodeEvent(codepoint, true);
           onUnicodeEvent(codepoint, false);
         }
-        return;
       }
 
-      const keysym = keyToKeysym(character);
-      if (keysym !== null) {
-        onKeyEvent(keysym, true, 0);
-        onKeyEvent(keysym, false, 0);
+      if (shortcut) {
+        // 다음에 누른 키와 한 글자로 조합되지 않게 한다(ㅊ 다음 ㅏ 가 차 로 온다).
+        endComposition();
       }
     },
-    [onKeyEvent, onUnicodeEvent, protocol],
+    [endComposition, onUnicodeEvent, protocol, tapKey],
   );
 
   /**
@@ -314,16 +263,17 @@ export function RemoteDesktopKeyboardInput({
     (event: NativeTerminalInputEvent) => {
       if (event.kind === 'text-delta') {
         for (let index = 0; index < event.deleteCount; index += 1) {
-          sendSpecialKey('backspace', false);
+          tapKey(specialKey('backspace'));
         }
-        for (const character of event.insertText) {
+        // 여러 줄을 붙여넣으면 줄바꿈이 섞여 온다.
+        for (const character of event.insertText.replace(/\r\n?/g, '\n')) {
           sendCharacter(character);
         }
         return;
       }
-      sendSpecialKey(event.key, event.ctrl === true);
+      tapKey(specialKey(event.key), event.ctrl === true ? 'ctrl' : undefined);
     },
-    [sendCharacter, sendSpecialKey],
+    [sendCharacter, tapKey],
   );
 
   /** 바의 특수키 버튼. 네이티브 special-key 와 같은 경로를 쓴다. */
@@ -336,7 +286,7 @@ export function RemoteDesktopKeyboardInput({
    */
   const specialKeys = useMemo(
     () => [
-      { label: protocol === 'rdp' ? 'Win' : 'Super', key: 'Meta' },
+      { label: protocol === 'rdp' ? 'Win' : 'Super', key: 'meta' },
       ...SPECIAL_KEYS,
     ],
     [protocol],
@@ -344,10 +294,11 @@ export function RemoteDesktopKeyboardInput({
 
   const handleSpecialKey = useCallback(
     (key: string) => {
-      sendSpecialKey(BAR_KEY_NAMES[key] ?? key, false);
+      endComposition();
+      tapKey(specialKey(key));
       releaseAllModifiers();
     },
-    [releaseAllModifiers, sendSpecialKey],
+    [endComposition, releaseAllModifiers, tapKey],
   );
 
   if (!visible) return null;
@@ -376,7 +327,7 @@ export function RemoteDesktopKeyboardInput({
       }}
     >
       <View style={styles.modifierRow}>
-        {(Object.keys(MODIFIER_KEYSYMS) as ModifierKey[]).map(mod => (
+        {(Object.keys(MODIFIER_KEYS) as ModifierKey[]).map(mod => (
           <Pressable
             key={mod}
             style={[styles.modKey, modifiers[mod] && styles.modKeyActive]}
@@ -435,6 +386,7 @@ export function RemoteDesktopKeyboardInput({
         ref={nativeInputRef}
         focused={visible}
         focusToken={focusToken}
+        clearToken={clearToken}
         softKeyboardEnabled={Platform.OS === 'android' ? visible : undefined}
         onTerminalInput={event => handleNativeInput(event.nativeEvent)}
         style={styles.hiddenInput}

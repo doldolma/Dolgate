@@ -175,6 +175,13 @@ pub struct Config {
     /// sends its graphics there and nowhere else. A client that cannot decode what arrives is left
     /// with a blank screen, so this is off unless a graphics pipeline channel is registered too.
     pub enable_graphics_pipeline: bool,
+    /// PATCH (Dolgate): set once the server has said whether it takes Unicode key events.
+    ///
+    /// Upstream discards the server's input capabilities. Sending Unicode key events to a server
+    /// that did not advertise them (xrdp before 0.10) silently loses the character, so the caller
+    /// needs to know. Shared rather than returned because the capability exchange also runs again
+    /// after a resize.
+    pub server_unicode_input: Arc<core::sync::atomic::AtomicBool>,
     /// TLS + Graphical login (legacy)
     ///
     /// Also called SSL or TLS security protocol.

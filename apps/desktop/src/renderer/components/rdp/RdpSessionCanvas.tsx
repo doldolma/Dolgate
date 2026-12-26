@@ -18,6 +18,7 @@ import { useRdpMicrophone } from "./useRdpMicrophone";
 import { useTranslation } from "react-i18next";
 import { useRdpInput } from "./useRdpInput";
 import { useRdpKeyboardCapture } from "./useRdpKeyboardCapture";
+import { useRemoteScreenFocus } from "./useRemoteScreenFocus";
 import { rdpKeyboardCaptureAttributes } from "../../lib/rdp-keyboard-focus";
 
 interface RdpSessionCanvasProps {
@@ -28,6 +29,8 @@ interface RdpSessionCanvasProps {
    * 보이는 캔버스 칠하기를 건너뛴다.
    */
   visible?: boolean;
+  /** 지금 보고 있는 화면인지. 그렇게 되는 순간 포커스를 가져온다. 나눈 화면이면 그중 하나만 참이다. */
+  active?: boolean;
   // 이미 연결이 끝난 세션에 붙는 경우를 위해 외부에서 받을 수 있게 둔다.
   connected?: RdpConnectedPayload | null;
   /**
@@ -78,6 +81,7 @@ export function RdpSessionCanvas({
   sessionId,
   showError = false,
   visible = true,
+  active = true,
   connected,
   region: regionProp = null,
   autoResize = true,
@@ -207,13 +211,15 @@ export function RdpSessionCanvas({
     setRdpCameraProblem(sessionId, cameraProblem);
   }, [cameraProblem, sessionId, setRdpCameraProblem]);
 
+  // 숨은 pane 은 입력을 받지 않는다 — 보이지도 않는 화면에 키가 들어가면 안 된다.
+  const inputEnabled = visible && Boolean(desktop);
+
   const { handlers } = useRdpInput({
     sessionId,
     // 영역을 맡았으면 그 크기가 곧 이 캔버스가 그리는 크기다.
     width: region ? region.width : (desktop?.desktopWidth ?? null),
     height: region ? region.height : (desktop?.desktopHeight ?? null),
-    // 숨은 pane 은 입력을 받지 않는다 — 보이지도 않는 화면에 키가 들어가면 안 된다.
-    enabled: visible && Boolean(desktop),
+    enabled: inputEnabled,
     surfaceRef: canvasRef,
     originX: region?.left ?? 0,
     originY: region?.top ?? 0,
@@ -224,8 +230,11 @@ export function RdpSessionCanvas({
   });
 
   // 포커스가 여기 있는 동안에는 우리 앱 단축키(Ctrl+Tab 등)를 메인이 비켜 준다. 안 그러면 그 키가
-  // 캔버스에 닿지도 못하고 우리 탭만 넘어간다.
-  const keyboardCapture = useRdpKeyboardCapture();
+  // 캔버스에 닿지도 못하고 우리 탭만 넘어간다. 끊긴 화면에서는 원격이 받지 않으므로 단축키가 우리 것이다.
+  const keyboardCapture = useRdpKeyboardCapture(inputEnabled);
+
+  const hidden = Boolean(certificatePrompt || error);
+  useRemoteScreenFocus(canvasRef, active && visible, Boolean(desktop) && !hidden);
 
   return (
     // absolute inset-0 이어야 한다(TerminalSessionPane 도 같다). 단독 세션 탭에서는 감싸는 슬롯에
@@ -263,13 +272,16 @@ export function RdpSessionCanvas({
         tabIndex={0}
         // 렌더러 안의 단축키 처리(capture 단계 리스너)가 "지금 원격이 키보드를 쥐었나" 를 이걸로
         // 판단한다. 상태를 따로 들지 않는 이유는 활성 요소가 곧 사실이라 어긋날 수 없기 때문이다.
-        {...rdpKeyboardCaptureAttributes}
+        {...(inputEnabled ? rdpKeyboardCaptureAttributes : {})}
         className={cn(
           'max-h-full max-w-full object-contain outline-none',
-          (certificatePrompt || error) && 'hidden',
+          hidden && 'hidden',
         )}
         {...handlers}
-        onFocus={keyboardCapture.onFocus}
+        onFocus={() => {
+          handlers.onFocus();
+          keyboardCapture.onFocus();
+        }}
         onBlur={() => {
           // 원래의 blur 처리(누르고 있던 키를 원격에서 떼어 주기)를 잃지 않게 같이 부른다.
           handlers.onBlur();

@@ -1,3 +1,12 @@
+import {
+  convertHangulToQwerty,
+  HANGUL_FINALS as FINALS,
+  HANGUL_INITIALS as INITIALS,
+  HANGUL_VOWELS as VOWELS,
+} from '@shared';
+
+export { convertHangulToQwerty };
+
 const QWERTY_TO_JAMO: Record<string, string> = {
   r: 'ㄱ',
   R: 'ㄲ',
@@ -33,64 +42,6 @@ const QWERTY_TO_JAMO: Record<string, string> = {
   m: 'ㅡ',
   l: 'ㅣ',
 };
-
-const JAMO_TO_QWERTY: Record<string, string> = {
-  ㄱ: 'r',
-  ㄲ: 'R',
-  ㄳ: 'rt',
-  ㄴ: 's',
-  ㄵ: 'sw',
-  ㄶ: 'sg',
-  ㄷ: 'e',
-  ㄸ: 'E',
-  ㄹ: 'f',
-  ㄺ: 'fr',
-  ㄻ: 'fa',
-  ㄼ: 'fq',
-  ㄽ: 'ft',
-  ㄾ: 'fx',
-  ㄿ: 'fv',
-  ㅀ: 'fg',
-  ㅁ: 'a',
-  ㅂ: 'q',
-  ㅃ: 'Q',
-  ㅄ: 'qt',
-  ㅅ: 't',
-  ㅆ: 'T',
-  ㅇ: 'd',
-  ㅈ: 'w',
-  ㅉ: 'W',
-  ㅊ: 'c',
-  ㅋ: 'z',
-  ㅌ: 'x',
-  ㅍ: 'v',
-  ㅎ: 'g',
-  ㅏ: 'k',
-  ㅐ: 'o',
-  ㅑ: 'i',
-  ㅒ: 'O',
-  ㅓ: 'j',
-  ㅔ: 'p',
-  ㅕ: 'u',
-  ㅖ: 'P',
-  ㅗ: 'h',
-  ㅘ: 'hk',
-  ㅙ: 'ho',
-  ㅚ: 'hl',
-  ㅛ: 'y',
-  ㅜ: 'n',
-  ㅝ: 'nj',
-  ㅞ: 'np',
-  ㅟ: 'nl',
-  ㅠ: 'b',
-  ㅡ: 'm',
-  ㅢ: 'ml',
-  ㅣ: 'l',
-};
-
-const INITIALS = ['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
-const VOWELS = ['ㅏ', 'ㅐ', 'ㅑ', 'ㅒ', 'ㅓ', 'ㅔ', 'ㅕ', 'ㅖ', 'ㅗ', 'ㅘ', 'ㅙ', 'ㅚ', 'ㅛ', 'ㅜ', 'ㅝ', 'ㅞ', 'ㅟ', 'ㅠ', 'ㅡ', 'ㅢ', 'ㅣ'];
-const FINALS = ['', 'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
 
 const INITIAL_SET = new Set(INITIALS);
 const VOWEL_SET = new Set(VOWELS);
@@ -210,26 +161,6 @@ export function convertQwertyToDubeolsikHangul(input: string): string {
 
   if (jamoRun.length > 0) {
     output += composeJamoRun(jamoRun);
-  }
-
-  return output;
-}
-
-export function convertHangulToQwerty(input: string): string {
-  let output = '';
-
-  for (const character of input) {
-    const codePoint = character.charCodeAt(0);
-    if (codePoint >= 0xac00 && codePoint <= 0xd7a3) {
-      const syllableIndex = codePoint - 0xac00;
-      const finalIndex = syllableIndex % FINALS.length;
-      const vowelIndex = Math.floor(syllableIndex / FINALS.length) % VOWELS.length;
-      const initialIndex = Math.floor(syllableIndex / FINALS.length / VOWELS.length);
-      output += `${JAMO_TO_QWERTY[INITIALS[initialIndex]] ?? ''}${JAMO_TO_QWERTY[VOWELS[vowelIndex]] ?? ''}${JAMO_TO_QWERTY[FINALS[finalIndex]] ?? ''}`;
-      continue;
-    }
-
-    output += JAMO_TO_QWERTY[character] ?? character;
   }
 
   return output;

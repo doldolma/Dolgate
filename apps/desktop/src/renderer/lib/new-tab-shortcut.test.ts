@@ -9,6 +9,7 @@ afterEach(() => {
     uninstalls.pop()?.();
   }
   document.body.innerHTML = '';
+  delete document.documentElement.dataset.platform;
 });
 
 function install(): { trigger: ReturnType<typeof vi.fn> } {
@@ -22,11 +23,17 @@ function keyDown(init: KeyboardEventInit): KeyboardEvent {
 }
 
 describe('matchNewTabShortcut', () => {
-  it('맥의 ⌘T 와 윈도우의 Ctrl+T 를 모두 받는다', () => {
-    expect(matchNewTabShortcut(keyDown({ key: 't', metaKey: true }))).toBe(true);
+  it('윈도우·리눅스는 Ctrl+T 다', () => {
     expect(matchNewTabShortcut(keyDown({ key: 't', ctrlKey: true }))).toBe(true);
     // Caps Lock 이 켜져 있으면 key 가 대문자로 온다.
     expect(matchNewTabShortcut(keyDown({ key: 'T', ctrlKey: true }))).toBe(true);
+  });
+
+  // 맥에서 Ctrl+T 까지 가져가면 셸의 Ctrl+T(fzf 의 파일 찾기)를 쓸 수 없다.
+  it('맥은 ⌘T 뿐이고 Ctrl+T 는 셸 것이다', () => {
+    document.documentElement.dataset.platform = 'darwin';
+    expect(matchNewTabShortcut(keyDown({ key: 't', metaKey: true }))).toBe(true);
+    expect(matchNewTabShortcut(keyDown({ key: 't', ctrlKey: true }))).toBe(false);
   });
 
   it('Shift·Alt 가 붙은 것과 맨 T 는 우리 것이 아니다', () => {

@@ -726,6 +726,19 @@ export function SessionScreen(): React.JSX.Element {
   const canOpenSftpFromMenu = Boolean(
     menuHost && (isSshHostRecord(menuHost) || isAwsEc2HostRecord(menuHost)),
   );
+  // xterm 에 붙여넣은 글이 돌아오기를 기다리는 중인지. 키보드가 떠 있는 동안에는 xterm 이 주는 입력을 막지만
+  // (directTerminalInputSuppressedRef) 이것은 통과시킨다.
+  const pasteExpectedRef = useRef(false);
+  /** 글을 터미널에 붙여넣는다. 줄마다 실행되지 않게 감싸는 것(bracketed paste)은 xterm 의 paste() 만 할 수 있다. */
+  const pasteIntoTerminal = useCallback((text: string) => {
+    if (!text) {
+      return;
+    }
+    pasteExpectedRef.current = true;
+    terminalRef.current?.write(
+      Uint8Array.from(Buffer.from(terminalPasteSequence(text), 'utf8')),
+    );
+  }, []);
   const handleTerminalGesture = useCallback(
     (gesture: TerminalGestureEvent) => {
       if (gesture.type === 'copy') {
@@ -734,16 +747,8 @@ export function SessionScreen(): React.JSX.Element {
         return;
       }
       if (gesture.type === 'paste') {
-        // 클립보드는 네이티브에만 있다. 읽어서 base64 OSC 로 웹에 되돌려주면
-        // xterm 의 paste() 가 bracketed paste 까지 알아서 처리한다.
-        void Clipboard.getString().then(text => {
-          if (!text) {
-            return;
-          }
-          terminalRef.current?.write(
-            Uint8Array.from(Buffer.from(terminalPasteSequence(text), 'utf8')),
-          );
-        });
+        // 클립보드는 네이티브에만 있다.
+        void Clipboard.getString().then(pasteIntoTerminal);
         return;
       }
       if (gesture.type === 'trace') {
@@ -1354,17 +1359,18 @@ export function SessionScreen(): React.JSX.Element {
   };
 
   const sendDirectTerminalInput = (value: string) => {
-    const inputState = terminalInputStateRef.current;
-    if (
-      !inputState.terminalVisible ||
-      directTerminalInputSuppressedRef.current
-    ) {
-      return;
-    }
     // xterm 자동 질의 응답은 걸러낸다 — 셸 에코와 만나면 무한 핑퐁이 된다
     // (stripTerminalQueryReplies 주석 참고).
     const sanitized = stripTerminalQueryReplies(value);
     if (!sanitized) {
+      return;
+    }
+    const pasted = pasteExpectedRef.current;
+    pasteExpectedRef.current = false;
+    if (
+      !terminalInputStateRef.current.terminalVisible ||
+      (directTerminalInputSuppressedRef.current && !pasted)
+    ) {
       return;
     }
     terminalAutocomplete.send(sanitized);
@@ -2012,10 +2018,19 @@ export function SessionScreen(): React.JSX.Element {
                           isAndroid ? keyboardRequestedVisible : undefined
                         }
                         onTerminalInput={event => {
-                          const accepted = sendTranslatedInput(
-                            event.nativeEvent,
-                          );
-                          if (event.nativeEvent.kind === 'special-key') {
+                          const input = event.nativeEvent;
+                          // 키보드에서 여러 줄을 붙여넣었다. 친 것으로 보내면 줄마다 실행된다.
+                          if (
+                            input.kind === 'text-delta' &&
+                            /[\r\n]/.test(input.insertText)
+                          ) {
+                            sendTranslatedInput({ ...input, insertText: '' });
+                            pasteIntoTerminal(input.insertText);
+                            resetNativeInputBuffer();
+                            return;
+                          }
+                          const accepted = sendTranslatedInput(input);
+                          if (input.kind === 'special-key') {
                             if (accepted !== null) {
                               syncNativeInputBuffer(accepted);
                             } else {

@@ -14,7 +14,7 @@ import { setRdpKeyboardCapture } from "../../services/desktop/rdp";
  * `enabled` 가 거짓이면 포커스가 있어도 비켜 달라고 하지 않는다. 원격이 키를 받지 않는 동안(VNC 보기 전용·끊긴 화면)에는
  * 단축키가 우리 것이다.
  */
-export function useRdpKeyboardCapture(enabled = true): {
+export function useRdpKeyboardCapture(enabled: boolean): {
   onFocus: () => void;
   onBlur: () => void;
 } {

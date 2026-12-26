@@ -687,8 +687,20 @@ final class TerminalInputContainerView: UIView, UITextViewDelegate {
     shouldChangeTextIn range: NSRange,
     replacementText text: String
   ) -> Bool {
-    if text.contains(where: \.isNewline) {
+    // 스위프트에서는 \r\n 도 한 글자다.
+    if text.count == 1 && text.contains(where: \.isNewline) {
       handleSpecialKey(.enter)
+      return false
+    }
+
+    // 여러 줄을 붙여넣었다. 입력 뷰에 넣으면 textViewDidChange 가 줄바꿈을 지우므로 여기서 그대로 넘긴다.
+    if text.contains(where: \.isNewline) {
+      emitTerminalInput([
+        "kind": "text-delta",
+        "deleteCount": 0,
+        "insertText": text,
+      ])
+      resetBuffer(keepFocus: isInputFocused)
       return false
     }
 
@@ -739,7 +751,7 @@ final class TerminalInputContainerView: UIView, UITextViewDelegate {
   fileprivate func setInputBuffer(_ value: String) {
     previousValue = value
     textView.text = value
-    moveCaretToEnd()
+    moveCaretToEnd(endingComposition: true)
     syncFocus(force: true)
   }
 
@@ -748,18 +760,21 @@ final class TerminalInputContainerView: UIView, UITextViewDelegate {
     if !textView.text.isEmpty {
       textView.text = ""
     }
-    moveCaretToEnd()
+    moveCaretToEnd(endingComposition: true)
     if keepFocus {
       syncFocus(force: true)
     }
   }
 
-  private func moveCaretToEnd() {
+  /// `endingComposition` 이면 캐럿이 이미 끝에 있어도 다시 놓아 한글 조합을 끝낸다. 글을 비우기만 하면 키보드는 조합을
+  /// 이어 가서, 다음 글자를 칠 때 앞 글자를 지우고 합친 글자를 넣는다(하 를 비운 뒤 ㄴ 을 치면 지우기 + 한).
+  private func moveCaretToEnd(endingComposition: Bool = false) {
     let endPosition = textView.endOfDocument
     // 이미 캐럿이 끝에 있으면 selection 을 건드리지 않는다. 프로그램적 selection 설정은
     // 값이 같아도 키보드의 조합 상태를 리셋한다 — iOS 한글 키보드는 marked text 없이
     // 키보드 내부 상태로 조합하므로, 매 글자마다 이걸 호출하면 자모가 분리된다.
-    if let selected = textView.selectedTextRange,
+    if !endingComposition,
+       let selected = textView.selectedTextRange,
        selected.isEmpty,
        textView.compare(selected.start, to: endPosition) == .orderedSame
     {

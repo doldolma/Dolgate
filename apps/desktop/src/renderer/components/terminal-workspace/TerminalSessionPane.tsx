@@ -6,6 +6,7 @@ import {
   isSshHostRecord,
   isWarpgateSshHostRecord,
 } from '@shared';
+import { consumeKey, isAppShortcut } from '../../lib/app-shortcut';
 import { cn } from '../../lib/cn';
 import {
   resolveHostTailnetId,
@@ -180,24 +181,15 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
   const handlePaneKeyDownCapture = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
       // ⌘I / Ctrl+I: AI 여닫기. 나머지 단축키(검색 등)는 컨트롤러로 위임.
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.altKey &&
-        (event.key === 'i' || event.key === 'I')
-      ) {
-        event.preventDefault();
+      if (isAppShortcut(event, 'i')) {
+        consumeKey(event);
         toggleSessionPanelSection(sessionId, 'ai');
         return;
       }
       // ⌘/Ctrl+Shift+P: 명령 팔레트. 팔레트 표준 단축키라 다른 도구와 감각이 같고,
       // Ctrl+Shift+* 는 셸(readline)이 쓰지 않아 터미널 입력을 뺏지 않는다.
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        event.shiftKey &&
-        !event.altKey &&
-        (event.key === 'p' || event.key === 'P')
-      ) {
-        event.preventDefault();
+      if (event.shiftKey && isAppShortcut(event, 'p')) {
+        consumeKey(event);
         // 이미 열려 있으면 다시 열지 않는다 — 컴포넌트가 리마운트되지 않아 검색어와
         // 선택 위치는 그대로인 채 목록만 새로 떠서, 강조된 행의 의미가 조용히 바뀐다.
         if (!controller.commandPaletteOpen) {

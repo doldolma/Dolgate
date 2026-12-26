@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef } from "react";
-import type { RdpInputEvent } from "@shared";
+import { scancodeFor, type RdpInputEvent } from "@shared";
 import { sendRdpInput } from "../../services/desktop/rdp";
+import { isMac } from "../../lib/app-shortcut";
+import { RemoteKeyboard, staysOnThisComputer } from "../../lib/remote-keyboard";
 import { wheelDeltaToNotches } from "../../lib/wheel";
-import { scancodeFor } from "./scancodes";
 
 /**
  * 마우스 이동을 한 프레임에 한 번으로 묶는 간격(ms).
@@ -23,18 +24,34 @@ const MOUSE_MOVE_INTERVAL_MS = 8;
  * 대가로 진짜 Windows 키는 보낼 수 없다. Win+E 같은 조합보다 복사·붙여넣기가 압도적으로 잦아
  * 이쪽을 택했다.
  */
-const IS_MAC =
-  typeof navigator !== "undefined" &&
-  /mac/i.test(navigator.platform || navigator.userAgent);
-
 const META_TO_CONTROL: Readonly<Record<string, string>> = {
   MetaLeft: "ControlLeft",
   MetaRight: "ControlRight",
 };
 
 /** 브라우저 키 코드를 원격으로 보낼 코드로 옮긴다. macOS 에서만 Command 를 Control 로 바꾼다. */
-export function resolveRemoteKeyCode(code: string, isMac: boolean): string {
-  return isMac ? (META_TO_CONTROL[code] ?? code) : code;
+export function resolveRemoteKeyCode(code: string, mac: boolean): string {
+  return mac ? (META_TO_CONTROL[code] ?? code) : code;
+}
+
+type RdpKey = { kind: "key"; scancode: number };
+type RdpLocks = Extract<RdpInputEvent, { kind: "locks" }>;
+
+const LOCK_CODES: ReadonlySet<string> = new Set(["CapsLock", "NumLock", "ScrollLock"]);
+
+/** 원격으로 보낼 스캔코드. 원격에 없는 키면 null. */
+function scancodeOf(event: React.KeyboardEvent): number | null {
+  return scancodeFor(resolveRemoteKeyCode(event.code, isMac()));
+}
+
+/** 이 컴퓨터의 잠금 키 상태. 맥에는 NumLock 이 없고 숫자패드는 늘 숫자를 친다. */
+function readLocks(event: React.KeyboardEvent): RdpLocks {
+  return {
+    kind: "locks",
+    caps: event.getModifierState("CapsLock"),
+    num: isMac() || event.getModifierState("NumLock"),
+    scroll: event.getModifierState("ScrollLock"),
+  };
 }
 
 /** 브라우저의 한 "줄" 스크롤을 RDP 휠 단위로 옮긴 값(윈도우 기본 노치 = 120). */
@@ -126,6 +143,12 @@ export function useRdpInput({
   const wheelNotchRef = useRef({ x: 0, y: 0 });
   // 버튼을 누른 지점. 여기서 CLICK_SLOP_PX 를 벗어나면 진짜 드래그로 보고 null 이 된다.
   const pressAnchorRef = useRef<{ x: number; y: number } | null>(null);
+  // 원격에 눌러 둔 키(remote-keyboard.ts).
+  const keyboardRef = useRef(
+    new RemoteKeyboard<RdpKey>({ kind: "key", scancode: 0x001d }),
+  );
+  // 원격에 마지막으로 알린 잠금 키 상태. null 이면 아직 모른다.
+  const locksRef = useRef<RdpLocks | null>(null);
 
   /** 누른 자리를 아직 못 벗어났는지. 한 번 벗어나면 그 뒤로는 계속 통과시킨다. */
   const withinClickSlop = (clientX: number, clientY: number): boolean => {
@@ -156,8 +179,13 @@ export function useRdpInput({
 
   // 캔버스는 종횡비를 유지한 채 축소되어 그려지므로(object-contain), 표시 좌표를 그대로 보내면
   // 원격 커서가 어긋난다. 실제로 그려진 영역의 크기와 여백을 계산해 환산한다.
+  //
+  // `dragging` 이면 화면 밖을 가장자리로 본다. 끌다가 밖으로 나가도 원격이 끝까지 따라와야 한다.
   const toRemote = useCallback(
-    (event: { clientX: number; clientY: number }): { x: number; y: number } | null => {
+    (
+      event: { clientX: number; clientY: number },
+      dragging = false,
+    ): { x: number; y: number } | null => {
       const canvas = surfaceRef.current;
       if (!canvas || !width || !height) {
         return null;
@@ -175,16 +203,15 @@ export function useRdpInput({
       const offsetX = (rect.width - drawnWidth) / 2;
       const offsetY = (rect.height - drawnHeight) / 2;
 
-      const x = (event.clientX - rect.left - offsetX) / scale;
-      const y = (event.clientY - rect.top - offsetY) / scale;
+      let x = (event.clientX - rect.left - offsetX) / scale;
+      let y = (event.clientY - rect.top - offsetY) / scale;
 
-      // 여백(레터박스)에서 발생한 이벤트는 화면 밖이다. 잘라내면 가장자리에 달라붙어 버리므로
-      // 아예 보내지 않는다.
-      //
-      // 드래그 중이라고 가장자리로 붙이면 안 된다. 모니터별로 창을 펼치면 이 캔버스는 자기
-      // 모니터만 담당하는데, 그 범위로 붙이는 순간 커서가 그 화면을 벗어날 수 없게 된다.
-      // 화면 밖으로 나간 포인터는 옆 창의 캔버스가 이어받아야 한다.
-      if (x < 0 || y < 0 || x >= width || y >= height) {
+      if (dragging) {
+        x = Math.min(Math.max(x, 0), width - 1);
+        y = Math.min(Math.max(y, 0), height - 1);
+      } else if (x < 0 || y < 0 || x >= width || y >= height) {
+        // 여백(레터박스)에서 발생한 이벤트는 화면 밖이다. 잘라내면 가장자리에 달라붙어 버리므로
+        // 아예 보내지 않는다.
         return null;
       }
 
@@ -236,7 +263,7 @@ export function useRdpInput({
         return;
       }
 
-      const position = toRemote(event);
+      const position = toRemote(event, pressedButtonsRef.current.size > 0);
       if (!position) {
         return;
       }
@@ -257,20 +284,15 @@ export function useRdpInput({
       // 키 입력을 받으려면 캔버스가 포커스를 가져야 한다.
       surfaceRef.current?.focus();
 
-      // 화면 좌표 모드에서만 포인터를 잡는다.
+      // 누르고 있는 동안 포인터를 잡는다.
       //
       // 안 잡으면 포인터가 캔버스를 벗어나는 순간 이동도 버튼 뗌도 우리에게 오지 않는다. OS 는
-      // 창에 계속 보내지만 우리 핸들러는 캔버스 요소에만 걸려 있기 때문이다. 그러면 원격은
-      // 버튼이 눌린 채 멈추고, 사용자가 손을 떼도 그 사실을 모른다.
-      //
-      // 캔버스 기준 좌표를 쓰는 평소 모드에서는 잡으면 안 된다. 캔버스 밖 좌표는 표현할 방법이
-      // 없어 어차피 버려지고, 잡아 두면 그 창에 갇히기만 한다.
-      if (useScreenCoordinates) {
-        try {
-          event.currentTarget.setPointerCapture(event.pointerId);
-        } catch {
-          // 캡처를 못 잡아도 클릭 자체는 보내야 한다.
-        }
+      // 창에 계속 보내지만 우리 핸들러는 캔버스 요소에만 걸려 있기 때문이다. 그러면 끌던 창이나
+      // 글자 선택이 가장자리에서 끊긴다.
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // 캡처를 못 잡아도 클릭 자체는 보내야 한다.
       }
       // 눌린 위치를 먼저 확정한다. 이동이 아직 큐에 남아 있으면 엉뚱한 곳에서 눌린다.
       pendingMoveRef.current = null;
@@ -293,15 +315,20 @@ export function useRdpInput({
 
   const onPointerUp = useCallback(
     (event: React.PointerEvent<HTMLCanvasElement>) => {
+      // 뗀 위치를 먼저 확정한다. 큐에 남은 이동이 뒤늦게 나가면 엉뚱한 곳에서 놓은 것이 된다.
+      // 누른 자리를 벗어나지 않았으면 클릭이므로 옮기지 않는다.
+      const position = withinClickSlop(event.clientX, event.clientY)
+        ? null
+        : toRemote(event, true);
       pressedButtonsRef.current.delete(event.button);
       pressAnchorRef.current = null;
+      pendingMoveRef.current = null;
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // 이미 풀렸으면 그만이다.
+      }
       if (useScreenCoordinates) {
-        try {
-          event.currentTarget.releasePointerCapture(event.pointerId);
-        } catch {
-          // 이미 풀렸으면 그만이다.
-        }
-        // 뗀 위치를 먼저 확정한다. 큐에 남은 이동이 뒤늦게 나가면 엉뚱한 곳에서 놓은 것이 된다.
         pendingScreenMoveRef.current = null;
         send([
           {
@@ -314,9 +341,12 @@ export function useRdpInput({
         return;
       }
 
-      send([{ kind: "mouseButton", button: event.button, pressed: false }]);
+      send([
+        ...(position ? [{ kind: "mouseMove" as const, ...position }] : []),
+        { kind: "mouseButton", button: event.button, pressed: false },
+      ]);
     },
-    [send, useScreenCoordinates],
+    [toRemote, send, useScreenCoordinates],
   );
 
   const onWheel = useCallback(
@@ -354,56 +384,91 @@ export function useRdpInput({
     [send],
   );
 
-  const onKey = useCallback(
-    (event: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {
-      const code = resolveRemoteKeyCode(event.code, IS_MAC);
-      const scancode = scancodeFor(code);
+  // 잠금 키가 원격과 다르면 맞춘다. 키 이벤트마다 지금 상태가 실려 오므로 그때 견준다 — 맥은 CapsLock 을 켤 때 눌림만,
+  // 끌 때 뗌만 주기 때문에 키로 보내면 한쪽만 먹는다.
+  const matchLocks = (event: React.KeyboardEvent): RdpInputEvent[] => {
+    const locks = readLocks(event);
+    const last = locksRef.current;
+    if (
+      last?.caps === locks.caps &&
+      last.num === locks.num &&
+      last.scroll === locks.scroll
+    ) {
+      return [];
+    }
+    locksRef.current = locks;
+    return [locks];
+  };
+
+  const onKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLCanvasElement>) => {
+      if (!enabled || staysOnThisComputer(event)) {
+        return;
+      }
+      const scancode = scancodeOf(event);
       if (scancode === null) {
         return;
       }
       // 원격으로 보낸 키가 로컬에서도 동작하면(탭 이동, 브라우저 단축키) 이중으로 먹는다.
       event.preventDefault();
-      send([{ kind: "key", scancode, pressed }]);
+      const locks = matchLocks(event);
+      send(
+        LOCK_CODES.has(event.code)
+          ? locks
+          : [...locks, ...keyboardRef.current.press(event, { kind: "key", scancode })],
+      );
     },
-    [send],
-  );
-
-  const onKeyDown = useCallback(
-    (event: React.KeyboardEvent<HTMLCanvasElement>) => onKey(event, true),
-    [onKey],
+    [enabled, send],
   );
 
   const onKeyUp = useCallback(
-    (event: React.KeyboardEvent<HTMLCanvasElement>) => onKey(event, false),
-    [onKey],
+    (event: React.KeyboardEvent<HTMLCanvasElement>) => {
+      if (!enabled || scancodeOf(event) === null) {
+        return;
+      }
+      event.preventDefault();
+      send(
+        LOCK_CODES.has(event.code)
+          ? matchLocks(event)
+          : keyboardRef.current.release(event),
+      );
+    },
+    [enabled, send],
   );
 
-  // 포커스나 포인터를 잃으면 누르고 있던 키와 버튼을 원격이 계속 눌린 것으로 안다. Cmd+Tab 으로
-  // 나갔다 오면 Alt 가 붙잡힌 채인 상태, macOS 전체화면에서 맨 위 모서리를 눌렀다가 마우스가
-  // 눌린 채로 남는 상태가 대표적이다. 나갈 때 전부 떼어 준다.
-  const releaseHeldKeys = useCallback(() => {
+  // 포인터를 잃으면 누르고 있던 버튼을 원격이 계속 눌린 것으로 안다. macOS 전체화면에서 맨 위
+  // 모서리를 눌렀다가 마우스가 눌린 채로 남는 것이 대표적이다.
+  const releaseButtons = useCallback(() => {
     pendingMoveRef.current = null;
     pendingScreenMoveRef.current = null;
     pressAnchorRef.current = null;
-
     const buttons = [...pressedButtonsRef.current];
     pressedButtonsRef.current.clear();
+    if (buttons.length > 0) {
+      sendRdpInput(
+        sessionId,
+        buttons.map((button) => ({ kind: "mouseButton", button, pressed: false })),
+      );
+    }
+  }, [sessionId]);
 
-    send([
-      ...buttons.map((button) => ({
-        kind: "mouseButton" as const,
-        button,
-        pressed: false,
-      })),
-      { kind: "key", scancode: 0x001d, pressed: false }, // ControlLeft
-      { kind: "key", scancode: 0x0038, pressed: false }, // AltLeft
-      { kind: "key", scancode: 0x002a, pressed: false }, // ShiftLeft
-      { kind: "key", scancode: 0x0036, pressed: false }, // ShiftRight
-      { kind: "key", scancode: 0xe01d, pressed: false }, // ControlRight
-      { kind: "key", scancode: 0xe038, pressed: false }, // AltRight
-      { kind: "key", scancode: 0xe05b, pressed: false }, // MetaLeft
-    ]);
-  }, [send]);
+  // 화면을 떠나면 누르고 있던 키와 버튼을 모두 뗀다. Cmd+Tab 으로 나갔다 오면 Alt 가 붙잡힌 채가 된다.
+  const releaseAll = useCallback(() => {
+    releaseButtons();
+    const keys = keyboardRef.current.releaseAll();
+    if (keys.length > 0) {
+      sendRdpInput(sessionId, keys);
+    }
+  }, [releaseButtons, sessionId]);
+
+  // 새로 붙은 원격의 잠금 키 상태는 모른다. 끊기거나 숨을 때는 누른 것을 남기지 않는다.
+  useEffect(() => {
+    if (!enabled) {
+      return;
+    }
+    locksRef.current = null;
+    return releaseAll;
+  }, [enabled, releaseAll]);
 
   useEffect(() => {
     return () => {
@@ -420,12 +485,17 @@ export function useRdpInput({
       onPointerUp,
       // 포인터를 잃는 모든 경로에서 눌러둔 것을 놓는다. OS 오버레이가 포인터를 가져가면
       // pointercancel 로 오고, pointerup 은 영영 오지 않는다.
-      onPointerLeave: releaseHeldKeys,
-      onPointerCancel: releaseHeldKeys,
+      onPointerLeave: releaseButtons,
+      onPointerCancel: releaseButtons,
+      onLostPointerCapture: releaseButtons,
       onWheel,
       onKeyDown,
       onKeyUp,
-      onBlur: releaseHeldKeys,
+      onFocus: () => {
+        // 떠나 있는 동안 잠금 키가 바뀌었을 수 있다.
+        locksRef.current = null;
+      },
+      onBlur: releaseAll,
       onContextMenu: (event: React.MouseEvent) => {
         // 오른쪽 클릭은 원격으로 보낸다. 로컬 컨텍스트 메뉴가 뜨면 화면을 덮는다.
         event.preventDefault();

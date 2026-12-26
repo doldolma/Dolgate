@@ -187,6 +187,9 @@ pub enum InputEvent {
     /// 스캔코드로 표현할 수 없는 문자(IME 조합 결과 등).
     #[serde(rename_all = "camelCase")]
     Unicode { character: char, pressed: bool },
+    /// 이 컴퓨터의 잠금 키 상태. 원격을 여기에 맞춘다.
+    #[serde(rename_all = "camelCase")]
+    Locks { caps: bool, num: bool, scroll: bool },
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,12 +523,13 @@ mod tests {
                 { "kind": "mouseButton", "button": 0, "pressed": true },
                 { "kind": "wheel", "vertical": true, "delta": -120 },
                 { "kind": "key", "scancode": 57373, "pressed": true },
-                { "kind": "unicode", "character": "가", "pressed": true }
+                { "kind": "unicode", "character": "가", "pressed": true },
+                { "kind": "locks", "caps": false, "num": true, "scroll": false }
             ]
         }"#;
 
         let payload: InputPayload = serde_json::from_str(raw).unwrap();
-        assert_eq!(payload.events.len(), 5);
+        assert_eq!(payload.events.len(), 6);
 
         assert!(matches!(payload.events[0], InputEvent::MouseMove { x: 100, y: 200 }));
         assert!(matches!(
@@ -555,6 +559,14 @@ mod tests {
             InputEvent::Unicode {
                 character: '가',
                 pressed: true
+            }
+        ));
+        assert!(matches!(
+            payload.events[5],
+            InputEvent::Locks {
+                caps: false,
+                num: true,
+                scroll: false
             }
         ));
     }

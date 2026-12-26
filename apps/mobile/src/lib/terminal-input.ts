@@ -21,6 +21,7 @@ export type NativeTerminalInputEvent =
   | {
       kind: "text-delta";
       deleteCount: number;
+      /** 넣을 글. 키보드에서 여러 줄을 붙여넣으면 줄바꿈이 섞여 온다. */
       insertText: string;
     }
   | {

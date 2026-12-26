@@ -215,12 +215,9 @@ class TerminalInputEditText(
       }
 
       override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-        if (text?.contains("\n") == true) {
-          text.forEach { character ->
-            if (character == '\n') {
-              emitSpecialKey(TerminalInputSpecialKeyPayload(key = "enter"))
-            }
-          }
+        // 엔터를 글자로 주는 키보드가 있다. 줄바꿈이 섞인 긴 글은 붙여넣은 것이므로 그대로 넣는다.
+        if (text?.toString() == "\n") {
+          emitSpecialKey(TerminalInputSpecialKeyPayload(key = "enter"))
           return true
         }
 

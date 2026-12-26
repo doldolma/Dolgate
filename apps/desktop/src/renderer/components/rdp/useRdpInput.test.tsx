@@ -1,6 +1,6 @@
 import { render } from "@testing-library/react";
 import { useRef } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RdpInputEvent } from "@shared";
 
 const sent: Array<{ sessionId: string; events: RdpInputEvent[] }> = [];
@@ -70,6 +70,43 @@ function Harness({
 function lastEvents(): RdpInputEvent[] {
   return sent.at(-1)?.events ?? [];
 }
+
+type Locks = { CapsLock?: boolean; NumLock?: boolean; ScrollLock?: boolean };
+
+function keyEvent(code: string, init: KeyboardEventInit & { locks?: Locks } = {}) {
+  const { locks = {}, ...rest } = init;
+  return Object.assign(new KeyboardEvent("keydown", { code, cancelable: true, ...rest }), {
+    getModifierState: (name: string) => locks[name as keyof Locks] === true,
+  });
+}
+
+/** 누르거나 뗀다. 이 컴퓨터의 기본 동작을 막았는지를 준다. */
+function press(code: string, init?: Parameters<typeof keyEvent>[1]): boolean {
+  const event = keyEvent(code, init);
+  handlers.onKeyDown(event as never);
+  return event.defaultPrevented;
+}
+function release(code: string, init?: Parameters<typeof keyEvent>[1]): void {
+  handlers.onKeyUp(keyEvent(code, init) as never);
+}
+
+/** 원격으로 나간 키를 순서대로. 예: ["↓1e", "↑1e"]. 잠금 키를 맞춘 것은 "locks:caps,num". */
+function sentKeys(): string[] {
+  return sent
+    .flatMap(({ events }) => events)
+    .flatMap((event) => {
+      if (event.kind === "key") {
+        return [`${event.pressed ? "↓" : "↑"}${event.scancode.toString(16)}`];
+      }
+      return event.kind === "locks"
+        ? [`locks:${(["caps", "num", "scroll"] as const).filter((name) => event[name]).join()}`]
+        : [];
+    });
+}
+
+afterEach(() => {
+  delete document.documentElement.dataset.platform;
+});
 
 describe("resolveRemoteKeyCode", () => {
   it("sends Command as Control on macOS so paste reaches the remote", () => {
@@ -213,8 +250,9 @@ describe("useRdpInput", () => {
     ]);
   });
 
-  it("does not hold the pointer in the ordinary single-window mode", () => {
-    // 캔버스 밖 좌표를 표현할 방법이 없어 어차피 버려진다. 잡아 두면 그 창에 갇히기만 한다.
+  // 끌다가 화면 밖으로 나가는 순간 버튼이 떨어져, 창 옮기기와 글자 선택이 끊겼다.
+  it("keeps a drag alive past the edge of the screen", () => {
+    vi.useFakeTimers();
     const captured: number[] = [];
     render(<Harness />);
     stubCanvasRect(canvasEl!, { left: 0, top: 0, width: 960, height: 540 });
@@ -226,8 +264,42 @@ describe("useRdpInput", () => {
       pointerId: 7,
       currentTarget: { setPointerCapture: (id: number) => captured.push(id) },
     } as never);
+    expect(captured).toEqual([7]);
 
-    expect(captured).toEqual([]);
+    handlers.onPointerMove({ clientX: 5000, clientY: -100 } as never);
+    vi.advanceTimersByTime(20);
+    expect(lastEvents()).toEqual([{ kind: "mouseMove", x: 1919, y: 0 }]);
+
+    handlers.onPointerUp({ clientX: -50, clientY: 270, button: 0 } as never);
+    expect(lastEvents()).toEqual([
+      { kind: "mouseMove", x: 0, y: 540 },
+      { kind: "mouseButton", button: 0, pressed: false },
+    ]);
+  });
+
+  // 뗄 때 옮기면 손이 흔들린 클릭이 원격에서는 드래그가 된다.
+  it("does not move the remote pointer when a click is released where it was pressed", () => {
+    render(<Harness />);
+    stubCanvasRect(canvasEl!, { left: 0, top: 0, width: 960, height: 540 });
+
+    handlers.onPointerDown({ clientX: 480, clientY: 270, button: 0 } as never);
+    handlers.onPointerUp({ clientX: 482, clientY: 271, button: 0 } as never);
+
+    expect(lastEvents()).toEqual([{ kind: "mouseButton", button: 0, pressed: false }]);
+  });
+
+  it("releases only the button that is down when the pointer is lost", () => {
+    render(<Harness />);
+    stubCanvasRect(canvasEl!, { left: 0, top: 0, width: 960, height: 540 });
+    press("ShiftLeft");
+    sent.length = 0;
+
+    handlers.onPointerLeave();
+    expect(sent).toHaveLength(0);
+
+    handlers.onPointerDown({ clientX: 480, clientY: 270, button: 2 } as never);
+    handlers.onLostPointerCapture();
+    expect(lastEvents()).toEqual([{ kind: "mouseButton", button: 2, pressed: false }]);
   });
 
   it("scrolls by less than a notch when the trackpad sends less than a notch", () => {
@@ -346,41 +418,114 @@ describe("useRdpInput", () => {
 
   it("translates a key to its Windows scancode and stops the local default", () => {
     render(<Harness />);
-    const preventDefault = vi.fn();
 
-    handlers.onKeyDown({ code: "KeyA", preventDefault } as never);
+    expect(press("KeyA")).toBe(true);
+    release("KeyA");
 
-    expect(lastEvents()).toEqual([{ kind: "key", scancode: 0x001e, pressed: true }]);
-    expect(preventDefault).toHaveBeenCalled();
+    expect(sentKeys()).toEqual(["locks:", "↓1e", "↑1e"]);
   });
 
   it("marks an extended key with the 0xE000 bit", () => {
     render(<Harness />);
 
-    handlers.onKeyDown({ code: "ControlRight", preventDefault: vi.fn() } as never);
+    press("ControlRight");
 
-    expect(lastEvents()).toEqual([{ kind: "key", scancode: 0xe01d, pressed: true }]);
+    expect(lastEvents()).toContainEqual({ kind: "key", scancode: 0xe01d, pressed: true });
   });
 
   it("leaves an unmapped key alone so the app keeps its own shortcut", () => {
     render(<Harness />);
-    const preventDefault = vi.fn();
 
-    handlers.onKeyDown({ code: "SomethingUnknown", preventDefault } as never);
-
+    expect(press("SomethingUnknown")).toBe(false);
     expect(sent).toHaveLength(0);
-    expect(preventDefault).not.toHaveBeenCalled();
   });
 
-  it("releases held modifiers on blur so none stay stuck on the remote", () => {
+  it("releases what is held on blur so nothing stays stuck on the remote", () => {
     render(<Harness />);
+    press("ControlLeft");
+    press("KeyA");
+    sent.length = 0;
+
+    handlers.onBlur();
+    expect(sentKeys()).toEqual(["↑1e", "↑1d"]);
+
+    handlers.onBlur();
+    expect(sent).toHaveLength(1);
+  });
+
+  // Alt 만 눌렸다 떨어진 것으로 보이면 원격이 메뉴를 열고, 돌아와서 친 첫 글자를 그 메뉴가 먹는다.
+  it("keeps the remote from opening its menu when Alt+Tab leaves the window", () => {
+    render(<Harness />);
+    press("AltLeft");
+    sent.length = 0;
 
     handlers.onBlur();
 
-    const events = lastEvents();
-    expect(events.every((event) => event.kind === "key" && !event.pressed)).toBe(true);
-    // 좌우 Ctrl/Alt/Shift 와 Meta 를 모두 떼어야 한다.
-    expect(events).toHaveLength(7);
+    expect(sentKeys()).toEqual(["↓1d", "↑1d", "↑38"]);
+  });
+
+  // 되풀이해서 보내면 원격 윈도우가 "고정 키를 켜시겠습니까?" 를 띄운다.
+  it("presses a held modifier only once but repeats a held letter", () => {
+    render(<Harness />);
+    press("ShiftLeft");
+    press("ShiftLeft", { repeat: true });
+    press("KeyA");
+    press("KeyA", { repeat: true });
+
+    expect(sentKeys()).toEqual(["locks:", "↓2a", "↓1e", "↓1e"]);
+  });
+
+  it("does not open the remote Start menu along with the local one", () => {
+    render(<Harness />);
+    press("MetaLeft", { metaKey: true });
+    release("MetaLeft");
+
+    expect(sentKeys()).toEqual(["locks:"]);
+  });
+
+  it("leaves Quit, Hide and Minimize to macOS", () => {
+    document.documentElement.dataset.platform = "darwin";
+    render(<Harness />);
+
+    for (const key of ["q", "h", "m"]) {
+      expect(press(`Key${key.toUpperCase()}`, { key, metaKey: true })).toBe(false);
+    }
+    expect(sent).toHaveLength(0);
+    expect(press("KeyW", { key: "w", metaKey: true })).toBe(true);
+  });
+
+  // 붙은 직후 원격의 NumLock 은 꺼져 있다. 맞추지 않으면 숫자패드가 화살표로 움직인다.
+  it("matches the lock keys before the first key and whenever they change", () => {
+    render(<Harness />);
+    press("Numpad7", { locks: { NumLock: true } });
+    release("Numpad7", { locks: { NumLock: true } });
+    press("KeyA", { locks: { NumLock: true, CapsLock: true } });
+
+    expect(sentKeys()).toEqual(["locks:num", "↓47", "↑47", "locks:caps,num", "↓1e"]);
+  });
+
+  it("matches again after coming back to the window", () => {
+    render(<Harness />);
+    press("KeyA");
+    release("KeyA");
+    handlers.onBlur();
+    sent.length = 0;
+
+    handlers.onFocus();
+    press("KeyA");
+
+    expect(sentKeys()).toEqual(["locks:", "↓1e"]);
+  });
+
+  // 맥은 CapsLock 을 켤 때 눌림만, 끌 때 뗌만 준다. 키로 보내면 원격은 켜진 채로 남는다.
+  it("follows CapsLock on macOS both ways without sending the key itself", () => {
+    document.documentElement.dataset.platform = "darwin";
+    render(<Harness />);
+    press("CapsLock", { locks: { CapsLock: true } });
+    release("CapsLock", { locks: { CapsLock: false } });
+
+    // 맥의 숫자패드는 늘 숫자를 친다.
+    expect(sentKeys()).toEqual(["locks:caps,num", "locks:num"]);
   });
 
   it("sends nothing while the pane is disabled", () => {
@@ -388,7 +533,8 @@ describe("useRdpInput", () => {
     stubCanvasRect(canvasEl!, { left: 0, top: 0, width: 1920, height: 1080 });
 
     handlers.onPointerDown({ clientX: 10, clientY: 10, button: 0 } as never);
-    handlers.onKeyDown({ code: "KeyA", preventDefault: vi.fn() } as never);
+    // 막으면 끊긴 화면에서 맥의 Cmd+W 가 아무 일도 하지 않는다.
+    expect(press("KeyA")).toBe(false);
 
     expect(sent).toHaveLength(0);
   });

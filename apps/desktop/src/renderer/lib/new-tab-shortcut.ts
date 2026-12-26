@@ -1,3 +1,4 @@
+import { consumeKey, isAppShortcut } from './app-shortcut';
 import { isRdpKeyboardCaptureFocused } from './rdp-keyboard-focus';
 
 /**
@@ -20,10 +21,7 @@ import { isRdpKeyboardCaptureFocused } from './rdp-keyboard-focus';
 
 /** 이 조합이 새 탭 단축키인지. Shift·Alt 가 붙으면 다른 단축키이므로 우리 것이 아니다. */
 export function matchNewTabShortcut(event: KeyboardEvent): boolean {
-  if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) {
-    return false;
-  }
-  return event.key === 't' || event.key === 'T';
+  return !event.shiftKey && isAppShortcut(event, 't');
 }
 
 /**
@@ -42,8 +40,7 @@ export function installNewTabShortcut(onTrigger: () => void): () => void {
     if (!matchNewTabShortcut(event)) {
       return;
     }
-    event.preventDefault();
-    event.stopPropagation();
+    consumeKey(event);
     onTrigger();
   };
   window.addEventListener('keydown', onKeyDown, true);

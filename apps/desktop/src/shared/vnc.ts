@@ -147,14 +147,14 @@ export type VncSessionEvent =
  * 좌표는 이미 원격 데스크톱 픽셀로 환산해서 보낸다 — 캔버스 표시 배율은 렌더러 사정이다(RDP 와
  * 같은 규칙).
  *
- * **키는 X11 keysym 이다.** 렌더러가 `components/vnc/keysym.ts` 로 변환해서 보낸다. 서버가 QEMU
+ * **키는 X11 keysym 이다.** 렌더러가 `components/vnc/vnc-key.ts` 로 변환해서 보낸다. 서버가 QEMU
  * 확장 키를 쓰면 스캔코드(RDP 와 같은 표)도 함께 실어 보낸다.
  */
 export type VncInputEvent =
   | { kind: 'mouseMove'; x: number; y: number }
   | {
       kind: 'mouseButton';
-      /** 0=왼쪽, 1=가운데, 2=오른쪽. */
+      /** 0=왼쪽, 1=가운데, 2=오른쪽, 3=뒤로, 4=앞으로. 뒤의 둘은 서버가 받는다고 알려 온 경우에만 나간다. */
       button: number;
       pressed: boolean;
       x: number;

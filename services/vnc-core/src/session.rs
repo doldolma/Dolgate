@@ -81,7 +81,7 @@ pub struct SessionHandle {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct PointerState {
-    button_mask: u8,
+    button_mask: u16,
     x: u16,
     y: u16,
 }
@@ -238,6 +238,15 @@ fn enable_continuous_updates(
     Ok(())
 }
 
+/// 서버가 받는다고 알려 온 입력 방식. 그 사각형을 본 뒤에만 켜진다.
+#[derive(Debug, Default, Clone, Copy)]
+struct InputExtensions {
+    /// 스캔코드로 키를 받는다(QEMU 확장 키).
+    qemu_keys: bool,
+    /// 마우스 옆 버튼을 받는다.
+    side_buttons: bool,
+}
+
 /// 큐에 쌓인 입력을 통로로 내보낸다.
 ///
 /// 포인터 상태를 여기서 들고 있는다 — RFB 의 PointerEvent 는 버튼 마스크와 위치를 매번 함께 보내는
@@ -248,7 +257,7 @@ fn drain_outbound(
     queue: &Receiver<Outbound>,
     desktop_size: &mut DesktopSizeState,
     clip: &mut ClipboardState,
-    qemu_keys: bool,
+    extensions: InputExtensions,
     framebuffer: &Framebuffer,
 ) -> Result<()> {
     loop {
@@ -305,7 +314,7 @@ fn drain_outbound(
                 InputEvent::MouseMove { x, y } => {
                     pointer.x = x;
                     pointer.y = y;
-                    rfb::write_pointer_event(transport, pointer.button_mask, x, y)?;
+                    write_pointer(transport, pointer, 0, extensions)?;
                 }
                 InputEvent::MouseButton {
                     button,
@@ -314,9 +323,12 @@ fn drain_outbound(
                     y,
                 } => {
                     let bit = match button {
-                        0 => 0b0000_0001,
-                        1 => 0b0000_0010,
-                        2 => 0b0000_0100,
+                        0 => 1 << 0,
+                        1 => 1 << 1,
+                        2 => 1 << 2,
+                        // 옆 버튼(뒤로·앞으로). 3~6번 자리는 휠이 쓴다.
+                        3 => 1 << 7,
+                        4 => 1 << 8,
                         // 모르는 버튼은 무시한다. 마스크에 엉뚱한 비트를 세우면 서버가 그 버튼을
                         // 계속 눌린 것으로 본다.
                         _ => continue,
@@ -328,7 +340,7 @@ fn drain_outbound(
                     }
                     pointer.x = x;
                     pointer.y = y;
-                    rfb::write_pointer_event(transport, pointer.button_mask, x, y)?;
+                    write_pointer(transport, pointer, 0, extensions)?;
                 }
                 InputEvent::Wheel {
                     vertical,
@@ -349,8 +361,8 @@ fn drain_outbound(
                     };
                     pointer.x = x;
                     pointer.y = y;
-                    rfb::write_pointer_event(transport, pointer.button_mask | bit, x, y)?;
-                    rfb::write_pointer_event(transport, pointer.button_mask, x, y)?;
+                    write_pointer(transport, pointer, bit, extensions)?;
+                    write_pointer(transport, pointer, 0, extensions)?;
                 }
                 InputEvent::Key {
                     keysym,
@@ -359,7 +371,7 @@ fn drain_outbound(
                 } => {
                     // 스캔코드가 있고 서버가 확장을 쓰면 그쪽으로 보낸다. 둘 중 하나라도 없으면
                     // 고전 KeyEvent 다 — 증거 없이 확장 메시지를 보내면 스트림이 깨진다.
-                    if qemu_keys && keycode != 0 {
+                    if extensions.qemu_keys && keycode != 0 {
                         rfb::write_qemu_key_event(transport, keysym, keycode, pressed)?;
                     } else {
                         rfb::write_key_event(transport, keysym, pressed)?;
@@ -368,6 +380,22 @@ fn drain_outbound(
             }
         }
     }
+}
+
+/// 지금 포인터 상태를 보낸다. `wheel` 은 이번 한 번만 눌린 것으로 실을 휠 버튼이다.
+fn write_pointer(
+    transport: &mut Transport,
+    pointer: &PointerState,
+    wheel: u16,
+    extensions: InputExtensions,
+) -> io::Result<()> {
+    rfb::write_pointer_event(
+        transport,
+        pointer.button_mask | wheel,
+        pointer.x,
+        pointer.y,
+        extensions.side_buttons,
+    )
 }
 
 /// 클립보드가 깎여 나갔으면 알린다.
@@ -1099,8 +1127,8 @@ fn pump(
     // 변화 비교가 자기 자신과 같아져 **이벤트가 한 번도 안 나간다**(그렇게 만들어 봤다).
     let mut cursor_seen = false;
     let mut pixel_encoding = "";
-    // 서버가 QEMU 확장 키를 쓰는지. 그 사각형을 본 뒤에만 스캔코드를 실어 보낸다.
-    let mut qemu_keys = false;
+    // 서버가 어떤 입력을 더 받는지. 그 사각형을 본 뒤에만 실어 보낸다.
+    let mut extensions = InputExtensions::default();
     output.emit_event(session_id, VncEvent::Capabilities(capabilities))?;
     // 지금 화면을 한 장이라도 받았나. 접속 직후와 크기 변경 직후에 false 다.
     //
@@ -1134,7 +1162,7 @@ fn pump(
                     outbound,
                     &mut desktop_size,
                     &mut clip,
-                    qemu_keys,
+                    extensions,
                     framebuffer,
                 )?;
                 report_clipboard_loss(&mut clip, session_id, output)?;
@@ -1180,9 +1208,8 @@ fn pump(
                 if let Some(kind) = outcome.pixel_encoding {
                     pixel_encoding = kind;
                 }
-                if outcome.saw_qemu_keys {
-                    qemu_keys = true;
-                }
+                extensions.qemu_keys |= outcome.saw_qemu_keys;
+                extensions.side_buttons |= outcome.saw_side_buttons;
                 rollup.add(&outcome.counts);
                 rollup_updates += 1;
                 let elapsed = rollup_since.elapsed();
@@ -1242,7 +1269,7 @@ fn pump(
                     outbound,
                     &mut desktop_size,
                     &mut clip,
-                    qemu_keys,
+                    extensions,
                     framebuffer,
                 )?;
                 report_clipboard_loss(&mut clip, session_id, output)?;
@@ -1356,7 +1383,7 @@ fn pump(
             continuous_updates: continuous.enabled,
             cursor: cursor_seen,
             encoding: pixel_encoding,
-            qemu_keys,
+            qemu_keys: extensions.qemu_keys,
             tls: capabilities.tls,
         };
         if next != capabilities {
@@ -1385,6 +1412,8 @@ struct UpdateOutcome {
     pixel_encoding: Option<&'static str>,
     /// QEMU 확장 키 사각형이 있었나. 이걸 본 것이 곧 스캔코드를 보내도 된다는 증거다.
     saw_qemu_keys: bool,
+    /// 마우스 옆 버튼 사각형이 있었나. 이걸 본 것이 곧 옆 버튼을 보내도 된다는 증거다.
+    saw_side_buttons: bool,
 }
 
 /// Compute an untrusted rectangle payload length without overflowing or exceeding one RGBA frame.
@@ -1533,6 +1562,10 @@ fn handle_framebuffer_update(
                 // 의사 인코딩이고 **본문이 없다**. 이 사각형이 온 것 자체가 "스캔코드를 받는다" 는
                 // 선언이다(크기·좌표는 의미가 없다).
                 outcome.saw_qemu_keys = true;
+            }
+            encoding::EXTENDED_MOUSE_BUTTONS => {
+                // 위와 같다. 본문이 없고, 온 것 자체가 "옆 버튼을 받는다" 는 선언이다.
+                outcome.saw_side_buttons = true;
             }
             encoding::DESKTOP_SIZE => {
                 // 의사 인코딩이다. 픽셀이 따라오지 않고 사각형의 크기가 새 화면 크기다.

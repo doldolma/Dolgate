@@ -8,11 +8,14 @@ let capturedOnInput:
   | ((event: { nativeEvent: NativeTerminalInputEvent }) => void)
   | null = null;
 
+let capturedClearToken: number | undefined;
+
 jest.mock('../src/components/TerminalInputView', () => {
   const mockReact = require('react') as typeof React;
   return {
     TerminalInputView: mockReact.forwardRef((props: any, _ref: unknown) => {
       capturedOnInput = props.onTerminalInput;
+      capturedClearToken = props.clearToken;
       return mockReact.createElement('TerminalInputView', props);
     }),
   };
@@ -41,6 +44,49 @@ function pressBarKey(tree: renderer.ReactTestRenderer, label: string) {
     { deep: true },
   )[0];
   button.props.onPress();
+}
+
+/** 원격으로 나간 것을 순서대로. 키는 16진수, 글자(유니코드)는 그대로 적는다. 예: ["↓1d", "↑1d", "↓가"] */
+function sent({ onKeyEvent, onUnicodeEvent }: ReturnType<typeof render>) {
+  const calls = [
+    ...onKeyEvent.mock.calls.map(([keysym, pressed, keycode], index) => ({
+      at: onKeyEvent.mock.invocationCallOrder[index],
+      text: `${pressed ? '↓' : '↑'}${(keysym || keycode).toString(16)}`,
+    })),
+    ...onUnicodeEvent.mock.calls.map(([codepoint, pressed], index) => ({
+      at: onUnicodeEvent.mock.invocationCallOrder[index],
+      text: `${pressed ? '↓' : '↑'}${String.fromCodePoint(codepoint)}`,
+    })),
+  ];
+  onKeyEvent.mockClear();
+  onUnicodeEvent.mockClear();
+  return calls.sort((a, b) => a.at - b.at).map(({ text }) => text);
+}
+
+const tap = (key: string) => [`↓${key}`, `↑${key}`];
+
+/** 화면을 띄우고, 글을 치거나 조합 키를 켜고 끄는 도구를 준다. */
+async function open(protocol: 'rdp' | 'vnc') {
+  let ctx!: ReturnType<typeof render>;
+  await act(async () => {
+    ctx = render(protocol);
+  });
+  return {
+    ctx,
+    type: async (insertText: string, deleteCount = 0) => {
+      await act(async () =>
+        capturedOnInput!({
+          nativeEvent: { kind: 'text-delta', deleteCount, insertText },
+        }),
+      );
+      return sent(ctx);
+    },
+    toggle: async (modifier: string) => {
+      await act(async () => pressBarKey(ctx.tree, `${modifier} modifier`));
+      return sent(ctx);
+    },
+    close: () => act(async () => ctx.tree.unmount()),
+  };
 }
 
 describe('RemoteDesktopKeyboardInput', () => {
@@ -74,33 +120,99 @@ describe('RemoteDesktopKeyboardInput', () => {
    * 원격에는 최종 글자만 남는다 — 예전에는 JS 가 텍스트 상태를 비교하다 `ㄱ가간가나` 를 만들었다.
    */
   it('text-delta 를 백스페이스 + 글자로 옮긴다', async () => {
-    let ctx: ReturnType<typeof render>;
-    await act(async () => {
-      ctx = render('rdp');
-    });
-    await act(async () =>
-      capturedOnInput!({
-        nativeEvent: { kind: 'text-delta', deleteCount: 1, insertText: 'a' },
-      }),
-    );
-    // 백스페이스(0x0e) 한 번, 그다음 'a'(0x1e)
-    expect(ctx!.onKeyEvent).toHaveBeenCalledWith(0, true, 0x0e);
-    expect(ctx!.onKeyEvent).toHaveBeenCalledWith(0, true, 0x1e);
-    await act(async () => ctx!.tree.unmount());
+    const rdp = await open('rdp');
+    expect(await rdp.type('한', 1)).toEqual([...tap('e'), ...tap('한')]);
+    await rdp.close();
+
+    const vnc = await open('vnc');
+    expect(await vnc.type('한', 1)).toEqual([...tap('ff08'), ...tap('100d55c')]);
+    await vnc.close();
   });
 
-  it('매핑 없는 문자는 유니코드로 넘긴다', async () => {
-    let ctx: ReturnType<typeof render>;
-    await act(async () => {
-      ctx = render('rdp');
-    });
-    await act(async () =>
-      capturedOnInput!({
-        nativeEvent: { kind: 'text-delta', deleteCount: 0, insertText: '가' },
-      }),
-    );
-    expect(ctx!.onUnicodeEvent).toHaveBeenCalledWith('가'.codePointAt(0), true);
-    await act(async () => ctx!.tree.unmount());
+  // 키로 보내면 원격이 한글 상태일 때 영문이 `ㅗ디ㅣㅐ` 로 조합된다.
+  it('RDP 는 글자를 글자로 보내고, 스페이스만 키로 보낸다', async () => {
+    const rdp = await open('rdp');
+    expect(await rdp.type('aB1?')).toEqual([
+      ...tap('a'),
+      ...tap('B'),
+      ...tap('1'),
+      ...tap('?'),
+    ]);
+    // 단추를 누르거나 화면을 넘기는 데도 쓰는 키다.
+    expect(await rdp.type(' ')).toEqual(tap('39'));
+    await rdp.close();
+  });
+
+  // 한글 자판이면 Ctrl+ㅊ 이 가서 복사가 안 됐다.
+  it('조합 키를 켜 두면 글자가 아니라 키를 누른다', async () => {
+    const rdp = await open('rdp');
+    expect(await rdp.toggle('ctrl')).toEqual(['↓1d']);
+    expect(await rdp.type('ㅊ')).toEqual(tap('2e'));
+    expect(await rdp.type('c')).toEqual(tap('2e'));
+    expect(await rdp.toggle('ctrl')).toEqual(['↑1d']);
+    expect(await rdp.type('ㅊ')).toEqual(tap('ㅊ'));
+    await rdp.close();
+
+    const vnc = await open('vnc');
+    await vnc.toggle('ctrl');
+    expect(await vnc.type('ㅊ')).toEqual(tap('63'));
+    await vnc.close();
+  });
+
+  // 이어서 조합되면 다음에 누른 키가 앞 글자를 고치는 것으로 온다(ㅊ 다음 ㅏ → 차).
+  it('조합 키·단축키·특수 키를 누르면 조합하던 글자를 끝낸다', async () => {
+    const rdp = await open('rdp');
+    await rdp.type('하');
+    expect(capturedClearToken).toBe(0);
+    await rdp.toggle('ctrl');
+    expect(capturedClearToken).toBe(1);
+    await rdp.type('ㅊ');
+    expect(capturedClearToken).toBe(2);
+    await act(async () => pressBarKey(rdp.ctx.tree, '←'));
+    expect(capturedClearToken).toBe(3);
+    await rdp.close();
+  });
+
+  it('Shift 를 켜 두면 대문자와 윗글자가 들어간다', async () => {
+    const rdp = await open('rdp');
+    await rdp.toggle('shift');
+    // Shift 는 이미 눌려 있다. 또 감싸면 뗄 때 그것까지 풀린다.
+    expect(await rdp.type('a')).toEqual(tap('1e'));
+    expect(await rdp.type('A')).toEqual(tap('1e'));
+    await rdp.close();
+
+    const vnc = await open('vnc');
+    await vnc.toggle('shift');
+    expect(await vnc.type('a1')).toEqual([...tap('41'), ...tap('21')]);
+    await vnc.close();
+  });
+
+  it('Shift 가 필요한 단축키는 Shift 로 감싼다', async () => {
+    const rdp = await open('rdp');
+    await rdp.toggle('ctrl');
+    expect(await rdp.type('?')).toEqual(['↓2a', ...tap('35'), '↑2a']);
+    await rdp.close();
+  });
+
+  // 폰 VNC 에서 이모지와 줄바꿈·탭이 빠졌다. 여러 줄을 붙여넣으면 줄바꿈이 섞여 온다.
+  it('이모지와 줄바꿈·탭을 빠뜨리지 않는다', async () => {
+    const vnc = await open('vnc');
+    expect(await vnc.type('a\r\nb\t😀')).toEqual([
+      ...tap('61'),
+      ...tap('ff0d'),
+      ...tap('62'),
+      ...tap('ff09'),
+      ...tap('101f600'),
+    ]);
+    await vnc.close();
+
+    const rdp = await open('rdp');
+    expect(await rdp.type('가\n😀')).toEqual([
+      ...tap('가'),
+      ...tap('1c'),
+      ...tap('😀'),
+    ]);
+    await rdp.close();
   });
 
   it('special-key 의 ctrl 은 Ctrl 로 감싼다', async () => {
@@ -117,20 +229,6 @@ describe('RemoteDesktopKeyboardInput', () => {
     expect(calls[0]).toEqual([0, true, 0x1d]); // ctrl down
     expect(calls[1]).toEqual([0, true, 0x2e]); // c down
     expect(calls[3]).toEqual([0, false, 0x1d]); // ctrl up
-    await act(async () => ctx!.tree.unmount());
-  });
-
-  it('VNC 는 keysym 으로 나간다', async () => {
-    let ctx: ReturnType<typeof render>;
-    await act(async () => {
-      ctx = render('vnc');
-    });
-    await act(async () =>
-      capturedOnInput!({
-        nativeEvent: { kind: 'text-delta', deleteCount: 0, insertText: 'a' },
-      }),
-    );
-    expect(ctx!.onKeyEvent).toHaveBeenCalledWith(0x61, true, 0);
     await act(async () => ctx!.tree.unmount());
   });
 });

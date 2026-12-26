@@ -248,6 +248,10 @@ function renderController(props: TerminalSessionPaneProps) {
         />
         <div ref={controller.sharePopoverRef} />
         {controller.searchOpen ? <input ref={controller.searchInputRef} /> : null}
+        {/* 실제 pane 처럼 바깥에서 먼저 받고, 안쪽(xterm)은 네이티브 리스너로 받는다. */}
+        <div onKeyDownCapture={controller.handlePaneKeyDownCapture}>
+          <textarea data-testid="xterm" />
+        </div>
       </>
     );
   }
@@ -496,6 +500,56 @@ describe('useTerminalSessionViewController', () => {
     });
   });
 
+  // 검색을 여는 Ctrl+F 가 셸에도 ^F 로 들어갔다.
+  describe('앱 단축키와 셸', () => {
+    afterEach(() => {
+      delete document.documentElement.dataset.platform;
+    });
+
+    /** 터미널에서 키를 누른다. xterm 까지 내려갔는지를 준다. */
+    function pressInTerminal(view: ReturnType<typeof renderController>, init: KeyboardEventInit) {
+      const reached = vi.fn();
+      const xterm = view.getByTestId('xterm');
+      xterm.addEventListener('keydown', reached);
+      act(() => {
+        xterm.dispatchEvent(
+          new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }),
+        );
+      });
+      xterm.removeEventListener('keydown', reached);
+      return reached.mock.calls.length > 0;
+    }
+
+    it('검색을 연 Ctrl+F 와 닫은 Esc 는 셸로 가지 않는다', () => {
+      const view = renderController(createProps());
+
+      expect(pressInTerminal(view, { key: 'f', code: 'KeyF', ctrlKey: true })).toBe(false);
+      expect(view.getController().searchOpen).toBe(true);
+
+      expect(pressInTerminal(view, { key: 'Escape', code: 'Escape' })).toBe(false);
+      expect(view.getController().searchOpen).toBe(false);
+      expect(pressInTerminal(view, { key: 'Escape', code: 'Escape' })).toBe(true);
+    });
+
+    // vim 의 Ctrl+F 를 앱이 가져갔다.
+    it('맥의 Ctrl+F 는 셸 것이고 ⌘F 만 검색이다', () => {
+      document.documentElement.dataset.platform = 'darwin';
+      const view = renderController(createProps());
+
+      expect(pressInTerminal(view, { key: 'f', code: 'KeyF', ctrlKey: true })).toBe(true);
+      expect(view.getController().searchOpen).toBe(false);
+
+      expect(pressInTerminal(view, { key: 'f', code: 'KeyF', metaKey: true })).toBe(false);
+      expect(view.getController().searchOpen).toBe(true);
+    });
+
+    it('보고 있지 않은 pane 은 가져가지 않는다', () => {
+      const view = renderController(createProps({ active: false }));
+      expect(pressInTerminal(view, { key: 'f', code: 'KeyF', ctrlKey: true })).toBe(true);
+      expect(view.getController().searchOpen).toBe(false);
+    });
+  });
+
   it('resets prompt, search, and share state when the session changes', async () => {
     const { getController, rerenderWithProps } = renderController(
       createProps({
@@ -511,6 +565,7 @@ describe('useTerminalSessionViewController', () => {
         ctrlKey: true,
         metaKey: false,
         preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
       } as any);
     });
 

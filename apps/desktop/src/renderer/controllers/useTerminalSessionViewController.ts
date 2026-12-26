@@ -19,6 +19,7 @@ import {
   type TerminalRuntime,
 } from '../lib/terminal-runtime';
 import { createTerminalResizeScheduler } from '../components/terminal-resize';
+import { consumeKey, isAppShortcut } from '../lib/app-shortcut';
 import { getSessionCapabilities } from '../lib/session-capabilities';
 import {
   loadScrollbackFromSession,
@@ -107,7 +108,6 @@ import {
   resolveConnectionOverlayMessage,
   resolveConnectionOverlayTitle,
   resolveTerminalRuntimeWebglEnabled,
-  shouldOpenTerminalSearch,
   shouldShowSessionOverlay,
 } from '../components/terminal-workspace/terminalSessionHelpers';
 import {
@@ -1955,26 +1955,18 @@ export function useTerminalSessionViewController({
 
   const handlePaneKeyDownCapture = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      if (
-        shouldOpenTerminalSearch({
-          active,
-          visible,
-          key: event.key,
-          ctrlKey: event.ctrlKey,
-          metaKey: event.metaKey,
-        })
-      ) {
-        event.preventDefault();
+      if (!active || !visible) {
+        return;
+      }
+
+      if (isAppShortcut(event, 'f')) {
+        consumeKey(event);
         setSearchOpen(true);
         return;
       }
 
-      if (!active || !visible || !searchOpen) {
-        return;
-      }
-
-      if (event.key === 'Escape') {
-        event.preventDefault();
+      if (searchOpen && event.key === 'Escape') {
+        consumeKey(event);
         closeSearchOverlay();
       }
     },

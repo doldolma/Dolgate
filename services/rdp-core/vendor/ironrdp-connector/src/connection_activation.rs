@@ -179,6 +179,15 @@ impl Sequence for ConnectionActivationSequence {
                     }
                 }
 
+                // PATCH (Dolgate): 서버가 유니코드 키 입력을 받는지 알아 둔다(`Config::server_unicode_input`).
+                let unicode_input = capability_sets.iter().any(|c| {
+                    matches!(c, CapabilitySet::Input(input)
+                        if input.input_flags.contains(rdp::capability_sets::InputFlags::UNICODE))
+                });
+                self.config
+                    .server_unicode_input
+                    .store(unicode_input, core::sync::atomic::Ordering::Relaxed);
+
                 // At this point we have already sent a requested desktop size to the server -- either as a part of the
                 // [`TS_UD_CS_CORE`] (on initial connection) or the [`DISPLAYCONTROL_MONITOR_LAYOUT`] (on resize event).
                 //

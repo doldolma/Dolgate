@@ -1,5 +1,5 @@
 import { render, within } from "@testing-library/react";
-import { act } from "@testing-library/react";
+import { act, fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RdpSessionEvent } from "@shared";
 
@@ -128,16 +128,47 @@ describe("RdpSessionCanvas 키보드 캡처", () => {
     // blur 처리를 두 개(원래의 키 떼기 + 캡처 끄기) 합쳐 붙였다. 하나를 덮어쓰면 원격이 Ctrl 을
     // 계속 눌린 것으로 안다.
     const { canvas } = renderCanvas();
-    act(() => canvas.focus());
+    fireEvent.keyDown(canvas, { code: "ControlLeft", key: "Control", ctrlKey: true });
 
     act(() => canvas.blur());
 
-    expect(sendRdpInput).toHaveBeenCalledWith(
-      "s1",
-      expect.arrayContaining([
-        expect.objectContaining({ kind: "key", pressed: false }),
-      ]),
+    expect(sendRdpInput).toHaveBeenLastCalledWith("s1", [
+      { kind: "key", scancode: 0x1d, pressed: false },
+    ]);
+  });
+
+  // 화면을 한 번 눌러야 키가 들어갔다. 그 전에는 Ctrl+W 가 이 탭을 닫았다.
+  it("탭을 열면 화면이 포커스를 가져오고, 보고 있지 않은 화면은 가져오지 않는다", () => {
+    const { canvas, rerender } = renderCanvas();
+    expect(document.activeElement).toBe(canvas);
+
+    rerender(
+      <RdpSessionCanvas sessionId="s1" visible active={false} connected={CONNECTED} />,
     );
+    act(() => canvas.blur());
+    expect(document.activeElement).not.toBe(canvas);
+  });
+
+  it("인증서를 신뢰하고 붙으면 그때 가져온다", () => {
+    const { container } = render(<RdpSessionCanvas sessionId="s1" visible />);
+    const canvas = container.querySelector("canvas")!;
+    act(() => canvas.blur());
+
+    emit({ type: "connected", sessionId: "s1", payload: CONNECTED });
+
+    expect(document.activeElement).toBe(canvas);
+  });
+
+  it("끊긴 화면에서는 단축키를 돌려준다", () => {
+    const { container } = render(
+      <RdpSessionCanvas sessionId="s1" visible connected={CONNECTED} />,
+    );
+    vi.mocked(setRdpKeyboardCapture).mockClear();
+
+    emit({ type: "closed", sessionId: "s1" } as never);
+
+    expect(setRdpKeyboardCapture).toHaveBeenCalledWith(false);
+    expect(container.querySelector("[data-rdp-keyboard-capture]")).toBeNull();
   });
 
   it("포커스를 쥔 채 사라져도 끈다", () => {

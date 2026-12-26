@@ -52,8 +52,7 @@ import {
 } from '@dolssh/react-native-remote-desktop';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useTranslation } from 'react-i18next';
-import { keyToKeysym, MODIFIER_KEYSYMS } from '../lib/vnc-keysym';
-import { keyToRdpScancode, RDP_MODIFIER_SCANCODES } from '../lib/rdp-keyboard';
+import { characterKey, MODIFIER_KEYS, sendRemoteKey } from '../lib/remote-key';
 import {
   applyPinchZoom,
   applyTrackpadMove,
@@ -253,23 +252,13 @@ export function RemoteDesktopSurface({
    */
   const pasteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sendRemotePaste = useCallback(() => {
-    const modifier =
-      protocol === 'rdp' ? RDP_MODIFIER_SCANCODES.ctrl : MODIFIER_KEYSYMS.ctrl;
-    const key =
-      protocol === 'rdp' ? keyToRdpScancode('v') : keyToKeysym('v');
-    if (key === null) return;
-
-    if (protocol === 'rdp') {
-      nativeKeyEvent(sessionId, 0, true, modifier);
-      nativeKeyEvent(sessionId, 0, true, key);
-      nativeKeyEvent(sessionId, 0, false, key);
-      nativeKeyEvent(sessionId, 0, false, modifier);
-      return;
-    }
-    nativeKeyEvent(sessionId, modifier, true, 0);
-    nativeKeyEvent(sessionId, key, true, 0);
-    nativeKeyEvent(sessionId, key, false, 0);
-    nativeKeyEvent(sessionId, modifier, false, 0);
+    const send = (keysym: number, pressed: boolean, keycode: number) =>
+      nativeKeyEvent(sessionId, keysym, pressed, keycode);
+    const v = characterKey('v');
+    sendRemoteKey(protocol, send, MODIFIER_KEYS.ctrl, true);
+    sendRemoteKey(protocol, send, v, true);
+    sendRemoteKey(protocol, send, v, false);
+    sendRemoteKey(protocol, send, MODIFIER_KEYS.ctrl, false);
   }, [protocol, sessionId]);
   /**
    * 마지막 좌클릭의 화면 좌표·시각과 그때 보낸 원격 좌표.

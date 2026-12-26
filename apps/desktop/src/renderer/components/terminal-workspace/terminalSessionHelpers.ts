@@ -111,21 +111,6 @@ export function describeAwsTransport(
 export const SESSION_SHARE_CHAT_TOAST_LIMIT = 3;
 export const SESSION_SHARE_CHAT_TOAST_TTL_MS = 8000;
 
-export function shouldOpenTerminalSearch(input: {
-  active: boolean;
-  visible: boolean;
-  key: string;
-  ctrlKey: boolean;
-  metaKey: boolean;
-}): boolean {
-  return (
-    input.active &&
-    input.visible &&
-    (input.metaKey || input.ctrlKey) &&
-    input.key.toLowerCase() === 'f'
-  );
-}
-
 export function didTerminalSessionJustConnect(
   previousStatus: TerminalTab['status'] | null | undefined,
   nextStatus: TerminalTab['status'] | null | undefined,

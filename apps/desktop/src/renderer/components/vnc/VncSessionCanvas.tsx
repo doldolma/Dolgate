@@ -1,22 +1,31 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { VncConnectedPayload, VncInputEvent, VncSessionEvent } from '@shared';
 
+import { isMac } from '../../lib/app-shortcut';
 import { cn } from '../../lib/cn';
 import { rdpKeyboardCaptureAttributes } from '../../lib/rdp-keyboard-focus';
+import { RemoteKeyboard, staysOnThisComputer } from '../../lib/remote-keyboard';
 import { createWheelAccumulator, takeWheelNotches } from '../../lib/wheel';
 import {
   clearVncCapabilities,
   setVncCapabilities,
 } from '../../lib/vnc-capability-registry';
 import { subscribeVncEvents, sendVncInput } from '../../services/desktop/vnc';
-import { scancodeFor } from '../rdp/scancodes';
 import { useRdpKeyboardCapture } from '../rdp/useRdpKeyboardCapture';
-import { keysymFromEvent, keysymsFromComposedText } from './keysym';
+import { useRemoteScreenFocus } from '../rdp/useRemoteScreenFocus';
 import { useVncCanvas } from './useVncCanvas';
 import { useVncAutoResize } from './useVncAutoResize';
 import { useVncClipboard } from './useVncClipboard';
 import { useVncCursor } from './useVncCursor';
+import { useVncTextInput } from './useVncTextInput';
+import {
+  BACKSPACE,
+  LEFT_CONTROL,
+  vncKeyFor,
+  vncKeyForCharacter,
+  type VncKey,
+} from './vnc-key';
 
 interface VncSessionCanvasProps {
   sessionId: string;
@@ -25,14 +34,19 @@ interface VncSessionCanvasProps {
    * 스크롤백을 유지하는 방식과 같다) 프레임은 계속 들어온다.
    */
   visible?: boolean;
+  /** 지금 보고 있는 화면인지. 그렇게 되는 순간 포커스를 가져온다. 나눈 화면이면 그중 하나만 참이다. */
+  active?: boolean;
   /** 이미 붙은 세션에 뒤늦게 붙는 경우를 위해 외부에서 받을 수 있게 둔다. */
   connected?: VncConnectedPayload | null;
   /** 화면만 보고 입력은 보내지 않는다. 운영 중인 콘솔을 실수로 클릭하는 것을 막는 용도다. */
   viewOnly?: boolean;
 }
 
-/** 조합 키(Shift·Ctrl·Alt·Cmd)의 keysym. */
-const MODIFIER_KEYSYMS = [0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe9, 0xfe03, 0xffeb, 0xffec];
+/** 눌렀다 뗀다. */
+const tap = (key: VncKey): VncInputEvent[] => [
+  { ...key, pressed: true },
+  { ...key, pressed: false },
+];
 
 /** 원격 데스크톱 좌표로 환산한다. 캔버스는 비율을 유지한 채 축소돼 있을 수 있다. */
 function toDesktopPoint(
@@ -56,6 +70,7 @@ function toDesktopPoint(
 export function VncSessionCanvas({
   sessionId,
   visible = true,
+  active = true,
   connected,
   viewOnly = false,
 }: VncSessionCanvasProps) {
@@ -149,6 +164,7 @@ export function VncSessionCanvas({
   // 원격이 키를 받는 동안에는 우리 앱 단축키(Ctrl+W·Ctrl+Tab 등)를 비켜 준다(RDP 와 같은 규칙). 안 그러면 원격 창이 아니라
   // 이 탭이 닫힌다. 보기 전용이거나 끊긴 화면에서는 원격이 받지 않으므로 단축키를 그대로 둔다.
   const keyboardCapture = useRdpKeyboardCapture(inputEnabled);
+  useRemoteScreenFocus(canvasRef, active && visible, Boolean(desktop) && !error);
 
   const send = (events: VncInputEvent[]) => {
     if (!inputEnabledRef.current || events.length === 0) {
@@ -156,6 +172,69 @@ export function VncSessionCanvas({
     }
     sendVncInput(sessionId, events);
   };
+
+  // 원격에 눌러 둔 키와 버튼. 화면을 떠날 때 이것만 뗀다.
+  const keyboardRef = useRef(new RemoteKeyboard<VncKey>(LEFT_CONTROL));
+  const pressedButtonsRef = useRef(new Set<number>());
+  // 마지막으로 보낸 포인터 자리. 포인터를 잃으면 여기서 버튼을 뗀다.
+  const pointerRef = useRef({ x: 0, y: 0 });
+  // 맥에서 원격에 마지막으로 알린 CapsLock. 붙을 때는 꺼진 것으로 본다.
+  const capsLockRef = useRef(false);
+  // 조합하던 중에 누른 단축키(아래 onKeyDown).
+  const composingPressRef = useRef<KeyboardEvent | null>(null);
+
+  const { setTextInput } = useVncTextInput(canvasRef, inputEnabled, (deleted, inserted) => {
+    send([
+      ...Array.from({ length: deleted }, () => tap(BACKSPACE)).flat(),
+      ...[...inserted].flatMap((character) => {
+        const key = vncKeyForCharacter(character);
+        return key ? tap(key) : [];
+      }),
+    ]);
+  });
+
+  /** 맥의 CapsLock 은 켤 때 눌림만, 끌 때 뗌만 온다. 켜고 끈 것이 바뀌었을 때마다 원격에서 한 번 눌렀다 뗀다. */
+  const sendCapsLock = (event: React.KeyboardEvent, key: VncKey) => {
+    const on = event.getModifierState('CapsLock');
+    if (on !== capsLockRef.current) {
+      capsLockRef.current = on;
+      send(tap(key));
+    }
+  };
+
+  const releaseButtons = useCallback(() => {
+    const buttons = [...pressedButtonsRef.current];
+    pressedButtonsRef.current.clear();
+    if (buttons.length > 0) {
+      sendVncInput(
+        sessionId,
+        buttons.map((button) => ({
+          kind: 'mouseButton',
+          button,
+          pressed: false,
+          ...pointerRef.current,
+        })),
+      );
+    }
+  }, [sessionId]);
+
+  const releaseAll = useCallback(() => {
+    releaseButtons();
+    const keys = keyboardRef.current.releaseAll();
+    if (keys.length > 0) {
+      sendVncInput(sessionId, keys);
+    }
+    setTextInput(true);
+  }, [releaseButtons, sessionId, setTextInput]);
+
+  // 끊기거나 숨을 때 누른 것을 남기지 않는다.
+  useEffect(() => {
+    if (!inputEnabled) {
+      return;
+    }
+    capsLockRef.current = false;
+    return releaseAll;
+  }, [inputEnabled, releaseAll]);
 
   // 소수 노치를 모아 둔다. RFB 의 휠은 버튼 누름이라 "몇 칸" 만 의미가 있고, 브라우저가 주는
   // deltaY 는 소수다 — 그대로 보내면 코어가 정수를 기대하다 **묶음 전체를 버린다**(실제로 스크롤이
@@ -213,43 +292,38 @@ export function VncSessionCanvas({
         onMouseMove={(event) => {
           const point = pointerFrom(event);
           if (point) {
-            send([{ kind: 'mouseMove', x: point.x, y: point.y }]);
+            pointerRef.current = point;
+            send([{ kind: 'mouseMove', ...point }]);
+          }
+        }}
+        onPointerDown={(event) => {
+          // 누르고 있는 동안 포인터를 잡는다. 안 잡으면 끌다가 화면 밖으로 나가는 순간 끊긴다.
+          try {
+            event.currentTarget.setPointerCapture(event.pointerId);
+          } catch {
+            // 못 잡아도 클릭은 된다.
           }
         }}
         onMouseDown={(event) => {
           // 캔버스가 포커스를 받아야 키 이벤트가 온다.
           event.currentTarget.focus();
           const point = pointerFrom(event);
-          if (point) {
-            send([
-              { kind: 'mouseButton', button: event.button, pressed: true, x: point.x, y: point.y },
-            ]);
+          if (point && inputEnabled) {
+            pointerRef.current = point;
+            pressedButtonsRef.current.add(event.button);
+            send([{ kind: 'mouseButton', button: event.button, pressed: true, ...point }]);
           }
         }}
         onMouseUp={(event) => {
           const point = pointerFrom(event);
           if (point) {
-            send([
-              { kind: 'mouseButton', button: event.button, pressed: false, x: point.x, y: point.y },
-            ]);
+            pressedButtonsRef.current.delete(event.button);
+            send([{ kind: 'mouseButton', button: event.button, pressed: false, ...point }]);
           }
         }}
-        onMouseLeave={(event) => {
-          // 눌린 버튼을 남겨 두면 원격이 계속 드래그 중으로 본다. 세 버튼을 모두 떼어 준다.
-          const point = pointerFrom(event);
-          if (!point) {
-            return;
-          }
-          send(
-            [0, 1, 2].map((button) => ({
-              kind: 'mouseButton' as const,
-              button,
-              pressed: false,
-              x: point.x,
-              y: point.y,
-            })),
-          );
-        }}
+        // 포인터를 잃으면 눌린 버튼을 떼어 준다. 남겨 두면 원격이 계속 드래그 중으로 본다.
+        onMouseLeave={releaseButtons}
+        onLostPointerCapture={releaseButtons}
         onContextMenu={(event) => {
           // 오른쪽 클릭은 원격으로 보낸다. 로컬 메뉴가 뜨면 원격 메뉴를 쓸 수 없다.
           event.preventDefault();
@@ -285,60 +359,56 @@ export function VncSessionCanvas({
           send(events);
         }}
         onKeyDown={(event) => {
-          const keysym = keysymFromEvent(event);
-          if (keysym === null) {
-            // IME 조합 중이거나 우리가 모르는 키다. 기본 동작만 막지 않는다.
+          if (!inputEnabled || staysOnThisComputer(event)) {
+            return;
+          }
+          const key = vncKeyFor(event.nativeEvent, keyboardRef.current.isHeld('AltRight'));
+          if (!key) {
+            // 입력기가 조합할 글자이거나 우리가 모르는 키다. 기본 동작을 막지 않는다.
             return;
           }
           // 원격이 키를 받으므로 브라우저 기본 동작(탭 이동·검색 등)은 막는다.
           event.preventDefault();
-          // 스캔코드를 함께 싣는다. 쓸지 말지는 코어가 협상 결과로 판단한다 — 서버가 QEMU 확장
-          // 키를 쓰지 않으면 keysym 만 나간다. RDP 와 같은 표라 여기서 그대로 가져다 쓴다.
-          const key = { kind: 'key' as const, keysym, keycode: scancodeFor(event.code) ?? 0 };
-          const events: VncInputEvent[] = [{ ...key, pressed: true }];
-          // 맥은 Cmd 를 누르고 있는 동안 다른 키를 떼도 keyup 을 주지 않는다. 그대로 두면 원격은 그 키가 계속 눌린 줄
-          // 알아서, 다음에 칠 때 안 먹을 수 있다. 그래서 누르자마자 떼어 준다. 조합 키는 keyup 이 온다.
-          if (
-            document.documentElement.dataset.platform === 'darwin' &&
-            event.metaKey &&
-            !MODIFIER_KEYSYMS.includes(keysym)
-          ) {
-            events.push({ ...key, pressed: false });
+          // 맥은 조합하던 중에 누른 방향키·Enter·지우기를 두 번 준다. 입력기가 받은 것(229)과 뒤이은 진짜 키인데, 한 번 누른
+          // 것이라 시각이 같다. 둘 다 보내면 Ctrl+⌫ 가 두 단어를 지운다.
+          const composed = composingPressRef.current;
+          composingPressRef.current = event.keyCode === 229 ? event.nativeEvent : null;
+          if (composed?.code === event.code && composed.timeStamp === event.nativeEvent.timeStamp) {
+            return;
           }
-          send(events);
+          if (isMac() && event.code === 'CapsLock') {
+            sendCapsLock(event, key);
+            return;
+          }
+          if (isMac() && event.code === 'AltLeft') {
+            // Option+E 같은 키는 맥의 입력기가 악센트로 조합한다. 원격에서는 Alt+E 여야 하므로 누르고 있는 동안 입력기를 끈다.
+            setTextInput(false);
+          }
+          send(keyboardRef.current.press(event, key));
         }}
         onKeyUp={(event) => {
-          const keysym = keysymFromEvent(event);
-          if (keysym === null) {
+          if (!inputEnabled) {
             return;
           }
           event.preventDefault();
-          send([
-            { kind: 'key', keysym, pressed: false, keycode: scancodeFor(event.code) ?? 0 },
-          ]);
-        }}
-        onCompositionEnd={(event) => {
-          // 한글 등 조합 입력. 조합 중에는 아무것도 보내지 않고(keysym.ts), 완성된 글자만 여기서
-          // 눌렀다 떼어 보낸다 — 그러지 않으면 원격에 자모가 그대로 찍힌다.
-          const events: VncInputEvent[] = [];
-          for (const keysym of keysymsFromComposedText(event.data)) {
-            events.push({ kind: 'key', keysym, pressed: true });
-            events.push({ kind: 'key', keysym, pressed: false });
+          if (isMac() && event.code === 'CapsLock') {
+            const key = vncKeyFor(event.nativeEvent, false);
+            if (key) {
+              sendCapsLock(event, key);
+            }
+            return;
           }
-          send(events);
+          if (isMac() && event.code === 'AltLeft') {
+            setTextInput(true);
+          }
+          send(keyboardRef.current.release(event));
         }}
         onFocus={keyboardCapture.onFocus}
         onBlur={() => {
           keyboardCapture.onBlur();
-          // 포커스를 잃을 때 눌려 있던 조합 키를 떼어 준다. 안 그러면 원격이 Shift 를 계속 눌린
-          // 것으로 보고 그 뒤 입력이 전부 대문자가 된다.
-          send(
-            MODIFIER_KEYSYMS.map((keysym) => ({
-              kind: 'key' as const,
-              keysym,
-              pressed: false,
-            })),
-          );
+          // 눌려 있던 키를 떼어 준다. 안 그러면 원격이 Shift 를 계속 눌린 것으로 보고 그 뒤 입력이
+          // 전부 대문자가 된다.
+          releaseAll();
         }}
       />
     </div>

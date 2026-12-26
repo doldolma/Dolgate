@@ -131,7 +131,9 @@ export type RdpInputEvent =
   | { kind: 'wheel'; vertical: boolean; delta: number }
   // scancode 는 확장 키를 0xE000 비트로 표현한 u16.
   | { kind: 'key'; scancode: number; pressed: boolean }
-  | { kind: 'unicode'; character: string; pressed: boolean };
+  | { kind: 'unicode'; character: string; pressed: boolean }
+  /** 이 컴퓨터의 잠금 키 상태. 원격을 여기에 맞춘다. */
+  | { kind: 'locks'; caps: boolean; num: boolean; scroll: boolean };
 
 // 서버가 제시한 인증서. 사용자가 눈으로 대조할 수 있게 지문 외 식별 정보도 함께 준다.
 export interface RdpCertificateInfo {

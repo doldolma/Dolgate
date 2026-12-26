@@ -142,6 +142,10 @@ pub mod encoding {
     /// keysym 만으로는 표현할 수 없는 키가 있다 — 한/영·한자 키, 그리고 같은 keysym 에 여러 물리
     /// 키가 걸리는 경우다. 서버가 이 인코딩의 사각형을 보내오면 그때부터 스캔코드를 실어 보낸다.
     pub const QEMU_KEY_EVENT: i32 = -258;
+    /// 의사 인코딩. 마우스 옆 버튼(뒤로·앞으로)을 보낼 수 있다.
+    ///
+    /// 서버가 이 인코딩의 사각형을 보내오면 그때부터 옆 버튼을 실어 보낸다(`write_pointer_event`).
+    pub const EXTENDED_MOUSE_BUTTONS: i32 = -316;
     /// 의사 인코딩. UTF-8 클립보드(clipboard.rs).
     ///
     /// **이 선언이 협상의 시작이다.** 이것을 목록에 넣은 것을 본 서버만 caps 를 보내고, 그 caps 를
@@ -222,6 +226,7 @@ pub const CLIENT_ENCODINGS: &[i32] = &[
     encoding::RAW,
     encoding::CURSOR,
     encoding::QEMU_KEY_EVENT,
+    encoding::EXTENDED_MOUSE_BUTTONS,
     encoding::DESKTOP_SIZE,
     encoding::EXTENDED_DESKTOP_SIZE,
     encoding::FENCE,
@@ -545,9 +550,22 @@ pub fn write_framebuffer_update_request(
     stream.flush()
 }
 
+/// 우리 스캔코드를 QEMU 확장 키가 쓰는 번호로 옮긴다.
+///
+/// 확장 키(방향키·Home·오른쪽 Ctrl 등)를 우리는 RDP 처럼 `0xE0xx` 로 적는데, 이 메시지는 `xx | 0x80`
+/// 으로 적는다. 그대로 보내면 서버가 모르는 번호라 그 키가 통째로 안 먹는다(QEMU 콘솔·wayvnc).
+/// PrintScreen 만은 규격이 0x54 로 정해 두었다.
+fn qemu_keycode(scancode: u32) -> u32 {
+    match scancode {
+        0xE037 => 0x54,
+        0xE000..=0xE0FF => (scancode & 0x7F) | 0x80,
+        other => other,
+    }
+}
+
 /// QEMU 확장 키 이벤트. keysym 과 **스캔코드**를 함께 보낸다.
 ///
-/// 스캔코드는 PS/2 set 1(XT) 이다 — RDP 가 쓰는 것과 같은 체계라 렌더러의 표를 그대로 쓴다.
+/// 스캔코드는 PS/2 set 1(XT) 이다 — RDP 가 쓰는 것과 같은 표를 받아 이 메시지의 번호로 옮긴다.
 /// 서버는 스캔코드를 우선으로 보고, 0 이면 keysym 으로 되돌아간다.
 ///
 /// **서버가 이 확장의 사각형을 보낸 뒤에만 부른다.** 모르는 서버는 이 바이트부터 스트림 해석이
@@ -563,7 +581,7 @@ pub fn write_qemu_key_event(
     message[1] = 0; // 서브메시지 0 = 확장 키 이벤트
     message[2..4].copy_from_slice(&u16::from(pressed).to_be_bytes());
     message[4..8].copy_from_slice(&keysym.to_be_bytes());
-    message[8..12].copy_from_slice(&keycode.to_be_bytes());
+    message[8..12].copy_from_slice(&qemu_keycode(keycode).to_be_bytes());
     stream.write_all(&message)?;
     stream.flush()
 }
@@ -651,20 +669,33 @@ pub fn write_key_event(stream: &mut impl Write, keysym: u32, pressed: bool) -> i
     stream.flush()
 }
 
-/// 포인터 이벤트. 버튼은 비트마스크이고(1=왼쪽, 2=가운데, 4=오른쪽, 8/16=휠 위·아래),
-/// 휠은 눌렀다 떼는 것으로 표현한다.
+/// 포인터 이벤트. 버튼은 비트마스크이고(1=왼쪽, 2=가운데, 4=오른쪽, 8/16=휠 위·아래, 128=뒤로,
+/// 256=앞으로), 휠은 눌렀다 떼는 것으로 표현한다.
+///
+/// `extended` 는 서버가 옆 버튼을 받는다고 알려 왔는지다(`EXTENDED_MOUSE_BUTTONS`). 그때만 옆 버튼을
+/// 뒤에 한 바이트 덧붙여 보낸다 — 모르는 서버에 보내면 그 바이트부터 스트림 해석이 어긋난다.
 pub fn write_pointer_event(
     stream: &mut impl Write,
-    button_mask: u8,
+    buttons: u16,
     x: u16,
     y: u16,
+    extended: bool,
 ) -> io::Result<()> {
-    let mut message = [0_u8; 6];
+    let mut message = [0_u8; 7];
     message[0] = client_message::POINTER_EVENT;
-    message[1] = button_mask;
+    message[1] = (buttons & 0x7F) as u8;
     message[2..4].copy_from_slice(&x.to_be_bytes());
     message[4..6].copy_from_slice(&y.to_be_bytes());
-    stream.write_all(&message)?;
+    let side_buttons = (buttons >> 7) as u8;
+    let length = if extended && side_buttons != 0 {
+        // 첫 바이트의 맨 윗 비트가 "뒤에 한 바이트 더 있다" 는 표시다.
+        message[1] |= 0x80;
+        message[6] = side_buttons;
+        7
+    } else {
+        6
+    };
+    stream.write_all(&message[..length])?;
     stream.flush()
 }
 
@@ -941,7 +972,7 @@ mod tests {
         assert_eq!(pipe.output, vec![4, 1, 0, 0, 0, 0, 0xFF, 0x0D]);
 
         let mut pipe = Pipe::new(Vec::new());
-        write_pointer_event(&mut pipe, 0b0000_0001, 640, 480).unwrap();
+        write_pointer_event(&mut pipe, 0b0000_0001, 640, 480, false).unwrap();
         assert_eq!(pipe.output, vec![5, 1, 2, 128, 1, 224]);
 
         let mut pipe = Pipe::new(Vec::new());
@@ -999,6 +1030,7 @@ mod tests {
             (encoding::CONTINUOUS_UPDATES, "연속 갱신"),
             (encoding::EXTENDED_DESKTOP_SIZE, "확장 화면 크기"),
             (encoding::QEMU_KEY_EVENT, "QEMU 확장 키"),
+            (encoding::EXTENDED_MOUSE_BUTTONS, "마우스 옆 버튼"),
         ] {
             assert!(
                 CLIENT_ENCODINGS.contains(&value),
@@ -1054,6 +1086,39 @@ mod tests {
         let mut pipe = Pipe::new(Vec::new());
         write_qemu_key_event(&mut pipe, 0xFF0D, 0x1C, false).unwrap();
         assert_eq!(pipe.output[2..4], [0, 0], "떼는 이벤트는 down 이 0 이다");
+    }
+
+    // 우리 표의 확장 키는 0xE0xx 다. 그대로 보내면 QEMU 콘솔에서 방향키가 안 먹는다.
+    #[test]
+    fn encodes_extended_scancodes_the_way_the_qemu_message_expects() {
+        for (scancode, expected, name) in [
+            (0xE048, 0xC8, "위 화살표"),
+            (0xE01D, 0x9D, "오른쪽 Ctrl"),
+            (0xE053, 0xD3, "Delete"),
+            (0xE046, 0xC6, "Pause"),
+            (0xE037, 0x54, "PrintScreen"),
+            (0x0045, 0x45, "NumLock"),
+            (0x001E, 0x1E, "A"),
+        ] {
+            let mut pipe = Pipe::new(Vec::new());
+            write_qemu_key_event(&mut pipe, 0, scancode, true).unwrap();
+            assert_eq!(pipe.output[8..12], [0, 0, 0, expected], "{name}");
+        }
+    }
+
+    // 옆 버튼은 서버가 받는다고 알려 온 뒤에만 한 바이트 덧붙여 보낸다.
+    #[test]
+    fn adds_the_side_buttons_only_when_the_server_takes_them() {
+        let write = |buttons, extended| {
+            let mut pipe = Pipe::new(Vec::new());
+            write_pointer_event(&mut pipe, buttons, 0x0102, 0x0304, extended).unwrap();
+            pipe.output
+        };
+        assert_eq!(write(0b1, false), vec![5, 0b1, 1, 2, 3, 4]);
+        assert_eq!(write(0b1, true), vec![5, 0b1, 1, 2, 3, 4], "옆 버튼이 없으면 그대로다");
+        assert_eq!(write(1 << 7, true), vec![5, 0x80, 1, 2, 3, 4, 0b01], "뒤로");
+        assert_eq!(write(1 << 8 | 0b1, true), vec![5, 0x81, 1, 2, 3, 4, 0b10], "앞으로 + 왼쪽");
+        assert_eq!(write(1 << 7, false), vec![5, 0, 1, 2, 3, 4], "모르는 서버에는 안 보낸다");
     }
 
     #[test]

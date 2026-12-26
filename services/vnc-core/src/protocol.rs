@@ -113,7 +113,7 @@ pub enum InputEvent {
     MouseMove { x: u16, y: u16 },
     #[serde(rename_all = "camelCase")]
     MouseButton {
-        /// 0=왼쪽, 1=가운데, 2=오른쪽.
+        /// 0=왼쪽, 1=가운데, 2=오른쪽, 3=뒤로, 4=앞으로(브라우저의 번호와 같다).
         button: u8,
         pressed: bool,
         x: u16,

@@ -28,6 +28,7 @@ import {
   TERMINAL_PRIMARY_SHORTCUTS,
   TERMINAL_SECONDARY_SHORTCUTS,
 } from '../src/lib/terminal-input';
+import { terminalPasteSequence } from '../src/lib/terminal-gestures';
 import { AwsKeyModal } from '../src/components/AwsKeyModal';
 import { SessionScreen } from '../src/screens/SessionScreen';
 import { useMobileAppStore } from '../src/store/useMobileAppStore';
@@ -2907,6 +2908,68 @@ describe('SessionScreen', () => {
       )?.('pwd');
     });
 
+    expect(writeToSession).not.toHaveBeenCalled();
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  // 키보드의 "복사한 글" 로 여러 줄을 붙여넣으면 글은 사라지고 Enter 만 눌렸다. 친 것으로 보내면 줄마다 실행된다.
+  it('pastes several lines from the keyboard through xterm even while the keyboard is open', async () => {
+    setPlatformOs('android');
+    const writeToSession = jest.fn(async () => undefined);
+    act(() => {
+      useMobileAppStore.setState({ writeToSession });
+    });
+
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+      jest.runOnlyPendingTimers();
+    });
+    await act(async () => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '키보드 열기' })
+        .props.onPress();
+      jest.runOnlyPendingTimers();
+    });
+    const xtermSends = (data: string) =>
+      act(async () => {
+        (mockCapturedXtermProps?.onData as (data: string) => void)(data);
+      });
+    const clearToken = () =>
+      tree!.root.find(node => (node.type as unknown) === 'TerminalInputView')
+        .props.clearToken;
+    const clearTokenBefore = clearToken();
+    writeToSession.mockClear();
+    mockTerminalHandle!.write.mockClear();
+
+    await act(async () => {
+      tree!.root
+        .find(node => (node.type as unknown) === 'TerminalInputView')
+        .props.onTerminalInput({
+          nativeEvent: {
+            kind: 'text-delta',
+            deleteCount: 0,
+            insertText: 'one\ntwo',
+          },
+        });
+    });
+
+    expect(writeToSession).not.toHaveBeenCalled();
+    expect(clearToken()).toBe(clearTokenBefore + 1);
+    const written = mockTerminalHandle!.write.mock.calls.map(([bytes]) =>
+      Buffer.from(bytes).toString('utf8'),
+    );
+    expect(written).toContain(terminalPasteSequence('one\ntwo'));
+
+    // xterm 이 감싸서 돌려준 것은 키보드가 떠 있어도 나간다. 그다음 것은 다시 막는다.
+    const wrapped = '\u001b[200~one\rtwo\u001b[201~';
+    await xtermSends(wrapped);
+    expect(writeToSession).toHaveBeenLastCalledWith('session-1', wrapped);
+    writeToSession.mockClear();
+    await xtermSends('pwd');
     expect(writeToSession).not.toHaveBeenCalled();
 
     await act(async () => {

@@ -26,10 +26,13 @@ use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_cliprdr::{Cliprdr, CliprdrClient};
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_rdpsnd::client::Rdpsnd;
-use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_input::{
+    Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations, synchronize_event,
+};
 // `width()` / `height()` on a rectangle come from this trait, not from the struct.
 use ironrdp_pdu::Action;
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
+use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use sspi::network_client::reqwest_network_client::ReqwestNetworkClient;
 use tokio_rustls::rustls;
@@ -247,6 +250,9 @@ fn connect_and_pump(
         layout.declared.clone(),
     );
 
+    // 서버가 유니코드 키 입력을 받는지. 접속이 끝나면 정해진다.
+    let unicode_input = Arc::clone(&config.server_unicode_input);
+
     // 클립보드 백엔드는 세션마다 하나이고, 정적 채널이라 접속 시점에 붙어야 한다.
     // 소리가 오는지 펌프에서도 봐야 한다. 아무 로그도 없으면 서버가 안 보내는 것인지 우리가
     // 못 받는 것인지 가릴 수 없다.
@@ -361,6 +367,7 @@ fn connect_and_pump(
         output,
         stop,
         input,
+        &unicode_input,
         resize,
         layout_updates,
         refresh,
@@ -403,6 +410,7 @@ fn pump(
     output: &Output,
     stop: &AtomicBool,
     input: &Receiver<Vec<InputEvent>>,
+    unicode_input: &AtomicBool,
     resize: &Receiver<(u16, u16)>,
     layout_updates: &Receiver<Vec<crate::protocol::MonitorRequest>>,
     refresh: &Receiver<()>,
@@ -492,7 +500,14 @@ fn pump(
     let mut input_db = Database::new();
 
     while !stop.load(Ordering::Relaxed) {
-        if !flush_input(input, &mut input_db, &mut active_stage, &mut framed, image)? {
+        if !flush_input(
+            input,
+            &mut input_db,
+            unicode_input.load(Ordering::Relaxed),
+            &mut active_stage,
+            &mut framed,
+            image,
+        )? {
             // The sender is gone: the session is being torn down.
             return Ok(());
         }
@@ -829,6 +844,7 @@ fn flush_egfx(
 fn flush_input(
     input: &Receiver<Vec<InputEvent>>,
     db: &mut Database,
+    unicode_input: bool,
     active_stage: &mut ActiveStage,
     framed: &mut UpgradedFramed,
     image: &mut DecodedImage,
@@ -840,12 +856,7 @@ fn flush_input(
             Err(TryRecvError::Disconnected) => return Ok(false),
         };
 
-        let operations: Vec<Operation> = batch.into_iter().filter_map(to_operation).collect();
-        if operations.is_empty() {
-            continue;
-        }
-
-        let events = db.apply(operations);
+        let events = input_events(db, batch, unicode_input);
         if events.is_empty() {
             // The database swallowed everything (e.g. a key that was already down).
             continue;
@@ -1544,6 +1555,78 @@ fn read_by_hint_blocking(
     }
 }
 
+/// 조합 키(Ctrl·Shift·Alt·Win)의 스캔코드.
+const MODIFIER_SCANCODES: [u16; 8] = [
+    0x001D, 0xE01D, 0x002A, 0x0036, 0x0038, 0xE038, 0xE05B, 0xE05C,
+];
+
+/// 렌더러가 보낸 입력 묶음을 서버로 보낼 이벤트로 옮긴다.
+fn input_events(
+    db: &mut Database,
+    batch: Vec<InputEvent>,
+    unicode_input: bool,
+) -> Vec<FastPathInputEvent> {
+    let mut events = Vec::new();
+    for event in batch {
+        match event {
+            InputEvent::Locks { caps, num, scroll } => {
+                events.push(synchronize_event(scroll, num, caps, false));
+                // 서버는 이 신호를 받으면 눌린 키를 모두 뗀 것으로 본다. 아직 누르고 있는 조합 키는 다시 알린다.
+                for code in MODIFIER_SCANCODES {
+                    let scancode = Scancode::from_u16(code);
+                    if db.is_key_pressed(scancode) {
+                        let (extended, code) = scancode.as_u8();
+                        let flags = if extended {
+                            KeyboardFlags::EXTENDED
+                        } else {
+                            KeyboardFlags::empty()
+                        };
+                        events.push(FastPathInputEvent::KeyboardEvent(flags, code));
+                    }
+                }
+            }
+            // 유니코드를 못 받는 서버에는 그 글자를 내는 키로 보낸다. 자판에 없는 글자(한글 등)는 보낼 방법이 없다.
+            InputEvent::Unicode { character, pressed } if !unicode_input => {
+                let Some((code, shift)) = us_keystroke(character) else {
+                    continue;
+                };
+                let key = Scancode::from_u8(false, code);
+                let shift = shift.then_some(Scancode::from_u8(false, 0x2A));
+                let operations: Vec<Operation> = if pressed {
+                    shift.into_iter().chain([key]).map(Operation::KeyPressed).collect()
+                } else {
+                    [key].into_iter().chain(shift).map(Operation::KeyReleased).collect()
+                };
+                events.extend(db.apply(operations));
+            }
+            other => {
+                if let Some(operation) = to_operation(other) {
+                    events.extend(db.apply([operation]));
+                }
+            }
+        }
+    }
+    events
+}
+
+/// 미국 자판에서 그 글자를 내는 키와 Shift 여부.
+fn us_keystroke(character: char) -> Option<(u8, bool)> {
+    // (그냥, Shift, 첫 키의 스캔코드). 한 줄 안에서 스캔코드가 하나씩 늘어난다.
+    const ROWS: [(&str, &str, u8); 5] = [
+        ("1234567890-=", "!@#$%^&*()_+", 0x02),
+        ("qwertyuiop[]", "QWERTYUIOP{}", 0x10),
+        ("asdfghjkl;'`", "ASDFGHJKL:\"~", 0x1E),
+        ("\\zxcvbnm,./", "|ZXCVBNM<>?", 0x2B),
+        (" ", " ", 0x39),
+    ];
+    ROWS.iter().find_map(|(plain, shifted, first)| {
+        let find = |row: &str| (*first..).zip(row.chars()).find(|(_, c)| *c == character);
+        find(plain)
+            .map(|(code, _)| (code, false))
+            .or_else(|| find(shifted).map(|(code, _)| (code, true)))
+    })
+}
+
 fn to_operation(event: InputEvent) -> Option<Operation> {
     match event {
         InputEvent::MouseMove { x, y } => Some(Operation::MouseMove(MousePosition { x, y })),
@@ -1573,6 +1656,8 @@ fn to_operation(event: InputEvent) -> Option<Operation> {
         } else {
             Operation::UnicodeKeyReleased(character)
         }),
+        // 키나 버튼을 누르는 것이 아니라 상태를 맞추는 신호다(input_events 가 처리한다).
+        InputEvent::Locks { .. } => None,
     }
 }
 
@@ -1915,6 +2000,7 @@ fn build_config(
         monitors: if monitors.len() > 1 { monitors } else { Vec::new() },
         admin_session: payload.admin_session,
         enable_graphics_pipeline: allow_egfx,
+        server_unicode_input: Arc::new(AtomicBool::new(false)),
         // 32bit(기본)에서는 None 을 그대로 둔다. None 이어도 커넥터가 기본 코덱(RemoteFX 포함)을
         // 광고하는데, Some 으로 바꾸면 그 목록이 우리가 준 것으로 **대체**된다. classic bitmap
         // 강제는 재연결마다 서버 갱신이 최대 1초 가까이 멎는 결과가 나와 사용하지 않는다.
@@ -2457,6 +2543,115 @@ mod danger {
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
             self.supported.supported_schemes()
         }
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::{
+        input_events, us_keystroke, Database, FastPathInputEvent, InputEvent, KeyboardFlags,
+    };
+    use ironrdp_pdu::input::fast_path::SynchronizeFlags;
+
+    fn key(scancode: u16, pressed: bool) -> InputEvent {
+        InputEvent::Key { scancode, pressed }
+    }
+
+    const NUM_ON: InputEvent = InputEvent::Locks {
+        caps: false,
+        num: true,
+        scroll: false,
+    };
+
+    // 맞추지 않으면 원격의 NumLock 이 꺼진 채라 숫자패드가 화살표로 움직인다.
+    #[test]
+    fn matches_the_lock_keys_before_the_key_that_follows() {
+        let mut db = Database::new();
+        assert_eq!(
+            input_events(&mut db, vec![NUM_ON, key(0x47, true)], true),
+            vec![
+                FastPathInputEvent::SyncEvent(SynchronizeFlags::NUM_LOCK),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x47),
+            ]
+        );
+        assert_eq!(
+            input_events(
+                &mut db,
+                vec![InputEvent::Locks {
+                    caps: true,
+                    num: false,
+                    scroll: true
+                }],
+                true
+            ),
+            vec![FastPathInputEvent::SyncEvent(
+                SynchronizeFlags::CAPS_LOCK | SynchronizeFlags::SCROLL_LOCK
+            )]
+        );
+    }
+
+    // 서버는 맞추라는 신호를 받으면 눌린 키를 모두 뗀 것으로 본다.
+    #[test]
+    fn presses_the_modifiers_that_are_still_down_again() {
+        let mut db = Database::new();
+        input_events(&mut db, vec![key(0x2A, true), key(0xE01D, true), key(0x1E, true)], true);
+
+        assert_eq!(
+            input_events(&mut db, vec![NUM_ON], true),
+            vec![
+                FastPathInputEvent::SyncEvent(SynchronizeFlags::NUM_LOCK),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x1D),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2A),
+            ],
+            "글자 키(A)는 다시 누르지 않는다 — 한 글자가 더 들어간다"
+        );
+    }
+
+    // 폰은 글자를 유니코드로 보낸다. 유니코드를 못 받는 서버(옛 xrdp)에서는 영문이 통째로 사라진다.
+    #[test]
+    fn types_with_keys_when_the_server_takes_no_unicode() {
+        let press = |character| {
+            vec![
+                InputEvent::Unicode { character, pressed: true },
+                InputEvent::Unicode { character, pressed: false },
+            ]
+        };
+        let down = |code| FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), code);
+        let up = |code| FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, code);
+        let mut db = Database::new();
+
+        assert_eq!(input_events(&mut db, press('a'), false), vec![down(0x1E), up(0x1E)]);
+        assert_eq!(
+            input_events(&mut db, press('?'), false),
+            vec![down(0x2A), down(0x35), up(0x35), up(0x2A)]
+        );
+        assert_eq!(input_events(&mut db, press('한'), false), vec![]);
+        assert_eq!(
+            input_events(&mut db, press('a'), true),
+            vec![
+                FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0x61),
+                FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0x61),
+            ]
+        );
+    }
+
+    #[test]
+    fn knows_which_key_types_each_character() {
+        for (character, expected) in [
+            ('1', (0x02, false)),
+            ('+', (0x0D, true)),
+            ('p', (0x19, false)),
+            ('}', (0x1B, true)),
+            ('L', (0x26, true)),
+            ('`', (0x29, false)),
+            ('|', (0x2B, true)),
+            ('z', (0x2C, false)),
+            ('/', (0x35, false)),
+            (' ', (0x39, false)),
+        ] {
+            assert_eq!(us_keystroke(character), Some(expected), "{character:?}");
+        }
+        assert_eq!(us_keystroke('é'), None);
     }
 }
 
