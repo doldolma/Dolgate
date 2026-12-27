@@ -77,6 +77,21 @@ test.describe("desktop smoke", () => {
 
     await expect(portForwardingNav).toBeVisible();
     await expect(awsCard).toBeVisible();
+    // 내용은 타이틀바 바로 아래에서 시작한다. 타이틀바가 내용을 덮으면 원격 화면의 맨 위가 가려지고 눌리지 않는다.
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const bar = document
+            .querySelector('[data-testid="titlebar-tab-region"]')
+            .closest("header");
+          const content = document.querySelector("[data-rdp-viewport]");
+          return Math.round(
+            content.getBoundingClientRect().top -
+              bar.getBoundingClientRect().bottom,
+          );
+        }),
+      )
+      .toBe(0);
 
     // Hosts → Port Forwarding. 섹션 화면은 "Hosts" 뒤로가기 버튼 + 섹션 제목 헤딩으로 구성된다.
     await portForwardingNav.click();

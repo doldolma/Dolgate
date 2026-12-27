@@ -51,6 +51,7 @@ import { rttColor } from "../lib/rtt";
 import { activePortForwardsForHost } from "../lib/port-forward-status";
 import { RdpMonitorPicker } from "./rdp/RdpMonitorPicker";
 import { titleBarMode, useTitleBarAutoHide } from "./useTitleBarAutoHide";
+import { useTitleBarHeight } from "./useTitleBarHeight";
 import {
   getSessionConnectedAt,
   getSessionCwd,
@@ -1435,6 +1436,8 @@ export function AppTitleBar({
   const [showLeftTabStripFade, setShowLeftTabStripFade] = useState(false);
   const [showRightTabStripFade, setShowRightTabStripFade] = useState(false);
 
+  const headerRef = useRef<HTMLElement | null>(null);
+  useTitleBarHeight(headerRef);
   // 전체화면에서는 타이틀바를 감추고 상단 가장자리에서만 부른다.
   const titleBar = useTitleBarAutoHide(
     titleBarMode(windowState.isFullScreen, desktopPlatform),
@@ -2080,6 +2083,7 @@ export function AppTitleBar({
 
   return (
     <header
+      ref={headerRef}
       onPointerEnter={titleBar.onPointerEnter}
       onPointerLeave={titleBar.onPointerLeave}
       onDoubleClick={handleChromeDoubleClick}

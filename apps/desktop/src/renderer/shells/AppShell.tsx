@@ -356,7 +356,7 @@ export function AppShell({
         className={cn(
           "flex-none transition-[height] duration-150",
           titleBarMode(windowState.isFullScreen, desktopPlatform) === "visible"
-            ? "h-[calc(2.95rem/var(--app-zoom))]"
+            ? "h-[calc(var(--title-bar-height)/var(--app-zoom))]"
             : "h-0",
         )}
       />
