@@ -1120,7 +1120,7 @@ if (termiusHelperArgIndex >= 0) {
       app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
     }
     authService.registerProtocolClient();
-    const mcpContext = registerIpcHandlers(
+    const { ctx: mcpContext, screens } = registerIpcHandlers(
       hostRepository,
       groupRepository,
       settingsRepository,
@@ -1165,7 +1165,7 @@ if (termiusHelperArgIndex >= 0) {
       personalHistoryService,
     );
     registerNotificationsIpcHandlers(notificationService);
-    registerExternalMcp(mcpContext, { openWindow: () => createWindow() });
+    registerExternalMcp(mcpContext, { openWindow: () => createWindow() }, screens);
     await awsService.initializeManagedProfiles();
     refreshAwsHostProfileNames();
     const openNewWindow = () => {

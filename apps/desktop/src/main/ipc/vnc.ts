@@ -20,6 +20,7 @@ import {
   persistAttemptSecrets,
 } from "./connect-credentials";
 import { VncConnectError, type VncManager } from "../vnc-manager";
+import type { ScreenControl } from "../external-mcp/desktop/control";
 import type { MainIpcContext } from "./context";
 import { hostPresenceGuard } from "./host-presence";
 
@@ -29,6 +30,8 @@ import { hostPresenceGuard } from "./host-presence";
 export function registerVncIpcHandlers(
   ctx: MainIpcContext,
   vncManager: VncManager,
+  /** 에이전트와 화면을 나눠 쓰는 규칙. 창에서 온 것은 모두 이것을 거친다. */
+  control: ScreenControl,
 ): void {
   /**
    * 이 세션이 무엇을 거쳐 붙는지. 세션이 끝날 때 그 통로를 닫아야 하므로 기억해 둔다.
@@ -40,6 +43,9 @@ export function registerVncIpcHandlers(
     string,
     { kind: "tailnet" } | { kind: "ssh"; ruleId: string }
   >();
+  /** 통로를 여는 중인 세션과, 그사이 끊은 세션. 끊었으면 통로가 열려도 붙지 않는다 — 탭 없는 세션이 남는다. */
+  const opening = new Set<string>();
+  const abandoned = new Set<string>();
 
   /**
    * 경유가 필요하면 로컬 포워드를 열고 그 주소를 돌려준다. 직접 붙으면 null.
@@ -105,6 +111,8 @@ export function registerVncIpcHandlers(
     // (`store/utils/vnc.ts` 의 resolveVncTunnelSessionId). 형식을 바꾸면 그쪽도 같이 바꿔야 한다 —
     // 안 그러면 OTP 창이 다시 사라진다.
     const ruleId = `vnc:${sessionId}`;
+    // 여는 중에 끊으면 이것으로 멈춘다. 떠 있던 호스트 키·OTP 물음도 함께 걷힌다.
+    forwardBySession.set(sessionId, { kind: "ssh", ruleId });
     const runtime = await ctx.coreManager.startPortForward({
       ruleId,
       hostId: sshHost.id,
@@ -135,9 +143,7 @@ export function registerVncIpcHandlers(
       const needed = credentialsNeededAfterFailure(ctx, sshHost, error);
       throw needed ? new CredentialsNeededError(needed) : error;
     });
-    forwardBySession.set(sessionId, { kind: "ssh", ruleId });
-    // 코어는 SSH 인증을 마친 뒤에 '시작됨'을 알린다 — 이제 넣은 값을 제자리에(팀 호스트는 내 자격 증명). 통로를 먼저
-    // 적어 둔다 — 저장이 실패해도 그 통로는 닫을 수 있어야 한다.
+    // 코어는 SSH 인증을 마친 뒤에 '시작됨'을 알린다 — 이제 넣은 값을 제자리에(팀 호스트는 내 자격 증명).
     await persistAttemptSecrets(ctx, sshHost, auth, hopSecretsToPersist);
     // 통로가 열렸다. 이 다음의 실패는 원격 VNC 쪽이라는 뜻이고, 그 구분이 이 줄의 값이다.
     vncManager.reportProgress(
@@ -168,7 +174,14 @@ export function registerVncIpcHandlers(
 
   ipcMain.handle(
     ipcChannels.vnc.connect,
-    async (event, sessionId: string, hostId: string, attempt?: ConnectAttemptSecrets) => {
+    async (
+      event,
+      sessionId: string,
+      hostId: string,
+      attempt?: ConnectAttemptSecrets,
+      /** 에이전트가 부탁해 여는 탭이다. */
+      forAgent?: boolean,
+    ) => {
       const host = ctx.vaults.getHost(hostId);
       if (!host) {
         throw new Error("Host not found");
@@ -204,10 +217,13 @@ export function registerVncIpcHandlers(
 
       let forwarded: { host: string; port: number } | null = null;
       let connected: VncConnectedPayload;
+      if (forAgent) control.openedByAgent(sessionId);
+      opening.add(sessionId);
       try {
-        forwarded = await openForward(sessionId, host, attempt);
-        // 통로가 열리는 사이 빠졌을 수 있다 — 붙지 않는다(아래에서 연 통로를 닫는다).
+        forwarded = await openForward(sessionId, host, attempt).finally(() => opening.delete(sessionId));
+        // 통로가 열리는 사이 빠졌거나 탭을 닫았을 수 있다 — 붙지 않는다(아래에서 연 통로를 닫는다).
         ensureHostPresent();
+        if (abandoned.has(sessionId)) throw new Error("The connection was cancelled.");
         // 통로가 정해졌으니 이제 RFB 협상이다. 경유가 없으면 이것이 유일한 진행 보고다.
         vncManager.reportProgress(
           sessionId,
@@ -245,6 +261,8 @@ export function registerVncIpcHandlers(
       } catch (error) {
         // 접속이 실패하면 열어 둔 통로를 닫는다. 안 닫으면 실패한 시도마다 리스너가 남는다.
         closeForward(sessionId);
+        abandoned.delete(sessionId);
+        control.forget(sessionId);
         vncManager.unwatchSession(sessionId, event.sender.id);
         // 붙는 사이 호스트가 사라졌으면(팀에서 빠짐 — 팀 게이트웨이의 터널이 먼저 멈춘다) 터널이 남긴 취소 오류 대신 그 까닭으로
         // 끝낸다. 그대로 넘기면 탭에 '연결을 그만뒀습니다'가 보였다.
@@ -292,6 +310,7 @@ export function registerVncIpcHandlers(
   );
 
   ipcMain.handle(ipcChannels.vnc.disconnect, (_event, sessionId: string) => {
+    if (opening.has(sessionId)) abandoned.add(sessionId);
     vncManager.disconnect(sessionId);
     closeForward(sessionId);
   });
@@ -299,12 +318,13 @@ export function registerVncIpcHandlers(
   ipcMain.on(
     ipcChannels.vnc.input,
     (_event, sessionId: string, events: VncInputEvent[]) => {
-      vncManager.sendInput(sessionId, events);
+      vncManager.sendInput(sessionId, control.fromUser(sessionId, events));
     },
   );
 
   // 원격에서 복사된 텍스트를 로컬 클립보드에 넣는다. 클립보드는 메인 프로세스가 소유한다.
-  vncManager.onRemoteClipboardText = (text) => {
+  vncManager.onRemoteClipboardText = (text, sessionId) => {
+    if (!control.isUsers(sessionId)) return;
     // 같은 값을 다시 쓰면 우리가 포커스 때 그것을 또 원격으로 올려 한 바퀴 돈다.
     // Electron 44 부터 클립보드 읽기·쓰기는 Promise 다 — await 가 빠지면 비교가 늘 참이 된다.
     void (async () => {
@@ -321,22 +341,26 @@ export function registerVncIpcHandlers(
   // 붙여넣는 순간에 읽을 수는 없다 — 키를 원격으로 보내려면 keydown 에서 preventDefault 를 해야
   // 하고 그러면 브라우저가 paste 이벤트를 만들지 않는다(RDP 와 같은 제약, useRdpClipboard 참고).
   ipcMain.on(ipcChannels.vnc.syncClipboard, (_event, sessionId: string) => {
-    void clipboard
-      .readText()
-      .then((text) => {
-        if (text) {
-          vncManager.sendClipboardText(sessionId, text);
-        }
-      })
-      .catch((error: unknown) => {
-        console.warn("[vnc] failed to read local clipboard text", error);
-      });
+    control.fromWindow(sessionId, "clipboard", () => {
+      void clipboard
+        .readText()
+        .then((text) => {
+          if (text) {
+            vncManager.sendClipboardText(sessionId, text);
+          }
+        })
+        .catch((error: unknown) => {
+          console.warn("[vnc] failed to read local clipboard text", error);
+        });
+    });
   });
 
   ipcMain.on(
     ipcChannels.vnc.setDesktopSize,
     (_event, sessionId: string, width: number, height: number) => {
-      vncManager.requestDesktopSize(sessionId, width, height);
+      control.fromWindow(sessionId, "resize", () =>
+        vncManager.requestDesktopSize(sessionId, width, height),
+      );
     },
   );
 

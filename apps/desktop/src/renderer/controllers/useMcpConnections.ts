@@ -16,6 +16,7 @@ export function useMcpConnections() {
       open: (request) => void appStore.getState().openMcpConnection(request),
       cancel: (requestId) =>
         void appStore.getState().cancelMcpConnection(requestId),
+      screenChanged: (change) => appStore.getState().changeAgentScreen(change),
     });
     // 메인이 켜 달라는 포트포워딩. 사람이 시작을 누른 것과 같은 동작이라 비밀번호·사용자 이름 등을 이 창에서 묻는다.
     // 켜졌는지는 메인이 규칙 상태로 본다 — 여기서는 켜지 못한 이유만 알린다.

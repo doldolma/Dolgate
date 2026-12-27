@@ -4,6 +4,7 @@ import {
   app,
   BrowserWindow,
   ipcMain,
+  nativeImage,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
   type WebContents,
@@ -18,6 +19,7 @@ import {
 } from "@shared";
 import {
   mcpConfigText,
+  type McpAgentScreenChange,
   type McpConnectConfirm,
   type McpConnectionEnded,
   type McpConnectionRequest,
@@ -30,6 +32,7 @@ import { t } from "../i18n";
 import type { MainIpcContext } from "./context";
 import { handleSave } from "./handle-save";
 import { DesktopBackend, type McpWindows } from "../external-mcp/backend";
+import type { RemoteScreens } from "../external-mcp/desktop/control";
 import { McpRequestWindow } from "../external-mcp/request-window";
 import { createMcpService } from "../external-mcp/service";
 import {
@@ -62,6 +65,7 @@ export interface McpWindowOpener {
 export function registerExternalMcp(
   mcpContext: MainIpcContext,
   windows: McpWindowOpener = {},
+  screens?: RemoteScreens,
 ) {
   const bridgeName =
     process.platform === "win32" ? "dolgate-mcp.exe" : "dolgate-mcp";
@@ -150,6 +154,7 @@ export function registerExternalMcp(
       if (contents && !contents.isDestroyed())
         contents.send(ipcChannels.settings.mcpCancelConnection, requestId);
     },
+    closeDesktop: (sessionId, hostId) => tellScreen({ type: "close", sessionId, hostId }),
     startPortForward(ruleId) {
       // 앞에 있던 작업 창에 맡긴다 — 그 창이 비밀번호 등을 묻는다. 창이 없으면 맡길 수 없다.
       const w = target();
@@ -218,8 +223,21 @@ export function registerExternalMcp(
     },
   };
 
+  /** 에이전트가 연 원격 화면 탭에 생긴 일. 어느 창의 탭인지는 창이 안다. */
+  function tellScreen(change: McpAgentScreenChange) {
+    for (const w of appWindows()) w.webContents.send(ipcChannels.settings.mcpAgentScreen, change);
+  }
+  if (screens) screens.control.onTaken = (sessionId) => tellScreen({ type: "taken", sessionId });
+
   // macOS·Linux 는 소켓 파일, Windows 는 named pipe 로 브리지와 이야기한다(external-mcp/service.ts).
-  const backend = new DesktopBackend(mcpContext, mcpWindows);
+  const backend = new DesktopBackend(
+    mcpContext,
+    mcpWindows,
+    screens && {
+      ...screens,
+      toJpeg: (png) => nativeImage.createFromBuffer(Buffer.from(png)).toJPEG(85),
+    },
+  );
   const externalMcp = createMcpService(
     app.getPath("userData"),
     bridgeBinary,
@@ -290,8 +308,11 @@ export function registerExternalMcp(
       if (!w.isDestroyed()) w.webContents.send(ipcChannels.settings.mcpChanged);
   }
   externalMcp.listeners.add(refresh);
-  // 호스트 권한이 바뀌면(이 기기·다른 기기) 화면이 다시 읽는다.
-  onMcpHostRulesChanged(refresh);
+  // 호스트 권한이 바뀌면(이 기기·다른 기기) 막힌 원격 화면에서 에이전트를 떼고, 화면이 다시 읽는다.
+  onMcpHostRulesChanged(() => {
+    backend.accessChanged();
+    refresh();
+  });
   const trusted = (event: IpcMainInvokeEvent | IpcMainEvent) =>
     event.senderFrame === event.sender.mainFrame &&
     !!BrowserWindow.fromWebContents(event.sender);

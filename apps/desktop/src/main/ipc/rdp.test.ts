@@ -79,6 +79,13 @@ vi.mock("electron", () => ({
 
 const { registerRdpIpcHandlers, createCertificatePromptBridge } = await import("./rdp");
 const { RdpConnectError } = await import("../rdp-manager");
+const { DesktopControl } = await import("../external-mcp/desktop/control");
+
+/** 에이전트와 나눠 쓰는 규칙(진짜). 관리자의 알림은 이 시험에 없다. */
+const createControl = () => {
+  const silent = { subscribe: () => () => undefined, encode: () => [], send: vi.fn() };
+  return new DesktopControl({ rdp: silent, vnc: silent } as never);
+};
 
 const CERT: RdpCertificateInfo = {
   fingerprint: "AA:BB:CC",
@@ -178,17 +185,19 @@ function createHarness(
     sendInput: vi.fn(),
     requestResize: vi.fn(),
     sendClipboardText: vi.fn(),
-    onRemoteClipboardText: null as ((text: string) => void) | null,
+    onRemoteClipboardText: null as ((text: string, sessionId?: string) => void) | null,
   };
 
   const askCertificate = vi.fn(async () => true);
   const cancelCertificate = vi.fn();
+  const control = createControl();
 
-  registerRdpIpcHandlers(withVaults(ctx) as never, rdpManager as never, { askCertificate, cancelCertificate });
+  registerRdpIpcHandlers(withVaults(ctx) as never, rdpManager as never, { askCertificate, cancelCertificate, control });
 
   return {
     ctx,
     rdpManager,
+    control,
     askCertificate,
     cancelCertificate,
     handlers,
@@ -1111,6 +1120,7 @@ describe("registerRdpIpcHandlers monitor spread", () => {
     registerRdpIpcHandlers(withVaults(ctx) as never, rdpManager as never, {
       askCertificate: vi.fn(async () => true),
       cancelCertificate: vi.fn(),
+      control: createControl(),
     });
     const monitorWindows = monitorWindowsInstances.at(-1)!;
 
@@ -1188,6 +1198,12 @@ describe("registerRdpIpcHandlers clipboard", () => {
     harness.rdpManager.onRemoteClipboardText!("new");
 
     await vi.waitFor(() => expect(clipboardMock.writeText).toHaveBeenCalledWith("new"));
+  });
+
+  it("화면이 보낸 글을 원격 클립보드로 올린다", () => {
+    const { rdpManager } = createHarness(null);
+    listeners.get("rdp:clipboard")!({}, "sess-1", "글");
+    expect(rdpManager.sendClipboardText).toHaveBeenCalledWith("sess-1", "글");
   });
 
   it("포커스 때 로컬 클립보드를 원격으로 올리고, 비어 있으면 보내지 않는다", async () => {
@@ -1319,5 +1335,81 @@ describe("registerRdpIpcHandlers when the host leaves its vault while connecting
     await expect(pending).rejects.toThrow("Host not found");
     expect(harness.rdpManager.connect).not.toHaveBeenCalled();
     expect(harness.ctx.coreManager.closeTailnetForward).toHaveBeenCalledWith("sess-1");
+  });
+
+  it("does not dial, and closes the forward, when the tab closes while the forward opened", async () => {
+    const harness = createHarness("AA:BB:CC", null, { tailnetId: "net-a" });
+    const forward = deferred<string>();
+    harness.ctx.coreManager.openTailnetForward.mockReturnValue(forward.promise);
+    const pending = connect();
+    await vi.waitFor(() => expect(harness.ctx.coreManager.openTailnetForward).toHaveBeenCalled());
+
+    await handlers.get("rdp:disconnect")!({}, "sess-1");
+    forward.resolve("127.0.0.1:52341");
+    await expect(pending).rejects.toThrow("cancelled");
+    expect(harness.rdpManager.connect).not.toHaveBeenCalled();
+    expect(harness.ctx.coreManager.closeTailnetForward).toHaveBeenCalledWith("sess-1");
+
+    // 같은 번호로 다시 붙는 데에는 묻어나지 않는다.
+    harness.ctx.coreManager.openTailnetForward.mockResolvedValue("127.0.0.1:52342");
+    await connect();
+    expect(harness.rdpManager.connect).toHaveBeenCalledOnce();
+  });
+});
+
+describe("registerRdpIpcHandlers with an agent on the screen", () => {
+  const press = { kind: "mouseButton", button: 0, pressed: true };
+
+  it("opens one plain screen for an agent: no sound, microphone, camera, folders or extra monitors", async () => {
+    const h = createHarness(
+      "AA",
+      [
+        { id: 1, label: "Built-in", width: 3008, height: 1692 },
+        { id: 2, label: "LG", width: 1920, height: 1080 },
+      ],
+      { microphoneEnabled: true, cameraEnabled: true, useAllMonitors: true },
+      [{ path: "/Users/me/Documents", readOnly: false }],
+    );
+    mediaAccess.ask.mockClear();
+    await h.handlers.get("rdp:connect")!({ sender: { id: 1 } }, "sess-1", "rdp-1", { width: 1500, height: 900 }, undefined, true);
+    expect(h.rdpManager.connect).toHaveBeenCalledWith(
+      "sess-1",
+      expect.objectContaining({
+        monitors: [{ width: 1280, height: 800, primary: true }],
+        audio: false,
+        microphone: false,
+        camera: false,
+        drives: [],
+        clipboard: true,
+      }),
+      expect.anything(),
+    );
+    expect(mediaAccess.ask).not.toHaveBeenCalled();
+    expect(h.control.isAgentOwned("sess-1")).toBe(true);
+  });
+
+  it("forgets a session that did not connect", async () => {
+    const h = createHarness("AA");
+    h.rdpManager.connect.mockRejectedValueOnce(new RdpConnectError("refused", "refused" as never, true));
+    await h.handlers.get("rdp:connect")!({ sender: { id: 1 } }, "sess-1", "rdp-1", undefined, undefined, true);
+    expect(h.control.isAgentOwned("sess-1")).toBe(false);
+  });
+
+  it("holds back the window's size and clipboard, and drops the remote's, until the user acts", async () => {
+    const h = createHarness("AA");
+    clipboardMock.readText.mockReset().mockResolvedValue("local text");
+    clipboardMock.writeText.mockReset();
+    h.control.openedByAgent("sess-1");
+    listeners.get("rdp:resize")!({}, "sess-1", 900, 600);
+    listeners.get("rdp:sync-clipboard")!({}, "sess-1");
+    h.rdpManager.onRemoteClipboardText!("remote text", "sess-1");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.rdpManager.requestResize).not.toHaveBeenCalled();
+    expect(clipboardMock.readText).not.toHaveBeenCalled();
+
+    listeners.get("rdp:input")!({}, "sess-1", [press]);
+    await vi.waitFor(() => expect(h.rdpManager.sendClipboardText).toHaveBeenCalledWith("sess-1", "local text"));
+    expect(h.rdpManager.sendInput).toHaveBeenLastCalledWith("sess-1", [press]);
+    expect(h.rdpManager.requestResize).toHaveBeenCalledWith("sess-1", 900, 600);
   });
 });

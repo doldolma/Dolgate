@@ -50,6 +50,8 @@ pub struct TextClipboardBackend {
     /// The local clipboard text most recently handed to us, kept so a server-side paste request can
     /// be answered immediately — the protocol expects data on demand, not on announcement.
     local_text: Option<String>,
+    /// 서버가 클립보드 채널을 받아들였는가. 정책으로 막은 서버는 끝내 알리지 않는다.
+    ready: bool,
 }
 
 impl TextClipboardBackend {
@@ -59,6 +61,7 @@ impl TextClipboardBackend {
             output,
             outbound,
             local_text: None,
+            ready: false,
         }
     }
 }
@@ -104,6 +107,7 @@ impl CliprdrBackend for TextClipboardBackend {
     }
 
     fn on_ready(&mut self) {
+        self.ready = true;
         debug!(session_id = %self.session_id, "clipboard channel ready");
     }
 
@@ -204,6 +208,11 @@ impl CliprdrBackend for TextClipboardBackend {
 }
 
 impl TextClipboardBackend {
+    /// 원격이 우리 클립보드를 붙여넣을 수 있는가.
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
     /// Records bounded local clipboard text so a later paste on the remote can be answered.
     pub fn set_local_text(&mut self, text: String) -> bool {
         let Some(bytes) = encoded_utf16_len(&text) else {
@@ -289,6 +298,17 @@ mod tests {
     #[test]
     fn rejects_an_odd_length_payload_instead_of_guessing() {
         assert_eq!(decode_utf16_nul(&[b'a', 0, b'b']), None);
+    }
+
+    /// 정책으로 막은 서버는 알리지 않는다. 그런 곳에 붙여넣으면 원격에 남아 있던 다른 글이 들어간다.
+    #[test]
+    fn can_paste_only_after_the_server_opens_the_channel() {
+        let (outbound, _messages) = std::sync::mpsc::channel();
+        let output = Arc::new(Output::with_writer(std::io::sink()));
+        let mut backend = TextClipboardBackend::new("s".to_owned(), output, outbound);
+        assert!(!backend.is_ready());
+        backend.on_ready();
+        assert!(backend.is_ready());
     }
 
     #[test]

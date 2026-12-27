@@ -111,7 +111,7 @@ func TestDolgateThatTheUserClosedStaysClosed(t *testing.T) {
 	c.idle.Close() // Dolgate is gone
 	c.idle = nil
 	c.mu.Unlock()
-	r := c.request("get_operation", json.RawMessage(`{}`)).withNextStep()
+	r := c.request("get_operation", json.RawMessage(`{}`)).withNextStep(nextSteps)
 	if reasonOf(r) != "app_closed" || !strings.Contains(stringField(r.fields, "nextStep"), "Ask the user to open it") || d.launches.Load() != 0 {
 		t.Fatalf("reply %s, opened %d times", r.raw, d.launches.Load())
 	}
@@ -144,7 +144,7 @@ func TestDolgateThatDoesNotStart(t *testing.T) {
 func TestDolgateIsLeftClosed(t *testing.T) {
 	d, c := newClosed(t, ready)
 	c.launch = func() string { d.launches.Add(1); return "mcp_disabled" }
-	r := c.request("get_status", json.RawMessage(`{}`)).withNextStep()
+	r := c.request("get_status", json.RawMessage(`{}`)).withNextStep(nextSteps)
 	if reasonOf(r) != "mcp_disabled" || !strings.Contains(stringField(r.fields, "nextStep"), "turn on MCP") {
 		t.Errorf("reply %s", r.raw)
 	}

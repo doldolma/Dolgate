@@ -2017,6 +2017,8 @@ export interface DesktopApi {
       viewport?: { width: number; height: number },
       /** 요청 창에 넣은 값(rdpSecrets). 저장된 것보다 먼저 쓰고, 붙으면 제자리에 저장한다. */
       attempt?: ConnectAttemptSecrets,
+      /** 에이전트(MCP)를 위해 여는 화면이다. 화면 하나만 쓰고 소리·마이크·카메라·폴더를 잇지 않는다. */
+      forAgent?: boolean,
     ) => Promise<import("./rdp").RdpConnectedPayload | CredentialsNeededResult | ConnectFailureReportedResult>;
     disconnect: (sessionId: string) => Promise<void>;
     sendInput: (
@@ -2071,6 +2073,8 @@ export interface DesktopApi {
       sessionId: string,
       hostId: string,
       attempt?: ConnectAttemptSecrets,
+      /** 에이전트(MCP)를 위해 여는 화면이다. */
+      forAgent?: boolean,
     ) => Promise<import("./vnc").VncConnectedPayload | CredentialsNeededResult | ConnectFailureReportedResult>;
     disconnect: (sessionId: string) => Promise<void>;
     sendInput: (
@@ -2303,6 +2307,10 @@ export interface DesktopApi {
     onMcpConnectionsWaiting?: (fn: () => void) => () => void;
     /** 메인이 부탁한 연결을 그만둔다. */
     onMcpCancelConnection?: (fn: (requestId: string) => void) => () => void;
+    /** 에이전트가 연 원격 화면 탭에 생긴 일(에이전트가 끊었거나 사용자가 조작하기 시작했다). */
+    onMcpAgentScreen?: (
+      fn: (change: import('../common/external-mcp').McpAgentScreenChange) => void,
+    ) => () => void;
     /** 아직 아무 창도 가져가지 않은 연결 부탁을 가져간다. */
     mcpPendingConnections?: () => Promise<import('../common/external-mcp').McpConnectionRequest[]>;
     /** 연결 탭의 상태(사람을 기다리는 이유)를 알린다. */

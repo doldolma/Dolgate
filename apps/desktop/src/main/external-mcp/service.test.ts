@@ -1545,6 +1545,9 @@ describe("서비스", () => {
       prompt: () => undefined,
       waiting,
       close: (key: string) => links.delete(key),
+      closeAll: () => links.clear(),
+      connections: () => [...links].filter(([, link]) => link.id).map(([stamp]) => stamp),
+      conversationEnded: vi.fn(),
       sweep: () => undefined,
       account: () => "https://sync.example.test",
       hosts: () => ({ items: [], nextCursor: null }),
@@ -1562,15 +1565,16 @@ describe("서비스", () => {
       run,
       audit: () => undefined,
     } as unknown as DesktopBackend;
+    let auth: unknown = { status: "local-only" };
     service = createMcpService(
       dir,
       bin,
       false,
-      () => ({ status: "local-only" }) as never,
+      () => auth as never,
       dir,
       backend,
     );
-    return { service, links, backend };
+    return { service, links, backend, setAuth: (next: unknown) => (auth = next) };
   }
   // 브리지처럼 한 연결로 여러 요청을 보낸다. extra 는 요청마다 덧붙일 값(Linux 브리지의 ppid 등)이다.
   async function connect(
@@ -1766,7 +1770,7 @@ describe("서비스", () => {
     const bridge = () =>
       spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"]);
     const bridges = [bridge(), bridge()];
-    const { service } = start({
+    const { service, backend } = start({
       enabled: true,
       agents: [
         {
@@ -1782,17 +1786,19 @@ describe("서비스", () => {
     try {
       expect(service.summary().agents).toBe(0);
       for (const bridge of bridges) {
-        peerScript({ team: "2DC432GLL2", id: "codex", pid: bridge.pid });
+        peerScript({ team: "2DC432GLL2", id: "codex", productPath: true, pid: bridge.pid });
         const client = await connect(service.socketPath);
         clients.push(client);
-        await client.send("get_status", {});
+        await client.send("list_hosts", {});
       }
       expect(service.summary().agents).toBe(1);
       expect(changed).toHaveBeenCalled();
-      // 창 하나를 닫아도 그 프로그램은 아직 붙어 있다.
+      // 창 하나를 닫아도 그 프로그램은 아직 붙어 있다. 닫힌 창의 대화만 끝난 것으로 알린다(보던 원격 화면을 놓는다).
+      expect(backend.conversationEnded).not.toHaveBeenCalled();
       bridges[0].kill();
       await once(bridges[0], "exit");
       expect(service.summary().agents).toBe(1);
+      expect(backend.conversationEnded).toHaveBeenCalledOnce();
       changed.mockClear();
       bridges[1].kill();
       await once(bridges[1], "exit");
@@ -1800,6 +1806,8 @@ describe("서비스", () => {
         timeout: 5000,
       });
       expect(service.summary().agents).toBe(0);
+      const ended = vi.mocked(backend.conversationEnded).mock.calls.flat();
+      expect(new Set(ended).size).toBe(2);
       // MCP 가 꺼져 있으면 0 이다.
       peerScript({ team: "2DC432GLL2", id: "codex", productPath: true });
       await clients[0].send("get_status", {}).catch(() => undefined);
@@ -1914,6 +1922,25 @@ describe("서비스", () => {
     }
   });
 
+  it("볼트를 잠그거나 MCP 를 끄거나 앱을 닫으면 에이전트의 연결을 모두 닫는다", async () => {
+    const { service, links, setAuth } = start({ enabled: true, agents: [] });
+    const connect = () => links.set("stamp-a", { id: "session-1" });
+    connect();
+    service.settings({ type: "read" });
+    expect(links.size).toBe(1);
+    setAuth({ status: "authenticated", vault: { status: "locked" } });
+    service.settings({ type: "read" });
+    expect(links.size).toBe(0);
+    setAuth({ status: "local-only" });
+    connect();
+    service.settings({ type: "enable", enabled: false });
+    expect(links.size).toBe(0);
+    service.settings({ type: "enable", enabled: true });
+    connect();
+    service.close();
+    await vi.waitFor(() => expect(links.size).toBe(0));
+  });
+
   it("연결을 끊으면 실행 중인 명령만 멈추고 끝난 기록은 남긴다", async () => {
     peerScript({ team: "2DC432GLL2", id: "codex", productPath: true });
     let release!: () => void;
@@ -1927,6 +1954,7 @@ describe("서비스", () => {
       },
     );
     links.set("stamp-a", { id: "session-1" });
+    links.set("stamp-b", { id: "session-2" });
     const client = await connect(service.socketPath);
     try {
       await client.send("run_command", {
@@ -1934,6 +1962,7 @@ describe("서비스", () => {
         requestId: "r1",
         command: "echo 1",
       });
+      expect(service.jobs().map((row) => row.connected)).toEqual([true]);
       const live = client.send("run_command", {
         hostId: "a",
         requestId: "r2",
@@ -1943,16 +1972,19 @@ describe("서비스", () => {
         expect(service.summary().commands).toEqual({ "stamp-a": 1 }),
       );
       const rows = service.jobs({ type: "close", id: "stamp-a" });
-      expect(links.has("stamp-a")).toBe(false);
-      expect(rows.map((row) => [row.command, row.state])).toEqual([
-        ["echo 1", "succeeded"],
-        ["sleep 9", "cancelling"],
+      expect([...links.keys()]).toEqual(["stamp-b"]);
+      // 닫은 것은 답에서부터 끊긴 것으로 보인다.
+      expect(rows.map((row) => [row.command, row.state, row.connected])).toEqual([
+        ["echo 1", "succeeded", false],
+        ["sleep 9", "cancelling", false],
       ]);
       release();
       await live;
-      expect(
-        service.jobs({ type: "closeAll" }).map((row) => row.command),
-      ).toEqual(["echo 1", "sleep 9"]);
+      links.set("stamp-a", { id: "session-3" });
+      expect(service.jobs().map((row) => row.connected)).toEqual([true, true]);
+      const all = service.jobs({ type: "closeAll" });
+      expect(links.size).toBe(0);
+      expect(all.map((row) => [row.command, row.connected])).toEqual([["echo 1", false], ["sleep 9", false]]);
       // 지우기는 "종료 기록 정리" 가 한다.
       expect(service.jobs({ type: "clearFinished" })).toEqual([]);
     } finally {
@@ -1961,8 +1993,9 @@ describe("서비스", () => {
   });
 
   it("앱을 다시 켜기 전의 기록(로그)도 오래된 것부터 앞에 보이고, 정리하면 숨는다(로그에는 남는다)", () => {
-    const { service: started, backend } = start({ enabled: true, agents: [] });
+    const { service: started, backend, links } = start({ enabled: true, agents: [] });
     service = started;
+    links.set("stamp-a", { id: "session-1" });
     const entries = [
       {
         operationId: "old-2",
@@ -2012,7 +2045,8 @@ describe("서비스", () => {
       ["old-1", "unknown", "interrupted", true],
       ["old-2", "succeeded", undefined, true],
     ]);
-    expect(rows[0]).toMatchObject({ name: "run_command", host: "stamp-a", label: "host-a", command: "uptime", done: true });
+    expect(rows[0]).toMatchObject({ name: "run_command", host: "stamp-a", label: "host-a", command: "uptime", done: true, connected: true });
+    expect(rows[1].connected).toBe(false);
     expect(rows[0].stdout).toBeUndefined();
     expect(rows[1]).toMatchObject({
       name: "snippet_save",
@@ -2053,15 +2087,20 @@ describe("서비스", () => {
     const printed = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const lines = () => printed.mock.calls.map((call) => call.join(" ")).filter((line) => line.startsWith("[mcp]"));
     const talk = async () => {
-      const { service } = start({ enabled: true, agents: [] }, async () => ({
-        stdout: "secret-output\n",
-        stderr: "",
-        exitCode: 0,
-      }));
+      const { service } = start({ enabled: true, agents: [] }, async (j: Job) =>
+        j.name === "run_command"
+          ? { stdout: "secret-output\n", stderr: "", exitCode: 0 }
+          : { results: [{ type: "hotkey", ok: true, ms: 31, note: "secret-note" }, { type: "wait", ok: true, ms: 5 }] },
+      );
       const client = await connect(service.socketPath);
       try {
         await client.send("list_hosts", { search: "secret-search" });
         await client.send("run_command", { hostId: "secret-host", requestId: randomUUID(), command: "secret-command" });
+        await client.send("desktop_execute_actions", {
+          sessionId: "secret",
+          requestId: randomUUID(),
+          actions: [{ type: "type_text", text: "secret-text" }],
+        });
         await client.send("secret tool", { password: "secret-password" });
       } finally {
         client.close();
@@ -2081,6 +2120,9 @@ describe("서비스", () => {
       expect.stringMatching(/^\[mcp\] list_hosts identify=\d+ms handle=\d+ms reply=\d+$/),
       expect.stringMatching(
         /^\[mcp\] run_command handle=\d+ms state=succeeded operation=\d+ms waited=0ms reply=\d+$/,
+      ),
+      expect.stringMatching(
+        /^\[mcp\] desktop_execute_actions handle=\d+ms state=succeeded operation=\d+ms waited=0ms steps=hotkey:31,wait:5 reply=\d+$/,
       ),
       expect.stringMatching(/^\[mcp\] unknown handle=\d+ms reply=\d+$/),
     ]);

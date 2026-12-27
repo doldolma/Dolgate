@@ -18,6 +18,7 @@
 //! core that is terminal output; for the RDP/VNC cores it is pixel data or PCM.
 
 pub mod neterr;
+pub mod snapshot;
 
 use std::io::{self, Read, Write};
 

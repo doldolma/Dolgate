@@ -6,6 +6,7 @@ import { createAppStore } from "./createAppStore";
 import { createMockApi } from "./createAppStore.test-support";
 import {
   forgetMcpConnection,
+  mcpWaitingOf,
   syncMcpConnections,
 } from "./services/mcp-connections";
 import { asSessionTabId } from "./utils/workspaces";
@@ -27,7 +28,13 @@ beforeEach(() => {
     value: { settings },
   });
 });
+
+/** 이 시험이 끝나면 그 스토어는 더 보지 않는다. 앞 시험의 스토어가 늦게 바뀌면 지금 시험의 부탁이 '그만뒀음' 으로 지워진다. */
+const watching: Array<() => void> = [];
+const watch = (store: ReturnType<typeof createAppStore>) =>
+  watching.push(store.subscribe((state) => syncMcpConnections(state, store.setState)));
 afterEach(() => {
+  for (const stop of watching.splice(0)) stop();
   Reflect.deleteProperty(window, "dolssh");
 });
 
@@ -35,7 +42,7 @@ async function setup() {
   const api = createMockApi();
   const store = createAppStore(api);
   await store.getState().bootstrap();
-  store.subscribe((state) => syncMcpConnections(state, store.setState));
+  watch(store);
   const before = store.getState().activeWorkspaceTab;
   await store
     .getState()
@@ -113,11 +120,13 @@ describe("MCP connection tabs", () => {
       sessionId,
       payload: { message: "connection refused" },
     });
-    expect(settings.mcpConnectionEnded).toHaveBeenCalledWith({
-      requestId: "r1",
-      outcome: "failed",
-      message: "connection refused",
-    });
+    await vi.waitFor(() =>
+      expect(settings.mcpConnectionEnded).toHaveBeenCalledWith({
+        requestId: "r1",
+        outcome: "failed",
+        message: "connection refused",
+      }),
+    );
     const tab = store
       .getState()
       .tabs.find((item) => item.sessionId === sessionId);
@@ -130,7 +139,7 @@ describe("MCP connection tabs", () => {
     const api = createMockApi();
     const store = createAppStore(api);
     await store.getState().bootstrap();
-    store.subscribe((state) => syncMcpConnections(state, store.setState));
+    watch(store);
     await store.getState().connectHost("host-1", 120, 32);
     store.setState({ activeWorkspaceTab: "home" });
 
@@ -194,10 +203,11 @@ describe("MCP connection tabs", () => {
       payload: { message: "connection reset" },
     });
     // 실패 화면이 남은 사람의 탭이다. 닫으면 보던 곳으로 돌아간다.
-    expect(
-      store.getState().tabs.find((tab) => tab.sessionId === sessionId)
-        ?.mcpRequestId,
-    ).toBeUndefined();
+    await vi.waitFor(() =>
+      expect(
+        store.getState().tabs.find((tab) => tab.sessionId === sessionId),
+      ).toMatchObject({ status: "error", mcpRequestId: undefined }),
+    );
     await store.getState().disconnectTab(sessionId);
     store.getState().handleCoreEvent({
       type: "closed",
@@ -329,7 +339,7 @@ describe("MCP connection tabs", () => {
     const api = createMockApi();
     const store = createAppStore(api);
     await store.getState().bootstrap();
-    store.subscribe((state) => syncMcpConnections(state, store.setState));
+    watch(store);
     // 에이전트의 연결은 아직 붙는 중이다(사람이 OTP·비밀번호를 넣기 전).
     const connect = vi.mocked(api.ssh.connect);
     const answered = connect.getMockImplementation();
@@ -384,7 +394,7 @@ describe("MCP connection tabs", () => {
     const api = createMockApi();
     const store = createAppStore(api);
     await store.getState().bootstrap();
-    store.subscribe((state) => syncMcpConnections(state, store.setState));
+    watch(store);
     const host = store.getState().hosts.find((item) => item.id === "host-1")!;
     store.setState({
       hosts: store
@@ -455,5 +465,56 @@ describe("MCP connection tabs", () => {
     expect(store.getState().activeWorkspaceTab).toBe(asSessionTabId(first));
     resolve(store, first, "c1");
     expect(store.getState().activeWorkspaceTab).toBe("home");
+  });
+});
+
+// 이 이유가 에이전트에게 가고, 창을 앞으로 꺼낼지도 정한다.
+describe("why a connection waits for a person", () => {
+  const nothing = {
+    pendingCredentialRetry: null,
+    pendingHostKeyPrompt: null,
+    pendingInteractiveAuths: [],
+    pendingRdpCertificatePrompts: {},
+  };
+  const reason = (
+    asked: object,
+    stage = "connecting",
+    { blockingKind = "none", status = "connecting" } = {},
+  ) =>
+    mcpWaitingOf(
+      { ...nothing, ...asked } as never,
+      { sessionId: "s", status, connectionProgress: { stage, blockingKind, message: "" } } as never,
+    );
+
+  it("tells whose question it is", () => {
+    const auth = (source: string, sessionId: string) => ({ pendingInteractiveAuths: [{ source, sessionId }] });
+    expect(reason({ pendingCredentialRetry: { sessionId: "s" } })).toBe("credentials_required");
+    expect(reason({ pendingHostKeyPrompt: { sessionId: "s", endpointId: null } })).toBe("host_key");
+    expect(reason({ pendingRdpCertificatePrompts: { s: {} } })).toBe("certificate");
+    expect(reason(auth("ssh", "s"))).toBe("keyboard_interactive");
+    for (const others of [
+      { pendingCredentialRetry: { sessionId: "other" } },
+      { pendingHostKeyPrompt: { sessionId: "other", endpointId: null } },
+      { pendingRdpCertificatePrompts: { other: {} } },
+      auth("ssh", "other"),
+      auth("sftp", "s"),
+    ])
+      expect(reason(others)).toBeNull();
+  });
+
+  it.each([
+    ["awaiting-credentials", "none", "credentials_required"],
+    ["awaiting-host-trust", "none", "host_key"],
+    ["waiting-interactive-auth", "none", "keyboard_interactive"],
+    ["browser-login", "none", "aws_sso"],
+    ["tailnet-connecting", "browser", "tailnet_login"],
+    ["tailnet-connecting", "none", null],
+    ["checking-profile", "dialog", "user_input"],
+    ["connecting", "none", null],
+  ])("reads the stage %s (%s)", (stage, blockingKind, expected) => {
+    expect(reason({}, stage, { blockingKind })).toBe(expected);
+    expect(reason({}, stage, { blockingKind, status: "pending" })).toBe(expected);
+    // 끝난 연결에 남은 단계는 기다림이 아니다.
+    for (const status of ["connected", "error"]) expect(reason({}, stage, { blockingKind, status })).toBeNull();
   });
 });

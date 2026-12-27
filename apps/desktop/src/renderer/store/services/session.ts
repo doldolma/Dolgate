@@ -880,7 +880,8 @@ export function createSessionServices(deps: SliceDeps) {
     prepare: () => Promise<boolean>,
   ): Promise<boolean> => {
     try {
-      return await prepare();
+      // 기다리는 사이에 탭이 닫혔으면 붙지 않는다. 붙으면 탭 없는 세션이 남는다.
+      return (await prepare()) && get().tabs.some((tab) => tab.sessionId === sessionId);
     } catch (error) {
       markSessionError(set, sessionId, error instanceof Error ? error.message : String(error));
       const stableId = get().tabs.find((tab) => tab.sessionId === sessionId)?.stableId;
@@ -890,6 +891,39 @@ export function createSessionServices(deps: SliceDeps) {
       return false;
     }
   };
+
+  /** 원격 화면(RDP·VNC) 탭을 연다. MCP 가 부탁한 것이면 보던 화면을 바꾸지 않고 뒤에서 연다. */
+  const openRemoteScreenTab = (
+    set: StoreSetter,
+    get: StoreGetter,
+    { sessionId, host, paneKind, mcpRequestId }: {
+      sessionId: string;
+      host: HostRecord;
+      paneKind: "rdp" | "vnc";
+      mcpRequestId?: string;
+    },
+  ) => {
+    const tab: TerminalTab = {
+      ...createPendingSessionTab({
+        sessionId,
+        source: "host",
+        hostId: host.id,
+        title: buildSessionTitle(host.label, { source: "host", hostId: host.id }, get().tabs),
+        paneKind,
+        progress: resolveConnectingProgress(host),
+      }),
+      ...(mcpRequestId ? { mcpRequestId, openedByAgent: true } : {}),
+    };
+    set((state) => ({
+      tabs: [...state.tabs, tab],
+      tabStrip: [...state.tabStrip, { kind: "session" as const, sessionId }],
+      ...(mcpRequestId ? {} : activateSessionContextInState(state, sessionId)),
+    }));
+  };
+
+  /** 이 탭을 에이전트를 위해 여는가(다시 붙을 때도 같다). */
+  const isForAgent = (get: StoreGetter, sessionId: string) =>
+    get().tabs.some((tab) => tab.sessionId === sessionId && tab.openedByAgent);
 
   // RDP 는 터미널 세션 기계(재연결·tmux·홉·셸 통합)를 타지 않는다. 탭 하나를 만들고 코어에
   // 붙이는 게 전부라, startSessionConnectionFlow 에 분기를 흩뿌리는 대신 별도 경로로 둔다.
@@ -907,29 +941,11 @@ export function createSessionServices(deps: SliceDeps) {
     reuseSessionId?: string,
     /** 요청 창에 넣은 RDP 호스트 자신의 값(rdpSecrets). */
     attempt?: ConnectAttemptSecrets,
+    mcpRequestId?: string,
   ) => {
     const sessionId = reuseSessionId ?? createPendingSessionId();
     if (!reuseSessionId) {
-      const title = buildSessionTitle(
-        host.label,
-        { source: "host", hostId: host.id },
-        get().tabs,
-      );
-
-      const tab = createPendingSessionTab({
-        sessionId,
-        source: "host",
-        hostId: host.id,
-        title,
-        paneKind: "rdp",
-        progress: resolveConnectingProgress(host),
-      });
-
-      set((state) => ({
-        tabs: [...state.tabs, tab],
-        tabStrip: [...state.tabStrip, { kind: "session" as const, sessionId }],
-        ...activateSessionContextInState(state, sessionId),
-      }));
+      openRemoteScreenTab(set, get, { sessionId, host, paneKind: "rdp", mcpRequestId });
     }
 
     updateSessionProgress(
@@ -1006,7 +1022,9 @@ export function createSessionServices(deps: SliceDeps) {
     }
 
     try {
-      const connected = await api.rdp.connect(sessionId, host.id, rdpViewportSize(), attempt);
+      const connected = await (isForAgent(get, sessionId)
+        ? api.rdp.connect(sessionId, host.id, undefined, attempt, true)
+        : api.rdp.connect(sessionId, host.id, rdpViewportSize(), attempt));
       // 코어가 실패를 이미 알렸다 — 탭은 그 알림이 그렸다(까닭 문구·Retry, 또는 재연결 예약). 오류로 다시 그리면 Retry 가
       // 숨고 재연결 표시를 덮는다(VNC 와 같다).
       if ("failureReported" in connected) {
@@ -1094,29 +1112,11 @@ export function createSessionServices(deps: SliceDeps) {
     reuseSessionId?: string,
     /** 요청 창에 넣은 값 — SSH 터널 호스트(대상)와 그 점프의 것, VNC 호스트 자신의 것(vncSecrets). */
     attempt?: ConnectAttemptSecrets,
+    mcpRequestId?: string,
   ) => {
     const sessionId = reuseSessionId ?? createPendingSessionId();
     if (!reuseSessionId) {
-      const title = buildSessionTitle(
-        host.label,
-        { source: "host", hostId: host.id },
-        get().tabs,
-      );
-
-      const tab = createPendingSessionTab({
-        sessionId,
-        source: "host",
-        hostId: host.id,
-        title,
-        paneKind: "vnc",
-        progress: resolveConnectingProgress(host),
-      });
-
-      set((state) => ({
-        tabs: [...state.tabs, tab],
-        tabStrip: [...state.tabStrip, { kind: "session" as const, sessionId }],
-        ...activateSessionContextInState(state, sessionId),
-      }));
+      openRemoteScreenTab(set, get, { sessionId, host, paneKind: "vnc", mcpRequestId });
     }
 
     updateSessionProgress(
@@ -1157,7 +1157,9 @@ export function createSessionServices(deps: SliceDeps) {
     }
 
     try {
-      const connected = await api.vnc.connect(sessionId, host.id, attempt);
+      const connected = await (isForAgent(get, sessionId)
+        ? api.vnc.connect(sessionId, host.id, attempt, true)
+        : api.vnc.connect(sessionId, host.id, attempt));
       // 코어가 실패를 이미 알렸다 — 탭은 그 알림이 그렸다(까닭 문구·Retry, 또는 재연결 예약). 오류로 다시 그리면 Retry 가
       // 숨고 재연결 표시를 덮는다.
       if ("failureReported" in connected) {
@@ -1370,12 +1372,12 @@ export function createSessionServices(deps: SliceDeps) {
     }
 
     if (isRdpHostRecord(host)) {
-      await startRdpConnectionFlow(set, get, host);
+      await startRdpConnectionFlow(set, get, host, undefined, undefined, mcpRequestId);
       return;
     }
 
     if (isVncHostRecord(host)) {
-      await startVncConnectionFlow(set, get, host);
+      await startVncConnectionFlow(set, get, host, undefined, undefined, mcpRequestId);
       return;
     }
 

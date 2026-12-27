@@ -3966,9 +3966,11 @@ export interface TerminalTab {
   containerId?: string;
   /**
    * MCP 가 부탁해 연 연결이면 그 요청 번호. 연결 과정은 사람이 연 것과 같고, 보던 화면을 바꾸지 않고 뒤에서
-   * 연다. 사람의 입력이 필요하면 앞으로 꺼내고, 붙으면 MCP 가 가져가 탭을 가린다.
+   * 연다. 사람의 입력이 필요하면 앞으로 꺼내고, 붙으면 MCP 가 가져가 탭을 가린다(원격 화면은 탭을 남긴다).
    */
   mcpRequestId?: string;
+  /** 에이전트(MCP)를 위해 연 원격 화면. 다시 붙어도 이어진다 — 화면 크기와 이 컴퓨터를 잇는 것이 사람의 연결과 다르다. */
+  openedByAgent?: boolean;
   status: 'pending' | 'connecting' | 'connected' | 'disconnecting' | 'closed' | 'error';
   /**
    * 코어가 올려 보낸 **원문**. 화면에 쓸 때는 분류기를 지나게 한다

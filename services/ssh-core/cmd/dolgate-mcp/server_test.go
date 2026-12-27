@@ -133,7 +133,8 @@ func toolText(t *testing.T, message map[string]any) (map[string]any, bool) {
 func TestCatalog(t *testing.T) {
 	tools := testCatalog(t)
 	want := []string{"get_status", "list_hosts", "get_host", "run_command", "list_files", "upload_file", "download_file", "get_operation", "cancel_operation",
-		"list_port_forwards", "port_forward", "save_host", "delete_host", "list_credentials", "list_groups", "save_group", "delete_group", "save_notes", "list_snippets", "snippet"}
+		"list_port_forwards", "port_forward", "save_host", "delete_host", "list_credentials", "list_groups", "save_group", "delete_group", "save_notes", "list_snippets", "snippet",
+		"desktop_list_sessions", "desktop_connect", "desktop_get_info", "desktop_screenshot", "desktop_execute_actions", "desktop_wait", "desktop_disconnect"}
 	if !reflect.DeepEqual(tools.names, want) {
 		t.Fatalf("tools = %v", tools.names)
 	}
@@ -142,8 +143,22 @@ func TestCatalog(t *testing.T) {
 			t.Errorf("instructions lack %q", text)
 		}
 	}
+	// Some clients cut the instructions after 2,000 characters.
+	if n := utf8.RuneCountInString(tools.instructions); n > 2000 {
+		t.Errorf("instructions have %d characters", n)
+	}
 	if bytes.ContainsAny(tools.tools, "\n\r") {
 		t.Error("tools/list must stay on one line")
+	}
+	var definitions []json.RawMessage
+	if err := json.Unmarshal(tools.tools, &definitions); err != nil {
+		t.Fatal(err)
+	}
+	for i, definition := range definitions {
+		// Codex drops every description of a longer one.
+		if len(definition) > 5000 {
+			t.Errorf("%s: %d bytes", tools.names[i], len(definition))
+		}
 	}
 	var list []struct {
 		Name        string `json:"name"`
@@ -202,12 +217,15 @@ func TestAnnotations(t *testing.T) {
 	if err := json.Unmarshal(testCatalog(t).tools, &list); err != nil {
 		t.Fatal(err)
 	}
-	readOnly := []string{"get_status", "list_hosts", "get_host", "list_files", "get_operation", "list_port_forwards", "list_credentials", "list_groups", "list_snippets"}
+	readOnly := []string{"get_status", "list_hosts", "get_host", "list_files", "get_operation", "list_port_forwards", "list_credentials", "list_groups", "list_snippets",
+		"desktop_list_sessions", "desktop_get_info", "desktop_screenshot", "desktop_wait"}
 	// Tools that only add something: they never overwrite, delete or stop.
 	// What save_notes replaces stays in the notes' history, where the user can restore it.
-	additive := []string{"upload_file", "download_file", "save_notes"}
-	// Tools that reach a remote host. The others stay in Dolgate's saved data.
-	remote := []string{"run_command", "list_files", "upload_file", "download_file", "cancel_operation", "port_forward"}
+	// Leaving a desktop closes only what Dolgate opened for the agent, and the remote session goes on.
+	additive := []string{"upload_file", "download_file", "save_notes", "desktop_connect", "desktop_disconnect"}
+	// Tools that reach a remote host. The others stay in Dolgate.
+	remote := []string{"run_command", "list_files", "upload_file", "download_file", "cancel_operation", "port_forward",
+		"desktop_connect", "desktop_screenshot", "desktop_execute_actions", "desktop_wait"}
 	for _, tool := range list {
 		a := tool.Annotations
 		if a.ReadOnly == nil || a.Destructive == nil || a.Idempotent == nil || a.OpenWorld == nil {
@@ -350,7 +368,7 @@ func TestMessages(t *testing.T) {
 			t.Errorf("id %s: %v", id, found[id])
 		}
 	}
-	if tools := found["7"]["result"].(map[string]any)["tools"].([]any); len(tools) != 20 {
+	if tools := found["7"]["result"].(map[string]any)["tools"].([]any); len(tools) != 27 {
 		t.Errorf("tools/list returned %d tools", len(tools))
 	}
 	if value, isError := toolText(t, found["8"]); isError || value["ready"] != true {
@@ -538,10 +556,10 @@ func TestNextStep(t *testing.T) {
 			t.Errorf("got %s, want %s", item["text"], expected)
 		}
 	}
-	if got := string(replyOf(`{}`).withNextStep().raw); got != `{}` {
+	if got := string(replyOf(`{}`).withNextStep(nextSteps).raw); got != `{}` {
 		t.Errorf("empty reply: %s", got)
 	}
-	if got := string(failure("app_unreachable").withNextStep().raw); !strings.HasPrefix(got, `{"ready":false,"reason":"app_unreachable","appRunning":null,"mcpEnabled":null,"authenticated":null,"vaultUnlocked":null,"nextStep":"Open Dolgate.`) {
+	if got := string(failure("app_unreachable").withNextStep(nextSteps).raw); !strings.HasPrefix(got, `{"ready":false,"reason":"app_unreachable","appRunning":null,"mcpEnabled":null,"authenticated":null,"vaultUnlocked":null,"nextStep":"Open Dolgate.`) {
 		t.Errorf("failure: %s", got)
 	}
 }

@@ -45,6 +45,8 @@ impl SessionRuntime {
         let (resize, resize_rx) = mpsc::channel();
         let (layout, layout_rx) = mpsc::channel();
         let (refresh, refresh_rx) = mpsc::channel();
+        // 폰에는 화면 뜨기를 부탁하는 쪽이 없다. 보내는 쪽이 없는 통로로 둔다.
+        let (_, snapshot_rx) = mpsc::channel();
         let (clipboard, clipboard_rx) = mpsc::channel();
         let (microphone, microphone_rx) = mpsc::channel();
         let (camera, camera_rx) = mpsc::channel();
@@ -82,6 +84,7 @@ impl SessionRuntime {
                         resize_rx,
                         layout_rx,
                         refresh_rx,
+                        snapshot_rx,
                         clipboard_rx,
                         microphone_rx,
                         camera_rx,

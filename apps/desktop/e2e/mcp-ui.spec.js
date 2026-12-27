@@ -15,6 +15,7 @@ const {
   trackCleanup,
   writeDesktopState,
 } = require("./helpers");
+const { startFakeVncServer } = require("./fake-vnc-server");
 
 /**
  * MCP 화면을 **앱을 띄워** 확인한다. MCP 는 macOS·Linux·Windows 에서 켜지지만 이 시험은 맥 개발 빌드에서만 돈다 —
@@ -22,7 +23,7 @@ const {
  *
  * 바깥 에이전트는 진짜 브리지(.tmp/mcp/dolgate-mcp)를 이 테스트 프로세스가 띄워 흉내 낸다. 브리지의 부모가 서명된
  * node 라 Dolgate 에는 "처음 보는 프로그램" 으로 보인다. SSH 는 브리지 테스트용 서버(사용자 test, 비밀번호 fixture,
- * 명령을 그대로 돌려준다)를 쓴다.
+ * 명령을 그대로 돌려준다)를 쓴다 원격 화면은 진짜 vnc-core 와 시험용 VNC 서버(fake-vnc-server.js)로 본다.
  *
  * 스모크(test:desktop:smoke)는 패키지 앱을 띄우므로 이 파일을 건너뛴다. 앱은 스모크 패키징이 남긴 .vite/build 를 쓴다:
  *   node scripts/build-mcp.cjs && npm run ensure:smoke-package && npx playwright test e2e/mcp-ui.spec.js
@@ -32,6 +33,9 @@ const {
 const desktopRoot = path.resolve(__dirname, "..");
 const bridge = path.join(desktopRoot, ".tmp", "mcp", "dolgate-mcp");
 const sshCoreDir = path.resolve(desktopRoot, "../../services/ssh-core");
+const vncCoreBuilt = ["release", "debug"].some((profile) =>
+  fs.existsSync(path.resolve(desktopRoot, "../../services/vnc-core/target", profile, "vnc-core")),
+);
 const screens = process.env.DOLGATE_MCP_SCREENS_DIR;
 const claudeHelper = "/Applications/Claude.app/Contents/Helpers/disclaimer";
 
@@ -211,7 +215,8 @@ function startAgent(socket, launcher = []) {
     },
     async tool(name, args = {}) {
       const reply = await request("tools/call", { name, arguments: args });
-      return JSON.parse(reply.result.content[0].text);
+      const [text, picture] = reply.result.content;
+      return { ...JSON.parse(text.text), ...(picture ? { picture } : {}) };
     },
     /** 명령을 돌려 끝난 결과를 받는다. 오래 걸리면 "진행 중" 이 먼저 오므로, 에이전트가 하는 대로 다시 묻는다. */
     async run(hostId, command) {
@@ -389,6 +394,103 @@ test.describe("MCP 화면", () => {
     await expect.poll(() => app.windows().length).toBe(1);
     await waiting;
     expect((await agent.tool("get_status")).reason).toBe("mcp_disabled");
+  });
+
+  test("에이전트가 원격 화면을 보고 조작하고, 끊기면 다시 붙어 이어 가고, 사용자가 누르면 멈춘다", async () => {
+    test.skip(!vncCoreBuilt, "vnc-core 를 먼저 빌드한다: npm run prepare:vnc-core:dev");
+    test.setTimeout(120_000);
+    const server = await startFakeVncServer();
+    trackCleanup(server.close);
+    const { app, page, socket } = await boot();
+    const hostId = await page.evaluate(
+      async (port) =>
+        (
+          await window.dolssh.hosts.create({
+            kind: "vnc",
+            label: "mcp-screen",
+            hostname: "127.0.0.1",
+            port,
+            groupName: null,
+            tags: [],
+          })
+        ).id,
+      server.port,
+    );
+    const agent = startAgent(socket);
+    await agent.init();
+    const request = await askedBy(app, () => agent.tool("get_status"));
+    await request.getByRole("button", { name: "허용", exact: true }).click();
+    await expect
+      .poll(async () => (await agent.tool("get_status")).ready)
+      .toBe(true);
+
+    // 그림이 오고, 탭은 생기지만 보던 화면은 그대로다.
+    const tab = page.getByRole("button", { name: "mcp-screen 세션으로 이동" });
+    const opened = await agent.tool("desktop_connect", { hostId });
+    expect(opened).toMatchObject({
+      state: "succeeded",
+      kind: "vnc",
+      openedBy: "agent",
+      image: { width: 640, height: 400 },
+      picture: { type: "image", mimeType: "image/png" },
+    });
+    await expect(tab).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "New Host", exact: true }),
+    ).toBeVisible();
+
+    const { sessionId } = opened;
+    expect(
+      await agent.tool("desktop_execute_actions", {
+        sessionId,
+        frameId: opened.image.frameId,
+        actions: [
+          { type: "click", x: 120, y: 60 },
+          { type: "type_text", text: "Hi 한글!" },
+          { type: "key_press", key: "ENTER" },
+          { type: "wait_for_screen_change" },
+        ],
+      }),
+    ).toMatchObject({ state: "succeeded", completed: 4, changed: true });
+    expect(server.heard.clicks).toEqual([[1, 120, 60]]);
+    expect(server.typed()).toBe("Hi 한글!\n");
+
+    // 서버가 끊으면 바로 알려 주고, 탭은 저절로 다시 붙는다. 다시 연결하면 그 탭을 이어 쓴다.
+    server.drop();
+    await expect
+      .poll(async () => (await agent.tool("desktop_screenshot", { sessionId })).reason)
+      .toBe("session_closed");
+    const again = await agent.tool("desktop_connect", { hostId });
+    expect(again).toMatchObject({ state: "succeeded", openedBy: "agent" });
+    expect(again.sessionId).not.toBe(sessionId);
+    expect(server.connections()).toBe(2);
+    await expect(tab).toHaveCount(1);
+
+    // 사용자가 그 화면을 누르면 멈추고, 그 뒤로는 사용자의 탭이라 에이전트가 떠나도 남는다.
+    const busy = agent.tool("desktop_execute_actions", {
+      sessionId: again.sessionId,
+      actions: [{ type: "wait", ms: 25_000 }],
+    });
+    await tab.click();
+    await page.locator("canvas").first().click();
+    expect(await busy).toMatchObject({ state: "failed", reason: "user_takeover" });
+    expect(server.heard.clicks).toHaveLength(2);
+    expect(
+      await agent.tool("desktop_execute_actions", {
+        sessionId: again.sessionId,
+        actions: [{ type: "key_press", key: "ENTER" }],
+      }),
+    ).toMatchObject({ state: "failed", reason: "user_active" });
+    await agent.tool("desktop_disconnect", { sessionId: again.sessionId });
+    await expect(tab).toBeVisible();
+
+    // 기록에는 무엇을 눌렀는지와 글자 수만 남는다.
+    await openMcp(page);
+    await page.getByRole("tab", { name: "활동" }).click();
+    await expect(
+      page.getByText("화면 조작 · 클릭 · 글자 6자 · ENTER · 변경 대기"),
+    ).toBeVisible();
+    expect(await page.locator("body").innerText()).not.toContain("한글!");
   });
 
   test("에이전트 허용 목록은 지난 기록을 상태별로 보이고, 자리를 옮긴 Claude 보조 프로그램은 다시 묻는다", async () => {

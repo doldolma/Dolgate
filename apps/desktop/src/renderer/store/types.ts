@@ -2,6 +2,7 @@ import type { StoreApi } from "zustand/vanilla";
 import type { CommandFinishedInfo } from "../lib/command-notification";
 import type { SessionPanelSectionId } from "../lib/session-panel";
 import type { HostDetectedOs, NotesInput, TerminalThemeId } from "@shared";
+import type { McpAgentScreenChange } from "../../common/external-mcp";
 import type {
   ActivityLogRecord,
   AuthType,
@@ -1118,6 +1119,8 @@ interface AppStateParts {
   openMcpConnection: (request: { requestId: string; hostId: string }) => Promise<void>;
   /** MCP 가 부탁한 연결을 그만둔다(아직 붙지 않았으면 그 탭을 닫는다). */
   cancelMcpConnection: (requestId: string) => Promise<void>;
+  /** 에이전트가 연 원격 화면 탭에 생긴 일. 에이전트가 끊었으면 탭을 치우고(보던 화면은 그대로), 사용자가 조작하기 시작했으면 사용자의 탭으로 만든다. */
+  changeAgentScreen: (change: McpAgentScreenChange) => void;
   cancelSessionReconnect: (sessionId: string) => void;
   closeWorkspace: (workspaceId: string) => Promise<void>;
   createSavedWorkspace: (
@@ -1696,6 +1699,7 @@ export type SessionSlice = Pick<
   | "disconnectTab"
   | "openMcpConnection"
   | "cancelMcpConnection"
+  | "changeAgentScreen"
   | "cancelSessionReconnect"
   | "closeWorkspace"
   | "createSavedWorkspace"

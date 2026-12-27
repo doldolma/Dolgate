@@ -74,6 +74,29 @@ it("groups commands and transfers by host and cancels only the selected operatio
   );
 });
 
+// 원격 화면 조작은 무엇을 했는지 한 줄로 보인다. 친 글자는 몇 자인지만 있다.
+it("sums up what an agent did on a remote screen", async () => {
+  jobs.mockResolvedValue([
+    row({
+      name: "desktop_execute_actions",
+      done: true,
+      state: "succeeded",
+      steps: [
+        { type: "hotkey", keys: "WIN+R" },
+        { type: "wait_for_screen_change" },
+        { type: "type_text", chars: 7 },
+        { type: "key_press", keys: "ENTER" },
+        { type: "key_down", keys: "CTRL" },
+        { type: "click" },
+      ],
+    }),
+  ]);
+  render(<McpTabs />);
+  const steps = "WIN+R · 변경 대기 · 글자 7자 · ENTER · CTRL 누름 · 클릭";
+  await expand(new RegExp("화면 조작 · " + steps.replace(/\+/g, "\\+")));
+  expect(screen.getByText(steps)).toBeInTheDocument();
+});
+
 // 사람의 입력은 Dolgate 창(연결 탭·요청 창)이 받는다. 활동 화면은 무엇을 기다리는지만 보여 주고 입력칸을 두지 않는다.
 it("shows what an operation waits for without asking for input here", async () => {
   jobs.mockResolvedValue([
@@ -199,16 +222,16 @@ it("asks before disconnecting with the counts main reports, counting connected h
   });
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
   render(<McpTabs />);
-  fireEvent.click(await screen.findByRole("button", { name: "SSH 모두 종료" }));
+  fireEvent.click(await screen.findByRole("button", { name: "연결 모두 종료" }));
   await waitFor(() => expect(confirm).toHaveBeenCalled());
   expect(confirm.mock.calls[0][0]).toBe(
-    "MCP SSH 연결 2개를 모두 닫고 실행 중인 명령 3개를 중지할까요?",
+    "MCP 연결 2개를 모두 닫고 실행 중인 명령 3개를 중지할까요?",
   );
   expect(jobs).not.toHaveBeenCalledWith({ type: "closeAll" });
 
   fireEvent.click(screen.getByRole("button", { name: /^web · / }));
   const disconnect = await screen.findByRole("button", {
-    name: "web SSH 연결 종료",
+    name: "web 연결 종료",
   });
   // 가로를 다 채우지 않는다.
   expect(disconnect.parentElement?.className).toContain("flex");
@@ -218,7 +241,7 @@ it("asks before disconnecting with the counts main reports, counting connected h
     expect(jobs).toHaveBeenCalledWith({ type: "close", id: "h1" }),
   );
   expect(confirm.mock.calls[1][0]).toBe(
-    "web SSH 연결을 닫고 실행 중인 명령 1개를 중지할까요?",
+    "web 연결을 닫고 실행 중인 명령 1개를 중지할까요?",
   );
   // 끊어도 끝난 기록은 남으므로 보던 호스트에 그대로 있다.
   expect(screen.getByRole("button", { name: /^web · / })).toHaveAttribute(
@@ -228,7 +251,7 @@ it("asks before disconnecting with the counts main reports, counting connected h
   // 열린 연결도 실행 중인 명령도 없으면 끊을 것이 없다.
   fireEvent.click(screen.getByRole("button", { name: /^db/ }));
   await waitFor(() =>
-    expect(screen.queryByRole("button", { name: /SSH 연결 종료/ })).toBeNull(),
+    expect(screen.queryByRole("button", { name: /web 연결 종료/ })).toBeNull(),
   );
   confirm.mockRestore();
 });

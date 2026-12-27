@@ -18,6 +18,7 @@ use std::thread;
 use anyhow::Context as _;
 use tracing::{info, warn};
 
+use core_framing::snapshot::SnapshotRequest;
 use core_framing::{read_frame, KIND_CONTROL};
 use crate::output::Output;
 use crate::protocol::{
@@ -53,6 +54,8 @@ struct SessionHandle {
     /// RDP 는 바뀐 부분만 보낸다. 세션 도중에 새로 붙는 창(모니터별 창처럼)은 그동안의 화면을
     /// 못 받아서, 정지한 영역이 영영 검은 채로 남는다 — 서버는 다시 보내주지 않는다.
     refresh: Sender<()>,
+    /// 지금 화면을 뜬다(요청 번호, 부탁). 에이전트가 이 세션을 조작할 때만 온다.
+    snapshot: Sender<(String, SnapshotRequest)>,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, SessionHandle>>>;
@@ -116,6 +119,7 @@ fn handle(request: Request, payload: Vec<u8>, output: &Arc<Output>, sessions: &S
         "rdpResize" => request_resize(request, sessions),
         "rdpSetLayout" => request_layout(request, sessions),
         "rdpRefresh" => request_refresh(request, sessions),
+        "rdpSnapshot" => request_snapshot(request, output, sessions),
         "rdpClipboard" => set_clipboard(request, sessions),
         "rdpMicAudio" => send_microphone(request, payload, sessions),
         "rdpCameraFrame" => send_camera_frame(request, payload, sessions),
@@ -166,6 +170,7 @@ fn connect_rdp(request: Request, output: &Arc<Output>, sessions: &Sessions) {
     let (resize_tx, resize_rx) = mpsc::channel();
     let (layout_tx, layout_rx) = mpsc::channel();
     let (refresh_tx, refresh_rx) = mpsc::channel();
+    let (snapshot_tx, snapshot_rx) = mpsc::channel();
     let (clipboard_tx, clipboard_rx) = mpsc::channel();
     let (microphone_tx, microphone_rx) = mpsc::channel();
     let (camera_tx, camera_rx) = mpsc::channel();
@@ -192,6 +197,7 @@ fn connect_rdp(request: Request, output: &Arc<Output>, sessions: &Sessions) {
                 resize: resize_tx,
                 layout: layout_tx,
                 refresh: refresh_tx,
+                snapshot: snapshot_tx,
                 clipboard: clipboard_tx,
                 microphone: microphone_tx,
                 camera: camera_tx,
@@ -228,6 +234,7 @@ fn connect_rdp(request: Request, output: &Arc<Output>, sessions: &Sessions) {
                     resize_rx,
                     layout_rx,
                     refresh_rx,
+                    snapshot_rx,
                     clipboard_rx,
                     microphone_rx,
                     camera_rx,
@@ -419,6 +426,29 @@ fn request_refresh(request: Request, sessions: &Sessions) {
         .get(session_id)
     {
         let _ = handle.refresh.send(());
+    }
+}
+
+/// 지금 화면을 뜨게 한다. 기다리는 쪽이 있으므로 못 하면 바로 알린다.
+fn request_snapshot(request: Request, output: &Arc<Output>, sessions: &Sessions) {
+    let session_id = request.session_id.as_deref().unwrap_or_default();
+    let failure = match serde_json::from_value::<SnapshotRequest>(request.payload) {
+        Err(error) => Some(error.to_string()),
+        Ok(payload) => {
+            let asked = sessions
+                .lock()
+                .expect("sessions mutex poisoned")
+                .get(session_id)
+                .is_some_and(|handle| handle.snapshot.send((request.id.clone(), payload)).is_ok());
+            (!asked).then(|| "the session is closed".to_owned())
+        }
+    };
+    if let Some(message) = failure {
+        let _ = output.send_event(
+            &Event::new("snapshotFailed", ErrorPayload::plain(message))
+                .session(session_id)
+                .request(&request.id),
+        );
     }
 }
 

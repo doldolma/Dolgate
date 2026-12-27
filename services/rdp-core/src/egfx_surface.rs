@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use core_framing::snapshot::Screen;
 use core_framing::{
     checked_rgba_framebuffer_len, MAX_FRAMEBUFFER_BYTES, MAX_FRAMEBUFFER_PIXELS,
     RGBA_BYTES_PER_PIXEL,
@@ -100,6 +101,8 @@ pub struct EgfxSurface {
     dirty: Vec<(u16, u16, u16, u16)>,
     /// 겹치는 영역을 옮길 때 거쳐 가는 곳. 매번 새로 잡지 않는다.
     scratch: Vec<u8>,
+    /// 이 크기가 된 뒤로 무언가 그려졌는가. 그 전의 화면은 그냥 검은색이다.
+    painted: bool,
 }
 
 /// 핸들러(세션 스레드 안쪽)와 펌프 루프가 나눠 갖는다.
@@ -119,6 +122,17 @@ impl EgfxSurface {
             cache_bytes: 0,
             dirty: Vec::new(),
             scratch: Vec::new(),
+            painted: false,
+        }
+    }
+
+    /// 화면 뜨기(에이전트)가 빌려 볼 화면.
+    pub fn screen(&self) -> Screen<'_> {
+        Screen {
+            pixels: &self.pixels,
+            width: self.width,
+            height: self.height,
+            painted: self.painted,
         }
     }
 
@@ -140,6 +154,7 @@ impl EgfxSurface {
         self.width = width;
         self.height = height;
         self.pixels = pixels;
+        self.painted = false;
         self.dirty.clear();
         // 캐시는 화면과 함께 버린다. 크기가 바뀌었다는 것은 서버가 세션을 다시 그린다는 뜻이라,
         // 옛 화면에서 떠 둔 조각을 들고 있어 봐야 엉뚱한 그림만 나온다.
@@ -176,6 +191,7 @@ impl EgfxSurface {
     }
 
     fn mark_dirty(&mut self, x: u16, y: u16, width: u16, height: u16) {
+        self.painted = true;
         let rect = (x, y, x.saturating_add(width), y.saturating_add(height));
 
         // 합쳐서 크게 손해가 아니면 합친다.
@@ -704,6 +720,8 @@ mod tests {
         let _ = all_dirty(&mut surface);
 
         surface.mark_all_dirty();
+        // 다시 내보내는 것이지 그려진 것이 아니다.
+        assert!(!surface.screen().painted);
 
         assert_eq!(
             only_dirty(&mut surface),
@@ -737,11 +755,14 @@ mod tests {
     fn forgets_everything_when_the_screen_is_resized() {
         let mut surface = EgfxSurface::new();
         surface.resize(4, 4);
+        assert!(!surface.screen().painted);
         surface.write(0, 0, 2, 2, &solid(2, 2, [9, 9, 9, 255]));
         surface.cache_store(1, 0, 0, 2, 2);
+        assert!(surface.screen().painted);
 
         surface.resize(8, 8);
 
+        assert!(!surface.screen().painted);
         assert_eq!(surface.size(), (8, 8));
         assert_eq!(pixel(&surface, 0, 0), [0, 0, 0, 0]);
         // 옛 화면에서 떠 둔 조각은 새 화면에 놓을 자리가 없다.

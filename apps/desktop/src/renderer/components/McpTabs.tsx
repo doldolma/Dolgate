@@ -281,6 +281,15 @@ export function McpTabs({ active = true }: { active?: boolean }) {
     });
   const operation = (row: McpRow) =>
     translate("mcp.operation." + row.name, { defaultValue: row.name });
+  // 원격 화면에 한 조작들(WIN+R · 변경 대기 · 글자 7자 · ENTER). 친 글자는 몇 자인지만 안다.
+  const stepsText = (row: McpRow) =>
+    (row.steps ?? [])
+      .map(({ type, keys, chars }) => {
+        if (chars !== undefined) return translate("mcp.step.typed", { count: chars });
+        if (keys && (type === "key_press" || type === "hotkey")) return keys;
+        return translate("mcp.step." + type, { keys, defaultValue: type });
+      })
+      .join(" · ");
   // 한 줄로 접힌 작업에 보이는 것: 명령(0 이 아닌 종료 코드) 또는 경로와 작업·크기. 명령과 경로만 고정폭 글꼴로 쓴다 —
   // 작업 이름까지 고정폭이면 Windows 에서 한글이 거친 글꼴로 나온다.
   const summary = (row: McpRow) => {
@@ -304,7 +313,8 @@ export function McpTabs({ active = true }: { active?: boolean }) {
           (row.change && row.change !== "delete"
             ? " · " + translate("mcp.change.kind." + row.change)
             : "") +
-          (size ? " · " + formatFileSize(size) : "")}
+          (size ? " · " + formatFileSize(size) : "") +
+          (row.steps?.length ? " · " + stepsText(row) : "")}
       </>
     );
   };
@@ -409,6 +419,11 @@ export function McpTabs({ active = true }: { active?: boolean }) {
         {row.subject ? (
           <p className="m-0 select-text break-all text-[0.82rem] text-[var(--text)]">
             {row.subject}
+          </p>
+        ) : null}
+        {row.steps?.length ? (
+          <p className="m-0 select-text break-words text-[0.82rem] text-[var(--text)]">
+            {stepsText(row)}
           </p>
         ) : null}
         {row.changes?.length ? (

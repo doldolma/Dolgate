@@ -25,14 +25,24 @@ vi.mock("electron", () => ({
 const { registerVncIpcHandlers } = await import("./vnc");
 const { PERSONAL_VAULT_ID } = await import("../vault-catalog");
 const { VncConnectError } = await import("../vnc-manager");
+const { DesktopControl } = await import("../external-mcp/desktop/control");
+
+/** 에이전트와 나눠 쓰는 규칙(진짜). 관리자의 알림은 이 시험에 없다. */
+const createControl = () => {
+  const silent = { subscribe: () => () => undefined, encode: () => [], send: vi.fn() };
+  return new DesktopControl({ rdp: silent, vnc: silent } as never);
+};
 
 function createHarness() {
   const vncManager = {
-    onRemoteClipboardText: null as ((text: string) => void) | null,
+    onRemoteClipboardText: null as ((text: string, sessionId?: string) => void) | null,
     sendClipboardText: vi.fn(),
+    sendInput: vi.fn(),
+    requestDesktopSize: vi.fn(),
   };
-  registerVncIpcHandlers({} as never, vncManager as never);
-  return { vncManager };
+  const control = createControl();
+  registerVncIpcHandlers({} as never, vncManager as never, control);
+  return { vncManager, control };
 }
 
 describe("registerVncIpcHandlers clipboard", () => {
@@ -77,6 +87,37 @@ describe("registerVncIpcHandlers clipboard", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(vncManager.sendClipboardText).not.toHaveBeenCalled();
+  });
+});
+
+describe("registerVncIpcHandlers with an agent on the screen", () => {
+  const click = [
+    { kind: "mouseMove", x: 5, y: 6 },
+    { kind: "mouseButton", button: 0, pressed: true, x: 5, y: 6 },
+  ];
+
+  it("holds back the window's size and clipboard, and drops the remote's, until the user acts", async () => {
+    const { vncManager, control } = createHarness();
+    clipboardMock.readText.mockReset().mockResolvedValue("local text");
+    clipboardMock.writeText.mockReset();
+    control.openedByAgent("sess-1");
+
+    listeners.get("vnc:set-desktop-size")!({}, "sess-1", 900, 600);
+    listeners.get("vnc:sync-clipboard")!({}, "sess-1");
+    vncManager.onRemoteClipboardText!("remote text", "sess-1");
+    // 마우스가 지나가기만 해서는 사용자의 화면이 되지 않는다.
+    listeners.get("vnc:input")!({}, "sess-1", click.slice(0, 1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(vncManager.requestDesktopSize).not.toHaveBeenCalled();
+    expect(clipboardMock.readText).not.toHaveBeenCalled();
+    expect(vncManager.sendInput).toHaveBeenLastCalledWith("sess-1", click.slice(0, 1));
+
+    listeners.get("vnc:input")!({}, "sess-1", click);
+    await vi.waitFor(() => expect(vncManager.sendClipboardText).toHaveBeenCalledWith("sess-1", "local text"));
+    expect(vncManager.sendInput).toHaveBeenLastCalledWith("sess-1", click);
+    expect(vncManager.requestDesktopSize).toHaveBeenCalledWith("sess-1", 900, 600);
+    vncManager.onRemoteClipboardText!("remote text", "sess-1");
+    await vi.waitFor(() => expect(clipboardMock.writeText).toHaveBeenCalledWith("remote text"));
   });
 });
 
@@ -146,7 +187,8 @@ describe("registerVncIpcHandlers when the host leaves its vault while connecting
       connect: vi.fn(async () => ({ width: 1024, height: 768 })),
       disconnect: vi.fn(),
     };
-    registerVncIpcHandlers(ctx as never, vncManager as never);
+    const control = createControl();
+    registerVncIpcHandlers(ctx as never, vncManager as never, control);
     return {
       ctx,
       vncManager,
@@ -157,6 +199,26 @@ describe("registerVncIpcHandlers when the host leaves its vault while connecting
         handlers.get("vnc:connect")!({ sender: { id: 7 } }, "sess-v", host.id) as Promise<unknown>,
     };
   }
+
+  it("does not dial, and stops the tunnel, when the tab closes while the tunnel opens", async () => {
+    const harness = createConnectHarness({ sshTunnelHostId: "gw-1" });
+    const tunnel = deferred<{ bindAddress: string; bindPort: number }>();
+    harness.ctx.coreManager.startPortForward.mockReturnValue(tunnel.promise);
+    const pending = harness.connect();
+    await vi.waitFor(() => expect(harness.ctx.coreManager.startPortForward).toHaveBeenCalled());
+
+    await handlers.get("vnc:disconnect")!({}, "sess-v");
+    // 호스트 키·OTP 를 묻는 중이면 코어가 이것으로 그 물음을 거둔다.
+    expect(harness.ctx.coreManager.stopPortForward).toHaveBeenCalledWith("vnc:sess-v");
+    tunnel.resolve({ bindAddress: "127.0.0.1", bindPort: 55901 });
+    await expect(pending).rejects.toThrow("cancelled");
+    expect(harness.vncManager.connect).not.toHaveBeenCalled();
+
+    // 같은 번호로 다시 붙는 데에는 묻어나지 않는다.
+    harness.ctx.coreManager.startPortForward.mockResolvedValue({ bindAddress: "127.0.0.1", bindPort: 55902 });
+    await harness.connect();
+    expect(harness.vncManager.connect).toHaveBeenCalledOnce();
+  });
 
   it("does not open the SSH tunnel when the host left while the credential was read", async () => {
     const harness = createConnectHarness({ sshTunnelHostId: "gw-1" });
@@ -298,7 +360,8 @@ describe("registerVncIpcHandlers asks for the SSH tunnel host's password", () =>
       connect: vi.fn(async () => ({ width: 1024, height: 768 })),
       disconnect: vi.fn(),
     };
-    registerVncIpcHandlers(ctx as never, vncManager as never);
+    const control = createControl();
+    registerVncIpcHandlers(ctx as never, vncManager as never, control);
     return {
       ctx,
       vncManager,
@@ -375,14 +438,29 @@ describe("registerVncIpcHandlers asks for the VNC host's own credentials", () =>
       connect: vi.fn(async (): Promise<unknown> => ({ width: 1024, height: 768 })),
       disconnect: vi.fn(),
     };
-    registerVncIpcHandlers(ctx as never, vncManager as never);
+    const control = createControl();
+    registerVncIpcHandlers(ctx as never, vncManager as never, control);
     return {
       ctx,
       vncManager,
-      connect: (attempt?: unknown) =>
-        handlers.get("vnc:connect")!({ sender: { id: 7 } }, "sess-v", host.id, attempt) as Promise<unknown>,
+      control,
+      connect: (attempt?: unknown, forAgent?: boolean) =>
+        handlers.get("vnc:connect")!({ sender: { id: 7 } }, "sess-v", host.id, attempt, forAgent) as Promise<unknown>,
     };
   }
+
+  it("knows a session the agent asked for before it connects, and forgets it when it fails", async () => {
+    const harness = createDirectHarness();
+    harness.vncManager.connect.mockImplementationOnce(async () => {
+      expect(harness.control.isAgentOwned("sess-v")).toBe(true);
+      throw new VncConnectError("refused", "refused", true);
+    });
+    await expect(harness.connect(undefined, true)).resolves.toEqual({ failureReported: true });
+    expect(harness.control.isAgentOwned("sess-v")).toBe(false);
+
+    await harness.connect(undefined, true);
+    expect(harness.control.isAgentOwned("sess-v")).toBe(true);
+  });
 
   it("asks for the VNC password when the server wants one and none was stored", async () => {
     const harness = createDirectHarness();

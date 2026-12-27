@@ -44,6 +44,7 @@ type server struct {
 	out     *lineWriter
 	tools   *catalog
 	forward func(name string, arguments json.RawMessage) reply
+	desktop desktopCalls
 }
 
 type response struct {
@@ -75,8 +76,8 @@ type toolsResult struct {
 }
 
 type toolResult struct {
-	Content []textContent `json:"content"`
-	IsError bool          `json:"isError"`
+	Content []any `json:"content"`
+	IsError bool  `json:"isError"`
 }
 
 type textContent struct {
@@ -113,8 +114,10 @@ func (s *server) serve(in io.Reader) int {
 	}
 	code := s.read(bufio.NewReaderSize(in, maxLine+1), calls, &queued)
 	close(calls)
+	s.cancelAll()
 	if code == 0 {
 		running.Wait()
+		s.desktop.cancelling.Wait()
 	}
 	return code
 }
@@ -139,10 +142,17 @@ func (s *server) read(in *bufio.Reader, calls chan<- map[string]json.RawMessage,
 			s.out.write(response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "Parse error"}})
 			continue
 		}
+		method := stringField(req, "method")
 		if _, ok := req["id"]; !ok {
+			if method == "notifications/cancelled" {
+				s.cancel(req["params"])
+			}
 			continue
 		}
-		if stringField(req, "method") == "tools/call" && queued.Load() < maxQueued {
+		if method == "tools/call" {
+			s.desktop.track(req)
+		}
+		if method == "tools/call" && queued.Load() < maxQueued {
 			queued.Add(1)
 			calls <- req
 		} else {
@@ -152,14 +162,23 @@ func (s *server) read(in *bufio.Reader, calls chan<- map[string]json.RawMessage,
 }
 
 func (s *server) respond(req map[string]json.RawMessage) {
-	if result, ok := s.handle(req); ok {
+	call := s.desktop.of(req["id"])
+	result, ok := s.handle(req, call)
+	if call != nil {
+		s.desktop.done(req["id"])
+		if call.cancelled.Load() {
+			// The client no longer waits for an answer.
+			return
+		}
+	}
+	if ok {
 		s.out.write(response{JSONRPC: "2.0", ID: req["id"], Result: result})
 	} else {
 		s.out.write(response{JSONRPC: "2.0", ID: req["id"], Error: &rpcError{Code: -32601, Message: "Unsupported method or tool"}})
 	}
 }
 
-func (s *server) handle(req map[string]json.RawMessage) (any, bool) {
+func (s *server) handle(req map[string]json.RawMessage, call *desktopCall) (any, bool) {
 	var params map[string]json.RawMessage
 	if json.Unmarshal(req["params"], &params) != nil {
 		params = nil
@@ -181,12 +200,13 @@ func (s *server) handle(req map[string]json.RawMessage) (any, bool) {
 	case "tools/list":
 		return toolsResult{Tools: s.tools.tools}, true
 	case "tools/call":
-		return s.call(params)
+		return s.call(params, call)
 	}
 	return nil, false
 }
 
-func (s *server) call(params map[string]json.RawMessage) (any, bool) {
+// call runs one tool. desktop is set when it works on a remote desktop.
+func (s *server) call(params map[string]json.RawMessage, desktop *desktopCall) (any, bool) {
 	name := stringField(params, "name")
 	if !s.tools.has(name) {
 		return nil, false
@@ -199,7 +219,13 @@ func (s *server) call(params map[string]json.RawMessage) (any, bool) {
 	if !ok {
 		arguments = json.RawMessage("{}")
 	}
-	value := s.forward(name, arguments).withNextStep()
+	var value reply
+	if desktop != nil {
+		value = s.operate(name, arguments, desktop).withNextStep(desktopSteps)
+	} else {
+		value = s.forward(name, arguments)
+	}
+	value, image := value.withNextStep(nextSteps).takePicture()
 	if token != nil {
 		message, ok := value.fields["state"]
 		if !ok {
@@ -207,9 +233,14 @@ func (s *server) call(params map[string]json.RawMessage) (any, bool) {
 		}
 		s.out.write(notification{JSONRPC: "2.0", Method: "notifications/progress", Params: progressParams{ProgressToken: token, Progress: 1, Message: message}})
 	}
+	content := []any{textContent{Type: "text", Text: string(value.raw)}}
+	if image != nil {
+		content = append(content, image)
+	}
 	return toolResult{
-		Content: []textContent{{Type: "text", Text: string(value.raw)}},
-		IsError: name != "get_status" && value.failed(),
+		Content: content,
+		// Claude Code drops the picture of a result that is an error.
+		IsError: name != "get_status" && image == nil && value.failed(),
 	}, true
 }
 
@@ -271,12 +302,13 @@ func (r reply) failed() bool {
 	return false
 }
 
-// withNextStep adds a nextStep for a known reason unless the reply has one.
-func (r reply) withNextStep() reply {
+// withNextStep adds the nextStep that steps has for the reason, unless the
+// reply has one.
+func (r reply) withNextStep(steps map[string]string) reply {
 	if _, ok := r.fields["nextStep"]; ok {
 		return r
 	}
-	hint, ok := nextSteps[stringField(r.fields, "reason")]
+	hint, ok := steps[stringField(r.fields, "reason")]
 	if !ok {
 		return r
 	}

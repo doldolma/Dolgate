@@ -123,6 +123,13 @@ export function buildSettingsBridge(
         ipcRenderer.removeListener(ipcChannels.settings.mcpCancelConnection, receive);
       };
     },
+    onMcpAgentScreen: (fn) => {
+      const receive = (_event: unknown, change: Parameters<typeof fn>[0]) => fn(change);
+      ipcRenderer.on(ipcChannels.settings.mcpAgentScreen, receive);
+      return () => {
+        ipcRenderer.removeListener(ipcChannels.settings.mcpAgentScreen, receive);
+      };
+    },
     mcpPendingConnections: () =>
       ipcRenderer.invoke(ipcChannels.settings.mcpPendingConnections),
     mcpConnectionState: (state) =>

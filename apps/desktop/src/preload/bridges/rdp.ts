@@ -22,6 +22,8 @@ export interface RdpBridge {
     viewport?: { width: number; height: number },
     /** 요청 창에 넣은 값(rdpSecrets). */
     attempt?: ConnectAttemptSecrets,
+    /** 에이전트(MCP)를 위해 여는 화면이다. */
+    forAgent?: boolean,
   ) => Promise<RdpConnectedPayload | CredentialsNeededResult | ConnectFailureReportedResult>;
   disconnect: (sessionId: string) => Promise<void>;
   sendInput: (sessionId: string, events: RdpInputEvent[]) => void;
@@ -74,8 +76,8 @@ export interface RdpBridge {
 
 export function buildRdpBridge(ipcRenderer: IpcRenderer): RdpBridge {
   return {
-    connect: (sessionId, hostId, viewport, attempt) =>
-      ipcRenderer.invoke(ipcChannels.rdp.connect, sessionId, hostId, viewport, attempt),
+    connect: (sessionId, hostId, viewport, attempt, forAgent) =>
+      ipcRenderer.invoke(ipcChannels.rdp.connect, sessionId, hostId, viewport, attempt, forAgent),
     disconnect: (sessionId) => ipcRenderer.invoke(ipcChannels.rdp.disconnect, sessionId),
     sendInput: (sessionId, events) =>
       ipcRenderer.send(ipcChannels.rdp.input, sessionId, events),

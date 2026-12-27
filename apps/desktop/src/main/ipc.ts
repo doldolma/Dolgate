@@ -57,6 +57,7 @@ import { registerSnippetsIpcHandlers } from "./ipc/snippets";
 import { registerSavedWorkspacesIpcHandlers } from "./ipc/saved-workspaces";
 import { registerSerialIpcHandlers } from "./ipc/serial";
 import { createCertificatePromptBridge, registerRdpIpcHandlers } from "./ipc/rdp";
+import { remoteScreens } from "./external-mcp/desktop/control";
 import { registerVncIpcHandlers } from "./ipc/vnc";
 import { registerSftpIpcHandlers } from "./ipc/sftp";
 import { registerSshKeyIpcHandlers } from "./ipc/ssh-keys";
@@ -197,11 +198,14 @@ export function registerIpcHandlers(
   const certificatePrompts = createCertificatePromptBridge((event) =>
     rdpManager.emitSessionEvent(event),
   );
+  // 원격 화면은 사용자와 에이전트(MCP)가 나눠 쓴다. 양쪽 입력이 같은 규칙을 거친다.
+  const screens = remoteScreens(rdpManager, vncManager);
   registerRdpIpcHandlers(ctx, rdpManager, {
     askCertificate: certificatePrompts.ask,
     cancelCertificate: certificatePrompts.cancel,
+    control: screens.control,
   });
-  registerVncIpcHandlers(ctx, vncManager);
+  registerVncIpcHandlers(ctx, vncManager, screens.control);
   registerContainersIpcHandlers(ctx);
   registerSftpIpcHandlers(ctx);
   registerPortForwardAndDnsIpcHandlers(ctx);
@@ -212,5 +216,5 @@ export function registerIpcHandlers(
   registerTailnetIpcHandlers(ctx);
   registerSshKeyIpcHandlers(ctx);
   registerWindowUpdaterSettingsFilesIpcHandlers(ctx, windowRuntime);
-  return ctx;
+  return { ctx, screens };
 }

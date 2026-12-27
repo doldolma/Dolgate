@@ -35,6 +35,7 @@ use crate::protocol::{
     SetDesktopSizePayload, StatusPayload,
 };
 use crate::session::SessionHandle;
+use core_framing::snapshot::SnapshotRequest;
 use core_framing::{read_frame, KIND_CONTROL};
 
 /// 데스크톱이 이 값으로 코어 세대를 구분할 수 있게 넘긴다.
@@ -214,6 +215,30 @@ fn handle_request(request: Request, output: &Output, sessions: &Sessions) {
                 if let Err(error) = handle.refresh_screen() {
                     debug!(%error, session = %session_id, "화면 갱신을 요청할 수 없다");
                 }
+            }
+        }
+        // 지금 화면을 뜬다(그림, 바뀐 칸 수). 에이전트가 이 세션을 조작할 때만 온다.
+        "vncSnapshot" => {
+            let session_id = request.session_id.as_deref().unwrap_or_default();
+            let failure = match serde_json::from_value::<SnapshotRequest>(request.payload) {
+                Err(error) => Some(error.to_string()),
+                Ok(payload) => {
+                    let handle = sessions
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(session_id).cloned());
+                    let asked = handle
+                        .is_some_and(|handle| handle.snapshot(request.id.clone(), payload));
+                    (!asked).then(|| "the session is closed".to_owned())
+                }
+            };
+            // 기다리는 쪽이 있다. 못 하면 바로 알린다.
+            if let Some(message) = failure {
+                let _ = output.send_event(
+                    &Event::new("snapshotFailed", ErrorPayload::plain(message))
+                        .session(session_id)
+                        .request(&request.id),
+                );
             }
         }
         "vncSetDesktopSize" => {

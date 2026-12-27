@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { McpAgentScreenChange } from "../../../common/external-mcp";
 import { subscribeMcpConnections } from "./external-mcp";
 
 type Settings = NonNullable<Window["dolssh"]>["settings"];
@@ -18,8 +19,10 @@ describe("MCP 연결 부탁 받기", () => {
   it("막 뜬 창이면 쌓인 부탁을 함께 받고, 그 뒤의 부탁과 그만두라는 알림도 받는다", async () => {
     let open!: (request: { requestId: string; hostId: string }) => void;
     let cancel!: (requestId: string) => void;
+    let screenChanged!: (change: McpAgentScreenChange) => void;
     const offOpen = vi.fn();
     const offCancel = vi.fn();
+    const offScreen = vi.fn();
     install({
       onMcpOpenConnection: (fn) => {
         open = fn;
@@ -29,11 +32,15 @@ describe("MCP 연결 부탁 받기", () => {
         cancel = fn;
         return offCancel;
       },
+      onMcpAgentScreen: (fn) => {
+        screenChanged = fn;
+        return offScreen;
+      },
       mcpPendingConnections: vi
         .fn()
         .mockResolvedValue([{ requestId: "r0", hostId: "h0" }]),
     });
-    const handlers = { open: vi.fn(), cancel: vi.fn() };
+    const handlers = { open: vi.fn(), cancel: vi.fn(), screenChanged: vi.fn() };
     const stop = subscribeMcpConnections(handlers);
     await vi.waitFor(() =>
       expect(handlers.open).toHaveBeenCalledWith({
@@ -48,7 +55,10 @@ describe("MCP 연결 부탁 받기", () => {
     });
     cancel("r1");
     expect(handlers.cancel).toHaveBeenCalledWith("r1");
+    screenChanged({ type: "close", sessionId: "s1", hostId: "h1" });
+    expect(handlers.screenChanged).toHaveBeenCalledWith({ type: "close", sessionId: "s1", hostId: "h1" });
     stop();
+    expect(offScreen).toHaveBeenCalled();
     expect(offOpen).toHaveBeenCalled();
     expect(offCancel).toHaveBeenCalled();
   });
@@ -67,7 +77,7 @@ describe("MCP 연결 부탁 받기", () => {
       },
       mcpPendingConnections: pending,
     });
-    const handlers = { open: vi.fn(), cancel: vi.fn() };
+    const handlers = { open: vi.fn(), cancel: vi.fn(), screenChanged: vi.fn() };
     const stop = subscribeMcpConnections(handlers);
     await vi.waitFor(() => expect(pending).toHaveBeenCalledOnce());
     expect(handlers.open).not.toHaveBeenCalled();
@@ -83,7 +93,7 @@ describe("MCP 연결 부탁 받기", () => {
   });
 
   it("예전 메인이라 통로가 없거나 가져갈 것이 없으면 아무것도 열지 않는다", async () => {
-    const handlers = { open: vi.fn(), cancel: vi.fn() };
+    const handlers = { open: vi.fn(), cancel: vi.fn(), screenChanged: vi.fn() };
     install({});
     subscribeMcpConnections(handlers)();
     install({

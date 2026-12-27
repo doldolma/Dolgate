@@ -570,9 +570,11 @@ export function replaceSessionReferencesInState(
       };
       const replaced = transformTab ? transformTab(nextTab) : nextTab;
       // MCP 가 부탁한 연결이면 다시 시도한 탭도 그 부탁이다 — 새로 만든 탭에 표시를 넘긴다(빠지면 탭을 닫은 것으로 읽힌다).
-      return tab.mcpRequestId && !replaced.mcpRequestId
-        ? { ...replaced, mcpRequestId: tab.mcpRequestId }
-        : replaced;
+      return {
+        ...replaced,
+        ...(tab.mcpRequestId && !replaced.mcpRequestId ? { mcpRequestId: tab.mcpRequestId } : {}),
+        ...(tab.openedByAgent ? { openedByAgent: true } : {}),
+      };
     }),
     tabStrip: state.tabStrip.map((item) =>
       item.kind === "session" && item.sessionId === previousSessionId

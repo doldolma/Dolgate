@@ -70,6 +70,26 @@ export interface McpChange {
 }
 
 /**
+ * 에이전트가 원격 화면에 한 조작 하나(종류와, 누른 키 또는 친 글자 수). 친 글자는 어디에도 남기지 않는다. 글자가 찍히는 키를
+ * 눌렀으면 그것도 글자 수로만 남긴다.
+ */
+export interface McpDesktopStep {
+  type: string;
+  keys?: string;
+  chars?: number;
+}
+/**
+ * 에이전트가 연 원격 화면 탭에 생긴 일(메인 → 작업 창). close 는 에이전트가 끊은 것이라 탭을 치운다(세션은 메인이 끊는다).
+ * taken 은 사용자가 조작하기 시작한 것이라 이제 사용자의 탭이다.
+ */
+export interface McpAgentScreenChange {
+  type: "close" | "taken";
+  sessionId: string;
+  /** close: 세션이 끊겨 다시 붙는 중이면 탭의 세션 번호가 바뀌어 있어 호스트로 찾는다. */
+  hostId?: string;
+}
+
+/**
  * MCP 작업 로그(분류 mcp, 종류 mcp-operation)의 metadata. 작업 하나가 로그 한 줄이고, 시작할 때 쓰고 끝나면 같은 줄을
  * 고친다. MCP 화면의 활동이 이 로그로 다시 켠 뒤에도 기록을 보인다. 명령 출력은 넣지 않는다(로그는 개인 기록 동기화·
  * 팀 기록으로도 올라간다) — 출력은 앱이 켜져 있는 동안만 활동에서 펼쳐 본다.
@@ -104,6 +124,8 @@ export interface McpOperationLogMetadata {
   /** 데이터 작업이 무엇을 했는지 — 만듦·고침·지움과 그 칸들. */
   change?: "create" | "update" | "delete";
   changes?: McpChange[];
+  /** 원격 화면에 한 조작들. */
+  steps?: McpDesktopStep[];
 }
 
 export interface McpRow {
@@ -141,6 +163,7 @@ export interface McpRow {
   /** 데이터 작업이 무엇을 했는지(만듦·고침·지움)와 바꾼 칸. */
   change?: McpOperationLogMetadata["change"];
   changes?: McpChange[];
+  steps?: McpDesktopStep[];
   /** 로그에서 읽은 지난 기록(앱을 다시 켜기 전) — 출력은 남아 있지 않다. */
   past?: boolean;
 }
@@ -156,6 +179,7 @@ export type McpConnectionWaiting =
   | "credentials_required"
   | "keyboard_interactive"
   | "host_key"
+  | "certificate"
   | "tailnet_login"
   | "aws_sso"
   | "user_input";

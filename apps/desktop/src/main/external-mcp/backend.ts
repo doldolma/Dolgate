@@ -14,6 +14,8 @@ import {
   isTailnetIpAddress,
   jumpHostIdAtDepth,
   resolveCredentialRetryKind,
+  isRdpHostRecord,
+  isVncHostRecord,
   type AwsSftpDiagnosticReasonCode,
   type ConnectionFailureCode,
   type HostRecord,
@@ -44,11 +46,14 @@ import {
   hash,
   Fault,
   isDataTool,
+  isDesktopTool,
   type Args,
+  type Caller,
   type Job,
   type Backend,
   type Target,
 } from "./operations";
+import { DesktopTools, placeOf, type DesktopHost, type DesktopToolsOptions } from "./desktop/tools";
 import { LiveOutput } from "./live-output";
 import { DataTools, type DataWindows } from "./data-tools";
 import { mcpHostAccessOf } from "../mcp-host-rules";
@@ -62,6 +67,9 @@ function supported(h: HostRecord | null): h is SftpCompatibleHostRecord {
       (h.kind === "aws-ec2" && !isAwsEc2WindowsPlatform(h.awsPlatform)))
   );
 }
+/** 원격 화면으로 붙는 호스트(RDP·VNC). */
+const isDesktopHost = (h: HostRecord | null): h is DesktopHost =>
+  !!h && (isRdpHostRecord(h) || isVncHostRecord(h));
 export function page<T>(
   rows: T[],
   a: Args,
@@ -142,6 +150,11 @@ export interface McpWindows extends DataWindows {
   openConnection(request: { requestId: string; hostId: string }): void;
   /** 부탁한 연결을 그만둔다(아직 붙지 않았으면 그 탭을 닫는다). */
   cancelConnection(requestId: string): void;
+  /**
+   * 에이전트가 연 원격 화면 탭을 치운다. 보던 화면은 그대로 둔다. 세션이 끊겨 다시 붙는 중이면 탭의 세션 번호가 바뀌어
+   * 있으므로 호스트로도 찾는다.
+   */
+  closeDesktop?(sessionId: string, hostId: string): void;
   /** sudo 비밀번호를 사람에게 묻는다(다른 앱 위에 뜨는 작은 창). 닫았으면 null. */
   askSudo(request: SudoAsk, signal: AbortSignal): Promise<string | null>;
 }
@@ -173,6 +186,8 @@ const waitingSteps: Record<string, string> = {
     "Dolgate is waiting for the user to enter the password for this host (or one of its jump hosts) in the Dolgate window. Tell the user to enter it there. The request continues by itself; keep calling get_operation.",
   keyboard_interactive:
     "Dolgate is waiting for the user to answer this host's sign-in prompt (verification code, OTP or approval link) in the Dolgate window. Tell the user to complete it there. The request continues by itself; keep calling get_operation.",
+  certificate:
+    "Dolgate is waiting for the user to check this server's certificate in the Dolgate window. Tell the user to check it and accept or decline it there. The request continues by itself; keep calling get_operation.",
   host_key:
     "Dolgate is waiting for the user to confirm this host's key in the Dolgate window. Tell the user to check the fingerprint and confirm it there. The request continues by itself; keep calling get_operation.",
   tailnet_login:
@@ -766,26 +781,53 @@ export class DesktopBackend implements Backend {
   private readonly shellless = new Set<string>();
   /** 앱의 저장 데이터를 다루는 도구(포트포워딩 규칙·호스트·그룹·스니펫) — 연결 없이 화면과 같은 함수를 부른다. */
   private readonly data: DataTools;
+  /** 원격 화면(RDP·VNC)을 다루는 도구. */
+  private readonly desktop?: DesktopTools;
   constructor(
     private ctx: MainIpcContext,
     private windows?: McpWindows,
+    screens?: Pick<DesktopToolsOptions, "adapters" | "control" | "toJpeg">,
   ) {
     ctx.coreManager?.mcpSessionListeners?.add((event) => this.onSession(event));
     this.data = new DataTools(ctx, windows, () =>
       hash(this.account(), this.ctx.authService?.getState().session?.user.id),
     );
+    if (screens)
+      this.desktop = new DesktopTools({
+        ...screens,
+        windows,
+        host: (id) => {
+          const host = this.ctx.vaults.getHost(id);
+          return isDesktopHost(host) ? host : null;
+        },
+        hosts: () => this.ctx.vaults.listHosts().filter(isDesktopHost),
+        access: (hostId) => this.accessOf(hostId),
+        describe: (hostId) => this.describe(hostId),
+        connectionFailed: (j, message) => this.connectionFailure(j, new Error(message), false),
+      });
   }
-  target(name: string, a: Args): Target | undefined {
-    return this.data.target(name, a);
+  private accessOf(hostId: string) {
+    return mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(hostId).access;
   }
-  /** 새 작업을 받을지(MCP 호스트 권한) — 막은 호스트의 명령·파일 작업은 만들기 전에 거절한다. */
-  admit(name: string, a: Args) {
+  target(name: string, a: Args, caller?: Caller): Target | undefined {
+    if (isDesktopTool(name)) {
+      if (!this.desktop) throw new Fault("tool_unavailable");
+      const hostId = this.desktop.hostId(name, a, caller);
+      return { ...this.describe(hostId), hostId };
+    }
+    const target = this.data.target(name, a);
+    // 명령과 파일은 SSH 로 붙는 호스트만 된다.
+    if (!target && !supported(this.ctx.vaults.getHost(a.hostId))) throw new Fault("host_unavailable");
+    return target;
+  }
+  /** 새 작업을 받을지(MCP 호스트 권한) — 막은 호스트의 작업은 만들기 전에 거절한다. */
+  admit(name: string, a: Args, caller?: Caller) {
     if (isDataTool(name)) {
       this.data.admit(name, a);
       return;
     }
-    if (a.hostId && mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(a.hostId).access === "block")
-      throw hostBlocked();
+    const hostId = isDesktopTool(name) ? this.desktop?.hostId(name, a, caller) : a.hostId;
+    if (hostId && this.accessOf(hostId) === "block") throw hostBlocked();
   }
   vaultOpen(vaultId: string | undefined) {
     return this.data.vaultOpen(vaultId);
@@ -793,6 +835,7 @@ export class DesktopBackend implements Backend {
   /** 바로 답하는 읽기(list_hosts 와 데이터 목록). */
   read(name: string, a: Args, account: string) {
     if (name === "list_hosts") return this.hosts(a, account);
+    if (this.desktop && name.startsWith("desktop_")) return this.desktop.read(name, a, account);
     const result = this.data.read(name, a, account);
     if (!result) throw new Fault("tool_unavailable");
     return result;
@@ -804,19 +847,23 @@ export class DesktopBackend implements Backend {
   record(j: Job) {
     const logs = this.ctx.activityLogs;
     if (!logs?.upsertAppend) return;
+    // 보기만 한 것은 활동에만 보인다. 조작마다 여러 번이라, 남기면 로그의 다른 기록을 밀어낸다.
+    if (j.name === "desktop_screenshot" || j.name === "desktop_wait") return;
     const r = j.result;
     const ssh = j.name === "run_command";
     const text = (value: unknown) =>
       typeof value === "string" && value ? redactSecrets(value).slice(0, 2048) : undefined;
     const remotePath =
-      !ssh && !j.data ? text(j.args.remotePath || (r?.sftpHome as string | undefined)) : undefined;
+      !ssh && !j.data && !isDesktopTool(j.name)
+        ? text(j.args.remotePath || (r?.sftpHome as string | undefined))
+        : undefined;
     const message = text(r?.message);
     const displayMessage = text(r?.displayMessage);
     const metadata: McpOperationLogMetadata = {
       operationId: j.operationId,
       tool: j.data && j.args.action ? `${j.name}_${j.args.action}` : j.name,
       agent: j.caller.program,
-      ...(j.data ? {} : { host: j.stamp, hostId: j.args.hostId }),
+      ...(j.data ? {} : { host: j.stamp, hostId: j.hostId }),
       label: j.label,
       ...(j.vaultId ? { vaultId: j.vaultId } : {}),
       ...(j.subject ? { subject: j.subject } : {}),
@@ -834,6 +881,7 @@ export class DesktopBackend implements Backend {
       ...(j.end ? { endedAt: j.end } : {}),
       ...(j.change ? { change: j.change } : {}),
       ...(j.changes?.length ? { changes: j.changes } : {}),
+      ...(j.steps?.length ? { steps: j.steps } : {}),
     };
     // 작업마다 두 번(받을 때·끝날 때) 쓴다 — 파일 전체를 다시 쓰지 않는 길로.
     logs.upsertAppend(
@@ -855,8 +903,9 @@ export class DesktopBackend implements Backend {
   }
   describe(id: string) {
     const host = this.ctx.vaults.getHost(id);
-    if (!supported(host)) throw new Fault("host_unavailable");
-    const connection = routeOf(host);
+    if (!supported(host) && !isDesktopHost(host)) throw new Fault("host_unavailable");
+    // 원격 화면은 어디로 어떻게 붙는지만 본다. 붙는 동안에도 호스트가 고쳐진다(인증서를 믿으면 지문이 저장된다).
+    const connection = isDesktopHost(host) ? [host.id, placeOf(host)] : routeOf(host);
     const vaultId = this.ctx.vaults.scopeOfHost(id).id;
     const hops =
       host.kind === "ssh"
@@ -894,7 +943,7 @@ export class DesktopBackend implements Backend {
         .listHosts()
         .some(
           (h) =>
-            supported(h) &&
+            (supported(h) || isDesktopHost(h)) &&
             hash(h.id, this.ctx.vaults.scopeOfHost(h.id).id) === target,
         ) || this.data.hasVaultTarget(target)
     );
@@ -958,10 +1007,9 @@ export class DesktopBackend implements Backend {
                       }
                     : {};
         return {
-          connected:
-            remote &&
-            this.links.size > 0 &&
-            !!this.links.get(this.describe(h.id).stamp)?.id,
+          connected: remote
+            ? this.links.size > 0 && !!this.links.get(this.describe(h.id).stamp)?.id
+            : !!this.desktop?.isConnected(h.id),
           hostId: h.id,
           label: h.label,
           kind: h.kind,
@@ -976,7 +1024,9 @@ export class DesktopBackend implements Backend {
           capabilities: [
             ...(remote
               ? ["run_command", "list_files", "upload_file", "download_file"]
-              : []),
+              : this.desktop && isDesktopHost(h)
+                ? ["desktop_connect"]
+                : []),
             "get_host",
             "save_host",
           ],
@@ -1000,6 +1050,7 @@ export class DesktopBackend implements Backend {
   }
   /** 메인 창이 알려 준 연결 화면의 상태 — 사람을 기다리면 그 이유다. */
   noteConnectionState(requestId: string, waiting: string | null) {
+    if (this.desktop?.noteConnectionState(requestId, waiting)) return;
     const pending = this.requests.get(requestId);
     if (pending) pending.link.waiting = waiting ?? undefined;
   }
@@ -1012,6 +1063,7 @@ export class DesktopBackend implements Backend {
     outcome: "failed" | "cancelled",
     message?: string,
   ) {
+    if (this.desktop?.connectionEnded(requestId, outcome, message)) return;
     const pending = this.requests.get(requestId);
     if (!pending) return;
     this.requests.delete(requestId);
@@ -1305,6 +1357,27 @@ export class DesktopBackend implements Backend {
   close(key: string) {
     const link = this.links.get(key);
     if (link) this.drop(link);
+    this.desktop?.close(key);
+  }
+  /** 모든 연결을 닫는다. 원격 화면은 에이전트가 연 것만 닫고 사용자의 탭에서는 떼기만 한다. */
+  closeAll() {
+    for (const link of [...this.links.values()]) this.drop(link);
+    this.desktop?.closeAll();
+  }
+  /** 연결이 있는 호스트 도장들(활동 화면). */
+  connections(): string[] {
+    return [
+      ...[...this.links].filter(([, link]) => link.id).map(([stamp]) => stamp),
+      ...(this.desktop?.connections() ?? []),
+    ];
+  }
+  /** 대화가 끝났다(에이전트가 꺼졌다). SSH 연결은 여러 대화가 같이 쓰므로 그대로 두고, 원격 화면에서만 뗀다. */
+  conversationEnded(conversation: string) {
+    this.desktop?.conversationEnded(conversation);
+  }
+  /** 호스트 권한이 바뀌었다. */
+  accessChanged() {
+    this.desktop?.accessChanged();
   }
   /** 이 연결로 연 SFTP 를 닫는다(따로 연 것은 그 터널까지). 다음 파일 작업이 새로 연다. */
   private closeFiles(link: Link) {
@@ -1355,6 +1428,7 @@ export class DesktopBackend implements Backend {
   }
   async run(j: Job) {
     if (j.data) return this.data.run(j);
+    if (this.desktop && isDesktopTool(j.name)) return this.desktop.run(j);
     try {
       return await this.runOn(j);
     } catch (error) {
@@ -1680,6 +1754,7 @@ export class DesktopBackend implements Backend {
    * 사람을 기다리는 이유. 연결 중이면 메인 창이 알려 준 연결 화면의 상태, 명령 중이면 sudo 비밀번호다.
    */
   waiting(j: Job) {
+    if (this.desktop && isDesktopTool(j.name)) return this.desktop.waiting(j);
     if (j.waitingFor) return j.waitingFor;
     if (j.state !== "connecting") return undefined;
     return this.links.get(j.stamp)?.waiting;
@@ -1983,7 +2058,10 @@ export class DesktopBackend implements Backend {
       host ? this.ctx.vaults.getHostInSameVault(host.id, hopId) : null,
     );
     fault.detail!.failure = failure;
-    const step = failureSteps[failure.code];
+    const step =
+      failure.code === "refused" && isDesktopHost(host)
+        ? "The host refused the connection: its remote desktop server may be off or listening on another port. Check with the user, then retry later."
+        : failureSteps[failure.code];
     if (step && reason === "execution_failed") fault.detail!.nextStep = step;
     return fault;
   }

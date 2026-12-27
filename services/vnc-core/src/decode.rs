@@ -58,6 +58,11 @@ impl Framebuffer {
         self.height
     }
 
+    /// 화면 전체(빽빽한 RGBA).
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
     /// 크기를 바꾼다. 내용은 버린다 — 서버가 곧 전체를 다시 보낸다.
     /// 검증이 실패하면 기존 화면은 그대로 유지한다.
     pub fn try_resize(&mut self, width: u16, height: u16) -> Result<(), DecodeError> {

@@ -1259,3 +1259,149 @@ fn explains_that_apple_remote_desktop_needs_an_account() {
     close.send(()).ok();
     session.join().unwrap();
 }
+
+/// 시키는 갱신만 보내는 서버(32x32). `updates` 로 받은 바이트를 그대로 보내고, 클라이언트가 보낸 포인터 이벤트와 화면 크기 요청을
+/// `heard` 로 돌려준다.
+fn spawn_driven_server() -> (u16, Sender<Vec<u8>>, Receiver<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (updates, to_send) = channel::<Vec<u8>>();
+    let (heard_tx, heard) = channel();
+    thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.write_all(b"RFB 003.008\n").unwrap();
+        socket.read_exact(&mut [0_u8; 12]).unwrap();
+        socket.write_all(&[1, 1]).unwrap();
+        socket.read_exact(&mut [0_u8; 1]).unwrap();
+        socket.write_all(&0_u32.to_be_bytes()).unwrap();
+        socket.read_exact(&mut [0_u8; 1]).unwrap();
+        let mut init = Vec::new();
+        init.extend_from_slice(&32_u16.to_be_bytes());
+        init.extend_from_slice(&32_u16.to_be_bytes());
+        init.extend_from_slice(&PixelFormat::rgba32().to_bytes());
+        init.extend_from_slice(&0_u32.to_be_bytes());
+        socket.write_all(&init).unwrap();
+
+        let mut writer = socket.try_clone().unwrap();
+        thread::spawn(move || {
+            for update in to_send {
+                if writer.write_all(&update).is_err() {
+                    return;
+                }
+            }
+        });
+        // 클라이언트의 메시지. 길이가 정해진 것들이라 종류로 넘긴다.
+        let mut kind = [0_u8; 1];
+        while socket.read_exact(&mut kind).is_ok() {
+            let rest = match kind[0] {
+                0 => 19,
+                3 => 9,
+                5 => 5,
+                251 => 23,
+                2 => {
+                    let mut head = [0_u8; 3];
+                    socket.read_exact(&mut head).unwrap();
+                    usize::from(u16::from_be_bytes([head[1], head[2]])) * 4
+                }
+                other => panic!("모르는 메시지({other})"),
+            };
+            let mut body = vec![0_u8; rest];
+            socket.read_exact(&mut body).unwrap();
+            if matches!(kind[0], 5 | 251) {
+                heard_tx.send([&kind[..], &body].concat()).ok();
+            }
+        }
+    });
+    (port, updates, heard)
+}
+
+/// 왼쪽 위 16x16 칸을 한 색으로 칠하는 갱신.
+fn paint(shade: u8) -> Vec<u8> {
+    let mut update = vec![0, 0, 0, 1];
+    update.extend_from_slice(&[0, 0, 0, 0, 0, 16, 0, 16, 0, 0, 0, 0]);
+    update.extend_from_slice(&[shade, shade, shade, 0].repeat(16 * 16));
+    update
+}
+
+fn snapshot_request(body: serde_json::Value) -> core_framing::snapshot::SnapshotRequest {
+    serde_json::from_value(body).unwrap()
+}
+
+/// 그 요청의 답을 기다린다.
+fn answer(collected: &Collected, id: &str) -> (serde_json::Value, Vec<u8>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        for frame in collected.frames(0) {
+            let meta = metadata(&frame);
+            if meta["requestId"] == id {
+                return (meta, frame.payload);
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("{id} 의 답이 오지 않았다");
+}
+
+/// 에이전트가 화면을 뜨는 길. 그려지기 전의 검은 화면은 그림으로 주지 않고, 입력보다 먼저 적은 화면은 그 입력이 바꾼 것을
+/// 안다.
+#[test]
+fn snapshots_wait_for_the_first_paint_and_see_what_input_changed() {
+    let (port, updates, heard) = spawn_driven_server();
+    let collected = Collected::default();
+    let (session, close, handles) = run_session(port, "", collected.clone());
+    let handle = handles.recv_timeout(Duration::from_secs(3)).unwrap();
+    collected.frames(2);
+
+    let image = serde_json::json!({ "side": 1568, "patches": 1568 });
+    assert!(handle.snapshot("blank".into(), snapshot_request(serde_json::json!({ "image": image }))));
+    let (meta, png) = answer(&collected, "blank");
+    assert_eq!(meta["type"], "vncSnapshot");
+    assert_eq!((&meta["painted"], &meta["desktopWidth"]), (&false.into(), &32.into()));
+    assert!(meta.get("image").is_none() && png.is_empty(), "{meta}");
+
+    // 첫 그림. 그 갱신이 데스크톱에 나간 뒤에 뜬다.
+    let painted = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let frames = collected.frames(0);
+            if frames.iter().filter(|frame| metadata(frame)["type"] == "vncFrame").count() >= count {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("화면이 오지 않았다");
+    };
+    updates.send(paint(100)).unwrap();
+    painted(1);
+    handle.snapshot("first".into(), snapshot_request(serde_json::json!({ "image": image })));
+    let (meta, png) = answer(&collected, "first");
+    assert_eq!(meta["painted"], true);
+    assert_eq!((&meta["image"]["width"], &meta["image"]["area"]["height"]), (&32.into(), &32.into()));
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+    // 적기와 입력을 답을 기다리지 않고 이어서 보낸다.
+    handle.snapshot("before".into(), snapshot_request(serde_json::json!({ "mark": 0 })));
+    handle.send_input(&[InputEvent::MouseMove { x: 3, y: 4 }]).unwrap();
+    heard.recv_timeout(Duration::from_secs(3)).unwrap();
+    updates.send(paint(200)).unwrap();
+    painted(2);
+    for (id, region, changed) in [
+        ("all", serde_json::Value::Null, 1),
+        ("elsewhere", serde_json::json!({ "x": 16, "y": 0, "width": 16, "height": 32 }), 0),
+    ] {
+        handle.snapshot(id.into(), snapshot_request(serde_json::json!({ "since": 0, "region": region })));
+        let (meta, png) = answer(&collected, id);
+        assert_eq!(meta["changedTiles"], changed, "{id}: {meta}");
+        assert!(png.is_empty());
+    }
+
+    handle.snapshot("outside".into(), snapshot_request(serde_json::json!({
+        "region": { "x": 40, "y": 0, "width": 5, "height": 5 }, "image": image,
+    })));
+    let (meta, _) = answer(&collected, "outside");
+    assert_eq!((&meta["type"], &meta["sessionId"]), (&"snapshotFailed".into(), &"sess-1".into()));
+
+    close.send(()).unwrap();
+    session.join().unwrap();
+    assert!(!handle.snapshot("late".into(), snapshot_request(serde_json::json!({}))));
+}

@@ -27,6 +27,14 @@ import {
   encodeControlFrameOf,
   encodeControlFrameWithPayload,
 } from "./core-framing";
+import {
+  PendingSnapshots,
+  ScreenClosedError,
+  type RemoteScreenEvent,
+  type Snapshot,
+  type SnapshotMetadata,
+  type SnapshotRequest,
+} from "./remote-snapshot";
 
 // rdp-core 가 오디오 stream frame 에 실어 보내는 형식 정보.
 interface RdpAudioMetadata {
@@ -139,6 +147,47 @@ export class RdpManager {
   /** 세션마다 픽셀을 보고 있는 창(webContents id). 프레임은 여기 있는 창에만 간다. */
   private readonly watchersBySession = new Map<string, Set<number>>();
 
+  /** 끊으라고 했지만 코어가 아직 끝났다고 알리지 않은 세션. 에이전트가 이어 쓰면 안 된다. */
+  private readonly leaving = new Set<string>();
+  private readonly snapshots = new PendingSnapshots();
+  /** 화면에서 일어난 일을 듣는 쪽(에이전트의 원격 화면 조작). */
+  readonly screenListeners = new Set<(event: RemoteScreenEvent) => void>();
+
+  /** 이 호스트에 붙어 있는 세션들. 먼저 붙은 것부터다. */
+  connectedSessionsOf(hostId: string): string[] {
+    return [...this.connectedBySession.keys()].filter(
+      (sessionId) => this.hostOf(sessionId) === hostId,
+    );
+  }
+
+  /** 붙어 있는 세션의 호스트. 붙어 있지 않으면 undefined. */
+  hostOf(sessionId: string): string | undefined {
+    return this.sessions.has(sessionId) &&
+      this.connectedBySession.has(sessionId) &&
+      !this.leaving.has(sessionId)
+      ? this.lifecycleBySession.get(sessionId)?.hostId
+      : undefined;
+  }
+
+  /** 지금 화면을 뜬다(remote-snapshot.ts). */
+  snapshot(sessionId: string, request: SnapshotRequest): Promise<Snapshot> {
+    if (!this.process || !this.sessions.has(sessionId)) {
+      return Promise.reject(new ScreenClosedError());
+    }
+    const id = `rdp-${++this.requestSeq}`;
+    const answer = this.snapshots.wait(id, sessionId);
+    this.process.stdin.write(
+      encodeControlFrameOf({ id, type: "rdpSnapshot", sessionId, payload: request }),
+    );
+    return answer;
+  }
+
+  private tellScreen(type: RemoteScreenEvent["type"], sessionId: string): void {
+    for (const listener of this.screenListeners) {
+      listener({ type, sessionId });
+    }
+  }
+
   /** 이 세션이 지금 쓰고 있는 접속 정보. 아직 안 붙었으면 null. */
   describeSession(sessionId: string): RdpConnectedPayload | null {
     return this.connectedBySession.get(sessionId) ?? null;
@@ -167,7 +216,7 @@ export class RdpManager {
   constructor(private readonly options: RdpManagerOptions) {}
 
   /** 원격에서 복사된 텍스트를 받는다. 로컬 클립보드에 넣는 것은 호출자의 몫이다. */
-  onRemoteClipboardText: ((text: string) => void) | null = null;
+  onRemoteClipboardText: ((text: string, sessionId: string) => void) | null = null;
 
   /**
    * 창에 뿌리는 세션 이벤트를 메인 프로세스에서도 본다.
@@ -295,6 +344,7 @@ export class RdpManager {
     if (!this.process || !this.sessions.has(sessionId)) {
       return;
     }
+    this.leaving.add(sessionId);
     this.process.stdin.write(
       encodeControlFrameOf({
         id: `rdp-${++this.requestSeq}`,
@@ -457,6 +507,7 @@ export class RdpManager {
       this.emitEvent({ type: "closed", sessionId, graceful: true });
     }
     this.rejectAllPending(new Error("RDP core shutting down"));
+    this.snapshots.close();
     this.sessions.clear();
     this.process?.stdin.end();
     this.process?.kill();
@@ -499,6 +550,7 @@ export class RdpManager {
         this.emitEvent({ type: "closed", sessionId }, { toScreens: !this.awaitingCredentials.has(sessionId) });
       }
       this.sessions.clear();
+      this.snapshots.close();
       this.awaitingCredentials.clear();
       this.rejectAllPending(new Error(`RDP core exited (code ${code ?? "unknown"})`));
       this.parser = new CoreFrameParser();
@@ -530,6 +582,8 @@ export class RdpManager {
             frame.metadata as unknown as RdpAudioMetadata,
             frame.payload,
           );
+        } else if (meta.type === "rdpSnapshot") {
+          this.snapshots.resolve(frame.metadata as unknown as SnapshotMetadata, frame.payload);
         } else {
           this.handleFrame(frame.metadata as unknown as RdpFrameMetadata, frame.payload);
         }
@@ -565,6 +619,7 @@ export class RdpManager {
       pixels,
     };
     this.sendToWatchers("rdp:frame", metadata.sessionId, payload);
+    this.tellScreen("changed", metadata.sessionId);
   }
 
   private handleEvent(event: {
@@ -578,6 +633,12 @@ export class RdpManager {
     switch (event.type) {
       case "ready":
         return;
+
+      case "snapshotFailed": {
+        const { message } = (event.payload ?? {}) as { message?: string };
+        this.snapshots.fail(event.requestId ?? "", message ?? "unknown RDP error");
+        return;
+      }
 
       case "connected": {
         const payload = event.payload as RdpConnectedPayload;
@@ -656,7 +717,7 @@ export class RdpManager {
       case "clipboardText": {
         const payload = event.payload as { text?: string };
         if (typeof payload?.text === "string") {
-          this.onRemoteClipboardText?.(payload.text);
+          this.onRemoteClipboardText?.(payload.text, event.sessionId ?? "");
         }
         return;
       }
@@ -795,6 +856,11 @@ export class RdpManager {
       this.finalizeLifecycle(event.sessionId, "closed", event.reason ?? null);
       this.lifecycleBySession.delete(event.sessionId);
       this.ownerBySession.delete(event.sessionId);
+      this.leaving.delete(event.sessionId);
+      this.snapshots.close(event.sessionId);
+    }
+    if (event.type === "connected" || event.type === "resized" || event.type === "closed") {
+      this.tellScreen(event.type, event.sessionId);
     }
     this.onSessionEvent?.(event);
     if (options.toScreens !== false) {

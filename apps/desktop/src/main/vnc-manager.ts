@@ -16,6 +16,14 @@ import {
 import { CoreFrameParser, encodeControlFrameOf } from "./core-framing";
 import { ipcChannels } from "../common/ipc-channels";
 import { logMessage } from "./activity-log-message";
+import {
+  PendingSnapshots,
+  ScreenClosedError,
+  type RemoteScreenEvent,
+  type Snapshot,
+  type SnapshotMetadata,
+  type SnapshotRequest,
+} from "./remote-snapshot";
 
 // vnc-core 사이드카를 다루는 얇은 계층.
 //
@@ -158,6 +166,43 @@ export class VncManager {
 
   /** 세션이 끝났다. 쓰던 통로(SSH 터널·tailnet 포워드)는 그것을 연 쪽(ipc/vnc.ts)이 닫는다. */
   onSessionClosed: ((sessionId: string) => void) | null = null;
+
+  private readonly snapshots = new PendingSnapshots();
+  /** 화면에서 일어난 일을 듣는 쪽(에이전트의 원격 화면 조작). */
+  readonly screenListeners = new Set<(event: RemoteScreenEvent) => void>();
+
+  /** 이 호스트에 붙어 있는 세션들. 먼저 붙은 것부터다. */
+  connectedSessionsOf(hostId: string): string[] {
+    return [...this.connectedBySession.keys()].filter(
+      (sessionId) => this.hostOf(sessionId) === hostId,
+    );
+  }
+
+  /** 붙어 있는 세션의 호스트. 붙어 있지 않으면 undefined. */
+  hostOf(sessionId: string): string | undefined {
+    return this.sessions.has(sessionId) && this.connectedBySession.has(sessionId)
+      ? this.lifecycleBySession.get(sessionId)?.hostId
+      : undefined;
+  }
+
+  /** 지금 화면을 뜬다(remote-snapshot.ts). */
+  snapshot(sessionId: string, request: SnapshotRequest): Promise<Snapshot> {
+    if (!this.process || !this.sessions.has(sessionId)) {
+      return Promise.reject(new ScreenClosedError());
+    }
+    const id = `vnc-${++this.requestSeq}`;
+    const answer = this.snapshots.wait(id, sessionId);
+    this.process.stdin.write(
+      encodeControlFrameOf({ id, type: "vncSnapshot", sessionId, payload: request }),
+    );
+    return answer;
+  }
+
+  private tellScreen(type: RemoteScreenEvent["type"], sessionId: string): void {
+    for (const listener of this.screenListeners) {
+      listener({ type, sessionId });
+    }
+  }
 
   describeSession(sessionId: string): VncConnectedPayload | null {
     return this.connectedBySession.get(sessionId) ?? null;
@@ -344,7 +389,7 @@ export class VncManager {
    * 이벤트로 렌더러까지 보내지 않는 이유: 클립보드 소유자가 둘이 되면 같은 값이 원격↔로컬을
    * 왕복한다.
    */
-  onRemoteClipboardText: ((text: string) => void) | null = null;
+  onRemoteClipboardText: ((text: string, sessionId: string) => void) | null = null;
 
   sendClipboardText(sessionId: string, text: string): void {
     if (!this.process || !this.sessions.has(sessionId)) {
@@ -486,6 +531,8 @@ export class VncManager {
           this.handleFrame(metadata, frame.payload);
         } else if (metadata?.type === "vncCursor") {
           this.handleCursor(metadata, frame.payload);
+        } else if ((metadata as { type?: string } | undefined)?.type === "vncSnapshot") {
+          this.snapshots.resolve(metadata as unknown as SnapshotMetadata, frame.payload);
         }
         continue;
       }
@@ -503,6 +550,7 @@ export class VncManager {
       // 픽셀은 그대로 넘긴다. 여기서 형변환하면 화면 한 장마다 복사가 한 번 더 붙는다.
       pixels,
     });
+    this.tellScreen("changed", metadata.sessionId);
   }
 
   private handleCursor(metadata: VncCursorMetadata, pixels: Uint8Array): void {
@@ -526,6 +574,12 @@ export class VncManager {
 
     switch (kind) {
       case "ready":
+        return;
+      case "snapshotFailed":
+        this.snapshots.fail(
+          requestId ?? "",
+          typeof payload.message === "string" ? payload.message : "unknown VNC error",
+        );
         return;
       case "connected": {
         if (!sessionId) {
@@ -604,7 +658,7 @@ export class VncManager {
         // 왕복한다(RDP 와 같은 규칙: onRemoteClipboardText 훅 하나만 둔다).
         const text = typeof payload.text === "string" ? payload.text : "";
         if (text) {
-          this.onRemoteClipboardText?.(text);
+          this.onRemoteClipboardText?.(text, sessionId ?? "");
         }
         return;
       }
@@ -676,6 +730,13 @@ export class VncManager {
   }
 
   private emitEvent(event: VncSessionEvent): void {
+    // 오류로 끝난 세션에는 closed 가 따로 오지 않는다(RDP 는 늘 뒤따른다).
+    if (event.type === "closed" || event.type === "error") {
+      this.snapshots.close(event.sessionId);
+      this.tellScreen("closed", event.sessionId);
+    } else if (event.type === "connected" || event.type === "resized") {
+      this.tellScreen(event.type, event.sessionId);
+    }
     this.broadcast(ipcChannels.vnc.event, event);
   }
 

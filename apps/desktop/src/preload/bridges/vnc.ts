@@ -29,6 +29,8 @@ export interface VncBridge {
     sessionId: string,
     hostId: string,
     attempt?: ConnectAttemptSecrets,
+    /** 에이전트(MCP)를 위해 여는 화면이다. */
+    forAgent?: boolean,
   ) => Promise<VncConnectedPayload | CredentialsNeededResult | ConnectFailureReportedResult>;
   disconnect: (sessionId: string) => Promise<void>;
   sendInput: (sessionId: string, events: VncInputEvent[]) => void;
@@ -60,8 +62,8 @@ export interface VncBridge {
 
 export function buildVncBridge(ipcRenderer: IpcRenderer): VncBridge {
   return {
-    connect: (sessionId, hostId, attempt) =>
-      ipcRenderer.invoke(ipcChannels.vnc.connect, sessionId, hostId, attempt),
+    connect: (sessionId, hostId, attempt, forAgent) =>
+      ipcRenderer.invoke(ipcChannels.vnc.connect, sessionId, hostId, attempt, forAgent),
     disconnect: (sessionId) =>
       ipcRenderer.invoke(ipcChannels.vnc.disconnect, sessionId),
     sendInput: (sessionId, events) =>

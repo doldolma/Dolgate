@@ -78,6 +78,7 @@ You can change this at any time under **Agent access** in the **Agent connection
 |---|---|---|
 | Commands | Run a command, read its output while it runs, stop it | `run_command`, `get_operation`, `cancel_operation` |
 | Files | List folders, upload and download files | `list_files`, `upload_file`, `download_file` |
+| Remote screens | See an RDP or VNC screen, use its mouse and keyboard | `desktop_connect`, `desktop_screenshot`, `desktop_execute_actions`, `desktop_wait`, `desktop_disconnect`, `desktop_list_sessions`, `desktop_get_info` |
 | Port forwarding | List, start, stop, create, change, and delete rules | `list_port_forwards`, `port_forward` |
 | Hosts and groups | Search, read settings, create, change, and delete | `list_hosts`, `get_host`, `save_host`, `delete_host`, `list_credentials`, `list_groups`, `save_group`, `delete_group` |
 | Notes | Read and edit the notes on hosts and groups (read only where **Allow agents to edit these notes** is off) | `get_host`, `save_notes` |
@@ -86,16 +87,27 @@ You can change this at any time under **Agent access** in the **Agent connection
 
 What works depends on the kind of host:
 
-| Host | Commands and files | Settings |
-|---|---|---|
-| SSH, Warpgate, EC2 (Linux/UNIX) | Yes | Yes |
-| RDP, VNC, serial, ECS, Windows EC2 | No | Yes |
+| Host | Commands and files | Remote screen | Read and change settings |
+|---|---|---|---|
+| SSH, Warpgate, EC2 (Linux/UNIX) | Yes | No | Yes |
+| RDP, VNC | No | Yes | Yes |
+| Serial, ECS, Windows EC2 | No | No | Yes |
 
 - **Changes apply to your data right away.** Hosts, groups, port forwards, and snippets that an agent saves or deletes sync to your other devices, just like your own changes. You can restore what was deleted for 90 days from **Logs** > **Changes** in the sidebar.
 - **Each command stands alone.** Commands are non-interactive, and a `cd` or `export` in one does not carry over to the next.
 - **Transfers work on single files.** Whole folders cannot be transferred, and an existing file is never overwritten.
 - **On hosts connected through mosh or an SSM shell**, Dolgate types the command into a terminal, so standard output and errors arrive together and the exit code may be unknown. An SSM shell is what Dolgate falls back to when it cannot open an SSH connection to an EC2 instance.
 - **A port forward started by an agent** keeps running until it is stopped or Dolgate quits.
+
+### Remote screens
+
+Agents see the screen of an RDP or VNC host as pictures and use its mouse and keyboard.
+
+- **A screen that an agent opens stays as a tab.** What you are looking at does not change, and you can open the tab to watch. If you already have a tab open for that host, the agent shares it.
+- **You come first.** When you click or type on that screen, the agent stops at once and can act again only 3 seconds after you stop.
+- An RDP screen that an agent opens is not connected to this computer's folders, sound, microphone or camera. The clipboard is not shared either until you use the screen yourself.
+- On a VNC host set to **View only**, agents can only look.
+- Windows allows one screen per account, so a session you have open elsewhere may be disconnected.
 
 ## Host permissions
 
@@ -125,7 +137,7 @@ Agents cannot enter passwords or sign in for you. When one of the following come
 
 - a username or password that is missing or was rejected
 - a one-time code (OTP) or an approval link
-- confirmation of a new host key
+- confirmation of a new host key or RDP server certificate
 - a tailnet or AWS sign-in in the browser
 - a connection to a host set to **Ask each time**
 - a `sudo` password
@@ -139,9 +151,9 @@ Everything else happens in the background. While Dolgate connects, a tab for the
 | | |
 |---|---|
 | **Never shown** | Saved passwords, private keys, passphrases, and certificates. Agents only learn whether one is saved. |
-| **Shown** | Host settings (name, address, username, group, tags, environment variables, and so on), port forwards, snippets, file lists, and command output. |
+| **Shown** | Host settings (name, address, username, group, tags, environment variables, and so on), port forwards, snippets, file lists, command output, and pictures of remote screens. |
 
-> **Command output goes to the agent, and from there usually to the company that runs its AI model.** Dolgate masks common kinds of secrets first (private key blocks, passwords in URLs, API keys, `password=…`), but pattern matching cannot catch everything. **Block** hosts whose contents must not leave your network.
+> **Command output and pictures of remote screens go to the agent, and usually to the company that runs its AI model.** Dolgate masks common kinds of secrets first (private key blocks, passwords in URLs, API keys, `password=…`), but pattern matching cannot catch everything. **What is visible in a picture cannot be masked.** **Block** hosts whose contents must not leave your network.
 
 - A host's environment variables and your snippets are shown as they are. If you keep passwords or tokens in them, agents can read those too.
 - If you ask an agent to save a host with a new password, the agent sees that password because you typed it there. Enter it in Dolgate instead, or let the agent pick a credential that is already saved.
@@ -153,12 +165,12 @@ The **Activity** tab shows the latest 200 operations with their status and exit 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./images/mcp-activity-dark.png">
-  <img alt="Activity tab showing commands and file transfers that agents ran, with their output" src="./images/mcp-activity.png">
+  <img alt="Activity tab showing the commands, file transfers and remote screen actions of agents" src="./images/mcp-activity.png">
 </picture>
 
-The record stays after a restart, but command output is not kept. You can also find it in **Logs** in the sidebar, under the MCP category. With [history sync](./desktop.md#history-sync) on, these entries sync with the rest of your personal log.
+The record stays after a restart, but command output is not kept. On remote screens, only the shortcuts pressed and the number of characters typed are kept, never the text itself or the pictures. You can also find it in **Logs** in the sidebar, under the MCP category. With [history sync](./desktop.md#history-sync) on, these entries sync with the rest of your personal log.
 
-**Turn off** at the top of the MCP screen stops operations in progress and closes every SSH connection agents opened. Port forwards that agents started keep running; stop them in **Port Forwarding** in the sidebar if you no longer need them.
+**Turn off** at the top of the MCP screen stops operations in progress and closes every SSH connection and remote screen that agents opened. Port forwards that agents started keep running; stop them in **Port Forwarding** in the sidebar if you no longer need them.
 
 ## Limits
 

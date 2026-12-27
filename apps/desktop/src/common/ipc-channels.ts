@@ -279,6 +279,8 @@ export const ipcChannels = {
     mcpConnectionsWaiting: 'settings:mcp-connections-waiting',
     /** 메인 → 메인 창: 부탁한 연결을 그만둔다. */
     mcpCancelConnection: 'settings:mcp-cancel-connection',
+    /** 메인 → 작업 창들: 에이전트가 연 원격 화면 탭에 생긴 일(McpAgentScreenChange). */
+    mcpAgentScreen: 'settings:mcp-agent-screen',
     /** 메인 창 → 메인: 아직 아무 창도 가져가지 않은 연결 부탁을 가져간다(화면이 받을 준비가 됐을 때·알림을 받았을 때). */
     mcpPendingConnections: 'settings:mcp-pending-connections',
     /** 메인 창 → 메인: 연결 탭의 상태(사람을 기다리는 이유). */

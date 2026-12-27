@@ -4587,13 +4587,13 @@
     "card": {
       "readFailed": "MCP 설정을 읽을 수 없습니다.",
       "changeFailed": "설정을 바꾸지 못했습니다. 다시 시도하세요.",
-      "disableConfirm": "MCP를 끄면 진행 중인 작업 {{count}}개가 중지되고 MCP SSH 연결이 모두 끊깁니다. 끌까요?",
-      "disableConfirm_other": "MCP를 끄면 진행 중인 작업 {{count}}개가 중지되고 MCP SSH 연결이 모두 끊깁니다. 끌까요?"
+      "disableConfirm": "MCP를 끄면 진행 중인 작업 {{count}}개가 중지되고 MCP 연결이 모두 끊깁니다. 끌까요?",
+      "disableConfirm_other": "MCP를 끄면 진행 중인 작업 {{count}}개가 중지되고 MCP 연결이 모두 끊깁니다. 끌까요?"
     },
     "server": {
       "title": "MCP 서버",
       "about": "MCP 설명",
-      "aboutUse": "AI 에이전트가 저장된 호스트에서 명령을 실행하고 파일을 주고받습니다",
+      "aboutUse": "AI 에이전트가 저장된 호스트에서 명령을 실행하고, 파일을 주고받고, 원격 화면을 조작합니다",
       "aboutAuth": "접속과 인증은 Dolgate가 처리합니다",
       "on": "켜짐",
       "off": "꺼짐",
@@ -4640,7 +4640,27 @@
       "delete_group": "그룹 삭제",
       "save_notes": "메모 저장",
       "snippet_save": "스니펫 저장",
-      "snippet_delete": "스니펫 삭제"
+      "snippet_delete": "스니펫 삭제",
+      "desktop_connect": "화면 연결",
+      "desktop_disconnect": "화면 연결 종료",
+      "desktop_screenshot": "화면 보기",
+      "desktop_execute_actions": "화면 조작",
+      "desktop_wait": "화면 대기"
+    },
+    "step": {
+      "click": "클릭",
+      "double_click": "두 번 클릭",
+      "right_click": "오른쪽 클릭",
+      "move": "포인터 이동",
+      "drag": "끌기",
+      "scroll": "스크롤",
+      "typed": "글자 {{count}}자",
+      "typed_other": "글자 {{count}}자",
+      "key_down": "{{keys}} 누름",
+      "key_up": "{{keys}} 뗌",
+      "wait": "대기",
+      "wait_for_screen_change": "변경 대기",
+      "wait_for_screen_stable": "안정 대기"
     },
     "reason": {
       "credentials_required": "비밀번호 필요",
@@ -4680,16 +4700,29 @@
       "connection_denied": "연결 거부됨",
       "host_blocked": "막은 호스트",
       "host_restricted": "호스트 권한으로 막힘",
-      "interrupted": "앱이 꺼져 끊김"
+      "interrupted": "앱이 꺼져 끊김",
+      "tailnet_login": "Tailscale 로그인 필요",
+      "user_input": "입력 필요",
+      "connection_cancelled": "연결 탭을 닫음",
+      "certificate": "인증서 확인 필요",
+      "not_connected": "연결되지 않음",
+      "session_closed": "원격 화면이 끊김",
+      "frame_outdated": "화면 크기가 바뀜",
+      "wait_timeout": "화면이 바뀌지 않음",
+      "user_takeover": "사용자가 조작해 멈춤",
+      "user_active": "사용자가 사용 중",
+      "session_busy": "다른 에이전트가 사용 중",
+      "view_only": "보기 전용 호스트",
+      "screen_unavailable": "화면을 읽지 못함"
     },
     "activity": {
       "clearFinished": "종료 기록 정리",
-      "disconnectAll": "SSH 모두 종료",
-      "closeConfirm": "{{host}} SSH 연결을 닫고 실행 중인 명령 {{count}}개를 중지할까요?",
-      "closeConfirm_other": "{{host}} SSH 연결을 닫고 실행 중인 명령 {{count}}개를 중지할까요?",
-      "closeAllConfirm": "MCP SSH 연결 {{hosts}}개를 모두 닫고 실행 중인 명령 {{count}}개를 중지할까요?",
-      "closeAllConfirm_other": "MCP SSH 연결 {{hosts}}개를 모두 닫고 실행 중인 명령 {{count}}개를 중지할까요?",
-      "empty": "에이전트가 실행한 명령과 파일 전송이 여기에 표시됩니다.",
+      "disconnectAll": "연결 모두 종료",
+      "closeConfirm": "{{host}} 연결을 닫고 실행 중인 명령 {{count}}개를 중지할까요?",
+      "closeConfirm_other": "{{host}} 연결을 닫고 실행 중인 명령 {{count}}개를 중지할까요?",
+      "closeAllConfirm": "MCP 연결 {{hosts}}개를 모두 닫고 실행 중인 명령 {{count}}개를 중지할까요?",
+      "closeAllConfirm_other": "MCP 연결 {{hosts}}개를 모두 닫고 실행 중인 명령 {{count}}개를 중지할까요?",
+      "empty": "에이전트가 한 작업이 여기에 표시됩니다.",
       "loadFailed": "활동을 불러오지 못했습니다.",
       "controlFailed": "요청을 처리하지 못했습니다. 다시 시도하세요.",
       "authNeeded": "인증 필요",
@@ -4713,7 +4746,7 @@
       "allCount": "전체 {{count}}",
       "more": "더 보기 ({{count}}개)",
       "keepsRecent": "최근 200개까지 표시됩니다",
-      "disconnectHost": "{{host}} SSH 연결 종료"
+      "disconnectHost": "{{host}} 연결 종료"
     },
     "agents": {
       "connected": "연결됨",
@@ -4731,7 +4764,7 @@
         "allowed": "허용됨"
       },
       "title": "에이전트 허용",
-      "footer": "허용한 에이전트는 호스트 권한에 따라 명령을 실행하고 파일을 주고받습니다.",
+      "footer": "허용한 에이전트는 호스트 권한에 따라 명령을 실행하고, 파일을 주고받고, 원격 화면을 조작합니다.",
       "hosts": "사용 중",
       "about": "에이전트 허용 설명",
       "aboutList": "Dolgate MCP에 연결한 에이전트와 허용 상태를 보여 줍니다",

@@ -7,6 +7,8 @@
 use std::io;
 use std::sync::Arc;
 
+use core_framing::snapshot::SnapshotReply;
+
 use crate::output::Output;
 use crate::protocol::{
     ClipboardLossyPayload, ClipboardPayload, ConnectedPayload, CursorPayload, EmptyPayload,
@@ -125,6 +127,32 @@ impl SessionOutput {
                     rgba,
                 },
             ),
+        }
+    }
+}
+
+/// 화면 뜨기. 부탁하는 쪽이 데스크톱뿐이라 라이브러리(폰) 쪽에는 보낼 곳이 없다.
+impl SessionOutput {
+    pub(crate) fn emit_snapshot(&self, reply: &SnapshotReply, png: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Stdio(output) => output.send_snapshot(reply, png),
+            Self::Sink(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn emit_snapshot_failed(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        message: &str,
+    ) -> io::Result<()> {
+        match self {
+            Self::Stdio(output) => output.send_event(
+                &Event::new("snapshotFailed", ErrorPayload::plain(message))
+                    .session(session_id)
+                    .request(request_id),
+            ),
+            Self::Sink(_) => Ok(()),
         }
     }
 }

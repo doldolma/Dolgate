@@ -17,9 +17,11 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
+use core_framing::snapshot::{Marks, Screen, SnapshotReply, SnapshotRequest};
 use core_framing::MAX_FRAMEBUFFER_BYTES;
 use tracing::{debug, trace, warn};
 
@@ -144,11 +146,26 @@ impl SessionHandle {
         let _ = self.outbound.send(Outbound::Refresh);
         Ok(())
     }
+
+    /// 지금 화면을 뜬다. 답은 요청 번호를 달고 출력으로 나간다. 세션이 이미 끝났으면 false 다.
+    ///
+    /// 입력과 같은 큐를 쓴다 — 입력보다 먼저 부탁한 것은 그 입력을 보내기 전의 화면을 본다.
+    pub fn snapshot(&self, request_id: String, request: SnapshotRequest) -> bool {
+        !self.is_closed()
+            && self
+                .outbound
+                .send(Outbound::Snapshot { request_id, request })
+                .is_ok()
+    }
 }
 
 /// 세션 스레드로 보낼 것. 순서를 지켜야 하는 것들이 한 큐에 들어간다.
 enum Outbound {
     Input(Vec<InputEvent>),
+    Snapshot {
+        request_id: String,
+        request: SnapshotRequest,
+    },
     Clipboard(String),
     /// 원격 화면 크기 요청. 서버가 확장을 쓰는 것을 본 뒤에만 실제로 나간다.
     DesktopSize {
@@ -247,6 +264,64 @@ struct InputExtensions {
     side_buttons: bool,
 }
 
+/// 화면 뜨기에 드는 것.
+struct Snapshots<'a> {
+    session_id: &'a str,
+    output: &'a SessionOutput,
+    marks: Marks,
+    /// 지금 화면을 한 장이라도 받았나. 접속 직후와 크기 변경 직후에 false 다.
+    painted: bool,
+}
+
+impl Snapshots<'_> {
+    fn answer(
+        &mut self,
+        framebuffer: &Framebuffer,
+        request_id: String,
+        request: &SnapshotRequest,
+    ) -> io::Result<()> {
+        let screen = Screen {
+            pixels: framebuffer.pixels(),
+            width: framebuffer.width(),
+            height: framebuffer.height(),
+            painted: self.painted,
+        };
+        let look = match self.marks.look(screen, request) {
+            Ok(look) => look,
+            Err(reason) => {
+                return self
+                    .output
+                    .emit_snapshot_failed(self.session_id, &request_id, reason);
+            }
+        };
+        let mut reply = SnapshotReply {
+            kind: "vncSnapshot",
+            request_id,
+            session_id: self.session_id.to_owned(),
+            desktop_width: screen.width,
+            desktop_height: screen.height,
+            painted: look.painted,
+            clipboard: None,
+            changed_tiles: look.changed_tiles,
+            baseline_missing: look.baseline_missing,
+            image: None,
+        };
+        let Some(shot) = look.shot else {
+            return self.output.emit_snapshot(&reply, Vec::new());
+        };
+        // 그림을 만드는 데 수십 ms 가 걸린다. 이 스레드는 소켓을 읽어야 하므로 따로 한다.
+        let output = self.output.clone();
+        thread::Builder::new()
+            .name("vnc-snapshot".to_owned())
+            .spawn(move || {
+                let (info, png) = shot.encode();
+                reply.image = Some(info);
+                let _ = output.emit_snapshot(&reply, png);
+            })
+            .map(drop)
+    }
+}
+
 /// 큐에 쌓인 입력을 통로로 내보낸다.
 ///
 /// 포인터 상태를 여기서 들고 있는다 — RFB 의 PointerEvent 는 버튼 마스크와 위치를 매번 함께 보내는
@@ -259,10 +334,15 @@ fn drain_outbound(
     clip: &mut ClipboardState,
     extensions: InputExtensions,
     framebuffer: &Framebuffer,
+    snapshots: &mut Snapshots<'_>,
 ) -> Result<()> {
     loop {
         let batch = match queue.try_recv() {
             Ok(Outbound::Input(batch)) => batch,
+            Ok(Outbound::Snapshot { request_id, request }) => {
+                snapshots.answer(framebuffer, request_id, &request)?;
+                continue;
+            }
             Ok(Outbound::Clipboard(text)) => {
                 // 확장을 아직 못 쓰는 상태면 **고전으로 지금 보내고**(영문은 즉시 동작한다) 같은
                 // 텍스트를 보류해 둔다. caps 가 뒤늦게 오면 그때 UTF-8 로 한 번 더 보내 한글까지
@@ -1130,12 +1210,17 @@ fn pump(
     // 서버가 어떤 입력을 더 받는지. 그 사각형을 본 뒤에만 실어 보낸다.
     let mut extensions = InputExtensions::default();
     output.emit_event(session_id, VncEvent::Capabilities(capabilities))?;
-    // 지금 화면을 한 장이라도 받았나. 접속 직후와 크기 변경 직후에 false 다.
+    // 화면을 한 장이라도 받았는지(`painted`)는 두 곳이 쓴다.
     //
-    // **전체 재요청은 이 상태에서만 한다.** 예전에는 "픽셀 없는 갱신" 이면 무조건 전체를 다시
+    // **전체 재요청은 아직 못 받았을 때만 한다.** 예전에는 "픽셀 없는 갱신" 이면 무조건 전체를 다시
     // 요청했는데, 커서 모양도 픽셀 없는 사각형이라 그대로 두면 커서가 I-빔으로 바뀔 때마다 화면
     // 전체가 다시 온다.
-    let mut has_screen = false;
+    let mut snapshots = Snapshots {
+        session_id,
+        output,
+        marks: Marks::default(),
+        painted: false,
+    };
     let mut clip = ClipboardState::default();
     // 갱신 통계를 모아 두고 몇 초에 한 번만 남긴다.
     //
@@ -1164,6 +1249,7 @@ fn pump(
                     &mut clip,
                     extensions,
                     framebuffer,
+                    &mut snapshots,
                 )?;
                 report_clipboard_loss(&mut clip, session_id, output)?;
                 continue;
@@ -1200,7 +1286,7 @@ fn pump(
                 if outcome.drew_pixels {
                     // 화면이 왔다. 다음 가뭄에 다시 한 번 재촉할 수 있게 되돌린다.
                     nudged_for_pixels = false;
-                    has_screen = true;
+                    snapshots.painted = true;
                 }
                 if outcome.saw_cursor {
                     cursor_seen = true;
@@ -1243,14 +1329,14 @@ fn pump(
                     //
                     // 연속 갱신 중에도 전체 요청은 규격이 허용한다("새로 고침" 이 그 용도다).
                     nudged_for_pixels = false;
-                    has_screen = false;
+                    snapshots.painted = false;
                     request_full_update(transport, framebuffer)?;
                     // 켜 둔 영역이 옛 크기다. 새 크기로 다시 알린다.
                     enable_continuous_updates(transport, &mut continuous, framebuffer)?;
                 } else if continuous.enabled {
                     // 요청하지 않는다 — 서버가 알아서 계속 보낸다. 여기서 요청을 보내면 같은
                     // 영역이 두 번 오고, 그만큼 대역폭과 디코딩이 두 배가 된다.
-                } else if !has_screen && !nudged_for_pixels {
+                } else if !snapshots.painted && !nudged_for_pixels {
                     // 아직 화면을 한 장도 못 받았는데 의사 인코딩만 들어 있는 갱신이었다. 우리가
                     // 요청한 화면이 안 온 것이므로 한 번 더 전체를 요청한다.
                     //
@@ -1271,6 +1357,7 @@ fn pump(
                     &mut clip,
                     extensions,
                     framebuffer,
+                    &mut snapshots,
                 )?;
                 report_clipboard_loss(&mut clip, session_id, output)?;
             }

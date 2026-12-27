@@ -7,7 +7,7 @@
 //! Sidecar writes are owned by dedicated threads. If a session thread wrote directly, a full pipe
 //! would also stop socket reads and make the display arrive in bursts.
 
-use std::io::{self, Write as _};
+use std::io;
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
@@ -15,6 +15,7 @@ use std::thread;
 use serde::Serialize;
 use tracing::warn;
 
+use core_framing::snapshot::SnapshotReply;
 use core_framing::{write_frame, KIND_CONTROL, KIND_STREAM};
 
 use crate::protocol::{AudioFramePayload, Event, FramePayload};
@@ -69,15 +70,17 @@ pub struct Output {
 impl Output {
     /// Creates the existing desktop stdout backend.
     pub fn new() -> Self {
+        Self::with_writer(io::stdout())
+    }
+
+    /// 프레임을 stdout 대신 다른 곳에 쓴다. 테스트가 나가는 것을 보는 자리다(vnc-core 와 같다).
+    pub fn with_writer(mut handle: impl io::Write + Send + 'static) -> Self {
         let (tx, rx) = sync_channel::<Outgoing>(QUEUE_DEPTH);
         let (audio_tx, audio_rx) = sync_channel::<Outgoing>(AUDIO_QUEUE_DEPTH);
 
         thread::Builder::new()
             .name("rdp-stdout".to_owned())
             .spawn(move || {
-                let stdout = io::stdout();
-                let mut handle = stdout.lock();
-
                 let mut write = |frame: Outgoing| -> bool {
                     // 한 프레임은 통째로 나가야 한다. 쓰는 곳이 이 스레드 하나뿐이라 다른 잠금은
                     // 필요 없다.
@@ -175,6 +178,17 @@ impl Output {
                 Self::send_on(tx, KIND_STREAM, metadata, pixels.to_vec())
             }
             OutputBackend::Sink(sink) => sink.send_frame(meta, pixels),
+        }
+    }
+
+    /// 화면 뜨기의 답. 그림을 부탁받지 않았으면 `png` 가 비어 있다. 부탁하는 쪽이 데스크톱뿐이라 폰에는 보낼 곳이 없다.
+    pub fn send_snapshot(&self, reply: &SnapshotReply, png: Vec<u8>) -> io::Result<()> {
+        match &self.backend {
+            OutputBackend::Sidecar { tx, .. } => {
+                let metadata = serde_json::to_vec(reply).map_err(io::Error::other)?;
+                Self::send_on(tx, KIND_STREAM, metadata, png)
+            }
+            OutputBackend::Sink(_) => Ok(()),
         }
     }
 }

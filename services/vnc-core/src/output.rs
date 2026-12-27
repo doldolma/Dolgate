@@ -15,6 +15,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use crate::protocol::{CursorPayload, Event, FramePayload};
+use core_framing::snapshot::SnapshotReply;
 use core_framing::{write_frame, KIND_CONTROL, KIND_STREAM};
 
 /// 쓰기 대기열 깊이(프레임 수).
@@ -98,6 +99,11 @@ impl Output {
     /// 커서 모양.
     pub fn send_cursor(&self, meta: &CursorPayload, rgba: &[u8]) -> io::Result<()> {
         self.send(KIND_STREAM, to_json(meta)?, rgba.to_vec())
+    }
+
+    /// 화면 뜨기의 답. 그림을 부탁받지 않았으면 `png` 가 비어 있다.
+    pub fn send_snapshot(&self, reply: &SnapshotReply, png: Vec<u8>) -> io::Result<()> {
+        self.send(KIND_STREAM, to_json(reply)?, png)
     }
 }
 

@@ -171,7 +171,10 @@ import { createSessionServices } from "../services/session";
 import { reportMcpConnectionEnded } from "../../services/desktop/external-mcp";
 import {
   answerMcpUsername,
+  connectingScreenOf,
   forgetMcpConnection,
+  isUsersTab,
+  removeAgentScreen,
   removeMcpTab,
   watchMcpConnection,
 } from "../services/mcp-connections";
@@ -1269,6 +1272,17 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         return;
       }
       watchMcpConnection(request.requestId);
+      // 사용자가 그 원격 화면에 이미 붙는 중이면(다시 붙는 중이거나 비밀번호를 묻는 중이어도) 새로 열지 않고 그 탭을 같이
+      // 기다린다.
+      const connecting = connectingScreenOf(get(), request.hostId);
+      if (connecting) {
+        set((state) => ({
+          tabs: state.tabs.map((tab) =>
+            tab.sessionId === connecting.sessionId ? { ...tab, mcpRequestId: request.requestId } : tab,
+          ),
+        }));
+        return;
+      }
       // 사용자 이름이 비었으면 사람 연결처럼 먼저 묻는다. 묻는 동안은 사람을 기다린다(mcp-connections 가 알린다).
       if (
         promptForMissingUsername(set, get, {
@@ -1299,9 +1313,11 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         undefined,
         request.requestId,
       );
-      // 탭이 생기지 않았다(지원하지 않는 호스트 등) — 기다리게 두지 않는다.
-      if (!get().tabs.some((tab) => tab.mcpRequestId === request.requestId)) {
-        forgetMcpConnection(request.requestId);
+      // 탭이 생기지 않았다(지원하지 않는 호스트 등) — 기다리게 두지 않는다. 벌써 붙었거나 끝난 부탁이면 지켜보고 있지 않다.
+      if (
+        !get().tabs.some((tab) => tab.mcpRequestId === request.requestId) &&
+        forgetMcpConnection(request.requestId)
+      ) {
         reportMcpConnectionEnded({
           requestId: request.requestId,
           outcome: "failed",
@@ -1322,11 +1338,37 @@ export function createSessionSlice(deps: SliceDeps): SessionSlice {
         return;
       }
       // 메인이 그만뒀다 — 사람이 닫은 것이 아니니 붙었을 때처럼 치우고(보던 화면을 지키고 닫은 탭 기록에도 넣지
-      // 않는다) 세션만 끊는다.
+      // 않는다) 세션만 끊는다. 사용자가 스스로 연 탭이면 손대지 않는다.
       set((state) => removeMcpTab(state, requestId));
+      if (isUsersTab(tab)) return;
+      if (tab.paneKind === "rdp" || tab.paneKind === "vnc") {
+        cancelReconnect(tab.stableId, "user-disconnect");
+        await api[tab.paneKind].disconnect(tab.sessionId).catch(() => undefined);
+        return;
+      }
       if (!isPendingSessionId(tab.sessionId)) {
         await api.ssh.disconnect(tab.sessionId).catch(() => undefined);
       }
+    },
+    changeAgentScreen: ({ type, sessionId, hostId }) => {
+      const agents = get().tabs.filter((tab) => tab.openedByAgent);
+      // 끊긴 세션의 탭은 다시 붙을 때마다 세션 번호가 바뀐다. 그때는 다른 부탁이 기다리지 않는 것을 호스트로 찾는다.
+      const tab =
+        agents.find((item) => item.sessionId === sessionId) ??
+        agents.find((item) => item.hostId === hostId && item.status !== "connected" && !item.mcpRequestId);
+      if (!tab) return;
+      if (type === "taken") {
+        // 이제 다시 붙어도 사용자의 탭이다. 창 크기에 맞추고, 에이전트가 떠나도 남는다.
+        set((state) => ({
+          tabs: state.tabs.map((item) => (item === tab ? { ...item, openedByAgent: undefined } : item)),
+        }));
+        return;
+      }
+      // 메인이 곧 세션을 끊는다. 탭이 남아 있으면 갑자기 끊긴 것으로 보고 다시 붙는다.
+      cancelReconnect(tab.stableId, "user-disconnect");
+      set((state) => removeAgentScreen(state, tab.sessionId));
+      if (tab.status !== "connected" && (tab.paneKind === "rdp" || tab.paneKind === "vnc"))
+        void api[tab.paneKind].disconnect(tab.sessionId).catch(() => undefined);
     },
     cancelSessionReconnect: (sessionId) => {
       // 사용자가 자동 재연결을 취소 → 백오프 중단 + 수동 재연결 가능한 error 상태로.

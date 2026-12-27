@@ -495,6 +495,7 @@ function backendFor(
   ) =>
     ({
       ...backend.describe(args.hostId ?? "h"),
+      hostId: args.hostId ?? "h",
       start: Date.now(),
       operationId: "op" + ++n,
       name,

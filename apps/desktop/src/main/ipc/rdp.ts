@@ -28,6 +28,7 @@ import {
   type MonitorLayoutRequest,
 } from "../rdp-monitor-layout";
 import { RdpMonitorWindows } from "../rdp-monitor-windows";
+import type { ScreenControl } from "../external-mcp/desktop/control";
 import type { MainIpcContext } from "./context";
 import { handleSave } from "./handle-save";
 import { hostPresenceGuard } from "./host-presence";
@@ -47,6 +48,9 @@ const RDP_LAYOUT_SETTLE_MS = 250;
 /** 창 크기를 알 수 없을 때만 쓰는 화면 크기. 붙은 직후 창 크기로 교체된다. */
 const RDP_FALLBACK_VIEWPORT = { width: 1920, height: 1080 } as const;
 
+/** 에이전트를 위해 여는 화면의 크기. 줄이지 않고 그대로 보여 줄 수 있어 글자가 뭉개지지 않는다. */
+const RDP_AGENT_VIEWPORT = { width: 1280, height: 800 } as const;
+
 export function registerRdpIpcHandlers(
   ctx: MainIpcContext,
   rdpManager: RdpManager,
@@ -55,8 +59,11 @@ export function registerRdpIpcHandlers(
     askCertificate: (prompt: RdpCertificatePrompt) => Promise<boolean>;
     /** 그 세션에 떠 있는 인증서 프롬프트를 거절로 닫는다(세션이 끝났을 때). */
     cancelCertificate: (sessionId: string) => void;
+    /** 에이전트와 화면을 나눠 쓰는 규칙. 창에서 온 것은 모두 이것을 거친다. */
+    control: ScreenControl;
   },
 ): void {
+  const { control } = runtime;
   // 어느 세션이 어느 호스트로 붙는 중인지. 인증서 판정은 connect 응답보다 먼저 오므로,
   // 호스트를 되찾으려면 여기 기록해 두어야 한다.
   const hostBySession = new Map<string, string>();
@@ -161,6 +168,9 @@ export function registerRdpIpcHandlers(
    * 하느냐" 하나뿐이라, 경로가 늘어도 코어는 그대로다.
    */
   const forwardKindBySession = new Map<string, "tailnet" | "aws-ssm">();
+  /** 통로를 여는 중인 세션과, 그사이 끊은 세션. 끊었으면 통로가 열려도 붙지 않는다 — 탭 없는 세션이 남는다. */
+  const opening = new Set<string>();
+  const abandoned = new Set<string>();
 
   /**
    * 경유가 필요한 호스트면 로컬 포워드를 열고 그 주소를 돌려준다. 직접 붙는 호스트면 undefined.
@@ -525,6 +535,8 @@ export function registerRdpIpcHandlers(
       viewport?: { width: number; height: number },
       /** 요청 창에 넣은 값(rdpSecrets). */
       attempt?: ConnectAttemptSecrets,
+      /** 에이전트가 부탁해 여는 탭이다. 화면 하나만 쓰고, 이 컴퓨터의 소리·마이크·카메라·폴더는 잇지 않는다. */
+      forAgent?: boolean,
     ) => {
       const host = ctx.vaults.getHost(hostId);
       if (!host) {
@@ -562,11 +574,13 @@ export function registerRdpIpcHandlers(
       // 않는다"는 뜻이다. 그 모니터의 물리 해상도를 그대로 선언하면(3008x1692 같은) 창은 그보다
       // 훨씬 작은데 프레임은 큰 화면 기준으로 와서 낭비가 크다.
       const localMonitors = ctx.settings.get().rdpMonitorsByHostId[hostId];
-      const selected = localMonitors?.length
-        ? describeLocalMonitors(localMonitors)
-        : host.useAllMonitors === true
-          ? describeLocalMonitors(null)
-          : null;
+      const selected = forAgent
+        ? null
+        : localMonitors?.length
+          ? describeLocalMonitors(localMonitors)
+          : host.useAllMonitors === true
+            ? describeLocalMonitors(null)
+            : null;
       const layout =
         selected && selected.monitors.length > 1
           ? selected
@@ -579,9 +593,11 @@ export function registerRdpIpcHandlers(
                   //
                   // 두 경로가 다 실패하는 것은 창이 아직 크기를 모르는 순간뿐이라, 그때만
                   // 흔한 기본값으로 붙고 바로 창 크기에 맞춰진다.
-                  ...(clampViewport(viewport) ??
-                    viewportSize(event.sender) ??
-                    RDP_FALLBACK_VIEWPORT),
+                  ...(forAgent
+                    ? RDP_AGENT_VIEWPORT
+                    : (clampViewport(viewport) ??
+                      viewportSize(event.sender) ??
+                      RDP_FALLBACK_VIEWPORT)),
                   primary: true,
                 },
               ],
@@ -591,7 +607,7 @@ export function registerRdpIpcHandlers(
         `[rdp] connecting with ${layout.monitors.length} monitor(s):`,
         layout.monitors.map((m) => `${m.width}x${m.height}`).join(", "),
         // 렌더러가 잰 값인지 창 크기로 대신한 것인지. 화면이 창에 안 맞을 때 여기부터 본다.
-        clampViewport(viewport) ? "(pane)" : "(window fallback)",
+        forAgent ? "(agent)" : clampViewport(viewport) ? "(pane)" : "(window fallback)",
       );
 
       // 원격 모니터 번호 ↔ 물리 화면을 잇는 유일한 연결고리다. 접속 뒤에 저장하면 그 사이에
@@ -617,14 +633,20 @@ export function registerRdpIpcHandlers(
       //
       // dialAddress 는 `호스트:포트` 다. 포워드는 OS 가 고른 임의 포트에 열리므로 포트까지 실어야
       // 한다 — 코어는 주소에 실린 포트를 쓴다(rdp-core 의 resolve_dial_address).
-      const dialAddress = await openSessionForward(sessionId, host);
-      // 통로가 열리는 사이 빠졌을 수 있다 — 붙지 않고, 연 통로를 닫는다.
+      let dialAddress: string | undefined;
+      opening.add(sessionId);
       try {
+        dialAddress = await openSessionForward(sessionId, host);
+        // 통로가 열리는 사이 빠졌거나 탭을 닫았을 수 있다 — 붙지 않고, 연 통로를 닫는다.
         ensureHostPresent();
+        if (abandoned.has(sessionId)) throw new Error("The connection was cancelled.");
       } catch (error) {
         closeSessionForward(sessionId);
         hostBySession.delete(sessionId);
         throw error;
+      } finally {
+        opening.delete(sessionId);
+        abandoned.delete(sessionId);
       }
 
       // 이 창이 이 세션의 주인이다. 창이 닫히면 세션도 끊는다(아래 destroyed 훅).
@@ -632,13 +654,16 @@ export function registerRdpIpcHandlers(
 
       // 마이크를 쓸 호스트면 권한을 **접속 시점에** 미리 물어본다. 기다리지는 않는다 — 아래
       // 주석 참고.
-      if (host.microphoneEnabled === true) {
+      const microphone = !forAgent && host.microphoneEnabled === true;
+      const camera = !forAgent && host.cameraEnabled === true;
+      if (microphone) {
         void requestMediaAccess("microphone");
       }
-      if (host.cameraEnabled === true) {
+      if (camera) {
         void requestMediaAccess("camera");
       }
 
+      if (forAgent) control.openedByAgent(sessionId);
       try {
         const payload = await rdpManager.connect(
           sessionId,
@@ -653,11 +678,11 @@ export function registerRdpIpcHandlers(
           // 관리 세션으로 붙을지. 켜지 않으면 지금까지와 같이 일반 세션이다.
           adminSession: host.adminSession === true,
           // 없거나 null 이 "켜짐"이다. 옛 호스트가 조용해지지 않는다.
-          audio: host.audioEnabled !== false,
+          audio: !forAgent && host.audioEnabled !== false,
           // 켠 호스트에서만 AUDIO_INPUT 을 붙인다. 코어 기본값도 꺼짐이다.
-          microphone: host.microphoneEnabled === true,
+          microphone,
           // 켠 호스트에서만 rdpecam 채널을 붙인다. 코어 기본값도 꺼짐이다.
-          camera: host.cameraEnabled === true,
+          camera,
           clipboard: host.clipboardEnabled !== false,
           // 32 는 커넥터 기본값이라 보내지 않는다 — 코어가 아무것도 설정하지 않는 경로로 간다.
           colorDepth: host.colorDepth === 16 ? 16 : undefined,
@@ -670,11 +695,13 @@ export function registerRdpIpcHandlers(
           // 호스트 레코드에 두면 다른 기기까지 따라간다. 레코드의 값은 옛 빌드에서 설정한
           // 호스트를 위한 폴백으로만 쓴다(resolveHostDrives).
           drives: describeRdpDrives(
-            resolveHostDrives(
-              host.id,
-              ctx.settings.get().rdpDrivesByHostId,
-              host.drives,
-            ),
+            forAgent
+              ? []
+              : resolveHostDrives(
+                  host.id,
+                  ctx.settings.get().rdpDrivesByHostId,
+                  host.drives,
+                ),
           ).map((drive) => ({
             label: drive.name,
             path: drive.path,
@@ -716,6 +743,7 @@ export function registerRdpIpcHandlers(
       } catch (error) {
         // 접속이 실패했으면 포워드를 남기지 않는다. 남으면 원격으로 가는 리스너가 계속 산다.
         closeSessionForward(sessionId);
+        control.forget(sessionId);
         // 붙는 사이 호스트가 사라졌으면(팀에서 빠짐) 끊긴 접속이 남긴 오류 대신 그 까닭으로 끝낸다(VNC 와 같다).
         ensureHostPresent();
         // 서버가 NLA 로 비밀번호를 요구하는데 없거나, 넣은 값을 거절했다 — 화면이 이 호스트의 값을 요청 창으로 묻는다. 쓴
@@ -745,6 +773,7 @@ export function registerRdpIpcHandlers(
   );
 
   ipcMain.handle(ipcChannels.rdp.disconnect, async (_event, sessionId: string) => {
+    if (opening.has(sessionId)) abandoned.add(sessionId);
     await releaseSession(sessionId);
     rdpManager.disconnect(sessionId);
     // 인증서 물음 중에 탭을 닫았으면 그 물음을 거절로 닫는다 — 엔진은 판정을 3분까지 기다리느라 닫힘을 늦게 알린다. 끊기를 먼저
@@ -813,7 +842,8 @@ export function registerRdpIpcHandlers(
   });
 
   // 원격에서 복사된 텍스트를 로컬 클립보드에 넣는다. 클립보드는 메인 프로세스가 소유한다.
-  rdpManager.onRemoteClipboardText = (text) => {
+  rdpManager.onRemoteClipboardText = (text, sessionId) => {
+    if (!control.isUsers(sessionId)) return;
     // 같은 값을 다시 쓰면 clipboard 변경 감지가 한 바퀴 더 돌아 원격으로 되돌아간다.
     // Electron 44 부터 클립보드 읽기·쓰기는 Promise 다 — await 가 빠지면 비교가 늘 참이 된다.
     void (async () => {
@@ -828,7 +858,7 @@ export function registerRdpIpcHandlers(
   ipcMain.on(
     ipcChannels.rdp.clipboard,
     (_event, sessionId: string, text: string) => {
-      rdpManager.sendClipboardText(sessionId, text);
+      control.fromWindow(sessionId, "clipboard", () => rdpManager.sendClipboardText(sessionId, text));
     },
   );
 
@@ -838,16 +868,18 @@ export function registerRdpIpcHandlers(
   // preventDefault 를 해야 하는데, 그러면 브라우저가 paste 이벤트를 만들지 않는다. 그리고
   // 붙여넣는 그 순간에 알려 봐야 서버의 데이터 요청과 경쟁한다 — 미리 올려둬야 한다.
   ipcMain.on(ipcChannels.rdp.syncClipboard, (_event, sessionId: string) => {
-    void clipboard
-      .readText()
-      .then((text) => {
-        if (text) {
-          rdpManager.sendClipboardText(sessionId, text);
-        }
-      })
-      .catch((error: unknown) => {
-        console.warn("[rdp] failed to read local clipboard text", error);
-      });
+    control.fromWindow(sessionId, "clipboard", () => {
+      void clipboard
+        .readText()
+        .then((text) => {
+          if (text) {
+            rdpManager.sendClipboardText(sessionId, text);
+          }
+        })
+        .catch((error: unknown) => {
+          console.warn("[rdp] failed to read local clipboard text", error);
+        });
+    });
   });
 
   // 원격 화면이 키보드를 쥐었는지. 우리 앱 단축키를 비켜 주는 판단이 메인에 있어서
@@ -863,7 +895,7 @@ export function registerRdpIpcHandlers(
   ipcMain.on(
     ipcChannels.rdp.resize,
     (_event, sessionId: string, width: number, height: number) => {
-      rdpManager.requestResize(sessionId, width, height);
+      control.fromWindow(sessionId, "resize", () => rdpManager.requestResize(sessionId, width, height));
     },
   );
 
@@ -911,7 +943,10 @@ export function registerRdpIpcHandlers(
   ipcMain.on(
     ipcChannels.rdp.input,
     (_event, sessionId: string, events: RdpInputEvent[]) => {
-      rdpManager.sendInput(sessionId, toDesktopEvents(sessionId, events));
+      rdpManager.sendInput(
+        sessionId,
+        control.fromUser(sessionId, toDesktopEvents(sessionId, events)),
+      );
     },
   );
 

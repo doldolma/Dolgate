@@ -8,6 +8,7 @@ import type {
   McpRequestItem,
 } from "../../common/external-mcp";
 import type { McpWindows } from "../external-mcp/backend";
+import { notifyMcpHostRulesChanged } from "../mcp-host-rules";
 import { registerExternalMcp } from "./external-mcp";
 
 const f = vi.hoisted(() => {
@@ -42,8 +43,10 @@ const f = vi.hoisted(() => {
     windows: [] as FakeWindow[],
     created: 0,
     binary: "",
-    // 백엔드가 받은 창 일꾼과 그 백엔드에 온 알림.
+    // 백엔드가 받은 창 일꾼·원격 화면과 그 백엔드에 온 알림.
     mcpWindows: undefined as unknown,
+    screens: undefined as unknown,
+    accessChanged: vi.fn(),
     noteConnectionState: vi.fn(),
     connectionEnded: vi.fn(),
     connectionsInterrupted: vi.fn(),
@@ -111,9 +114,11 @@ const f = vi.hoisted(() => {
 });
 vi.mock("../external-mcp/backend", () => ({
   DesktopBackend: class {
-    constructor(_context: unknown, windows: unknown) {
+    constructor(_context: unknown, windows: unknown, screens: unknown) {
       f.mcpWindows = windows;
+      f.screens = screens;
     }
+    accessChanged = f.accessChanged;
     noteConnectionState = f.noteConnectionState;
     connectionEnded = f.connectionEnded;
     connectionsInterrupted = f.connectionsInterrupted;
@@ -187,6 +192,9 @@ vi.mock("electron", () => ({
     fromWebContents: (contents: { id: number }) =>
       f.windows.find((w) => w.id === contents.id) ?? null,
   },
+  nativeImage: {
+    createFromBuffer: (png: Buffer) => ({ toJPEG: (quality: number) => Buffer.from(`${png.toString()} ${quality}`) }),
+  },
   dialog: { showSaveDialog: f.save },
   shell: { showItemInFolder: vi.fn() },
   ipcMain: {
@@ -216,11 +224,14 @@ const from = (w: InstanceType<typeof f.FakeWindow>) => ({
 });
 const mcpWindows = () => f.mcpWindows as McpWindows;
 
-function register(windows?: Parameters<typeof registerExternalMcp>[1]) {
+function register(
+  windows?: Parameters<typeof registerExternalMcp>[1],
+  screens?: Parameters<typeof registerExternalMcp>[2],
+) {
   for (const quit of f.quitters.splice(0)) quit();
   f.listeners.clear();
   f.handlers.clear();
-  registerExternalMcp({} as Parameters<typeof registerExternalMcp>[0], windows);
+  registerExternalMcp({} as Parameters<typeof registerExternalMcp>[0], windows, screens);
 }
 
 beforeEach(() => {
@@ -401,6 +412,30 @@ describe("MCP 연결 부탁", () => {
     expect(f.connectionEnded).toHaveBeenCalledOnce();
     win(1).webContents.fire("render-process-gone");
     expect(f.connectionsInterrupted).toHaveBeenCalledWith(["r2"]);
+  });
+});
+
+describe("원격 화면", () => {
+  it("에이전트가 끊은 화면의 탭을 치우라고 작업 창들에 알린다", () => {
+    f.windows = [new f.FakeWindow(1), new f.FakeWindow(3, "http://localhost:5173/?window=session-replay")];
+    mcpWindows().closeDesktop!("s1", "h1");
+    expect(win(1).webContents.send).toHaveBeenCalledWith(ipcChannels.settings.mcpAgentScreen, { type: "close", sessionId: "s1", hostId: "h1" });
+    expect(win(3).webContents.send).not.toHaveBeenCalled();
+  });
+
+  it("호스트 권한이 바뀌면 백엔드와 화면에 알린다", () => {
+    f.accessChanged.mockClear();
+    notifyMcpHostRulesChanged();
+    expect(f.accessChanged).toHaveBeenCalled();
+    expect(win(1).webContents.send).toHaveBeenCalledWith(ipcChannels.settings.mcpChanged);
+  });
+
+  it("앱과 같은 원격 화면을 쓰고, 큰 그림은 JPEG 로 바꾼다", () => {
+    const screens = { adapters: {}, control: {} };
+    register(undefined, screens as never);
+    const given = f.screens as typeof screens & { toJpeg: (png: Uint8Array) => Uint8Array };
+    expect(given.control).toBe(screens.control);
+    expect(Buffer.from(given.toJpeg(Buffer.from("png"))).toString()).toBe("png 85");
   });
 });
 

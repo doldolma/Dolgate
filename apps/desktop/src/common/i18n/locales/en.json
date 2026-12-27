@@ -4587,13 +4587,13 @@
     "card": {
       "readFailed": "Unable to read MCP settings.",
       "changeFailed": "Couldn't change the setting. Try again.",
-      "disableConfirm": "Turning MCP off stops {{count}} running operation and closes all MCP SSH connections. Turn it off?",
-      "disableConfirm_other": "Turning MCP off stops {{count}} running operations and closes all MCP SSH connections. Turn it off?"
+      "disableConfirm": "Turning MCP off stops {{count}} running operation and closes all MCP connections. Turn it off?",
+      "disableConfirm_other": "Turning MCP off stops {{count}} running operations and closes all MCP connections. Turn it off?"
     },
     "server": {
       "title": "MCP server",
       "about": "About MCP",
-      "aboutUse": "AI agents run commands and transfer files on your saved hosts",
+      "aboutUse": "AI agents run commands, transfer files and control remote screens on your saved hosts",
       "aboutAuth": "Dolgate handles connections and authentication",
       "on": "On",
       "off": "Off",
@@ -4640,7 +4640,27 @@
       "delete_group": "Delete group",
       "save_notes": "Save notes",
       "snippet_save": "Save snippet",
-      "snippet_delete": "Delete snippet"
+      "snippet_delete": "Delete snippet",
+      "desktop_connect": "Connect to screen",
+      "desktop_disconnect": "Disconnect from screen",
+      "desktop_screenshot": "View screen",
+      "desktop_execute_actions": "Control screen",
+      "desktop_wait": "Wait for screen"
+    },
+    "step": {
+      "click": "Click",
+      "double_click": "Double-click",
+      "right_click": "Right-click",
+      "move": "Move pointer",
+      "drag": "Drag",
+      "scroll": "Scroll",
+      "typed": "{{count}} character",
+      "typed_other": "{{count}} characters",
+      "key_down": "Hold {{keys}}",
+      "key_up": "Release {{keys}}",
+      "wait": "Wait",
+      "wait_for_screen_change": "Wait for change",
+      "wait_for_screen_stable": "Wait until still"
     },
     "reason": {
       "credentials_required": "Password required",
@@ -4680,16 +4700,29 @@
       "connection_denied": "Connection denied",
       "host_blocked": "Blocked host",
       "host_restricted": "Restricted by host permissions",
-      "interrupted": "App closed before it finished"
+      "interrupted": "App closed before it finished",
+      "tailnet_login": "Tailscale sign-in required",
+      "user_input": "Input required",
+      "connection_cancelled": "Connection tab closed",
+      "certificate": "Certificate confirmation required",
+      "not_connected": "Not connected",
+      "session_closed": "Remote screen disconnected",
+      "frame_outdated": "Screen size changed",
+      "wait_timeout": "Screen did not change",
+      "user_takeover": "Stopped by the user's input",
+      "user_active": "The user is using it",
+      "session_busy": "Another agent is using it",
+      "view_only": "View-only host",
+      "screen_unavailable": "Couldn't read the screen"
     },
     "activity": {
       "clearFinished": "Clear finished",
-      "disconnectAll": "Disconnect all SSH",
-      "closeConfirm": "Close the SSH connection to {{host}} and stop {{count}} running command?",
-      "closeConfirm_other": "Close the SSH connection to {{host}} and stop {{count}} running commands?",
-      "closeAllConfirm": "Close all MCP SSH connections ({{hosts}}) and stop {{count}} running command?",
-      "closeAllConfirm_other": "Close all MCP SSH connections ({{hosts}}) and stop {{count}} running commands?",
-      "empty": "Commands and file transfers run by agents appear here.",
+      "disconnectAll": "Disconnect all",
+      "closeConfirm": "Close the connection to {{host}} and stop {{count}} running command?",
+      "closeConfirm_other": "Close the connection to {{host}} and stop {{count}} running commands?",
+      "closeAllConfirm": "Close all MCP connections ({{hosts}}) and stop {{count}} running command?",
+      "closeAllConfirm_other": "Close all MCP connections ({{hosts}}) and stop {{count}} running commands?",
+      "empty": "What agents do appears here.",
       "loadFailed": "Couldn't load the activity.",
       "controlFailed": "Couldn't complete the request. Try again.",
       "authNeeded": "Needs authentication",
@@ -4713,7 +4746,7 @@
       "allCount": "All {{count}}",
       "more": "Show more ({{count}})",
       "keepsRecent": "Shows the latest 200",
-      "disconnectHost": "Disconnect SSH from {{host}}"
+      "disconnectHost": "Disconnect from {{host}}"
     },
     "agents": {
       "connected": "Connected",
@@ -4731,7 +4764,7 @@
         "allowed": "Allowed"
       },
       "title": "Agent access",
-      "footer": "Allowed agents run commands and transfer files as your host permissions allow.",
+      "footer": "Allowed agents run commands, transfer files and control remote screens as your host permissions allow.",
       "hosts": "In use",
       "about": "About agent access",
       "aboutList": "Shows the agents that connected to Dolgate MCP and whether they are allowed",

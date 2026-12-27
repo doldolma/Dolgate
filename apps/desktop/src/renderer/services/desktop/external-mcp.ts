@@ -1,5 +1,6 @@
 import type {
   McpAction,
+  McpAgentScreenChange,
   McpConfigFormat,
   McpConnectionEnded,
   McpConnectionRequest,
@@ -27,6 +28,8 @@ export const mcpJobApi = () => api()?.mcpJobs;
 export function subscribeMcpConnections(handlers: {
   open: (request: McpConnectionRequest) => void;
   cancel: (requestId: string) => void;
+  /** 에이전트가 연 원격 화면 탭에 생긴 일. */
+  screenChanged: (change: McpAgentScreenChange) => void;
 }): () => void {
   const settings = api();
   const take = () =>
@@ -39,11 +42,13 @@ export function subscribeMcpConnections(handlers: {
   // 예전 메인은 부탁을 곧바로 보낸다(개발 중 화면만 새로 바뀐 경우).
   const offOpen = settings?.onMcpOpenConnection?.(handlers.open);
   const offCancel = settings?.onMcpCancelConnection?.(handlers.cancel);
+  const offScreen = settings?.onMcpAgentScreen?.(handlers.screenChanged);
   take();
   return () => {
     offWaiting?.();
     offOpen?.();
     offCancel?.();
+    offScreen?.();
   };
 }
 

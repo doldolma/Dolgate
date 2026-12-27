@@ -7,5 +7,12 @@ publish = false
 description = "stdio frame codec shared by the Dolgate sidecars"
 
 [dependencies]
-# 오류 체인을 걸어 소켓 원인을 찾는 데만 쓴다(neterr). 두 사이드카가 이미 쓰는 크레이트다.
+# 모두 사이드카들이 이미 쓰는 크레이트다.
+# 오류 체인을 걸어 소켓 원인을 찾는 데만 쓴다(neterr).
 anyhow = "1"
+# 화면 뜨기(snapshot)의 PNG 와, 데스크톱과 주고받는 모양.
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

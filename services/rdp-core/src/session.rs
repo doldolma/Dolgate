@@ -6,8 +6,10 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::thread;
 
 use anyhow::Context as _;
+use core_framing::snapshot::{Marks, SnapshotReply, SnapshotRequest};
 use core_framing::{checked_rgba_framebuffer_len, MAX_FRAMEBUFFER_PIXELS};
 use ironrdp::connector::{self, ConnectionResult, Credentials};
 use ironrdp::pdu::gcc::KeyboardType;
@@ -121,6 +123,7 @@ pub fn run(
     resize: Receiver<(u16, u16)>,
     layout_updates: Receiver<Vec<crate::protocol::MonitorRequest>>,
     refresh: Receiver<()>,
+    snapshots: Receiver<(String, SnapshotRequest)>,
     local_clipboard: Receiver<String>,
     // 렌더러가 캡처한 마이크 PCM. 마이크를 끈 세션에서는 아무것도 오지 않는다.
     microphone: Receiver<Vec<u8>>,
@@ -154,6 +157,7 @@ pub fn run(
             &resize,
             &layout_updates,
             &refresh,
+            &snapshots,
             &local_clipboard,
             &microphone,
             &camera,
@@ -217,6 +221,7 @@ fn connect_and_pump(
     resize: &Receiver<(u16, u16)>,
     layout_updates: &Receiver<Vec<crate::protocol::MonitorRequest>>,
     refresh: &Receiver<()>,
+    snapshots: &Receiver<(String, SnapshotRequest)>,
     local_clipboard: &Receiver<String>,
     // 렌더러가 캡처한 마이크 PCM. 협상된 사양의 원본 바이트다(변환은 렌더러가 한다).
     microphone: &Receiver<Vec<u8>>,
@@ -371,6 +376,7 @@ fn connect_and_pump(
         resize,
         layout_updates,
         refresh,
+        snapshots,
         &clipboard_rx,
         local_clipboard,
         graceful_reason,
@@ -407,13 +413,14 @@ fn pump(
     connection_result: ConnectionResult,
     mut framed: UpgradedFramed,
     image: &mut DecodedImage,
-    output: &Output,
+    output: &Arc<Output>,
     stop: &AtomicBool,
     input: &Receiver<Vec<InputEvent>>,
     unicode_input: &AtomicBool,
     resize: &Receiver<(u16, u16)>,
     layout_updates: &Receiver<Vec<crate::protocol::MonitorRequest>>,
     refresh: &Receiver<()>,
+    snapshots: &Receiver<(String, SnapshotRequest)>,
     clipboard: &Receiver<ClipboardMessage>,
     local_clipboard: &Receiver<String>,
     graceful_reason: &Arc<std::sync::Mutex<Option<String>>>,
@@ -498,6 +505,8 @@ fn pump(
     // Tracks which keys and buttons are currently down so a press/release pair is never lost and
     // the server is never left with a stuck modifier.
     let mut input_db = Database::new();
+    // 에이전트가 견줄 화면들. 다시 붙으면 처음부터다.
+    let mut marks = Marks::default();
 
     while !stop.load(Ordering::Relaxed) {
         if !flush_input(
@@ -572,6 +581,8 @@ fn pump(
             )?;
         }
         flush_refresh_requests(refresh, session_id, image, &mut scratch, output, egfx)?;
+        // 화면은 아래의 읽기에서만 바뀐다. 그래서 입력보다 먼저 부탁한 것은 그 입력을 보내기 전의 화면을 본다.
+        answer_snapshots(snapshots, session_id, &mut marks, output, egfx, || clipboard_ready(&mut active_stage))?;
         flush_local_clipboard(local_clipboard, &mut active_stage, &mut framed)?;
         flush_clipboard(clipboard, &mut active_stage, &mut framed)?;
         // 그래픽 파이프라인이 화면을 못 그린다고 판정되면 여기서 접는다. 호출한 쪽이 이 채널
@@ -862,12 +873,85 @@ fn flush_input(
             continue;
         }
 
-        for out in active_stage.process_fastpath_input(image, &events)? {
-            if let ActiveStageOutput::ResponseFrame(response) = out {
-                framed.write_all(&response).context("write input")?;
+        for part in events.chunks(MAX_INPUT_EVENTS) {
+            for out in active_stage.process_fastpath_input(image, part)? {
+                if let ActiveStageOutput::ResponseFrame(response) = out {
+                    framed.write_all(&response).context("write input")?;
+                }
             }
         }
     }
+}
+
+/// 입력 PDU 하나에 담을 수 있는 이벤트 수([MS-RDPBCGR] 2.2.8.1.2 — 개수가 한 바이트다). 넘기면 인코딩이 실패하고 세션이
+/// 끊긴다.
+const MAX_INPUT_EVENTS: usize = 255;
+
+/// 에이전트가 부탁한 화면 뜨기에 답한다.
+///
+/// 화면은 이 스레드에서만 본다. 그래픽 방식을 바꿔 다시 붙으면 프레임버퍼가 새로 생기므로, 손잡이를 밖에 주면 옛 화면을
+/// 계속 보게 된다.
+fn answer_snapshots(
+    snapshots: &Receiver<(String, SnapshotRequest)>,
+    session_id: &str,
+    marks: &mut Marks,
+    output: &Arc<Output>,
+    egfx: &crate::egfx_surface::EgfxSurfaceHandle,
+    mut clipboard: impl FnMut() -> bool,
+) -> anyhow::Result<()> {
+    while let Ok((request_id, request)) = snapshots.try_recv() {
+        let surface = egfx
+            .lock()
+            .map_err(|_| anyhow::anyhow!("egfx surface lock poisoned"))?;
+        let screen = surface.screen();
+        let look = match marks.look(screen, &request) {
+            Ok(look) => look,
+            Err(reason) => {
+                output.send_event(
+                    &Event::new("snapshotFailed", crate::protocol::ErrorPayload::plain(reason))
+                        .session(session_id)
+                        .request(request_id),
+                )?;
+                continue;
+            }
+        };
+        let mut reply = SnapshotReply {
+            kind: "rdpSnapshot",
+            request_id,
+            session_id: session_id.to_owned(),
+            desktop_width: screen.width,
+            desktop_height: screen.height,
+            painted: look.painted,
+            clipboard: Some(clipboard()),
+            changed_tiles: look.changed_tiles,
+            baseline_missing: look.baseline_missing,
+            image: None,
+        };
+        drop(surface);
+        let Some(shot) = look.shot else {
+            output.send_snapshot(&reply, Vec::new())?;
+            continue;
+        };
+        // 그림을 만드는 데 수십 ms 가 걸린다. 이 스레드는 소켓을 읽어야 하므로 따로 한다.
+        let output = Arc::clone(output);
+        thread::Builder::new()
+            .name("rdp-snapshot".to_owned())
+            .spawn(move || {
+                let (info, png) = shot.encode();
+                reply.image = Some(info);
+                let _ = output.send_snapshot(&reply, png);
+            })
+            .context("spawn the snapshot thread")?;
+    }
+    Ok(())
+}
+
+/// 원격 클립보드에 글을 실을 수 있는가. 호스트 설정이나 서버의 정책으로 막혀 있으면 false 다.
+fn clipboard_ready(active_stage: &mut ActiveStage) -> bool {
+    active_stage
+        .get_svc_processor_mut::<CliprdrClient>()
+        .and_then(|processor| processor.downcast_backend_mut::<TextClipboardBackend>())
+        .is_some_and(|backend| backend.is_ready())
 }
 
 /// Hands newly copied local text to the backend and tells the remote it exists.
@@ -2548,9 +2632,7 @@ mod danger {
 
 #[cfg(test)]
 mod input_tests {
-    use super::{
-        input_events, us_keystroke, Database, FastPathInputEvent, InputEvent, KeyboardFlags,
-    };
+    use super::*;
     use ironrdp_pdu::input::fast_path::SynchronizeFlags;
 
     fn key(scancode: u16, pressed: bool) -> InputEvent {
@@ -2652,6 +2734,76 @@ mod input_tests {
             assert_eq!(us_keystroke(character), Some(expected), "{character:?}");
         }
         assert_eq!(us_keystroke('é'), None);
+    }
+
+    /// 묶음이 크면 나눠 보낸다. 그대로 보내면 인코딩이 실패해 세션이 끊긴다(글자 128자만 한 번에 와도 넘는다).
+    #[test]
+    fn splits_input_into_parts_the_protocol_can_carry() {
+        use ironrdp_pdu::input::fast_path::FastPathInput;
+
+        let press = |pressed| InputEvent::Unicode { character: '가', pressed };
+        let batch: Vec<_> = (0..300).flat_map(|_| [press(true), press(false)]).collect();
+        let events = input_events(&mut Database::new(), batch, true);
+        assert_eq!(events.len(), 600);
+        assert!(FastPathInput::new(events.clone()).is_err());
+        for part in events.chunks(MAX_INPUT_EVENTS) {
+            FastPathInput::new(part.to_vec()).unwrap();
+        }
+    }
+
+    /// 에이전트가 화면을 뜨는 길. 그려지기 전의 검은 화면은 그림으로 주지 않고, 그 뒤에는 바뀐 칸을 센다.
+    #[test]
+    fn answers_snapshots_from_the_surface() {
+        #[derive(Clone, Default)]
+        struct Written(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Written {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let written = Written::default();
+        let output = Arc::new(Output::with_writer(written.clone()));
+        let surface = crate::egfx_surface::new_surface();
+        surface.lock().unwrap().try_resize(64, 32).unwrap();
+        let mut marks = Marks::default();
+        let (ask, asked) = std::sync::mpsc::channel();
+        let mut answer = |id: &str, body: serde_json::Value| {
+            ask.send((id.to_owned(), serde_json::from_value(body).unwrap())).unwrap();
+            answer_snapshots(&asked, "s", &mut marks, &output, &surface, || true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let bytes = written.0.lock().unwrap().clone();
+                let mut left = bytes.as_slice();
+                while let Ok(frame) = core_framing::read_frame(&mut left) {
+                    let meta: serde_json::Value = serde_json::from_slice(&frame.metadata).unwrap();
+                    if meta["requestId"] == id {
+                        return (meta, frame.payload);
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("{id} 의 답이 오지 않았다");
+        };
+        let image = serde_json::json!({ "side": 1568, "patches": 1568 });
+
+        let (meta, png) = answer("blank", serde_json::json!({ "image": image, "mark": 0 }));
+        assert_eq!((&meta["type"], &meta["painted"]), (&"rdpSnapshot".into(), &false.into()));
+        assert_eq!(meta["clipboard"], true);
+        assert!(meta.get("image").is_none() && png.is_empty());
+
+        surface.lock().unwrap().fill(20, 0, 4, 4, 1, 2, 3);
+        let (meta, png) = answer("painted", serde_json::json!({ "image": image, "since": 0 }));
+        assert_eq!((&meta["painted"], &meta["changedTiles"]), (&true.into(), &1.into()));
+        assert_eq!(meta["image"]["width"], 64);
+        assert_eq!(&png[..4], b"\x89PNG");
+
+        let outside = serde_json::json!({ "region": { "x": 64, "y": 0, "width": 1, "height": 1 } });
+        assert_eq!(answer("outside", outside).0["type"], "snapshotFailed");
     }
 }
 

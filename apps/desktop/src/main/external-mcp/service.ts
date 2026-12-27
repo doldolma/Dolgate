@@ -2,6 +2,7 @@ import { shownCommand, type DesktopBackend } from "./backend";
 import {
   Operations,
   hash,
+  isDesktopTool,
   readTools,
   validate,
   Fault,
@@ -285,6 +286,13 @@ export function status(
       "save_notes",
       "list_snippets",
       "snippet",
+      "desktop_connect",
+      "desktop_disconnect",
+      "desktop_list_sessions",
+      "desktop_get_info",
+      "desktop_screenshot",
+      "desktop_execute_actions",
+      "desktop_wait",
     ],
   };
 }
@@ -536,12 +544,19 @@ export function createMcpService(
     }
   }
   const bridges = new Map<number, string>();
+  // 대화(브리지 하나가 대화 하나다)와 그 브리지. 브리지가 끝나면 대화도 끝난 것이다.
+  const conversations = new Map<string, number>();
   function connected() {
     for (const pid of bridges.keys())
       try {
         process.kill(pid, 0);
       } catch {
         bridges.delete(pid);
+      }
+    for (const [conversation, pid] of conversations)
+      if (!bridges.has(pid)) {
+        conversations.delete(conversation);
+        backend?.conversationEnded(conversation);
       }
     return new Set(bridges.values());
   }
@@ -651,7 +666,7 @@ export function createMcpService(
         j.caller.account === account() &&
         (j.data
           ? backend?.vaultOpen(j.vaultId) === true
-          : backend?.describe(j.args.hostId).vaultId === j.vaultId)
+          : backend?.describe(j.hostId).vaultId === j.vaultId)
       );
     } catch {
       return false;
@@ -670,8 +685,7 @@ export function createMcpService(
   const sweep = () => {
     remember();
     ops?.sweep();
-    if (backend && (!guard.enabled || !isUnlocked(auth())))
-      for (const key of backend.links.keys()) backend.close(key);
+    if (backend && (!guard.enabled || !isUnlocked(auth()))) backend.closeAll();
     backend?.sweep();
   };
   let previous = "";
@@ -685,9 +699,10 @@ export function createMcpService(
         for (const notify of listeners) notify();
       }
     }
-    if (!ops?.jobs.size && !backend?.links.size && !previous) return;
+    if (!ops?.jobs.size && !backend?.connections().length && !backend?.links.size && !previous) return;
     for (const j of ops?.jobs.values() ?? []) if (!j.end) ops?.noteWaiting(j);
     sweep();
+    const linked = new Set(backend?.connections());
     const next = ops?.jobs.size
       ? JSON.stringify(
           [...ops.jobs.values()].map((j) => [
@@ -698,7 +713,7 @@ export function createMcpService(
             j.hidden,
             j.closed,
             backend?.waiting(j),
-            backend?.links.get(j.stamp)?.id,
+            linked.has(j.stamp),
           ]),
         )
       : "";
@@ -730,6 +745,7 @@ export function createMcpService(
     );
     // 화면이 이미 가진 출력은 다시 보내지 않는다 — 전송 중에는 0.35초마다 다시 읽는다.
     const have = new Set(ids(detail?.have));
+    const linked = new Set(backend.connections());
     const busy = new Set(
       [...ops.jobs.values()]
         .filter((x) => x.name === "run_command" && !x.end)
@@ -749,6 +765,7 @@ export function createMcpService(
         action?.type === "clearFinished" &&
         j.end &&
         !backend.links.has(j.stamp) &&
+        !linked.has(j.stamp) &&
         !busy.has(j.stamp)
       )
         j.closed = true;
@@ -759,9 +776,10 @@ export function createMcpService(
       save();
     }
     // 명령을 멈춘 뒤에 닫는다.
-    if (action?.type === "closeAll")
-      for (const key of [...backend.links.keys()]) backend.close(key);
+    if (action?.type === "closeAll") backend.closeAll();
     if (target) backend.close(target);
+    if (action?.type === "closeAll" || target)
+      for (const stamp of linked) if (action?.type === "closeAll" || stamp === target) linked.delete(stamp);
     const rows: McpRow[] = [];
     for (const j of history.values()) {
       if (j.closed || !shown(j)) continue;
@@ -809,9 +827,11 @@ export function createMcpService(
         state: waiting ? "waiting_auth" : j.state,
         reason: waiting ?? j.reason,
         program: j.caller.program,
-        remotePath: ssh
-          ? undefined
-          : redactSecrets(j.args.remotePath || String(r?.sftpHome || "")),
+        remotePath:
+          ssh || isDesktopTool(j.name)
+            ? undefined
+            : redactSecrets(j.args.remotePath || String(r?.sftpHome || "")),
+        steps: j.steps,
         message: typeof r?.message === "string" ? r.message : undefined,
         displayMessage:
           typeof r?.displayMessage === "string" ? r.displayMessage : undefined,
@@ -825,7 +845,7 @@ export function createMcpService(
         done: !!j.end,
         bytes: j.bytesCompleted,
         total: j.bytesTotal,
-        connected: !!backend.links.get(j.stamp)?.id,
+        connected: linked.has(j.stamp),
       });
     }
     // 앱을 다시 켜기 전의 기록 — 로그(분류 mcp)에 남은 작업. 이번 실행의 작업은 위에서 보였다. 출력은 남아 있지 않다.
@@ -864,9 +884,10 @@ export function createMcpService(
           bytes: entry.bytes,
           total: entry.total,
           done: true,
-          connected: !!entry.host && !!backend.links.get(entry.host)?.id,
+          connected: !!entry.host && linked.has(entry.host),
           change: entry.change,
           changes: entry.changes,
+          steps: entry.steps,
           past: true,
         };
       });
@@ -899,8 +920,7 @@ export function createMcpService(
       if (j.name === "run_command")
         result.commands[j.stamp] = (result.commands[j.stamp] ?? 0) + 1;
     }
-    for (const [stamp, link] of backend.links)
-      if (link.id) result.connections.push(stamp);
+    result.connections = backend.connections();
     return result;
   }
   async function dispatch(line: string, peer?: Peer, refused?: string) {
@@ -926,6 +946,7 @@ export function createMcpService(
       )
         return { reason: "invalid_arguments" };
       const scope = account();
+      if (peer.pid) conversations.set(hash(scope, agentKey(peer), req.owner), peer.pid);
       const caller = {
         program: agentKey(peer),
         owner: req.owner,
@@ -1051,12 +1072,15 @@ export function createMcpService(
             if (socket.destroyed) return;
             const reply = JSON.stringify({ ...result, version: 1 });
             if (timingLog) {
+              // 원격 화면의 조작마다 걸린 시간.
+              const steps = result.results as Array<{ type: string; ms: number }> | undefined;
               const parts = [
                 ...(identified === undefined ? [] : [`identify=${identified}ms`]),
                 `handle=${handled}ms`,
                 ...(result.operationId
                   ? [`state=${result.state}`, `operation=${result.durationMs}ms`, `waited=${result.waitedMs ?? 0}ms`]
                   : []),
+                ...(steps?.length ? [`steps=${steps.map(({ type, ms }) => `${type}:${ms}`).join(",")}`] : []),
                 `reply=${reply.length}`,
               ];
               console.log(`[mcp] ${/^[a-z_]{1,40}$/.test(String(tool)) ? tool : "unknown"} ${parts.join(" ")}`);
@@ -1213,7 +1237,10 @@ export function createMcpService(
   function settings(action: McpAction): McpSettings {
     if (action.type === "enable") {
       guard.enabled = action.enabled === true;
-      if (!guard.enabled) bridges.clear();
+      if (!guard.enabled) {
+        bridges.clear();
+        conversations.clear();
+      }
       save();
       followBridges();
     }
@@ -1268,7 +1295,7 @@ export function createMcpService(
   server.on("close", () => {
     clearInterval(timer);
     for (const j of ops?.jobs.values() ?? []) ops?.cancel(j);
-    if (backend) for (const k of backend.links.keys()) backend.close(k);
+    backend?.closeAll();
   });
   return {
     pending,

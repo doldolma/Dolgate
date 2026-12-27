@@ -151,11 +151,13 @@ function createDependencySet() {
     rdpManager: {
       setCertificateVerifier: vi.fn(),
       emitSessionEvent: vi.fn(),
+      screenListeners: new Set(),
     } as any,
     vncManager: {
       watchSession: vi.fn(),
       unwatchSession: vi.fn(),
       describeSession: vi.fn(),
+      screenListeners: new Set(),
     } as any,
   };
 }
