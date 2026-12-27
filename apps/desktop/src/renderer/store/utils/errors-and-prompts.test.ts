@@ -406,7 +406,7 @@ describe("resolveConnectionFailurePresentation", () => {
    */
   it("names the document that was denied, not just the action", () => {
     const presentation = resolveConnectionFailurePresentation(
-      "User: arn:aws:sts::575220276254:assumed-role/AWSReservedSSO_developer-prod_5a9d6cefae463485/dolma@gridwiz.com is not authorized to perform: ssm:StartSession on resource: arn:aws:ssm:ap-northeast-2::document/AWS-StartPortForwardingSession because no identity-based policy allows the ssm:StartSession action",
+      "User: arn:aws:sts::123456789012:assumed-role/AWSReservedSSO_developer_0123456789abcdef/user@example.com is not authorized to perform: ssm:StartSession on resource: arn:aws:ssm:ap-northeast-2::document/AWS-StartPortForwardingSession because no identity-based policy allows the ssm:StartSession action",
     );
     expect(presentation.message).toContain(
       "arn:aws:ssm:ap-northeast-2::document/AWS-StartPortForwardingSession",
