@@ -16,6 +16,7 @@ import type {
   HostRecord,
   SftpConnectionStage,
   TerminalConnectionProgress,
+  TerminalTab,
 } from "@shared";
 import type { StoreApi } from "zustand";
 import type { AppState } from "../types";
@@ -47,6 +48,14 @@ export function shouldPromptAwsSftpConfigRetry(
   return /instanceosuser|os user|ssh username|authentication failed|unable to authenticate|ssh handshake failed|permission denied|connection refused|timed out/i.test(
     message,
   );
+}
+
+/**
+ * 이 세션의 실패를 탭이 이미 보이고 있는지 — 실패로 남았거나, 다시 붙기로 했거나. 붙었다는 응답과 실패·닫힘 알림은 도착
+ * 순서가 정해져 있지 않다. 실패를 연결됨으로 덮으면 재연결까지 취소돼, 탭은 붙은 모양인데 화면은 검은 채로 남는다.
+ */
+export function failureAlreadyShown(tab: TerminalTab | undefined): boolean {
+  return tab?.status === "error" || tab?.connectionProgress?.stage === "reconnecting";
 }
 
 export function resolveHostKeyCheckProgress(

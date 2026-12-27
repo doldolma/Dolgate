@@ -39,9 +39,9 @@ function installResizeObserver() {
   );
 }
 
-function Harness({ enabled = true }: { enabled?: boolean }) {
+function Harness({ enabled = true, sessionId = "vnc-1" }: { enabled?: boolean; sessionId?: string }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  useVncAutoResize("vnc-1", containerRef, enabled);
+  useVncAutoResize(sessionId, containerRef, enabled);
   return <div ref={containerRef} />;
 }
 
@@ -78,6 +78,19 @@ describe("useVncAutoResize", () => {
     vi.advanceTimersByTime(400);
 
     expect(requests).toHaveLength(1);
+  });
+
+  it("다시 붙은 세션에는 같은 크기여도 보낸다", () => {
+    // 새 세션은 서버가 정한 크기로 시작한다. 안 보내면 창을 흔들 때까지 화면이 창에 맞지 않는다.
+    const { rerender } = render(<Harness />);
+    emitResize!(1280, 800);
+    vi.advanceTimersByTime(400);
+
+    rerender(<Harness sessionId="vnc-2" />);
+    emitResize!(1280, 800);
+    vi.advanceTimersByTime(400);
+
+    expect(requests.map((request) => request.sessionId)).toEqual(["vnc-1", "vnc-2"]);
   });
 
   it("화면 크기를 RFB 범위 안으로 맞춘다", () => {

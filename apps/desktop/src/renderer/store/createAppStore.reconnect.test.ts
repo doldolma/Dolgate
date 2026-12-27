@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreEvent, HostRecord, TerminalTab } from "@shared";
 import { createAppStore } from "./createAppStore";
 import { createMockApi } from "./createAppStore.test-support";
+import { createConnectionProgress } from "./utils";
 import {
   __resetReconnectOrchestratorForTest,
   initReconnectOrchestrator,
@@ -849,5 +850,76 @@ describe("RDP auto-reconnect trigger", () => {
     expect(isReconnecting("rdp-stable-1")).toBe(false);
     const tab = store.getState().tabs.find((item) => item.sessionId === "rdp-s1");
     expect(tab?.status).toBe("error");
+  });
+});
+
+// 위 시험들의 처리기는 예약만 하고 탭을 그리지 않는다. 실제 처리기는 탭을 '다시 붙는 중' 으로 그리는데, rdp-core 가 실패 뒤에 늘 보내는
+// closed 가 그 탭을 지웠다 — 끊긴 RDP 탭이 다시 붙지 않고 사라졌다. 여기서는 실제처럼 그린다.
+describe.each(["rdp", "vnc"] as const)("%s 탭이 다시 붙는 동안", (kind) => {
+  const REFUSED = "connect: TCP connect: Connection refused (os error 61)";
+  const scheduled = vi.fn();
+
+  function seed() {
+    const store = createAppStore(createMockApi());
+    const patch = (changes: Partial<TerminalTab>) =>
+      store.setState((state) => ({
+        tabs: state.tabs.map((tab) => ({ ...tab, ...changes })),
+      }));
+    store.setState({
+      hosts: [{ id: "h", kind, label: "Box", hostname: "10.0.0.2", port: 1 } as unknown as HostRecord],
+      tabs: [
+        {
+          sessionId: "s1", stableId: "stable-1", title: "Box", status: "connected", source: "host", hostId: "h", paneKind: kind,
+        } as unknown as TerminalTab,
+      ],
+      tabStrip: [{ kind: "session", sessionId: "s1" }],
+    });
+    registerReconnectHandler(kind, {
+      renderScheduled: (_key, info) => {
+        scheduled(info.attempt);
+        patch({ status: "connecting", connectionProgress: createConnectionProgress("reconnecting", "") });
+      },
+      // 다시 붙을 때는 세션을 새로 만든다.
+      perform: async () =>
+        patch({ sessionId: "s2", status: "connecting", connectionProgress: createConnectionProgress("connecting", "") }),
+      renderGaveUp: () => undefined,
+    });
+    const emit = (event: { type: "error"; message: string } | { type: "closed" }, sessionId: string) => {
+      const { handleRdpEvent, handleVncEvent } = store.getState();
+      (kind === "rdp" ? handleRdpEvent : handleVncEvent)({ ...event, sessionId } as never);
+    };
+    return { emit, tab: () => store.getState().tabs[0] };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    __resetReconnectOrchestratorForTest();
+    scheduled.mockClear();
+  });
+  afterEach(() => {
+    __resetReconnectOrchestratorForTest();
+    vi.useRealTimers();
+  });
+
+  it("오류 뒤에 온 닫힘이 탭을 지우지 않고, 재시도도 한 번만 건다", () => {
+    const { emit, tab } = seed();
+    emit({ type: "error", message: "connection reset by peer" }, "s1");
+    emit({ type: "closed" }, "s1");
+    expect(tab()).toMatchObject({ stableId: "stable-1", status: "connecting" });
+    expect(scheduled.mock.calls).toEqual([[1]]);
+  });
+
+  it.each([
+    ["거절되면", [{ type: "error", message: REFUSED }, { type: "closed" }]],
+    ["코어가 죽으면", [{ type: "closed" }]],
+  ] as const)("시도하던 중에 %s 다음 시도로 이어진다", async (_name, events) => {
+    const { emit, tab } = seed();
+    emit({ type: "error", message: "connection reset by peer" }, "s1");
+    emit({ type: "closed" }, "s1");
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(tab()?.sessionId).toBe("s2");
+    for (const event of events) emit(event, "s2");
+    expect(tab()).toMatchObject({ sessionId: "s2", status: "connecting" });
+    expect(scheduled.mock.calls).toEqual([[1], [2]]);
   });
 });

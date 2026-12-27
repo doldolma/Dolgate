@@ -1323,6 +1323,35 @@ fn paint(shade: u8) -> Vec<u8> {
     update
 }
 
+/// 앱은 붙은 직후 한 번만 창 크기를 부탁한다. 서버가 크기 요청을 받는다는 증거는 첫 갱신에 실려 오므로 느린 회선에서는 그 부탁이
+/// 먼저다. 버리지 않고 증거가 온 뒤에 보내며, 그 전에는 한 바이트도 보내지 않는다.
+#[test]
+fn a_size_asked_before_the_server_announces_support_is_sent_afterwards() {
+    let (port, updates, heard) = spawn_driven_server();
+    let collected = Collected::default();
+    let (session, close, handles) = run_session(port, "", collected.clone());
+    let handle = handles.recv_timeout(Duration::from_secs(3)).unwrap();
+    collected.frames(1);
+    handle.request_desktop_size(640, 480).unwrap();
+    handle.request_desktop_size(800, 600).unwrap();
+    assert!(heard.recv_timeout(Duration::from_millis(700)).is_err());
+
+    // ExtendedDesktopSize(-308): 크기는 그대로, 화면 하나(id 7).
+    let mut announce = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 32, 0, 32];
+    announce.extend_from_slice(&(-308_i32).to_be_bytes());
+    announce.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 32, 0, 32, 0, 0, 0, 0]);
+    updates.send(announce).unwrap();
+    let request = heard.recv_timeout(Duration::from_secs(3)).unwrap();
+    // 마지막에 부탁한 크기(800x600)를 그 화면 id 로.
+    assert_eq!(&request[..12], &[251, 0, 3, 32, 2, 88, 1, 0, 0, 0, 0, 7]);
+    // 이미 보낸 크기는 다시 보내지 않는다.
+    handle.request_desktop_size(800, 600).unwrap();
+    assert!(heard.recv_timeout(Duration::from_millis(700)).is_err());
+
+    close.send(()).unwrap();
+    session.join().unwrap();
+}
+
 fn snapshot_request(body: serde_json::Value) -> core_framing::snapshot::SnapshotRequest {
     serde_json::from_value(body).unwrap()
 }

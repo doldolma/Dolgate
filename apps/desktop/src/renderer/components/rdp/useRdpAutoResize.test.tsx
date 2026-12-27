@@ -45,9 +45,9 @@ function installResizeObserver() {
   );
 }
 
-function Harness({ enabled = true }: { enabled?: boolean }) {
+function Harness({ enabled = true, sessionId = "s1" }: { enabled?: boolean; sessionId?: string }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  useRdpAutoResize("s1", containerRef, enabled);
+  useRdpAutoResize(sessionId, containerRef, enabled);
   return <div ref={containerRef} />;
 }
 
@@ -109,6 +109,19 @@ describe("useRdpAutoResize", () => {
 
     // 같은 값을 다시 보내면 서버가 불필요한 재활성화를 한 번 더 한다.
     expect(resizeRequests).toHaveLength(1);
+  });
+
+  it("sends the same size again to a session that reconnected", () => {
+    // 에이전트가 연 화면은 다시 붙을 때도 기본 크기로 붙는다. 안 보내면 창에 맞지 않은 채로 남는다.
+    const { rerender } = render(<Harness />);
+    emitResize!(1400, 900);
+    vi.advanceTimersByTime(500);
+
+    rerender(<Harness sessionId="s2" />);
+    emitResize!(1400, 900);
+    vi.advanceTimersByTime(500);
+
+    expect(resizeRequests.map((request) => request.sessionId)).toEqual(["s1", "s2"]);
   });
 
   it("stops observing when the pane is disabled", () => {

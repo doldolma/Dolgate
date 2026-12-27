@@ -21,6 +21,7 @@ import {
   createConnectionProgress,
   createPendingSessionId,
   createPendingSessionTab,
+  failureAlreadyShown,
   findContainersTab,
   findPendingConnectionAttempt,
   findPendingConnectionAttemptByHost,
@@ -73,14 +74,6 @@ function nextAnimationFrame(): Promise<void> {
     }
     requestAnimationFrame(() => resolve());
   });
-}
-
-/**
- * 붙었다는 응답을 받았는데 그 세션의 실패가 이미 그려져 있는지. 응답과 실패 알림은 도착 순서가 정해져 있지 않다. 실패를
- * 연결됨으로 덮으면 재연결까지 취소돼, 탭은 붙은 모양인데 화면은 검은 채로 남는다.
- */
-function failureAlreadyShown(tab: TerminalTab | undefined): boolean {
-  return tab?.status === "error" || tab?.connectionProgress?.stage === "reconnecting";
 }
 
 export function createSessionServices(deps: SliceDeps) {

@@ -161,6 +161,82 @@ export function CredentialRetryDialog({
   // RDP 는 계정을 미리 채웠으면(쓴 계정) 비밀번호 칸에서 시작한다 — 바꿀 것은 대개 비밀번호다.
   const focusPassword = !showUsername || (Boolean(rdpFailure) && Boolean(request.initialUsername.trim()));
 
+  const submit = async () => {
+    if (vncFailure) {
+      // 계정을 요구하는 서버면 계정이 있어야 한다. 계정이 거절된 서버는 비워서 VNC 암호로 붙을 수 있다. 비밀번호는 늘
+      // 새로 넣는다 — 저장된 것이 없거나 방금 거절됐다.
+      if (vncFailure === "account-required" && !username.trim()) {
+        setError(translate('credentialRetry.usernameRequired'));
+        return;
+      }
+      if (!password) {
+        setError(translate('credentialRetry.passwordRequired'));
+        return;
+      }
+    } else if (!username.trim()) {
+      setError(translate('credentialRetry.usernameRequired'));
+      return;
+    }
+    // RDP 는 비밀번호를 늘 새로 넣는다 — 저장된 것이 없거나 방금 거절됐다.
+    if (rdpFailure && !password) {
+      setError(translate('credentialRetry.passwordRequired'));
+      return;
+    }
+    if (
+      !vncFailure &&
+      !rdpFailure &&
+      request.authType === "password" &&
+      !request.hasStoredSecret &&
+      !password
+    ) {
+      setError(translate('credentialRetry.passwordRequired'));
+      return;
+    }
+    if (
+      request.authType === "privateKey" &&
+      !request.hasStoredSecret &&
+      !privateKeyFile?.content
+    ) {
+      setError(translate('credentialRetry.keyRequired'));
+      return;
+    }
+    if (
+      request.authType === "certificate" &&
+      !request.hasStoredSecret &&
+      !privateKeyFile?.content
+    ) {
+      setError(translate('credentialRetry.keyImportRequired'));
+      return;
+    }
+    if (
+      request.authType === "certificate" &&
+      !request.hasStoredSecret &&
+      !certificateFile?.content
+    ) {
+      setError(translate('credentialRetry.certificateRequired'));
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await onSubmit({
+        username: username.trim(),
+        password: password || undefined,
+        ...(rdpFailure ? { domain: domain.trim() } : {}),
+        passphrase: passphrase || undefined,
+        privateKeyPem: privateKeyFile?.content,
+        certificateText: certificateFile?.content,
+      });
+    } catch (submitError) {
+      setError(
+        submitError instanceof Error
+          ? submitError.message
+          : translate('credentialRetry.retryFailed'),
+      );
+      setSubmitting(false);
+    }
+  };
+
   return (
     <DialogBackdrop dismissOnBackdrop={false}>
       <ModalShell
@@ -184,231 +260,165 @@ export function CredentialRetryDialog({
             </h3>
           </div>
         </ModalHeader>
-        <ModalBody className="grid gap-4">
-          {displayMessage ? (
-            <p className="text-[0.9rem] leading-[1.6] text-[var(--text-soft)]">
-              {displayMessage}
-            </p>
-          ) : null}
-          {visibleCertificateSummary ? (
-            <div
-              className={`rounded-[10px] border px-[0.9rem] py-[0.9rem] text-[0.9rem] leading-[1.6] ${
-                visibleCertificateSummary.tone === "danger"
-                  ? "border-[color-mix(in_srgb,var(--danger-text)_22%,var(--border))] bg-[var(--danger-bg)] text-[var(--danger-text)]"
-                  : visibleCertificateSummary.tone === "warning"
-                    ? "border-[color-mix(in_srgb,var(--accent)_22%,var(--border))] bg-[var(--selection-soft)] text-[var(--text-soft)]"
-                    : "border-[var(--border-subtle)] bg-[var(--surface-secondary)] text-[var(--text-soft)]"
-              }`}
+        <form
+          className="flex min-h-0 flex-1 flex-col"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <ModalBody className="grid gap-4">
+            {displayMessage ? (
+              <p className="text-[0.9rem] leading-[1.6] text-[var(--text-soft)]">
+                {displayMessage}
+              </p>
+            ) : null}
+            {visibleCertificateSummary ? (
+              <div
+                className={`rounded-[10px] border px-[0.9rem] py-[0.9rem] text-[0.9rem] leading-[1.6] ${
+                  visibleCertificateSummary.tone === "danger"
+                    ? "border-[color-mix(in_srgb,var(--danger-text)_22%,var(--border))] bg-[var(--danger-bg)] text-[var(--danger-text)]"
+                    : visibleCertificateSummary.tone === "warning"
+                      ? "border-[color-mix(in_srgb,var(--accent)_22%,var(--border))] bg-[var(--selection-soft)] text-[var(--text-soft)]"
+                      : "border-[var(--border-subtle)] bg-[var(--surface-secondary)] text-[var(--text-soft)]"
+                }`}
+              >
+                <p className="font-semibold">{visibleCertificateSummary.title}</p>
+                {visibleCertificateSummary.detail ? (
+                  <p>{visibleCertificateSummary.detail}</p>
+                ) : null}
+              </div>
+            ) : null}
+            {showUsername ? (
+              <FieldGroup label="Username">
+                <Input
+                  autoFocus={!focusPassword}
+                  value={username}
+                  onChange={(event) => {
+                    setUsername(event.target.value);
+                    setError(null);
+                  }}
+                  placeholder={rdpFailure ? "Administrator" : vncFailure ? "macOS account" : "ubuntu"}
+                />
+              </FieldGroup>
+            ) : null}
+
+            {request.authType === "password" ? (
+              <FieldGroup label="Password">
+                <Input
+                  autoFocus={focusPassword}
+                  type="password"
+                  value={password}
+                  onChange={(event) => {
+                    setPassword(event.target.value);
+                    setError(null);
+                  }}
+                  placeholder="Enter password"
+                />
+              </FieldGroup>
+            ) : null}
+
+            {rdpFailure ? (
+              <FieldGroup label="Domain">
+                <Input
+                  value={domain}
+                  onChange={(event) => {
+                    setDomain(event.target.value);
+                    setError(null);
+                  }}
+                  placeholder={translate('hostForm.rdp.domainPlaceholder')}
+                />
+              </FieldGroup>
+            ) : null}
+
+            {requiresPrivateKey ? (
+              <FieldGroup label="Private key file">
+                <div className="flex gap-[0.7rem]">
+                  <Input
+                    readOnly
+                    value={privateKeyFile?.name ?? ""}
+                    placeholder="Import private key"
+                  />
+                  <Button
+                    variant="secondary"
+                    onClick={async () => {
+                      const selected = await pickPrivateKey();
+                      if (!selected) {
+                        return;
+                      }
+                      setPrivateKeyFile({
+                        name: selected.name,
+                        content: selected.content,
+                      });
+                      setError(null);
+                    }}
+                  >
+                    Import
+                  </Button>
+                </div>
+              </FieldGroup>
+            ) : null}
+
+            {requiresCertificate ? (
+              <FieldGroup label="SSH certificate file">
+                <div className="flex gap-[0.7rem]">
+                  <Input
+                    readOnly
+                    value={certificateFile?.name ?? ""}
+                    placeholder="Import SSH certificate"
+                  />
+                  <Button
+                    variant="secondary"
+                    onClick={async () => {
+                      const selected = await pickSshCertificate();
+                      if (!selected) {
+                        return;
+                      }
+                      setCertificateFile({
+                        name: selected.name,
+                        content: selected.content,
+                      });
+                      setCertificateInfo(null);
+                      setError(null);
+                    }}
+                  >
+                    Import
+                  </Button>
+                </div>
+              </FieldGroup>
+            ) : null}
+
+            {requiresPrivateKey ? (
+              <FieldGroup label="Passphrase">
+                <Input
+                  type="password"
+                  value={passphrase}
+                  onChange={(event) => {
+                    setPassphrase(event.target.value);
+                    setError(null);
+                  }}
+                  placeholder="Enter passphrase"
+                />
+              </FieldGroup>
+            ) : null}
+
+            {error ? (
+              <p className="text-[0.9rem] text-[var(--danger-text)]">{error}</p>
+            ) : null}
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="secondary" onClick={onClose} disabled={submitting}>
+              {translate('common.cancel')}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={submitting}
             >
-              <p className="font-semibold">{visibleCertificateSummary.title}</p>
-              {visibleCertificateSummary.detail ? (
-                <p>{visibleCertificateSummary.detail}</p>
-              ) : null}
-            </div>
-          ) : null}
-          {showUsername ? (
-            <FieldGroup label="Username">
-              <Input
-                autoFocus={!focusPassword}
-                value={username}
-                onChange={(event) => {
-                  setUsername(event.target.value);
-                  setError(null);
-                }}
-                placeholder={rdpFailure ? "Administrator" : vncFailure ? "macOS account" : "ubuntu"}
-              />
-            </FieldGroup>
-          ) : null}
-
-          {request.authType === "password" ? (
-            <FieldGroup label="Password">
-              <Input
-                autoFocus={focusPassword}
-                type="password"
-                value={password}
-                onChange={(event) => {
-                  setPassword(event.target.value);
-                  setError(null);
-                }}
-                placeholder="Enter password"
-              />
-            </FieldGroup>
-          ) : null}
-
-          {rdpFailure ? (
-            <FieldGroup label="Domain">
-              <Input
-                value={domain}
-                onChange={(event) => {
-                  setDomain(event.target.value);
-                  setError(null);
-                }}
-                placeholder={translate('hostForm.rdp.domainPlaceholder')}
-              />
-            </FieldGroup>
-          ) : null}
-
-          {requiresPrivateKey ? (
-            <FieldGroup label="Private key file">
-              <div className="flex gap-[0.7rem]">
-                <Input
-                  readOnly
-                  value={privateKeyFile?.name ?? ""}
-                  placeholder="Import private key"
-                />
-                <Button
-                  variant="secondary"
-                  onClick={async () => {
-                    const selected = await pickPrivateKey();
-                    if (!selected) {
-                      return;
-                    }
-                    setPrivateKeyFile({
-                      name: selected.name,
-                      content: selected.content,
-                    });
-                    setError(null);
-                  }}
-                >
-                  Import
-                </Button>
-              </div>
-            </FieldGroup>
-          ) : null}
-
-          {requiresCertificate ? (
-            <FieldGroup label="SSH certificate file">
-              <div className="flex gap-[0.7rem]">
-                <Input
-                  readOnly
-                  value={certificateFile?.name ?? ""}
-                  placeholder="Import SSH certificate"
-                />
-                <Button
-                  variant="secondary"
-                  onClick={async () => {
-                    const selected = await pickSshCertificate();
-                    if (!selected) {
-                      return;
-                    }
-                    setCertificateFile({
-                      name: selected.name,
-                      content: selected.content,
-                    });
-                    setCertificateInfo(null);
-                    setError(null);
-                  }}
-                >
-                  Import
-                </Button>
-              </div>
-            </FieldGroup>
-          ) : null}
-
-          {requiresPrivateKey ? (
-            <FieldGroup label="Passphrase">
-              <Input
-                type="password"
-                value={passphrase}
-                onChange={(event) => {
-                  setPassphrase(event.target.value);
-                  setError(null);
-                }}
-                placeholder="Enter passphrase"
-              />
-            </FieldGroup>
-          ) : null}
-
-          {error ? (
-            <p className="text-[0.9rem] text-[var(--danger-text)]">{error}</p>
-          ) : null}
-        </ModalBody>
-        <ModalFooter>
-          <Button variant="secondary" onClick={onClose} disabled={submitting}>
-            {translate('common.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={submitting}
-            onClick={async () => {
-              if (vncFailure) {
-                // 계정을 요구하는 서버면 계정이 있어야 한다. 계정이 거절된 서버는 비워서 VNC 암호로 붙을 수 있다. 비밀번호는 늘
-                // 새로 넣는다 — 저장된 것이 없거나 방금 거절됐다.
-                if (vncFailure === "account-required" && !username.trim()) {
-                  setError(translate('credentialRetry.usernameRequired'));
-                  return;
-                }
-                if (!password) {
-                  setError(translate('credentialRetry.passwordRequired'));
-                  return;
-                }
-              } else if (!username.trim()) {
-                setError(translate('credentialRetry.usernameRequired'));
-                return;
-              }
-              // RDP 는 비밀번호를 늘 새로 넣는다 — 저장된 것이 없거나 방금 거절됐다.
-              if (rdpFailure && !password) {
-                setError(translate('credentialRetry.passwordRequired'));
-                return;
-              }
-              if (
-                !vncFailure &&
-                !rdpFailure &&
-                request.authType === "password" &&
-                !request.hasStoredSecret &&
-                !password
-              ) {
-                setError(translate('credentialRetry.passwordRequired'));
-                return;
-              }
-              if (
-                request.authType === "privateKey" &&
-                !request.hasStoredSecret &&
-                !privateKeyFile?.content
-              ) {
-                setError(translate('credentialRetry.keyRequired'));
-                return;
-              }
-              if (
-                request.authType === "certificate" &&
-                !request.hasStoredSecret &&
-                !privateKeyFile?.content
-              ) {
-                setError(translate('credentialRetry.keyImportRequired'));
-                return;
-              }
-              if (
-                request.authType === "certificate" &&
-                !request.hasStoredSecret &&
-                !certificateFile?.content
-              ) {
-                setError(translate('credentialRetry.certificateRequired'));
-                return;
-              }
-
-              setSubmitting(true);
-              try {
-                await onSubmit({
-                  username: username.trim(),
-                  password: password || undefined,
-                  ...(rdpFailure ? { domain: domain.trim() } : {}),
-                  passphrase: passphrase || undefined,
-                  privateKeyPem: privateKeyFile?.content,
-                  certificateText: certificateFile?.content,
-                });
-              } catch (submitError) {
-                setError(
-                  submitError instanceof Error
-                    ? submitError.message
-                    : translate('credentialRetry.retryFailed'),
-                );
-                setSubmitting(false);
-              }
-            }}
-          >
-            {translate('credentialRetry.retry')}
-          </Button>
-        </ModalFooter>
+              {translate('credentialRetry.retry')}
+            </Button>
+          </ModalFooter>
+        </form>
       </ModalShell>
     </DialogBackdrop>
   );

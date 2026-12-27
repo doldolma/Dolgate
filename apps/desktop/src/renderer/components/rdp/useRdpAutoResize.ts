@@ -32,8 +32,9 @@ export function useRdpAutoResize(
   enabled: boolean,
 ): void {
   const timerRef = useRef<number | null>(null);
-  // 마지막으로 보낸 크기. 같은 값을 다시 보내면 서버가 불필요한 재활성화를 한 번 더 한다.
-  const lastSentRef = useRef<{ width: number; height: number } | null>(null);
+  // 마지막으로 보낸 크기. 같은 값을 다시 보내면 서버가 불필요한 재활성화를 한 번 더 한다. 세션이 바뀌었으면(다시 붙음) 보낸다 —
+  // 새 세션이 그 크기로 시작했다는 보장이 없다(에이전트가 연 화면은 늘 기본 크기로 붙는다).
+  const lastSentRef = useRef<{ sessionId: string; width: number; height: number } | null>(null);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -60,10 +61,10 @@ export function useRdpAutoResize(
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
         const last = lastSentRef.current;
-        if (last && last.width === width && last.height === height) {
+        if (last?.sessionId === sessionId && last.width === width && last.height === height) {
           return;
         }
-        lastSentRef.current = { width, height };
+        lastSentRef.current = { sessionId, width, height };
         requestRdpResize(sessionId, width, height);
       }, RESIZE_SETTLE_MS);
     });

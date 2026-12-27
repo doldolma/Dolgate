@@ -220,6 +220,27 @@ struct DesktopSizeState {
     screen_id: u32,
     /// 마지막으로 요청한 크기. 같은 값을 다시 보내면 서버가 화면을 또 재활성화한다.
     requested: Option<(u16, u16)>,
+    /// 앱이 부탁했지만 아직 보내지 못한 크기. 앱은 붙은 직후 한 번만 부탁하는데, 느린 회선에서는 증거가 그보다 늦게 온다 —
+    /// 버리면 창을 다시 흔들 때까지 화면이 창에 맞지 않는다.
+    waiting: Option<(u16, u16)>,
+}
+
+/// 앱이 부탁한 크기를 보낸다. 증거를 아직 못 봤으면 들고 있는다.
+fn request_waiting_size(transport: &mut Transport, state: &mut DesktopSizeState) -> Result<()> {
+    if !state.supported {
+        return Ok(());
+    }
+    let Some((width, height)) = state.waiting.take() else {
+        return Ok(());
+    };
+    // 같은 크기를 다시 요청하면 서버가 화면을 또 재활성화해서 눈에 보이게 멈춘다.
+    if state.requested == Some((width, height)) {
+        return Ok(());
+    }
+    state.requested = Some((width, height));
+    debug!(width, height, "원격 화면 크기를 요청한다");
+    rfb::write_set_desktop_size(transport, width, height, state.screen_id)?;
+    Ok(())
 }
 
 /// 연속 갱신 상태.
@@ -336,6 +357,8 @@ fn drain_outbound(
     framebuffer: &Framebuffer,
     snapshots: &mut Snapshots<'_>,
 ) -> Result<()> {
+    // 방금 받은 갱신이 증거였을 수 있다.
+    request_waiting_size(transport, desktop_size)?;
     loop {
         let batch = match queue.try_recv() {
             Ok(Outbound::Input(batch)) => batch,
@@ -363,21 +386,8 @@ fn drain_outbound(
                 continue;
             }
             Ok(Outbound::DesktopSize { width, height }) => {
-                // 증거를 못 봤으면 보내지 않는다. 보내면 세션이 깨진다(위 주석 참고).
-                if !desktop_size.supported {
-                    debug!(
-                        width,
-                        height, "서버가 크기 변경을 지원하지 않아 요청을 버린다"
-                    );
-                    continue;
-                }
-                // 같은 크기를 다시 요청하면 서버가 화면을 또 재활성화해서 눈에 보이게 멈춘다.
-                if desktop_size.requested == Some((width, height)) {
-                    continue;
-                }
-                desktop_size.requested = Some((width, height));
-                debug!(width, height, "원격 화면 크기를 요청한다");
-                rfb::write_set_desktop_size(transport, width, height, desktop_size.screen_id)?;
+                desktop_size.waiting = Some((width, height));
+                request_waiting_size(transport, desktop_size)?;
                 continue;
             }
             Ok(Outbound::Refresh) => {

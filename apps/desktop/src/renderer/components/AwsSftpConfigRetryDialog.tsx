@@ -37,6 +37,25 @@ export function AwsSftpConfigRetryDialog({ request, onClose, onSubmit }: AwsSftp
     return null;
   }
 
+  const submit = async () => {
+    const trimmedUsername = username.trim();
+    if (!trimmedUsername) {
+      setError(translate('awsSftpRetry.usernameRequired'));
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      setError(translate('awsSftpRetry.portRequired'));
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onSubmit({ username: trimmedUsername, port });
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : translate('awsSftpRetry.retryFailed'));
+      setSubmitting(false);
+    }
+  };
+
   return (
     <DialogBackdrop dismissOnBackdrop={false}>
       <ModalShell role="dialog" aria-modal="true" aria-labelledby="aws-sftp-config-retry-title">
@@ -46,71 +65,64 @@ export function AwsSftpConfigRetryDialog({ request, onClose, onSubmit }: AwsSftp
             <h3 id="aws-sftp-config-retry-title">{translate('awsSftpRetry.title', { label: request.hostLabel })}</h3>
           </div>
         </ModalHeader>
-        <ModalBody className="grid gap-4">
-          <p className="text-[0.9rem] leading-[1.6] text-[var(--text-soft)]">{request.message}</p>
-          <FieldGroup label="SSH Username">
-            <Input
-              type="text"
-              autoFocus
-              value={username}
-              onChange={(event) => {
-                setUsername(event.target.value);
-                setError(null);
-              }}
-              placeholder="ubuntu"
-            />
-          </FieldGroup>
-          <button
-            type="button"
-            className="self-start border-0 bg-transparent p-0 text-[0.9rem] font-semibold text-[var(--accent-strong)]"
-            onClick={() => setShowAdvanced((current) => !current)}
-          >
-            {translate(showAdvanced ? 'awsSftpRetry.hideAdvanced' : 'awsSftpRetry.advanced')}
-          </button>
-          {showAdvanced ? (
-            <FieldGroup label="SSH Port">
-              <NumberInput
-                min={1}
-                max={65535}
-                value={port}
-                onValueChange={(next) => {
-                  setPort(next);
+        {/* 틀린 포트는 아래 문구로 알린다. noValidate 가 없으면 브라우저가 제 말풍선을 띄우고 보내지 않는다. */}
+        <form
+          className="flex min-h-0 flex-1 flex-col"
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <ModalBody className="grid gap-4">
+            <p className="text-[0.9rem] leading-[1.6] text-[var(--text-soft)]">{request.message}</p>
+            <FieldGroup label="SSH Username">
+              <Input
+                type="text"
+                autoFocus
+                value={username}
+                onChange={(event) => {
+                  setUsername(event.target.value);
                   setError(null);
                 }}
+                placeholder="ubuntu"
               />
             </FieldGroup>
-          ) : null}
-          {error ? <p className="text-[0.9rem] text-[var(--danger-text)]">{error}</p> : null}
-        </ModalBody>
-        <ModalFooter>
-          <Button variant="secondary" onClick={onClose} disabled={submitting}>
-            {translate('common.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={submitting}
-            onClick={async () => {
-              const trimmedUsername = username.trim();
-              if (!trimmedUsername) {
-                setError(translate('awsSftpRetry.usernameRequired'));
-                return;
-              }
-              if (!Number.isInteger(port) || port < 1 || port > 65535) {
-                setError(translate('awsSftpRetry.portRequired'));
-                return;
-              }
-              setSubmitting(true);
-              try {
-                await onSubmit({ username: trimmedUsername, port });
-              } catch (submitError) {
-                setError(submitError instanceof Error ? submitError.message : translate('awsSftpRetry.retryFailed'));
-                setSubmitting(false);
-              }
-            }}
-          >
-            {translate('awsSftpRetry.retry')}
-          </Button>
-        </ModalFooter>
+            <button
+              type="button"
+              className="self-start border-0 bg-transparent p-0 text-[0.9rem] font-semibold text-[var(--accent-strong)]"
+              onClick={() => setShowAdvanced((current) => !current)}
+            >
+              {translate(showAdvanced ? 'awsSftpRetry.hideAdvanced' : 'awsSftpRetry.advanced')}
+            </button>
+            {showAdvanced ? (
+              <FieldGroup label="SSH Port">
+                <NumberInput
+                  min={1}
+                  max={65535}
+                  value={port}
+                  onValueChange={(next) => {
+                    setPort(next);
+                    setError(null);
+                  }}
+                />
+              </FieldGroup>
+            ) : null}
+            {error ? <p className="text-[0.9rem] text-[var(--danger-text)]">{error}</p> : null}
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="secondary" onClick={onClose} disabled={submitting}>
+              {translate('common.cancel')}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={submitting}
+            >
+              {translate('awsSftpRetry.retry')}
+            </Button>
+          </ModalFooter>
+        </form>
       </ModalShell>
     </DialogBackdrop>
   );

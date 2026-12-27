@@ -86,9 +86,10 @@ export function VncSessionCanvas({
    */
   const [clipboardNotice, setClipboardNotice] = useState<string | null>(null);
 
+  // 다시 붙으면 세션이 바뀐다. 앞 세션의 화면을 들고 있으면, 아직 붙지 않은 세션에 창 크기를 보내고 만다.
   useEffect(() => {
     setDesktop(connected ?? null);
-  }, [connected]);
+  }, [connected, sessionId]);
 
   useEffect(() => {
     return subscribeVncEvents((event: VncSessionEvent) => {

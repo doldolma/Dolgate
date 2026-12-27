@@ -39,8 +39,9 @@ export function useVncAutoResize(
   enabled: boolean,
 ): void {
   const timerRef = useRef<number | null>(null);
-  // 마지막으로 보낸 크기. 코어도 같은 검사를 하지만, 여기서 걸러 IPC 왕복을 줄인다.
-  const lastSentRef = useRef<{ width: number; height: number } | null>(null);
+  // 마지막으로 보낸 크기. 코어도 같은 검사를 하지만, 여기서 걸러 IPC 왕복을 줄인다. 다시 붙은 세션은 서버가 정한 크기로
+  // 시작하므로, 같은 크기여도 세션이 바뀌었으면 보낸다.
+  const lastSentRef = useRef<{ sessionId: string; width: number; height: number } | null>(null);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -65,10 +66,10 @@ export function useVncAutoResize(
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
         const last = lastSentRef.current;
-        if (last && last.width === width && last.height === height) {
+        if (last?.sessionId === sessionId && last.width === width && last.height === height) {
           return;
         }
-        lastSentRef.current = { width, height };
+        lastSentRef.current = { sessionId, width, height };
         requestVncDesktopSize(sessionId, width, height);
       }, RESIZE_SETTLE_MS);
     });

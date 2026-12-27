@@ -110,6 +110,7 @@ import {
   appendSessionShareChatNotification,
   dismissSessionShareChatNotification,
   createPendingSessionTab,
+  failureAlreadyShown,
   findPendingConnectionAttempt,
   findPendingConnectionAttemptByHost,
   isPendingEcsShellAttempt,
@@ -662,10 +663,9 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
             cancelFor = tab.stableId;
             return keepTabClosedWithNotice(state, event.sessionId, event.notice);
           }
-          // rdp-core 는 실패 시 error 다음에 항상 closed 를 보낸다. 무조건 지우면 방금
-          // 띄운 에러가 스쳐 지나가 사용자가 이유를 못 본다. 에러 상태면 남겨 둔다
-          // (재연결 예약도 그 error 에서 이미 판단했다).
-          if (tab.status === "error") {
+          // rdp-core 는 실패 시 error 다음에 항상 closed 를 보낸다. 탭은 그 error 가 이미 정리했다 — 실패로 남겼거나 다시
+          // 붙기로 했다. 여기서 지우면 이유도 재연결도 사라진다(끊긴 RDP 탭이 그렇게 없어졌다).
+          if (failureAlreadyShown(tab)) {
             return state;
           }
           // 붙어 있던 세션이 갑자기 닫혔다 = 서버 재부팅·네트워크 끊김·tailnet 만료.
@@ -674,7 +674,8 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
           // 사용자가 끊은 경우는 여기 오지 않는다 — disconnectTab 이 먼저 탭을 지우므로
           // 위에서 `!tab` 으로 빠져나간다.
           if (
-            tab.status === "connected" &&
+            // 다시 붙던 중에 닫혔으면(코어가 죽음) 시도 하나가 실패한 것이다 — 이어서 다음 시도를 한다.
+            (tab.status === "connected" || isReconnecting(tab.stableId)) &&
             // 정상 종료(원격 로그오프·서버가 끊음)는 되살리지 않는다. 네트워크가 끊긴
             // 경우는 IO 오류라 error 로 오고 여기 오지 않는다.
             event.graceful !== true &&
@@ -810,14 +811,15 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
             cancelFor = tab.stableId;
             return keepTabClosedWithNotice(state, event.sessionId, event.notice);
           }
-          // 실패 뒤에는 error 다음에 closed 가 온다. 무조건 지우면 방금 띄운 이유가 스쳐 지나간다.
-          if (tab.status === "error") {
+          // 실패는 탭이 이미 보이고 있다(실패로 남겼거나 다시 붙기로 했다). 지우면 이유도 재연결도 사라진다.
+          if (failureAlreadyShown(tab)) {
             return state;
           }
           // 붙어 있던 세션이 갑자기 닫혔다 = 서버 재부팅·네트워크 끊김·다른 클라이언트가 독점
           // 접속(shared 를 끈 클라이언트가 붙으면 서버가 우리를 끊는다).
           if (
-            tab.status === "connected" &&
+            // 다시 붙던 중에 닫혔으면 시도 하나가 실패한 것이다 — 이어서 다음 시도를 한다(RDP 와 같다).
+            (tab.status === "connected" || isReconnecting(tab.stableId)) &&
             get().settings.autoReconnectEnabled &&
             tab.hostId
           ) {

@@ -56,6 +56,24 @@ export function MissingUsernameDialog({
     return null;
   }
 
+  const submit = async () => {
+    if (!username.trim()) {
+      setError(translate('sessionStore.usernameRequired'));
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onSubmit({ username: username.trim() });
+    } catch (submitError) {
+      setError(
+        submitError instanceof Error
+          ? submitError.message
+          : translate('missingUsername.saveFailed'),
+      );
+      setSubmitting(false);
+    }
+  };
+
   return (
     <DialogBackdrop dismissOnBackdrop={false}>
       <ModalShell
@@ -71,54 +89,46 @@ export function MissingUsernameDialog({
             </h3>
           </div>
         </ModalHeader>
-        <ModalBody className="grid gap-4">
-          <p className="text-[0.9rem] leading-[1.6] text-[var(--text-soft)]">
-            {resolveMessage(request.source, request.teamHost)}
-          </p>
-          <FieldGroup label="SSH Username">
-            <Input
-              type="text"
-              autoFocus
-              value={username}
-              onChange={(event) => {
-                setUsername(event.target.value);
-                setError(null);
-              }}
-              placeholder="ubuntu"
-            />
-          </FieldGroup>
-          {error ? (
-            <p className="text-[0.9rem] text-[var(--danger-text)]">{error}</p>
-          ) : null}
-        </ModalBody>
-        <ModalFooter>
-          <Button variant="secondary" onClick={onClose} disabled={submitting}>
-            {translate('common.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={submitting}
-            onClick={async () => {
-              if (!username.trim()) {
-                setError(translate('sessionStore.usernameRequired'));
-                return;
-              }
-              setSubmitting(true);
-              try {
-                await onSubmit({ username: username.trim() });
-              } catch (submitError) {
-                setError(
-                  submitError instanceof Error
-                    ? submitError.message
-                    : translate('missingUsername.saveFailed'),
-                );
-                setSubmitting(false);
-              }
-            }}
-          >
-            {translate('missingUsername.submit')}
-          </Button>
-        </ModalFooter>
+        <form
+          className="flex min-h-0 flex-1 flex-col"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
+          <ModalBody className="grid gap-4">
+            <p className="text-[0.9rem] leading-[1.6] text-[var(--text-soft)]">
+              {resolveMessage(request.source, request.teamHost)}
+            </p>
+            <FieldGroup label="SSH Username">
+              <Input
+                type="text"
+                autoFocus
+                value={username}
+                onChange={(event) => {
+                  setUsername(event.target.value);
+                  setError(null);
+                }}
+                placeholder="ubuntu"
+              />
+            </FieldGroup>
+            {error ? (
+              <p className="text-[0.9rem] text-[var(--danger-text)]">{error}</p>
+            ) : null}
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="secondary" onClick={onClose} disabled={submitting}>
+              {translate('common.cancel')}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={submitting}
+            >
+              {translate('missingUsername.submit')}
+            </Button>
+          </ModalFooter>
+        </form>
       </ModalShell>
     </DialogBackdrop>
   );
