@@ -3,7 +3,7 @@ import path from "node:path";
 import type { JsonObject, StoredContents, StoredRecord, Vault, VaultContents, VaultCursor, VaultStore } from "@shared";
 import { decodeSecretFromStorage, encodeSecretForStorage } from "./secret-store";
 import type { StoredEncryptedValue } from "./state-storage";
-import { writeFileAtomically } from "./write-file-atomically";
+import { retryWhileHeld, writeFileAtomically } from "./write-file-atomically";
 
 /** 파일 하나 — 볼트 하나와 딸린 것. */
 interface VaultFile {
@@ -54,7 +54,7 @@ export class VaultFiles implements VaultStore {
       .filter((name) => name.endsWith(".json"))
       .flatMap((name) => {
         const filePath = path.join(this.directory, name);
-        const text = readFileSync(filePath, "utf8");
+        const text = retryWhileHeld(() => readFileSync(filePath, "utf8"));
         try {
           const file = JSON.parse(text) as VaultFile;
           if (file.owner === null || file.owner === this.owner()) {

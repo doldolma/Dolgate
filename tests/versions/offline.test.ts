@@ -62,12 +62,16 @@ describe("editing while offline", { concurrency: true }, () => {
       it("keeps both when two apps change different fields", async () => {
         const cases = await makeHosts(pairs(), "fields");
         await everyoneOffline();
-        await Promise.all(
-          fleet.world.devices.map(async (device) => {
-            for (const { id } of cases.filter(({ first }) => first === device)) await device.edit("hosts", id, { label: "첫째가 고침" });
-            for (const { id } of cases.filter(({ second }) => second === device)) await device.edit("hosts", id, { hostname: "second.example.com" });
-          }),
-        );
+        const edit = (who: "first" | "second", fields: object) =>
+          Promise.all(
+            fleet.world.devices.map(async (device) => {
+              for (const { id } of cases.filter((item) => item[who] === device)) await device.edit("hosts", id, fields);
+            }),
+          );
+        await edit("first", { label: "첫째가 고침" });
+        // 같은 밀리초에 고치면 이미 나간 두 버전은 어긋난 채 남는다 — 서버는 나중에 온 것을 받고, 1.10.1 은 제 것을 둔다.
+        await wait(5);
+        await edit("second", { hostname: "second.example.com" });
         await reconnect();
         const { hosts } = await view(watcher());
         for (const { first, second, id } of cases) {

@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -139,23 +139,6 @@ describe("볼트 파일", () => {
     expect(launch().listHosts()).toHaveLength(1);
   });
 
-  // 윈도우에서 다른 프로그램이 파일을 잡고 있는 것을 권한으로 흉내 낸다. 윈도우의 권한으로는 읽기를 막을 수 없다.
-  it.skipIf(process.platform === "win32")("파일을 읽지 못하면 지우지도, 빈 볼트로 켜지도 않는다", () => {
-    launch().personal.hosts.create("h1", ssh("가"));
-    chmodSync(storageFile("vaults", "personal.json"), 0o000);
-    expect(launch).toThrow("EACCES");
-    chmodSync(storageFile("vaults", "personal.json"), 0o600);
-    expect(launch().listHosts()).toHaveLength(1);
-  });
-
-  it("저장하지 못하면 쓰다 만 파일을 남기지 않는다", () => {
-    const { personal } = launch();
-    // 그 자리에 폴더가 있으면 이름을 바꾸지 못한다.
-    mkdirSync(storageFile("vaults", "personal.json"));
-    expect(() => personal.hosts.create("h1", ssh("가"))).toThrow();
-    expect(readdirSync(storageFile("vaults"))).toEqual(["personal.json"]);
-  });
-
   it("이력에 누가 어느 컴퓨터에서 고쳤는지 남는다. 팀에는 컴퓨터 이름을 적지 않는다", () => {
     setChangeAuthor(() => ({ userId: "u", email: "me@example.test" }));
     const vaults = launch();
@@ -170,6 +153,68 @@ describe("볼트 파일", () => {
     expect(own.by).toEqual({ userId: "u", email: "me@example.test", device: expect.any(String) });
     expect(shared.by).toEqual({ userId: "u", email: "me@example.test" });
     expect(own.set).toBe(shared.set);
+  });
+});
+
+// 다른 프로그램이 파일을 잡고 있는 것을 권한(읽기)과 폴더(바꾸기)로 흉내 낸다. 윈도우의 권한으로는 읽기를 막을 수 없다.
+describe("다른 프로그램이 볼트 파일을 잡고 있을 때", () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const file = () => storageFile("vaults", "personal.json");
+  /** 그 OS 인 것처럼 한다. 잡은 쪽은 앱이 다섯 번째로 기다릴 때 놓는다. */
+  const heldOn = (os: NodeJS.Platform, release: () => void = () => undefined) => {
+    Object.defineProperty(process, "platform", { value: os });
+    const waits = vi.spyOn(Atomics, "wait").mockImplementation(() => {
+      if (waits.mock.calls.length === 5) release();
+      return "timed-out";
+    });
+    return waits;
+  };
+  afterEach(() => {
+    Object.defineProperty(process, "platform", platform);
+    vi.restoreAllMocks();
+  });
+
+  it("윈도우 — 놓기를 기다렸다가 저장한다", () => {
+    const { personal } = launch();
+    mkdirSync(file());
+    const waits = heldOn("win32", () => rmdirSync(file()));
+    personal.hosts.create("h1", ssh("가"));
+    expect(waits.mock.calls.map(([, , , ms]) => ms)).toEqual([100, 100, 100, 100, 100]);
+    expect(launch().listHosts()).toHaveLength(1);
+  });
+
+  it("윈도우 — 놓지 않으면 저장하지 못한다", () => {
+    const { personal } = launch();
+    mkdirSync(file());
+    const waits = heldOn("win32");
+    expect(() => personal.hosts.create("h1", ssh("가"))).toThrow();
+    expect(waits).toHaveBeenCalledTimes(5);
+    expect(readdirSync(storageFile("vaults"))).toEqual(["personal.json"]);
+  });
+
+  it.skipIf(process.platform === "win32")("윈도우 — 놓기를 기다렸다가 켠다", () => {
+    launch().personal.hosts.create("h1", ssh("가"));
+    chmodSync(file(), 0o000);
+    heldOn("win32", () => chmodSync(file(), 0o600));
+    expect(launch().listHosts()).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === "win32")("윈도우 — 놓지 않으면 켜지 않고, 파일을 지우지도 않는다", () => {
+    launch().personal.hosts.create("h1", ssh("가"));
+    chmodSync(file(), 0o000);
+    const waits = heldOn("win32");
+    expect(launch).toThrow("EACCES");
+    expect(waits).toHaveBeenCalledTimes(5);
+    chmodSync(file(), 0o600);
+    expect(launch().listHosts()).toHaveLength(1);
+  });
+
+  it("맥과 리눅스 — 다른 프로그램 때문에 막히는 일이 없으니 기다리지 않는다", () => {
+    const { personal } = launch();
+    mkdirSync(file());
+    const waits = heldOn("darwin");
+    expect(() => personal.hosts.create("h1", ssh("가"))).toThrow();
+    expect(waits).not.toHaveBeenCalled();
   });
 });
 
