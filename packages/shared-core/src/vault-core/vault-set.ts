@@ -73,6 +73,21 @@ interface Team {
 
 const NOTHING = { vault: [], mine: [] };
 
+/** 하나가 던져도 나머지를 마저 하고, 처음 것을 던진다. */
+export function runAll(steps: ReadonlyArray<() => unknown>): void {
+  const failures = steps.flatMap((step) => {
+    try {
+      step();
+      return [];
+    } catch (error) {
+      return [error];
+    }
+  });
+  if (failures.length > 0) {
+    throw failures[0];
+  }
+}
+
 export class VaultSet {
   readonly personal: PersonalScope;
   private readonly personalContents: VaultContents;
@@ -216,11 +231,16 @@ export class VaultSet {
     return true;
   }
 
-  /** 모두 지운다 — 로그아웃했거나 다른 계정으로 들어왔다. */
+  /**
+   * 모두 지운다 — 로그아웃했거나 다른 계정으로 들어왔다. 저장하지 못하면 던지지만 메모리에서는 모두 지운다. 하나라도 남으면 다음에
+   * 로그인한 계정의 것이 된다.
+   */
   clear(): void {
-    [...this.teams.keys()].forEach((id) => this.removeTeam(id));
-    this.personalContents.local.clear();
-    this.personal.vault.clear();
+    runAll([
+      ...[...this.teams.keys()].map((id) => () => this.removeTeam(id)),
+      () => this.personalContents.local.clear(),
+      () => this.personal.vault.clear(),
+    ]);
   }
 
   // ── 알리기 ───────────────────────────────────────────────────────────────

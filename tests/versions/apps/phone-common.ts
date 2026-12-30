@@ -36,16 +36,16 @@ export function servePhone({ load, list, host, ready, more }): void {
   };
   const draftOf = ({ id, label, hostname, port, username, authType, groupName }) => ({ hostId: id, label, hostname, port, username, authType, groupName: groupName ?? null });
   const groupPath = (vaultId, id) => list(get(), vaultId).groups.find((group) => group.id === id).path;
-  /** 스토어가 새로 만든 것의 id. */
-  const made = async (vaultId, kind, make) => {
+  /** 스토어가 새로 만든 것의 id. 그 사이 다른 기기의 것도 들어오므로 이름으로 찾는다. */
+  const made = async (vaultId, kind, name, make) => {
     const known = new Set(list(get(), vaultId)[kind].map(({ id }) => id));
     await make();
-    return list(get(), vaultId)[kind].find(({ id }) => !known.has(id)).id;
+    return list(get(), vaultId)[kind].find((record) => !known.has(record.id) && (record.label ?? record.name) === name).id;
   };
   const kinds = {
     hosts: {
       create: (vaultId, _id, { password, tags: _tags, kind: _kind, ...fields }) =>
-        made(vaultId, "hosts", () => get().saveHost({ ...fields, ...(password ? { credentials: { password } } : {}) })),
+        made(vaultId, "hosts", fields.label, () => get().saveHost({ ...fields, ...(password ? { credentials: { password } } : {}) })),
       async edit(vaultId, id, { favorite, password, ...fields }) {
         const current = host(get(), vaultId, id);
         if (favorite !== undefined && favorite !== (current.favorite === true)) await get().toggleHostFavorite(id);
@@ -55,7 +55,7 @@ export function servePhone({ load, list, host, ready, more }): void {
       remove: (_vaultId, id) => get().deleteHost(id),
     },
     groups: {
-      create: (vaultId, _id, { name, parentPath }) => made(vaultId, "groups", () => get().createGroup(name, parentPath)),
+      create: (vaultId, _id, { name, parentPath }) => made(vaultId, "groups", name, () => get().createGroup(name, parentPath)),
       edit: (vaultId, id, { name }) => get().renameGroup(groupPath(vaultId, id), name),
       remove: (vaultId, id) => get().removeGroup(groupPath(vaultId, id), "reparent-descendants"),
     },

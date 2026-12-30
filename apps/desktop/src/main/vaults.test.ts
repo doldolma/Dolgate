@@ -209,6 +209,18 @@ describe("다른 프로그램이 볼트 파일을 잡고 있을 때", () => {
     expect(launch().listHosts()).toHaveLength(1);
   });
 
+  it("윈도우 — 설정을 저장할 때도 기다린다. 사본부터 만든다", () => {
+    launch();
+    getDesktopStateStorage().updateState((state) => void (state.settings.theme = "dark"));
+    const backup = storageFile("state.json.bak");
+    rmSync(backup, { force: true });
+    mkdirSync(backup);
+    const waits = heldOn("win32", () => rmdirSync(backup));
+    getDesktopStateStorage().updateState((state) => void (state.settings.theme = "light"));
+    expect(waits).toHaveBeenCalledTimes(5);
+    expect(JSON.parse(readFileSync(storageFile("state.json"), "utf8")).settings.theme).toBe("light");
+  });
+
   it("맥과 리눅스 — 다른 프로그램 때문에 막히는 일이 없으니 기다리지 않는다", () => {
     const { personal } = launch();
     mkdirSync(file());
@@ -228,12 +240,12 @@ describe("볼트의 주인", () => {
     expect(launch().listHosts()).toHaveLength(2);
   });
 
-  it("다른 계정의 것이 남아 있으면 담지 않고 지운다", () => {
+  it.each(["user-2", null])("다른 계정의 것이 남아 있으면 담지 않고 지운다 — 지금 %s", (user) => {
     signIn("user-1");
     const vaults = launch();
     vaults.personal.hosts.create("h1", ssh("한 계정"));
     vaults.putTeam(team);
-    signIn("user-2");
+    signIn(user);
     const again = launch();
     expect(again.listHosts()).toEqual([]);
     expect(again.listTeams()).toEqual([]);

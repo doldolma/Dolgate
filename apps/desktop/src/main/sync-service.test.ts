@@ -33,8 +33,12 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-/** 가짜 서버에 붙은 동기화. auth 의 값을 바꾸면 로그인 상태가 바뀐 것이다. */
+/** 가짜 서버에 붙은 동기화. auth 의 값을 바꾸면 로그인 상태가 바뀐 것이다. files.held 면 볼트 파일이 막혀 저장하지 못한다. */
 function open(options: FakeServerOptions = {}) {
+  const files = { held: false };
+  const write = () => {
+    if (files.held) throw new Error("EPERM");
+  };
   const server = new FakeSyncServer({ holdMs: 60_000, ...options });
   server.addUser(ME);
   const session = { status: "authenticated", vault: "unlocked", epoch: 1, token: "token-1", key: TEST_KEY };
@@ -69,7 +73,7 @@ function open(options: FakeServerOptions = {}) {
   vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) =>
     control.answer?.(new URL(String(input)).pathname, init?.method ?? "GET") ?? send(input, init),
   );
-  const vaults = createTestVaults();
+  const vaults = createTestVaults({ store: { save: write, remove: write } });
   const logs = createTestLogs(vaults);
   logs.open({ list: () => [], load: () => null, save: () => undefined, remove: () => undefined });
   const calls = { idle: vi.fn(), teams: vi.fn(), removed: vi.fn(), finishJoin: vi.fn(async (): Promise<string | null> => null) };
@@ -85,7 +89,7 @@ function open(options: FakeServerOptions = {}) {
   });
   running.push(service);
   const countOf = (path: string) => requests.filter((request) => request.path === path).length;
-  return { server, session, auth, requests, countOf, control, vaults, logs, service, calls, hosts: vaults.personal.hosts };
+  return { server, session, auth, requests, countOf, control, vaults, logs, service, calls, files, hosts: vaults.personal.hosts };
 }
 
 /** 다른 기기가 올린 호스트. */
@@ -333,6 +337,24 @@ describe("SyncService — 팀", () => {
     for (const name of readdirSync(path.join(directory, "storage")).filter((entry) => entry.startsWith("state.json"))) {
       expect(readFileSync(path.join(directory, "storage", name), "utf8"), name).not.toContain("옛 앱의 호스트");
     }
+  });
+
+  it("파일이 모두 막혀 저장하지 못해도 끝까지 비운다 — 남으면 다음에 로그인한 계정으로 올라간다", async () => {
+    const { service, vaults, files, hosts } = await withTeam();
+    hosts.create("h1", ssh("앞 계정의 호스트"));
+    getDesktopStateStorage().updateSyncDataOwner({ userId: ME, serverUrl: SERVER });
+    files.held = true;
+    // 상태 파일도 막힌다 — 저장하기 전에 만드는 사본의 자리에 폴더가 있다.
+    const backup = path.join(directory, "storage", "state.json.bak");
+    rmSync(backup, { force: true });
+    mkdirSync(backup);
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    service.purge();
+    expect(warned).toHaveBeenCalledOnce();
+    expect(vaults.listTeams()).toEqual([]);
+    expect([...vaults.personal.vault.stored()]).toEqual([]);
+    expect(service.getState()).toMatchObject({ status: "idle", pendingPush: false });
+    expect(getDesktopStateStorage().getSyncDataOwner()).toEqual({ userId: null, serverUrl: null });
   });
 });
 

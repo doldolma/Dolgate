@@ -1081,10 +1081,12 @@ if (termiusHelperArgIndex >= 0) {
       console.error('[vaults] could not open', error);
       dialog.showMessageBoxSync({
         type: 'error',
-        title: t('mainApp.vaultsTitle'),
+        title: 'Dolgate',
         message: t('mainApp.vaultsMessage'),
-        detail: error instanceof Error ? error.message : String(error),
+        detail: `${t('mainApp.vaultsDetail')}\n\n${error instanceof Error ? error.message : String(error)}`,
         buttons: [t('mainApp.ok')],
+        // 윈도우에서 단추가 화살표 붙은 넓은 줄이 되지 않게.
+        noLink: true,
       });
       app.exit(1);
       return;

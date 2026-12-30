@@ -2,6 +2,7 @@ import {
   AccountSync,
   describeTooLarge,
   PERSONAL_VAULT_ID,
+  runAll,
   sendSyncRequest,
   SyncHttpError,
   SyncTimeoutError,
@@ -103,16 +104,25 @@ export class SyncService {
     this.patch({ status: "paused", errorMessage });
   }
 
-  /** 볼트를 모두 비운다 — 로그아웃했거나 다른 계정으로 들어왔다. */
+  /**
+   * 볼트를 모두 비운다 — 로그아웃했거나 다른 계정으로 들어왔다. 파일이 막혀 저장하지 못해도 메모리에서는 모두 비우고 이어 간다. 남은
+   * 파일에는 앞 계정이 주인으로 적혀 있어, 다음에 켤 때 지운다.
+   */
   purge(): void {
     this.stop();
     const { vaults } = this.options;
-    vaults.listTeams().forEach(({ id }) => this.account.removeTeam(id));
-    // 상태 파일은 고칠 때마다 직전 것을 사본으로 남긴다. 옛 앱의 볼트가 그 사본에도 남지 않게 먼저 지운다.
-    this.storage.dropFormerVaults();
-    this.storage.updateSyncDataOwner({ userId: null, serverUrl: null });
-    this.storage.updateLastSuccessfulSyncAt(null);
-    vaults.clear();
+    try {
+      runAll([
+        ...vaults.listTeams().map(({ id }) => () => this.account.removeTeam(id)),
+        () => vaults.clear(),
+        // 상태 파일은 고칠 때마다 직전 것을 사본으로 남긴다. 옛 앱의 볼트가 그 사본에도 남지 않게 먼저 지운다.
+        () => this.storage.dropFormerVaults(),
+        () => this.storage.updateSyncDataOwner({ userId: null, serverUrl: null }),
+        () => this.storage.updateLastSuccessfulSyncAt(null),
+      ]);
+    } catch (error) {
+      console.warn("[sync] could not save while emptying the vaults", error);
+    }
     this.status = { status: "idle", errorMessage: null };
   }
 

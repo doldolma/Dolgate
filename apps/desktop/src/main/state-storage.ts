@@ -38,7 +38,7 @@ import {
   resolveLocalHistoryScope,
   type LocalHistoryOwner
 } from './local-history-scope';
-import { writeFileAtomically } from './write-file-atomically';
+import { retryWhileHeld, writeFileAtomically } from './write-file-atomically';
 
 const STORAGE_DIRNAME = 'storage';
 const STATE_FILE_NAME = 'state.json';
@@ -1017,7 +1017,7 @@ class DesktopStateStorage {
   private persistState(): void {
     const statePath = this.stateFilePath();
     if (existsSync(statePath)) {
-      copyFileSync(statePath, this.backupStateFilePath());
+      retryWhileHeld(() => copyFileSync(statePath, this.backupStateFilePath()));
     }
     writeFileAtomically(statePath, JSON.stringify(this.former ? withFormer(this.former, this.state) : this.state, null, 2));
   }

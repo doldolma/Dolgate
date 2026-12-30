@@ -10,7 +10,11 @@ const team = (id: string, role: TeamInfo["role"] = "member"): TeamInfo => ({ id,
 const ssh = (label: string): HostDraft => ({ kind: "ssh", label, hostname: "h", port: 22, username: "u", authType: "password" });
 
 function openSet(files = new Map<string, StoredContents>(), { teams = true } = {}) {
-  const state = { teams };
+  /** held 면 파일이 막혀 저장하지 못한다. */
+  const state = { teams, held: false };
+  const write = () => {
+    if (state.held) throw new Error("막힘");
+  };
   const saves: string[] = [];
   /** 저장할 때 함께 준, 바뀐 기록들. */
   const touched: unknown[] = [];
@@ -18,11 +22,15 @@ function openSet(files = new Map<string, StoredContents>(), { teams = true } = {
   const set = new VaultSet({
     store: {
       save: (contents, parts) => {
+        write();
         saves.push(contents.id);
         touched.push(parts);
         files.set(contents.id, contentsToStore(contents));
       },
-      remove: (id) => void files.delete(id),
+      remove: (id) => {
+        write();
+        files.delete(id);
+      },
     },
     deviceId: () => "기기",
     currentSave: (vaultId) => ({ by: { userId: vaultId } }),
@@ -266,6 +274,19 @@ describe("볼트 묶음 — 지우기", () => {
     expect(again.listHosts()).toEqual([]);
     expect([...again.personal.vault.stored()]).toEqual([]);
     expect(again.personal.local.stored()).toEqual({});
+  });
+
+  it("저장하지 못해도 메모리에서는 모두 비운다 — 남으면 다음에 로그인한 계정의 것이 된다", () => {
+    const { set, state } = openSet();
+    set.putTeam(team("t1"));
+    set.putTeam(team("t2"));
+    set.personal.hosts.create("h1", ssh("개인"));
+    set.personal.local.set("knownHostSeenAt", "k1", "언제");
+    state.held = true;
+    expect(() => set.clear()).toThrow("막힘");
+    expect(set.listTeams()).toEqual([]);
+    expect([...set.personal.vault.stored()]).toEqual([]);
+    expect(set.personal.local.stored()).toEqual({});
   });
 });
 

@@ -50,6 +50,7 @@ export {
 export type { LogPart, OwnLog, ReceivedLog, StoredLog } from "./vault-log";
 export { VaultLogs, type LogStore, type VaultLogsOptions } from "./vault-logs";
 export {
+  runAll,
   VaultSet,
   type StoredContents,
   type TeamInfo,
