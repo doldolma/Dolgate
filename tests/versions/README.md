@@ -6,7 +6,7 @@
 npm run test:versions
 ```
 
-Go와 git 태그가 있어야 한다. 처음에는 나간 서버를 빌드하느라 1~2분 더 걸린다. 만든 것은 `node_modules/.cache/dolgate-versions` 에 둔다.
+Go와 git 태그가 있어야 한다. 처음에는 나간 서버를 빌드하느라 1~2분 더 걸린다. 그것은 `node_modules/.cache/dolgate-versions` 에 두고 다시 쓴다.
 
 무작위 시험은 `mixed.test.ts` 다. 실패하면 이름에 적힌 씨앗으로 다시 돌린다.
 

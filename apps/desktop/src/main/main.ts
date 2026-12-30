@@ -1075,7 +1075,20 @@ if (termiusHelperArgIndex >= 0) {
       app.exit(1);
       return;
     }
-    openVaults();
+    try {
+      openVaults();
+    } catch (error) {
+      console.error('[vaults] could not open', error);
+      dialog.showMessageBoxSync({
+        type: 'error',
+        title: t('mainApp.vaultsTitle'),
+        message: t('mainApp.vaultsMessage'),
+        detail: error instanceof Error ? error.message : String(error),
+        buttons: [t('mainApp.ok')],
+      });
+      app.exit(1);
+      return;
+    }
     // 앱 준비 이후에만 IPC와 창 생성을 시작한다.
     if (process.platform === 'win32') {
       // Windows 는 창을 AppUserModelID 로 설치된 바로가기에 묶는다. 이 값이 설치 프로그램이

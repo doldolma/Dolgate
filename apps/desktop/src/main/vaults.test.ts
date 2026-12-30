@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -129,7 +129,7 @@ describe("볼트 파일", () => {
     expect(again.hosts.getById("h1")).toMatchObject({ label: "새로 만든 것" });
   });
 
-  it("읽을 수 없는 파일은 버리고 켠다", () => {
+  it("깨진 파일은 버리고 켠다", () => {
     launch().personal.hosts.create("h1", ssh("가"));
     writeFileSync(storageFile("vaults", "personal.json"), "{ 깨짐");
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -137,6 +137,23 @@ describe("볼트 파일", () => {
     expect(again.listHosts()).toEqual([]);
     again.personal.hosts.create("h2", ssh("나"));
     expect(launch().listHosts()).toHaveLength(1);
+  });
+
+  // 윈도우에서 다른 프로그램이 파일을 잡고 있는 것을 권한으로 흉내 낸다. 윈도우의 권한으로는 읽기를 막을 수 없다.
+  it.skipIf(process.platform === "win32")("파일을 읽지 못하면 지우지도, 빈 볼트로 켜지도 않는다", () => {
+    launch().personal.hosts.create("h1", ssh("가"));
+    chmodSync(storageFile("vaults", "personal.json"), 0o000);
+    expect(launch).toThrow("EACCES");
+    chmodSync(storageFile("vaults", "personal.json"), 0o600);
+    expect(launch().listHosts()).toHaveLength(1);
+  });
+
+  it("저장하지 못하면 쓰다 만 파일을 남기지 않는다", () => {
+    const { personal } = launch();
+    // 그 자리에 폴더가 있으면 이름을 바꾸지 못한다.
+    mkdirSync(storageFile("vaults", "personal.json"));
+    expect(() => personal.hosts.create("h1", ssh("가"))).toThrow();
+    expect(readdirSync(storageFile("vaults"))).toEqual(["personal.json"]);
   });
 
   it("이력에 누가 어느 컴퓨터에서 고쳤는지 남는다. 팀에는 컴퓨터 이름을 적지 않는다", () => {

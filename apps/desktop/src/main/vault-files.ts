@@ -44,20 +44,24 @@ export class VaultFiles implements VaultStore {
     private readonly owner: () => string | null,
   ) {}
 
-  /** 저장해 둔 볼트들. 다른 계정의 것은 지운다. */
+  /**
+   * 저장해 둔 볼트들. 다른 계정의 것은 지운다. 파일을 읽지 못하면(윈도우에서 다른 프로그램이 잡고 있을 때) 던진다 — 빈 볼트로 켜면
+   * 다음 저장이 그 파일을 덮는다.
+   */
   load(): StoredContents[] {
     mkdirSync(this.directory, { recursive: true });
     return readdirSync(this.directory)
       .filter((name) => name.endsWith(".json"))
       .flatMap((name) => {
         const filePath = path.join(this.directory, name);
+        const text = readFileSync(filePath, "utf8");
         try {
-          const file = JSON.parse(readFileSync(filePath, "utf8")) as VaultFile;
+          const file = JSON.parse(text) as VaultFile;
           if (file.owner === null || file.owner === this.owner()) {
             return [this.open(file)];
           }
         } catch (error) {
-          console.warn("[vaults] could not read a vault file; it will be received again", error);
+          console.warn("[vaults] a vault file is damaged; it will be received again", error);
         }
         rmSync(filePath, { force: true });
         return [];

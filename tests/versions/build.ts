@@ -3,15 +3,19 @@
  * Electron 과 폰의 네이티브 모듈은 빈 것으로 바꾼다(apps/native).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { build, type BuildOptions, type Plugin } from "esbuild";
 import { NEW_VERSION, NEXT_VERSION, RELEASES } from "./releases.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPOSITORY = path.join(HERE, "../..");
 const CACHE = path.join(REPOSITORY, "node_modules/.cache/dolgate-versions");
+/** 이 시험 파일만 쓰는 곳. 시험 파일은 저마다 다른 프로세스인데, 윈도우에서는 다른 프로세스가 쓰는 파일을 바꾸지 못한다. */
+const OWN = mkdtempSync(path.join(tmpdir(), "dolgate-versions-"));
+process.on("exit", () => rmSync(OWN, { recursive: true, force: true, maxRetries: 5 }));
 const EXE = process.platform === "win32" ? ".exe" : "";
 
 /** 그 버전의 저장소. 나간 버전은 태그에서 꺼내고, 지금 것은 이 폴더다. */
@@ -19,19 +23,27 @@ function sourceOf(version: string): string {
   if (!RELEASES.some((release) => release.version === version)) {
     return REPOSITORY;
   }
-  const target = path.join(CACHE, "source", version);
-  if (!existsSync(target)) {
-    const partial = `${target}.${process.pid}`;
+  return makeOnce(path.join("source", version), (partial) => {
     mkdirSync(partial, { recursive: true });
     const archive = path.join(partial, "source.tar");
     const folders = ["package.json", "packages/shared-core", "apps/desktop/src", "apps/mobile/src", "apps/mobile/package.json", "services/sync-api", "services/ssh-core"];
     execFileSync("git", ["archive", "-o", archive, `v${version}`, ...folders], { cwd: REPOSITORY });
     execFileSync("tar", ["xf", "source.tar"], { cwd: partial });
     rmSync(archive);
+  });
+}
+
+/** 나간 버전의 것. 바뀌지 않아 한 번만 만든다. */
+function makeOnce(name: string, make: (partial: string) => void): string {
+  const target = path.join(CACHE, name);
+  if (!existsSync(target)) {
+    const partial = `${target}.${process.pid}`;
+    mkdirSync(path.dirname(target), { recursive: true });
+    make(partial);
     try {
       renameSync(partial, target);
     } catch (error) {
-      // 다른 시험 파일이 먼저 꺼내 놓았다.
+      // 다른 시험 파일이 먼저 만들어 놓았다.
       rmSync(partial, { recursive: true, force: true });
       if (!existsSync(target)) throw error;
     }
@@ -39,21 +51,14 @@ function sourceOf(version: string): string {
   return target;
 }
 
-/** 다 만든 뒤에 제자리에 놓는다. 시험 파일들은 저마다 다른 프로세스에서 같은 것을 만들고 쓴다. */
-function makeInPlace(output: string, make: (partial: string) => void): void {
-  mkdirSync(path.dirname(output), { recursive: true });
-  const partial = `${output}.${process.pid}`;
-  make(partial);
-  renameSync(partial, output);
-}
-
 export function buildServer(version: string): string {
-  const output = path.join(CACHE, "servers", `sync-api-${version}${EXE}`);
-  // 나간 버전은 바뀌지 않는다.
-  if (version === NEW_VERSION || !existsSync(output)) {
-    makeInPlace(output, (partial) => execFileSync("go", ["build", "-o", partial, "./cmd/api"], { cwd: path.join(sourceOf(version), "services/sync-api"), stdio: "pipe" }));
+  const name = `sync-api-${version}${EXE}`;
+  const make = (output: string) => execFileSync("go", ["build", "-o", output, "./cmd/api"], { cwd: path.join(sourceOf(version), "services/sync-api"), stdio: "pipe" });
+  if (version !== NEW_VERSION) {
+    return makeOnce(path.join("servers", name), make);
   }
-  return output;
+  make(path.join(OWN, name));
+  return path.join(OWN, name);
 }
 
 /** 다음 버전은 새 종류를 하나 안다. 새 필드는 기록 안에 넣을 뿐이라 코드가 없다. */
@@ -109,7 +114,7 @@ export async function buildApp(kind: AppKind, version: string): Promise<string> 
       alias: { electron: path.join(HERE, "apps/native/electron.mjs"), "@shared": path.join(root, "apps/desktop/src/shared/index.ts"), "@dolssh/shared-core": core, desktop: path.join(root, "apps/desktop/src/main") },
       banner: { js: "import { createRequire as $require } from 'node:module'; const require = $require(import.meta.url);" },
     });
-    return place(`apps/desktop-${version}.mjs`, outputFiles[0].contents);
+    return place(`desktop-${version}.mjs`, outputFiles[0].contents);
   }
   const { outputFiles } = await build({
     ...common,
@@ -119,18 +124,18 @@ export async function buildApp(kind: AppKind, version: string): Promise<string> 
     alias: { "@dolssh/shared-core": core, phone: path.join(root, "apps/mobile/src") },
     define: { __DEV__: "false" },
   });
-  return place(`apps/phone-${version}.cjs`, outputFiles[0].contents);
+  return place(`phone-${version}.cjs`, outputFiles[0].contents);
 }
 
 function place(name: string, contents: Uint8Array): string {
-  const output = path.join(CACHE, name);
-  makeInPlace(output, (partial) => writeFileSync(partial, contents));
+  const output = path.join(OWN, name);
+  writeFileSync(output, contents);
   return output;
 }
 
 /** 시험이 서버의 것을 직접 열고 만들 때 쓰는 코어의 함수들. */
 export async function loadCore(): Promise<typeof import("./core.ts")> {
   const { outputFiles } = await build({ entryPoints: [path.join(HERE, "core.ts")], write: false, bundle: true, platform: "node", format: "esm", target: "node24", logLevel: "error" });
-  return (await import(place("core.mjs", outputFiles[0].contents))) as typeof import("./core.ts");
+  return (await import(pathToFileURL(place("core.mjs", outputFiles[0].contents)).href)) as typeof import("./core.ts");
 }
 

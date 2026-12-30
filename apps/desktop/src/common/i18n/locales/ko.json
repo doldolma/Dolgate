@@ -3522,6 +3522,8 @@
     "keychainMessage": "OS 키체인(보안 저장소)에 접근할 수 없어 저장된 호스트와 로그인 정보를 불러올 수 없습니다.",
     "keychainDetail": "Linux 자동 로그인 세션에서는 키링(GNOME Keyring/KWallet)이 잠긴 채 시작되어 발생할 수 있습니다. 로그아웃 후 비밀번호로 다시 로그인하거나 키링 잠금을 해제한 뒤 앱을 다시 실행해 주세요.",
     "keychainDetailMac": "앱을 다시 실행하고, macOS가 키체인 접근을 물으면 허용해 주세요.",
+    "vaultsTitle": "볼트를 열 수 없습니다",
+    "vaultsMessage": "볼트를 열지 못했습니다. 다른 프로그램이 Dolgate 파일을 쓰고 있을 수 있으니 잠시 뒤 다시 켜 주세요.",
     "ok": "확인",
     "newWindow": "새 창",
     "newWindowDescription": "새 Dolgate 창 열기",
