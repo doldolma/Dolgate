@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -127,7 +127,10 @@ function expectedDesktopPlatform(): string {
   }
 }
 
-async function createService(serverUrl = "https://ssh.doldolma.com") {
+async function createService(
+  serverUrl = "https://ssh.doldolma.com",
+  appendLog?: () => void,
+) {
   process.env.DOLSSH_USER_DATA_DIR = tempDir;
   vi.resetModules();
 
@@ -154,10 +157,12 @@ async function createService(serverUrl = "https://ssh.doldolma.com") {
 
   return {
     secretStore,
+    stateStorage: stateStorageModule.getDesktopStateStorage(),
     service: new AuthService(
       secretStore,
       configService as never,
       settings as never,
+      appendLog,
     ),
     setServerUrl: (nextServerUrl: string) => {
       currentServerUrl = nextServerUrl;
@@ -332,6 +337,49 @@ describe("AuthService offline bootstrap", () => {
       // 로그아웃은 로컬 데이터(리플레이·로그·AI 키)를 보존한다 — 와이프는 탈퇴 전용.
       purgeLocalData: false,
     });
+  });
+
+  it("파일이 막혀 저장하지 못해도 로그아웃을 마친다 — 토큰을 이미 지워 되돌릴 수 없다", async () => {
+    const serverUrl = "https://ssh.doldolma.com";
+    let held = false;
+    const { service, stateStorage } = await createService(serverUrl, () => {
+      if (held) throw new Error("EBUSY: activity-log.jsonl");
+    });
+    const send = vi.fn();
+    service.registerWindow({
+      isDestroyed: () => false,
+      on: vi.fn(),
+      webContents: { send },
+    } as never);
+    const onSessionInvalidated = vi.fn();
+    service.setOnSessionInvalidated(onSessionInvalidated);
+    await (
+      service as unknown as {
+        persistSession: (value: AuthSession) => Promise<void>;
+      }
+    ).persistSession(createSession(serverUrl));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(null, { status: 204 })),
+    );
+    const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    // 상태 파일은 저장하기 전에 사본부터 만든다 — 그 자리에 폴더가 있으면 저장하지 못한다.
+    const backup = path.join(tempDir, "storage", "state.json.bak");
+    rmSync(backup, { force: true });
+    mkdirSync(backup);
+    held = true;
+
+    await service.logout();
+
+    expect(warned).toHaveBeenCalledTimes(2);
+    expect(onSessionInvalidated).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "logout", purgeSyncedCache: true }),
+    );
+    expect(send).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ status: "unauthenticated", session: null }),
+    );
+    expect(stateStorage.getState().auth.status).toBe("unauthenticated");
   });
 
   it("reconnects back to authenticated when retryOnline succeeds", async () => {

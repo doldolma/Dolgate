@@ -1019,39 +1019,52 @@ if (termiusHelperArgIndex >= 0) {
   });
 
   authService.setOnSessionInvalidated(async (context) => {
-    // 인증 세션이 사라지면 SSH/SFTP/포워딩 런타임도 함께 정리해서 로그인 게이트 뒤에 연결이 남지 않게 한다.
-    await sessionReplayService.shutdown();
-    rdpManager.shutdown();
-    vncManager.shutdown();
-    await sessionShareService.shutdown();
-    await awsSsmTunnelService.shutdown();
-    await coreManager.shutdown({ finalizePortForwardsAsStopped: true });
-    hostsOverrideManager.clearStaticOverrideStates();
-    await rewriteDnsOverridesForCurrentState().catch(() => undefined);
+    const steps: Array<() => unknown> = [
+      // 인증 세션이 사라지면 SSH/SFTP/포워딩 런타임도 함께 정리해서 로그인 게이트 뒤에 연결이 남지 않게 한다.
+      () => sessionReplayService.shutdown(),
+      () => rdpManager.shutdown(),
+      () => vncManager.shutdown(),
+      () => sessionShareService.shutdown(),
+      () => awsSsmTunnelService.shutdown(),
+      () => coreManager.shutdown({ finalizePortForwardsAsStopped: true }),
+      () => hostsOverrideManager.clearStaticOverrideStates(),
+      () => rewriteDnsOverridesForCurrentState(),
+    ];
     if (context.purgeLocalData) {
       // 회원 탈퇴 — 이 기기의 로컬 흔적까지 지운다: 세션 리플레이 파일(scope 가 살아 있는
       // deactivate 이전에), 활동 로그, AI 자격증명 키. 호스트/시크릿/known hosts 등은
       // 아래 syncService.purge 가 지운다.
-      await sessionReplayService.purgeAllRecordings();
-      activityLogRepository.clear();
-      for (const account of AI_STORED_KEY_SECRET_ACCOUNTS) {
-        await secretStore.remove(account).catch(() => undefined);
+      steps.push(
+        () => sessionReplayService.purgeAllRecordings(),
+        () => activityLogRepository.clear(),
+        ...AI_STORED_KEY_SECRET_ACCOUNTS.map((account) => () => secretStore.remove(account)),
+      );
+    }
+    steps.push(
+      () => sessionReplayService.deactivate(),
+      () => activityLogRepository.deactivate(),
+      // 아직 안 올린 로그와 녹화는 다시 로그인하면 올라간다. 회원 탈퇴면 그것도 지운다.
+      () => closeHistory({ forgetReceived: context.purgeSyncedCache, purge: context.purgeLocalData }),
+    );
+    if (context.purgeSyncedCache) {
+      steps.push(
+        // 개인과 모든 팀의 볼트를 이 기기에서 지운다. 원본은 서버에 있다.
+        () => syncService.purge(),
+        // 펼쳐 둔 AWS 설정 파일. 지우지 못하면 다음에 펼칠 때 다시 정리된다.
+        () => awsService.purgeManagedProfileArtifacts(),
+      );
+    } else {
+      steps.push(() => syncService.pause());
+    }
+    // 로그인은 이미 풀려 되돌릴 수 없다. 하나가 막히면(윈도우에서 다른 프로그램이 파일을 잡고 있다) 넘어가고 나머지를 마저 한다 —
+    // 멈추면 앞 계정의 볼트가 남는다.
+    for (const step of steps) {
+      try {
+        await step();
+      } catch (error) {
+        console.error('[auth] could not finish a sign-out step', error);
       }
     }
-    sessionReplayService.deactivate();
-    activityLogRepository.deactivate();
-    // 아직 안 올린 로그와 녹화는 다시 로그인하면 올라간다. 회원 탈퇴면 그것도 지운다.
-    closeHistory({ forgetReceived: context.purgeSyncedCache, purge: context.purgeLocalData });
-    if (context.purgeSyncedCache) {
-      // 개인과 모든 팀의 볼트를 이 기기에서 지운다. 원본은 서버에 있다.
-      syncService.purge();
-      // 펼쳐 둔 AWS 설정 파일을 지우지 못해도 로그아웃과 다음 로그인을 막지 않는다. 다음에 펼칠 때 다시 정리된다.
-      await awsService.purgeManagedProfileArtifacts().catch((error: unknown) => {
-        console.error('[aws] could not remove the managed profile files', error);
-      });
-      return;
-    }
-    syncService.pause();
   });
 
   app.whenReady().then(async () => {

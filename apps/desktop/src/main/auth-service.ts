@@ -2644,11 +2644,16 @@ export class AuthService {
       errorMessage: nextState.errorMessage ?? null,
       vault: null,
     };
-    this.stateStorage.updateAuthStatus(
-      nextState.status === "offline-authenticated"
-        ? "offline-authenticated"
-        : "unauthenticated",
-    );
+    try {
+      this.stateStorage.updateAuthStatus(
+        nextState.status === "offline-authenticated"
+          ? "offline-authenticated"
+          : "unauthenticated",
+      );
+    } catch (error) {
+      // 토큰을 이미 지워 되돌릴 수 없다. 저장이 막혀도 나머지를 마저 한다.
+      console.warn("[auth] could not save the sign-out", error);
+    }
     await this.notifySessionInvalidated({
       reason: options.reason,
       purgeSyncedCache: options.purgeSyncedCache,
@@ -3202,8 +3207,13 @@ export class AuthService {
     }
   }
 
+  /** 활동 기록을 남긴다. 파일이 막혀 적지 못해도 하던 일(로그인·로그아웃)은 이어 간다. */
   private log(entry: ActivityLogInput): void {
-    this.appendLog?.(entry);
+    try {
+      this.appendLog?.(entry);
+    } catch (error) {
+      console.warn("[auth] could not write the activity log", error);
+    }
   }
 
   /** 앱이 받는 주소 스킴(로그인 콜백·팀 초대 — protocol-links.ts)을 OS 에 등록한다. */
