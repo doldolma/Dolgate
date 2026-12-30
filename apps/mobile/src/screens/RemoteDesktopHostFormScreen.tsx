@@ -34,6 +34,7 @@ import { SettingsGroup, SettingsRow } from "../components/SettingsList";
 import type { RootStackParamList } from "../navigation/RootNavigator";
 import { useScreenPadding } from "../lib/screen-layout";
 import { useMobileAppStore } from "../store/useMobileAppStore";
+import { useVaults, vaults } from "../store/vaults";
 import { useMobilePalette } from "../theme";
 
 const DEFAULT_PORTS: Record<"rdp" | "vnc", number> = { rdp: 3389, vnc: 5900 };
@@ -45,13 +46,16 @@ const QUALITY_OPTIONS: VncImageQuality[] = ["fast", "balanced", "lossless"];
 interface RemoteDesktopHostFormScreenProps {
   /** 만드는 중일 때의 종류. 고치는 중이면 null 이다(종류는 못 바꾼다). */
   createKind: HostFormKind | null;
-  creatableKinds: ReadonlyArray<{ kind: HostFormKind; disabled: boolean }>;
   onCreateKindChange: (next: HostFormKind) => void;
 }
 
+const listPersonal = () => {
+  const { hosts, groups, tailnets, awsProfiles } = vaults.personal;
+  return { hosts: hosts.list(), groups: groups.list(), tailnets: tailnets.list(), awsProfiles: awsProfiles.list() };
+};
+
 export function RemoteDesktopHostFormScreen({
   createKind,
-  creatableKinds,
   onCreateKindChange,
 }: RemoteDesktopHostFormScreenProps): React.JSX.Element {
   const { t: translate } = useTranslation();
@@ -60,24 +64,18 @@ export function RemoteDesktopHostFormScreen({
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
   const route = useRoute<RouteProp<RootStackParamList, "HostForm">>();
   const hostId = route.params?.hostId;
-  const hosts = useMobileAppStore(state => state.hosts);
-  const groups = useMobileAppStore(state => state.groups);
-  const tailnets = useMobileAppStore(state => state.tailnets);
-  const secretsByRef = useMobileAppStore(state => state.secretsByRef);
-  const awsProfiles = useMobileAppStore(state => state.awsProfiles);
+  const { hosts, groups, tailnets, awsProfiles } = useVaults(listPersonal);
   const saveRemoteDesktopHost = useMobileAppStore(
     state => state.saveRemoteDesktopHost,
   );
 
-  const existing = useMemo(() => {
-    if (!hostId) {
-      return null;
-    }
+  // 폼을 열었을 때의 호스트. 저장할 때 이것과 다른 칸만 고친 것으로 본다(SSH 폼과 같다).
+  const [existing] = useState(() => {
     const found = hosts.find(host => host.id === hostId);
     return found && (isRdpHostRecord(found) || isVncHostRecord(found))
       ? found
       : null;
-  }, [hostId, hosts]);
+  });
 
   const kind: "rdp" | "vnc" =
     existing?.kind ?? (createKind === "vnc" ? "vnc" : "rdp");
@@ -144,9 +142,11 @@ export function RemoteDesktopHostFormScreen({
     username: string;
     domain: string;
   } | null>(null);
-  const storedSecret = existing?.secretRef
-    ? secretsByRef[existing.secretRef]
-    : undefined;
+  const secretRef = existing?.secretRef;
+  const storedSecret = useVaults(
+    () => (secretRef ? vaults.personal.credentials.getById(secretRef) : null),
+    [secretRef],
+  );
   const storedUsername = storedSecret?.username ?? "";
   const storedDomain = storedSecret?.domain ?? "";
   const username = accountDraft?.username ?? storedUsername;
@@ -294,7 +294,7 @@ export function RemoteDesktopHostFormScreen({
               // 저장부는 생략을 보존으로 읽으므로 데스크톱에서 켜 둔 값이 그대로 남는다
               // (`useAllMonitors` 도 같은 방식이다).
             }),
-      });
+      }, existing ?? undefined);
       savedRef.current = true;
       navigation.goBack();
     } catch (error) {
@@ -324,10 +324,8 @@ export function RemoteDesktopHostFormScreen({
         {createKind ? (
           <HostKindField
             kind={createKind}
-            kinds={creatableKinds}
             onChange={onCreateKindChange}
             label={translate("hostForm.kindSection")}
-            disabledHint={translate("hostForm.kindUnsupported")}
           />
         ) : null}
 

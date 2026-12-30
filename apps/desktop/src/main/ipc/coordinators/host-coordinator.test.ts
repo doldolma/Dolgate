@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { withVaults } from "../../vault-catalog.test-support";
+import { sshHost, vaultsWith } from "../../vaults.test-support";
 import { createHostCoordinator } from "./host-coordinator";
 
 function createAwsHost() {
@@ -30,15 +30,7 @@ function createCoordinator(
     ? { ...createAwsHost(), awsSsmServerProxyEnabled: true }
     : createAwsHost();
   const deps = {
-    hosts: {
-      getById: vi.fn(() => host),
-      list: vi.fn(() => []),
-    },
-    knownHosts: {
-      listByHostPort: vi.fn(() => []),
-      getByHostPortAlgorithm: vi.fn(() => null),
-      touch: vi.fn(),
-    },
+    vaults: vaultsWith({ hosts: [host], tailnets: [{ id: "net-a", label: "Work", tailnetName: "acme-corp.com" }] }),
     coreManager: {
       probeHostKey:
         options.probeHostKey ??
@@ -95,17 +87,6 @@ function createCoordinator(
       }),
       buildDiagnosticDetails: vi.fn(() => ({})),
     },
-    tailnets: {
-      list: vi.fn(() => [
-        {
-          id: "net-a",
-          label: "Work",
-          tailnetName: "acme-corp.com",
-          createdAt: "2026-01-01T00:00:00.000Z",
-          updatedAt: "2026-01-01T00:00:00.000Z",
-        },
-      ]),
-    },
     resolveRuntimeSshSecrets: vi
       .fn()
       .mockResolvedValue({ secrets: {}, shouldPersistHostSecret: false }),
@@ -115,7 +96,7 @@ function createCoordinator(
   return {
     deps,
     host,
-    coordinator: createHostCoordinator(withVaults(deps)),
+    coordinator: createHostCoordinator(deps),
   };
 }
 
@@ -263,36 +244,16 @@ describe("jump hosts", () => {
   // 팀 호스트가 개인 호스트를(또는 그 반대를) 점프로 쓰면 팀원은 그 점프 호스트가 없다.
   it("looks a jump host up only in the target's own vault", async () => {
     const { deps } = createCoordinator();
-    deps.vaults = { ...deps.vaults, getHostInSameVault: vi.fn(() => null) };
-    const coordinator = createHostCoordinator(deps);
-    const target = {
-      id: "team-target",
-      kind: "ssh",
-      label: "Shared",
-      hostname: "target.internal",
-      port: 22,
-      username: "ubuntu",
-      authType: "password",
-      jumpHostIds: ["personal-bastion"],
-    } as never;
-
-    await expect(coordinator.resolveJumpHostTarget(target)).rejects.toThrow();
-    expect(deps.vaults.getHostInSameVault).toHaveBeenCalledWith("team-target", "personal-bastion");
+    const target = sshHost("team-target", { jumpHostIds: ["personal-bastion"] });
+    deps.vaults = vaultsWith({ hosts: [sshHost("personal-bastion")] }, { "team-1": { hosts: [target] } });
+    await expect(createHostCoordinator(deps).resolveJumpHostTarget(target as never)).rejects.toThrow();
   });
 
   // 이번 시도에서 요청 창에 넣은 점프 호스트의 값이 그 홉의 저장된 것보다 먼저다(비밀번호 빼고 공유한 팀 호스트).
   it("hands this attempt's prompt values to their jump host", async () => {
     const { deps } = createCoordinator();
-    const bastion = {
-      id: "bastion",
-      kind: "ssh",
-      label: "Bastion",
-      hostname: "bastion.example.com",
-      port: 22,
-      username: "jump",
-      authType: "password",
-    };
-    deps.vaults = { ...deps.vaults, getHostInSameVault: vi.fn(() => bastion) };
+    const target = sshHost("target", { jumpHostIds: ["bastion"] });
+    deps.vaults = vaultsWith({}, { "team-1": { hosts: [target, sshHost("bastion", { username: "jump" })] } });
     deps.resolveSshAuth = vi.fn(async (_host: unknown, provided?: { password?: string }) => ({
       username: "jump",
       authType: "password",
@@ -301,20 +262,10 @@ describe("jump hosts", () => {
       typedUsername: null,
     }));
     const coordinator = createHostCoordinator(deps);
-    const target = {
-      id: "target",
-      kind: "ssh",
-      label: "Target",
-      hostname: "target.internal",
-      port: 22,
-      username: "app",
-      authType: "password",
-      jumpHostIds: ["bastion"],
-    } as never;
 
     await expect(
-      coordinator.resolveJumpHostTarget(target, { bastion: { password: "jump-pw" } }),
+      coordinator.resolveJumpHostTarget(target as never, { bastion: { password: "jump-pw" } }),
     ).resolves.toMatchObject({ host: "bastion.example.com", username: "jump", password: "jump-pw" });
-    expect(deps.resolveSshAuth).toHaveBeenCalledWith(bastion, { password: "jump-pw" });
+    expect(deps.resolveSshAuth).toHaveBeenCalledWith(expect.objectContaining({ id: "bastion" }), { password: "jump-pw" });
   });
 });

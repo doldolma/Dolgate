@@ -13,6 +13,7 @@ import {
   SettingsScreen,
 } from "../src/screens/SettingsScreen";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
+import { setAppState } from "../test-support/app-vaults";
 
 const mockGoBack = jest.fn();
 const mockCanGoBack = jest.fn(() => true);
@@ -37,20 +38,6 @@ jest.mock("@react-navigation/native", () => ({
     setParams: mockSetParams,
   }),
   useRoute: () => mockRoute,
-}));
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
 }));
 jest.mock("../src/lib/screen-layout", () => ({
   useScreenPadding: () => ({
@@ -98,7 +85,7 @@ function findPressableByText(
 }
 
 function resetStore(): void {
-  useMobileAppStore.setState({
+  setAppState({
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -109,7 +96,6 @@ function resetStore(): void {
     groups: [],
     hosts: [],
     knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     activeSessionTabId: null,
     secretsByRef: {},

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { connectAwsEc2OverSsm } from "./aws-ec2-ssh-over-ssm";
 import { HostGoneError } from "../host-gone-error";
-import { PERSONAL_VAULT_ID } from "../vault-catalog";
+import { vaultsWith } from "../vaults.test-support";
 
 vi.mock("./agent-endpoint", () => ({
   resolveLocalAgentEndpoint: vi.fn().mockResolvedValue({
@@ -9,22 +9,6 @@ vi.mock("./agent-endpoint", () => ({
     endpoint: "/tmp/agent.sock",
   }),
 }));
-
-/**
- * 그 호스트가 든 볼트 — `gone()` 을 부르면 사라진다(팀에서 빠짐·지움). scopeId 는 처음에 든 볼트다(팀이면 팀 id).
- */
-function vaultsWith(host: { id: string }, scopeId: string = PERSONAL_VAULT_ID) {
-  let present = true;
-  return {
-    vaults: {
-      getHost: vi.fn((hostId: string) => (present && hostId === host.id ? host : null)),
-      scopeOfHost: vi.fn(() => ({ id: present ? scopeId : PERSONAL_VAULT_ID })),
-    },
-    gone: () => {
-      present = false;
-    },
-  };
-}
 
 function createAwsHost() {
   return {
@@ -63,7 +47,7 @@ describe("connectAwsEc2OverSsm", () => {
     const trackAwsContainerShellTunnelRuntime = vi.fn();
     const emitContainersConnectionProgress = vi.fn();
     const ctx = {
-      ...vaultsWith(host),
+      vaults: vaultsWith({ hosts: [host] }),
       resolveAwsSftpPreflight: vi.fn().mockResolvedValue(host),
       awsService: {
         requireManagedProfileName: vi
@@ -162,7 +146,7 @@ describe("connectAwsEc2OverSsm", () => {
       sessionId: "session-agent-fwd",
     });
     const ctx = {
-      ...vaultsWith(host),
+      vaults: vaultsWith({ hosts: [host] }),
       resolveAwsSftpPreflight: vi.fn().mockResolvedValue(host),
       awsService: {
         requireManagedProfileName: vi
@@ -223,11 +207,10 @@ describe("connectAwsEc2OverSsm when the host leaves its vault while connecting",
     return { promise, resolve };
   }
 
-  function setup(options: { serverProxy?: boolean; scopeId?: string } = {}) {
+  function setup(options: { serverProxy?: boolean; personal?: boolean } = {}) {
     const host = { ...createAwsHost(), awsSsmServerProxyEnabled: options.serverProxy === true };
-    const vault = vaultsWith(host, options.scopeId ?? "team-1");
     const ctx = {
-      vaults: vault.vaults,
+      vaults: options.personal ? vaultsWith({ hosts: [host] }) : vaultsWith({}, { "team-1": { hosts: [host] } }),
       resolveAwsSftpPreflight: vi.fn().mockResolvedValue(host),
       awsService: {
         requireManagedProfileName: vi.fn().mockReturnValue("managed-profile"),
@@ -256,7 +239,9 @@ describe("connectAwsEc2OverSsm when the host leaves its vault while connecting",
     };
     const connect = () =>
       connectAwsEc2OverSsm(ctx as any, host as any, { cols: 80, rows: 24, title: "AWS Linux" });
-    return { ctx, host, gone: vault.gone, connect };
+    /** 붙는 사이 호스트를 지웠거나 팀에서 빠졌다. */
+    const gone = () => (options.personal ? ctx.vaults.personal.hosts.remove(host.id) : ctx.vaults.removeTeam("team-1"));
+    return { ctx, host, gone, connect };
   }
 
   it("does not push the EIC key when the team went during the preflight", async () => {
@@ -319,7 +304,7 @@ describe("connectAwsEc2OverSsm when the host leaves its vault while connecting",
   });
 
   it("says 'Host not found' for a personal host deleted meanwhile", async () => {
-    const { ctx, gone, connect } = setup({ scopeId: PERSONAL_VAULT_ID });
+    const { ctx, gone, connect } = setup({ personal: true });
     const preflight = deferred<unknown>();
     ctx.resolveAwsSftpPreflight.mockReturnValueOnce(preflight.promise);
 

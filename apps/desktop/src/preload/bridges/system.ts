@@ -179,8 +179,8 @@ export function buildPortForwardsBridge(
     list: () => ipcRenderer.invoke(ipcChannels.portForwards.list),
     create: (draft) =>
       ipcRenderer.invoke(ipcChannels.portForwards.create, draft),
-    update: (id: string, draft) =>
-      ipcRenderer.invoke(ipcChannels.portForwards.update, id, draft),
+    update: (id: string, draft, opened) =>
+      ipcRenderer.invoke(ipcChannels.portForwards.update, id, draft, opened),
     remove: (id: string) =>
       ipcRenderer.invoke(ipcChannels.portForwards.remove, id),
     start: (ruleId, attempt) =>
@@ -204,8 +204,8 @@ export function buildDnsOverridesBridge(
     // 볼트를 주지 않으면 지금과 같은 호출이다(개인).
     create: (draft, vaultId) =>
       ipcRenderer.invoke(ipcChannels.dnsOverrides.create, draft, ...optionalVault(vaultId)),
-    update: (id: string, draft) =>
-      ipcRenderer.invoke(ipcChannels.dnsOverrides.update, id, draft),
+    update: (id: string, draft, opened) =>
+      ipcRenderer.invoke(ipcChannels.dnsOverrides.update, id, draft, opened),
     setStaticActive: (id: string, active: boolean) =>
       ipcRenderer.invoke(ipcChannels.dnsOverrides.setStaticActive, id, active),
     remove: (id: string) =>
@@ -220,8 +220,8 @@ export function buildSnippetsBridge(
     list: () => ipcRenderer.invoke(ipcChannels.snippets.list),
     create: (draft, vaultId) =>
       ipcRenderer.invoke(ipcChannels.snippets.create, draft, ...optionalVault(vaultId)),
-    update: (id: string, draft) =>
-      ipcRenderer.invoke(ipcChannels.snippets.update, id, draft),
+    update: (id: string, draft, opened) =>
+      ipcRenderer.invoke(ipcChannels.snippets.update, id, draft, opened),
     remove: (id: string) => ipcRenderer.invoke(ipcChannels.snippets.remove, id),
   };
 }

@@ -248,29 +248,6 @@ export function createMockApi(): DesktopApi {
         pendingPush: false,
         errorMessage: null,
       }),
-      watch: vi.fn(() => new Promise(() => undefined)),
-      pushDirty: vi.fn().mockResolvedValue({
-        status: "ready",
-        lastSuccessfulSyncAt: "2025-01-01T00:00:00.000Z",
-        pendingPush: false,
-        errorMessage: null,
-      }),
-      pullFirst: vi.fn().mockResolvedValue(undefined),
-      status: vi.fn().mockResolvedValue({
-        status: "ready",
-        lastSuccessfulSyncAt: "2025-01-01T00:00:00.000Z",
-        pendingPush: false,
-        errorMessage: null,
-      }),
-      exportDecryptedSnapshot: vi.fn().mockResolvedValue({
-        groups: [],
-        hosts: [],
-        secrets: [],
-        knownHosts: [],
-        portForwards: [],
-        dnsOverrides: [],
-        preferences: [],
-      }),
     },
     hosts: {
       list: vi.fn().mockResolvedValue([

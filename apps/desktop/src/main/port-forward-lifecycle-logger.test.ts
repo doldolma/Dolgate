@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ActivityLogRecord, HostRecord, PortForwardRuntimeEvent, PortForwardRuleRecord } from '@shared';
 import { PortForwardLifecycleLogger, __testOnly } from './port-forward-lifecycle-logger';
+import { ec2Host, vaultsWith } from './vaults.test-support';
 
 function createRule(overrides: Partial<PortForwardRuleRecord> = {}): PortForwardRuleRecord {
   return {
@@ -59,8 +60,7 @@ describe('PortForwardLifecycleLogger', () => {
     const upsert = vi.fn<(record: ActivityLogRecord) => ActivityLogRecord>().mockImplementation((record) => record);
     const logger = new PortForwardLifecycleLogger(
       { upsert },
-      { getById: vi.fn(() => createRule()) },
-      { getHost: vi.fn(() => createHost({ kind: 'aws-ec2', label: 'bastion' })) },
+      vaultsWith({ hosts: [ec2Host('host-1', { label: 'bastion' })], portForwards: [createRule()] }),
       () => '2026-04-03T00:00:00.000Z',
     );
 
@@ -98,8 +98,7 @@ describe('PortForwardLifecycleLogger', () => {
     const upsert = vi.fn<(record: ActivityLogRecord) => ActivityLogRecord>().mockImplementation((record) => record);
     const logger = new PortForwardLifecycleLogger(
       { upsert },
-      { getById: vi.fn(() => createRule({ transport: 'ssh', mode: 'dynamic', bindPort: 1080 })) },
-      { getHost: vi.fn(() => createHost({ label: 'ssh-host' })) },
+      vaultsWith({ hosts: [createHost({ label: 'ssh-host' })], portForwards: [createRule({ transport: 'ssh', mode: 'dynamic', bindPort: 1080 })] }),
       () => '2026-04-03T00:00:00.000Z',
     );
 
@@ -139,8 +138,7 @@ describe('PortForwardLifecycleLogger', () => {
     const upsert = vi.fn<(record: ActivityLogRecord) => ActivityLogRecord>().mockImplementation((record) => record);
     const logger = new PortForwardLifecycleLogger(
       { upsert },
-      { getById: vi.fn(() => createRule({ transport: 'container', containerName: 'web', containerRuntime: 'docker', networkName: 'bridge', targetPort: 8080 })) },
-      { getHost: vi.fn(() => createHost({ label: 'docker-host' })) },
+      vaultsWith({ hosts: [createHost({ label: 'docker-host' })], portForwards: [createRule({ transport: 'container', containerName: 'web', containerRuntime: 'docker', networkName: 'bridge', targetPort: 8080 })] }),
       () => '2026-04-03T00:00:00.000Z',
     );
 
@@ -165,8 +163,7 @@ describe('PortForwardLifecycleLogger', () => {
       .mockImplementation((record) => record);
     const logger = new PortForwardLifecycleLogger(
       { upsert },
-      { getById: vi.fn() },
-      { getHost: vi.fn(() => createHost({ label: 'docker-host' })) },
+      vaultsWith({ hosts: [createHost({ label: 'docker-host' })] }),
       () => '2026-04-03T00:00:00.000Z',
     );
     const tunnelEvent = (
@@ -202,8 +199,7 @@ describe('PortForwardLifecycleLogger', () => {
     const upsert = vi.fn<(record: ActivityLogRecord) => ActivityLogRecord>().mockImplementation((record) => record);
     const logger = new PortForwardLifecycleLogger(
       { upsert },
-      { getById: vi.fn(() => createRule({ transport: 'ssh', mode: 'local' })) },
-      { getHost: vi.fn(() => createHost({ label: 'ssh-host' })) },
+      vaultsWith({ hosts: [createHost({ label: 'ssh-host' })], portForwards: [createRule({ transport: 'ssh', mode: 'local' })] }),
       () => '2026-04-03T00:00:00.000Z',
     );
 
@@ -241,8 +237,7 @@ describe('PortForwardLifecycleLogger', () => {
     const upsert = vi.fn<(record: ActivityLogRecord) => ActivityLogRecord>().mockImplementation((record) => record);
     const logger = new PortForwardLifecycleLogger(
       { upsert },
-      { getById: vi.fn(() => null) },
-      { getHost: vi.fn(() => createHost({ kind: 'aws-ec2', label: 'bastion' })) },
+      vaultsWith({ hosts: [ec2Host('host-1', { label: 'bastion' })] }),
       () => '2026-04-03T00:00:00.000Z',
     );
 
@@ -271,8 +266,7 @@ describe('PortForwardLifecycleLogger', () => {
     const upsert = vi.fn<(record: ActivityLogRecord) => ActivityLogRecord>().mockImplementation((record) => record);
     const logger = new PortForwardLifecycleLogger(
       { upsert },
-      { getById: vi.fn(() => null) },
-      { getHost: vi.fn(() => createHost()) },
+      vaultsWith({ hosts: [createHost()] }),
       () => '2026-04-03T00:00:00.000Z',
     );
 

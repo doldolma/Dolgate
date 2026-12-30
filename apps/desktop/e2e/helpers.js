@@ -83,6 +83,11 @@ const timestamp = "2025-01-01T00:00:00.000Z";
 const fakeAwsSessionReadyMarker = "READY:FAKE_AWS_SSM";
 const smokeAwsProfileId = "aws-profile-smoke-default";
 
+/** 잠그지 않은 비밀값. 시험용 앱만 읽는다(launchDesktop 의 환경 변수). */
+function plainSecret(value) {
+  return { encrypted: false, value: Buffer.from(JSON.stringify(value)).toString("base64") };
+}
+
 /**
  * 시드 상태를 쓴다.
  *
@@ -206,6 +211,17 @@ async function writeDesktopState(userDataDir, overrides = {}) {
         secure: {
           refreshToken: null,
           managedSecretsByRef: {},
+          managedAwsProfilesById: {
+            [smokeAwsProfileId]: plainSecret({
+              id: smokeAwsProfileId,
+              name: "default",
+              kind: "static",
+              region: "ap-northeast-2",
+              accessKeyId: "smoke-access-key",
+              secretAccessKey: "smoke-secret-key",
+              updatedAt: timestamp,
+            }),
+          },
         },
       }, overrides),
       null,
@@ -400,6 +416,8 @@ async function launchDesktop(env) {
   const e2eDefaultEnv = {
     DOLSSH_E2E_ALLOW_MULTI_INSTANCE:
       process.env.DOLSSH_E2E_ALLOW_MULTI_INSTANCE ?? "1",
+    // 시드 상태에 잠그지 않고 넣은 비밀값을 읽게 한다.
+    DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS: "true",
   };
   const mergedEnv = Object.fromEntries(
     Object.entries({

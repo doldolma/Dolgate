@@ -65,7 +65,9 @@ export function FieldRow({
 }
 
 /** 라벨 하나에 항목이 여러 개 달리는 칸 — 태그·환경 변수·점프 호스트. */
-export type HostFormKind = 'ssh' | 'rdp' | 'vnc';
+const HOST_FORM_KINDS = ['ssh', 'rdp', 'vnc'] as const;
+
+export type HostFormKind = (typeof HOST_FORM_KINDS)[number];
 
 export interface ChipFieldChip {
   id: string;
@@ -317,39 +319,23 @@ export function Segmented<T extends string>({
  */
 export function HostKindField({
   kind,
-  kinds,
   onChange,
   label,
-  disabledHint,
 }: {
   kind: HostFormKind;
-  /** 고를 수 있는 종류와, 지금 막혀 있는지. */
-  kinds: ReadonlyArray<{ kind: HostFormKind; disabled: boolean }>;
   onChange: (next: HostFormKind) => void;
   label: string;
-  /** 막힌 종류가 있을 때 왜 막혔는지. 누를 수 없는 칸은 이유가 안 보이면 고장으로 읽힌다. */
-  disabledHint: string;
 }): React.JSX.Element {
   const palette = useMobilePalette();
-  const hasDisabled = kinds.some(entry => entry.disabled);
   return (
     <View style={styles.kindField}>
       <Text style={[styles.kindLabel, { color: palette.text }]}>{label}</Text>
       <Segmented
-        options={kinds.map(entry => ({
-          value: entry.kind,
-          // 프로토콜 이름이라 번역하지 않는다(데스크톱과 같은 취급).
-          label: entry.kind.toUpperCase(),
-          disabled: entry.disabled,
-        }))}
+        // 프로토콜 이름이라 번역하지 않는다(데스크톱과 같은 취급).
+        options={HOST_FORM_KINDS.map(value => ({ value, label: value.toUpperCase() }))}
         selected={kind}
         onSelect={onChange}
       />
-      {hasDisabled ? (
-        <Text style={[styles.kindHint, { color: palette.mutedText }]}>
-          {disabledHint}
-        </Text>
-      ) : null}
     </View>
   );
 }
@@ -449,11 +435,6 @@ const styles = StyleSheet.create({
     letterSpacing: -0.2,
   },
   kindField: { gap: 6 },
-  kindHint: {
-    fontSize: 13,
-    lineHeight: 18,
-    paddingHorizontal: 4,
-  },
   kindLabel: {
     fontSize: 13,
     fontWeight: '600',

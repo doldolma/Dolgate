@@ -1,21 +1,5 @@
 import { fetchTeams } from '../src/lib/team-api';
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-
-jest.mock('react-native-keychain', () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
-  },
-  getGenericPassword: jest.fn(async () => false),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
-
 const SERVER_URL = 'https://sync.example.com';
 
 function json(body: unknown, status = 200, etag?: string): Response {
@@ -89,7 +73,7 @@ describe('team-api', () => {
         id: 'team-1',
         role: 'viewer',
         wrappedTeamDek: null,
-        dataFloor: 0,
+        memberCount: 0,
       }),
     ]);
   });

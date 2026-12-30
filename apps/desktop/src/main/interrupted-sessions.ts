@@ -5,7 +5,7 @@ import type {
   SessionLifecycleLogMetadata,
   SftpLifecycleLogMetadata,
 } from "@shared";
-import type { ActivityLogRepository } from "./database";
+import type { ActivityLogRepository } from "./activity-log-repository";
 import { t } from "./i18n";
 import type { SessionReplayService } from "./session-replay-service";
 import { isOperationMetadata, operationLogRecord } from "./external-mcp/operation-log";

@@ -13,6 +13,7 @@ import {
   SendSSHPublicKeyCommand,
 } from '@aws-sdk/client-ec2-instance-connect';
 
+import { keepAnswersOffDisk } from './aws-runtime';
 import type { ResolvedAwsCredentials } from './aws-session';
 import { t } from '../i18n';
 
@@ -68,7 +69,9 @@ function callTimeout(limitMs: number): {
 }
 
 function ssmClient(input: ClientInput): SSMClient {
-  return new SSMClient({ region: input.region, credentials: input.credentials });
+  return keepAnswersOffDisk(
+    new SSMClient({ region: input.region, credentials: input.credentials }),
+  );
 }
 
 /** PingStatus 는 계정마다 대소문자가 다르게 온다. */
@@ -157,10 +160,9 @@ async function generateSessionDataKey(
   targetId: string,
 ): Promise<{ cipherTextBlobBase64: string; plainTextKeyBase64: string }> {
   const limit = callTimeout(SUPPORT_CALL_TIMEOUT_MS);
-  const output = await new KMSClient({
-    region: input.region,
-    credentials: input.credentials,
-  })
+  const output = await keepAnswersOffDisk(
+    new KMSClient({ region: input.region, credentials: input.credentials }),
+  )
     .send(
       new GenerateDataKeyCommand({
         KeyId: kmsKeyId,

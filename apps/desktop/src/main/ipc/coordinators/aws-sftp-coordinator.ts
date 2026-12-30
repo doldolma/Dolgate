@@ -11,10 +11,9 @@ import type {
   AwsSftpDiagnosticReasonCode,
   HostDraft,
   HostRecord,
+  VaultSet,
 } from "@shared";
 import type { AwsService } from "../../aws-service";
-import type { HostRepository } from "../../database";
-import type { VaultCatalog } from "../../vault-catalog";
 import { asOneSave } from "../../vault-history";
 import { createEd25519SshKeyPair } from "../../ssh-key-material";
 import type {
@@ -96,21 +95,15 @@ export interface AwsSftpCoordinator {
 }
 
 export function createAwsSftpCoordinator(deps: {
-  hosts: HostRepository;
-  vaults: VaultCatalog;
+  vaults: VaultSet;
   awsService: AwsService;
-  queueSync: () => void;
-  pullFirst: () => Promise<void>;
   emitSftpConnectionProgress: AwsConnectionProgressEmitter;
   /** 계정 없이 쓰는 중인지 보기 위한 것. 서버 프록시 경로는 계정이 있어야 열린다. */
   isLocalOnly: () => boolean;
 }): AwsSftpCoordinator {
   const {
-    hosts,
     vaults,
     awsService,
-    queueSync,
-    pullFirst,
     emitSftpConnectionProgress,
     isLocalOnly,
   } = deps;
@@ -322,11 +315,13 @@ export function createAwsSftpCoordinator(deps: {
     hostId: string,
     found: (latest: AwsEc2HostRecord) => Partial<Extract<HostDraft, { kind: "aws-ec2" }>>,
   ): Promise<AwsEc2HostRecord> => {
-    await pullFirst();
     const latest = requireLatestHost(hostId);
-    const saved = asOneSave(() => vaults.updateHost(hostId, toAwsHostDraft(latest, found(latest))), { app: true });
-    queueSync();
-    return saved as AwsEc2HostRecord;
+    const { hosts, vault } = vaults.scopeOfHost(hostId);
+    if (!vault.writable) {
+      // 읽기 전용 팀이면 이번 접속에만 쓴다.
+      return { ...latest, ...found(latest) } as AwsEc2HostRecord;
+    }
+    return asOneSave(() => hosts.update(hostId, toAwsHostDraft(latest, found(latest))), { app: true }) as AwsEc2HostRecord;
   };
 
   const requireLatestHost = (hostId: string): AwsEc2HostRecord => {
@@ -525,7 +520,7 @@ export function createAwsSftpCoordinator(deps: {
         input.signal?.throwIfAborted();
         input.onLogin?.(true);
         try {
-          const loginKey = JSON.stringify([host.awsProfileId, resolvedProfileName, vaults.scopeOfHost?.(host.id)?.id]);
+          const loginKey = JSON.stringify([host.awsProfileId, resolvedProfileName, vaults.scopeOfHost(host.id).id]);
           let login = logins.get(loginKey);
           if (!login) {
             login = awsService.login(resolvedProfileName).finally(() => logins.delete(loginKey));

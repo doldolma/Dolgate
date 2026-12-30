@@ -22,6 +22,11 @@ pub mod srl;
 pub mod subband_reconstruction;
 pub mod zgfx;
 
+// PATCH (Dolgate): EGFX 의 두 해독기(RemoteFX Progressive, ClearCodec)를 0.12.0 것으로 바꿨다. 0.9.0 것은
+// Windows 화면을 풀지 못하거나 글자를 깨뜨린다. progressive·srl·clearcodec 과 이들이 부르는
+// dwt·dwt_extrapolate·rlgr·rectangle_processing·bit_reader 가 0.12.0 의 파일이고 나머지는 0.9.0 이다.
+// 크레이트를 0.12.0 이상으로 올리면 이 섞임은 없앤다.
+mod bit_reader;
 mod utils;
 
 /// # Panics

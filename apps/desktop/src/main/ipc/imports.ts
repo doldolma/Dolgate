@@ -42,7 +42,7 @@ import { logMessage } from "../activity-log-message";
 
 export function registerImportIpcHandlers(ctx: MainIpcContext): void {
   // 팀 것을 내보낼 때는 '볼트로 복사'처럼 개인 사본(새 id)으로 묶고 그 팀의 내 칸(내 자격 증명·즐겨찾기 등)을 얹는다.
-  const hostTransferService = new HostTransferService({ teams: createTeamExportSource(ctx.vaults) });
+  const hostTransferService = new HostTransferService({ personal: ctx.vaults.personal, teams: createTeamExportSource(ctx.vaults) });
   ipcMain.handle(
     ipcChannels.hostTransfer.previewExport,
     async (_event, selection) => hostTransferService.previewExport(selection),
@@ -184,7 +184,6 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
   );
 
   handleSave(
-    ctx,
     ipcChannels.hostTransfer.commitImport,
     async (event, snapshotId: string) => {
       if (typeof snapshotId !== "string" || !snapshotId) {
@@ -202,7 +201,6 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
         result.importedDnsOverrideCount +
         result.importedKnownHostCount;
       if (importedCount > 0) {
-        ctx.queueSync();
         await ctx.awsService.materializeManagedProfiles().catch((error: unknown) => {
           result.warnings.push(
             error instanceof Error
@@ -292,7 +290,6 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
   );
 
   handleSave(
-    ctx,
     ipcChannels.termius.importSelection,
     async (_event, input: TermiusImportSelectionInput) => {
       const snapshot = ctx.termiusImportService.getSnapshot(input.snapshotId);
@@ -306,7 +303,6 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
         // 개인 볼트에 쓴다 — 팀에는 가져온 뒤 공유한다.
         target: personalImportTarget(ctx),
         activityLogs: ctx.activityLogs,
-        queueSync: ctx.queueSync,
       });
 
       if (result.warnings.length > 0) {
@@ -326,7 +322,6 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
   );
 
   handleSave(
-    ctx,
     ipcChannels.openssh.importSelection,
     async (_event, input: OpenSshImportSelectionInput) => {
       const snapshot = ctx.opensshImportService.getSnapshot(input.snapshotId);
@@ -429,8 +424,7 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
               skippedHostCount,
             },
           );
-          ctx.queueSync();
-        }
+          }
 
         if (warnings.length > 0) {
           ctx.activityLogs.append(
@@ -457,7 +451,6 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
   );
 
   handleSave(
-    ctx,
     ipcChannels.xshell.importSelection,
     async (_event, input: XshellImportSelectionInput) => {
       const snapshot = ctx.xshellImportService.getSnapshot(input.snapshotId);
@@ -623,8 +616,7 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
               skippedHostCount,
             },
           );
-          ctx.queueSync();
-        }
+          }
 
         if (warnings.length > 0) {
           ctx.activityLogs.append(

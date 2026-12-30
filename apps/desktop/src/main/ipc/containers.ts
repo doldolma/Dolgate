@@ -4,6 +4,7 @@ import {
   isAwsEc2HostRecord,
   isAwsEcsHostRecord,
   isSshHostRecord,
+  type HostRecord,
   isWarpgateSshHostRecord,
   type ConnectAttemptSecrets,
   type HostContainersEphemeralTunnelInput,
@@ -67,7 +68,7 @@ function assertContainerSubscriber(
 
 function beginContainersLifecycle(
   ctx: MainIpcContext,
-  host: NonNullable<ReturnType<MainIpcContext["hosts"]["getById"]>>,
+  host: HostRecord,
 ) {
   return ctx.coreManager.beginContainerLifecycle({
     scopeId: ctx.buildContainersEndpointId(host.id),

@@ -19,8 +19,8 @@ export function buildHostsBridge(
     list: () => ipcRenderer.invoke(ipcChannels.hosts.list),
     create: (draft: HostDraft, secrets?: HostSecretInput, vaultId?: string | null) =>
       ipcRenderer.invoke(ipcChannels.hosts.create, draft, secrets, vaultId),
-    update: (id: string, draft: HostDraft, secrets?: HostSecretInput) =>
-      ipcRenderer.invoke(ipcChannels.hosts.update, id, draft, secrets),
+    update: (id: string, draft: HostDraft, secrets?: HostSecretInput, opened?: HostDraft) =>
+      ipcRenderer.invoke(ipcChannels.hosts.update, id, draft, secrets, opened),
     remove: (ids: string[]) => ipcRenderer.invoke(ipcChannels.hosts.remove, ids),
     setFavorite: (id: string, favorite: boolean) =>
       ipcRenderer.invoke(ipcChannels.hosts.setFavorite, id, favorite),

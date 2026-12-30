@@ -4,8 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mcpHostRuleId, type McpHostAccess } from "@shared";
+import type { McpHostAccess, VaultSet } from "@shared";
 import type { MainIpcContext } from "../../ipc/context";
+import { createTestVaults, seed } from "../../vaults.test-support";
 import { DesktopBackend, type McpWindows } from "../backend";
 import type { ConnectConfirmAnswer } from "../host-access";
 import { hash, Operations, type Args, type Caller } from "../operations";
@@ -20,14 +21,19 @@ const host = (id: string, kind: string, extra = {}) => ({
   secretRef: null, groupName: null, tags: [], createdAt: at, updatedAt: at, ...extra,
 });
 
+const put = (...hosts: object[]) => seed(vaults.personal, { hosts });
+/** 이 호스트의 칸을 바꾼다(다른 기기가 고친 것처럼). */
+const change = (id: string, fields: object) => put({ ...vaults.personal.vault.get("hosts", id), ...fields, updatedAt: undefined });
+const restrict = (hostId: string, access: McpHostAccess) =>
+  vaults.personal.settings.setMcpHostRule("host", hostId, access);
+
 let dir: string;
 let vnc: FakeRemote;
 let rdp: FakeRemote;
 let control: DesktopControl;
 let backend: DesktopBackend;
 let operations: Operations;
-let hosts: Array<Record<string, any>>;
-let rules: Array<{ hostId: string; access: McpHostAccess }>;
+let vaults: VaultSet;
 let answers: ConnectConfirmAnswer[];
 let logged: any[];
 const windows = {
@@ -48,25 +54,14 @@ beforeEach(() => {
   rdp = new FakeRemote("rdp");
   rdp.sessions = new Map();
   control = new DesktopControl({ rdp, vnc });
-  hosts = [host("v", "vnc"), host("w", "rdp"), host("s", "ssh")];
-  rules = [];
+  vaults = createTestVaults();
+  put(host("v", "vnc"), host("w", "rdp"), host("s", "ssh"));
   answers = [];
   logged = [];
-  const scope = { id: "personal", groups: { list: () => [] } };
   const ctx = {
     settings: { get: () => ({ serverUrl: "https://sync.example.test" }) },
     authService: { getState: () => ({ session: { user: { id: "u" } } }) },
-    vaults: {
-      getHost: (id: string) => hosts.find((item) => item.id === id) ?? null,
-      listHosts: () => hosts,
-      scopeOfHost: () => scope,
-      getScope: () => scope,
-      listScopes: () => [scope],
-    },
-    mcpHostRules: {
-      list: () =>
-        rules.map(({ hostId, access }) => ({ id: mcpHostRuleId("host", hostId), target: "host", targetId: hostId, access, updatedAt: at })),
-    },
+    vaults,
     activityLogs: { append: vi.fn(), upsertAppend: (record: unknown) => void logged.push(record) },
   } as unknown as MainIpcContext;
   backend = new DesktopBackend(ctx, windows as unknown as McpWindows, {
@@ -185,7 +180,7 @@ describe("연결", () => {
   });
 
   it("매번 확인하는 호스트는 화면을 보여 주기 전에 한 번만 묻는다", async () => {
-    rules = [{ hostId: "v", access: "ask" }];
+    restrict("v", "ask");
     expect(await call("desktop_connect", { hostId: "v" })).toMatchObject({ state: "failed", reason: "connection_denied" });
     expect(vnc.asked).toEqual([]);
     answers = ["allow"];
@@ -202,7 +197,7 @@ describe("연결", () => {
   });
 
   it("묻는 동안에는 사용자의 답을 기다린다고 바로 알린다", async () => {
-    rules = [{ hostId: "v", access: "ask" }];
+    restrict("v", "ask");
     let answer!: (value: ConnectConfirmAnswer) => void;
     windows.confirmConnection.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
     const reply = await call("desktop_connect", { hostId: "v" });
@@ -220,7 +215,7 @@ describe("연결", () => {
   });
 
   it("막은 호스트와 원격 화면이 아닌 호스트에는 붙지 못한다", async () => {
-    rules = [{ hostId: "v", access: "block" }];
+    restrict("v", "block");
     expect(await call("desktop_connect", { hostId: "v" })).toMatchObject({ reason: "host_blocked" });
     expect(await call("desktop_connect", { hostId: "s" })).toMatchObject({ reason: "host_unavailable" });
     expect(await call("run_command", { hostId: "w", command: "id" })).toMatchObject({ reason: "host_unavailable" });
@@ -253,9 +248,9 @@ describe("주소가 바뀐 호스트", () => {
     vnc.close("vnc-1");
     vnc.open("vnc-2", "v");
     const id = await connect();
-    hosts[0].label = "새 이름";
+    change("v", { label: "새 이름" });
     expect(await call("desktop_screenshot", { sessionId: id })).toMatchObject({ state: "succeeded" });
-    hosts[0].hostname = "other.internal";
+    change("v", { hostname: "other.internal" });
     expect(await call("desktop_execute_actions", { sessionId: id, actions: [{ type: "key_press", key: "a" }] })).toMatchObject({ reason: "session_closed" });
     expect(vnc.sent).toEqual([]);
 
@@ -273,13 +268,13 @@ describe("주소가 바뀐 호스트", () => {
   it.each([
     ["VNC 의 SSH 터널", "v", { sshTunnelHostId: "s" }],
     ["RDP 의 네트워크", "w", { tailnetId: "t" }],
-    ["RDP 의 SSM 터널", "w", { awsSsm: { instanceId: "i" } }],
-  ])("%s 을 바꿔도 그렇다", async (_what, hostId, change) => {
+    ["RDP 의 SSM 터널", "w", { awsSsm: { profileName: "p", region: "r", instanceId: "i" } }],
+  ])("%s 을 바꿔도 그렇다", async (_what, hostId, fields) => {
     vnc.close("vnc-1");
     vnc.open("vnc-2", "v");
     rdp.open("rdp-1", "w");
     const id = await connect(hostId);
-    Object.assign(hosts.find((item) => item.id === hostId)!, change);
+    change(hostId, fields);
     expect(await call("desktop_screenshot", { sessionId: id })).toMatchObject({ reason: "session_closed" });
   });
 
@@ -287,7 +282,7 @@ describe("주소가 바뀐 호스트", () => {
     rdp.open("rdp-1", "w");
     control.openedByAgent("rdp-1");
     await connect("w");
-    hosts[1].port = 3390;
+    change("w", { port: 3390 });
     void start("desktop_connect", { hostId: "w" });
     await vi.advanceTimersByTimeAsync(5);
     expect(rdp.disconnect).toHaveBeenCalledWith("rdp-1");
@@ -335,8 +330,8 @@ describe("세션 번호", () => {
 
   it("목록에는 허용된 화면만 있고, 이 대화의 것에만 번호가 있다", async () => {
     vnc.sessions.set("vnc-9", "blocked");
-    hosts.push(host("blocked", "vnc"));
-    rules = [{ hostId: "blocked", access: "block" }];
+    put(host("blocked", "vnc"));
+    restrict("blocked", "block");
     expect(read("desktop_list_sessions").sessions).toMatchObject([{ hostId: "v", connected: true, desktop: { width: 1280, height: 800 } }]);
     expect(read("desktop_list_sessions").sessions[0].sessionId).toBeUndefined();
     const id = await connect();
@@ -366,7 +361,7 @@ describe("원격 화면이 아닌 도구", () => {
   });
 
   it("list_hosts 는 연결된 SSH 호스트만 연결됐다고 알린다", () => {
-    hosts.push(host("s2", "ssh"));
+    put(host("s2", "ssh"));
     const connected = () => (read("list_hosts").items as any[]).filter((row) => row.connected).map((row) => row.hostId);
     expect(connected()).toEqual([]);
     backend.links.set(backend.describe("s").stamp, { id: "session" } as never);
@@ -463,7 +458,7 @@ describe("끊기", () => {
     const busy = setInterval(() => vnc.paint(), 50);
     const pending = start("desktop_connect", { hostId: "v" });
     await vi.advanceTimersByTimeAsync(500);
-    rules = [{ hostId: "v", access: "block" }];
+    restrict("v", "block");
     backend.accessChanged();
     const reply = (await run(pending)) as any;
     clearInterval(busy);
@@ -473,7 +468,7 @@ describe("끊기", () => {
 
   it("호스트를 막으면 그 화면에서만 떨어진다", async () => {
     const [w, v] = [await opened(), await connect("v")];
-    rules = [{ hostId: "w", access: "block" }];
+    restrict("w", "block");
     backend.accessChanged();
     expect(rdp.disconnect).toHaveBeenCalledWith("rdp-1");
     expect(await call("desktop_screenshot", { sessionId: v })).toMatchObject({ state: "succeeded" });
@@ -481,7 +476,7 @@ describe("끊기", () => {
   });
 
   it("에이전트가 떠나며 남겨 둔 화면도 막은 호스트의 것만 닫는다", async () => {
-    hosts.push(host("w2", "rdp"));
+    put(host("w2", "rdp"));
     await opened();
     rdp.sessions.set("rdp-2", "w2");
     control.openedByAgent("rdp-2");
@@ -490,7 +485,7 @@ describe("끊기", () => {
     backend.conversationEnded(conversation());
     // 아직 쓰는 대화가 하나 있다.
     await connect("v", "chat-2");
-    rules = [{ hostId: "w", access: "block" }];
+    restrict("w", "block");
     backend.accessChanged();
     expect(rdp.disconnect.mock.calls).toEqual([["rdp-1"]]);
   });
@@ -571,7 +566,7 @@ describe("조작과 대기", () => {
   });
 
   it("보기 전용 호스트는 화면만 준다", async () => {
-    hosts[0].viewOnly = true;
+    change("v", { viewOnly: true });
     const id = await connect();
     expect(read("desktop_get_info", { sessionId: id }).canAct).toBe(false);
     expect(await call("desktop_execute_actions", { sessionId: id, actions: [{ type: "key_press", key: "a" }] })).toMatchObject({

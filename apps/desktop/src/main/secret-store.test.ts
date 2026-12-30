@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 let tempDir = "";
 let encryptionAvailable = true;
 let storageBackend = "gnome_libsecret";
+let keychainDenied = false;
 
 vi.mock("electron", () => ({
   app: {
@@ -17,7 +18,10 @@ vi.mock("electron", () => ({
   safeStorage: {
     isEncryptionAvailable: vi.fn(() => encryptionAvailable),
     getSelectedStorageBackend: vi.fn(() => storageBackend),
-    encryptString: vi.fn((value: string) => Buffer.from(value, "utf8")),
+    encryptString: vi.fn((value: string) => {
+      if (keychainDenied) throw new Error("denied");
+      return Buffer.from(value, "utf8");
+    }),
     decryptString: vi.fn((value: Buffer) =>
       Buffer.from(value).toString("utf8"),
     ),
@@ -50,6 +54,7 @@ beforeEach(() => {
   tempDir = mkdtempSync(path.join(os.tmpdir(), "dolssh-secret-store-"));
   encryptionAvailable = true;
   storageBackend = "gnome_libsecret";
+  keychainDenied = false;
 });
 
 afterEach(() => {
@@ -98,47 +103,18 @@ describe("SecretStore", () => {
     await expect(secretStore.load("secret:test")).resolves.toBe("top-secret");
   });
 
-  it("keeps app secrets (auth:*, ai:*) when a sync snapshot replaces managed secrets wholesale", async () => {
-    const { stateStorageModule, secretStoreModule } = await loadModules();
-    const secretStore = new secretStoreModule.SecretStore();
-
-    await secretStore.save("auth:vault-dek", "dek-value");
-    await secretStore.save("ai:apiKey:anthropic", "sk-ant");
-
-    // sync-service 가 스냅샷 적용 시 수행하는 것과 동일한 통째 교체
-    stateStorageModule.getDesktopStateStorage().updateState((state) => {
-      state.secure.managedSecretsByRef = {
-        "secret:remote": {
-          encrypted: true,
-          value: Buffer.from("remote-secret", "utf8").toString("base64"),
-        },
-      };
-    });
-
-    await expect(secretStore.load("auth:vault-dek")).resolves.toBe("dek-value");
-    await expect(secretStore.load("ai:apiKey:anthropic")).resolves.toBe("sk-ant");
-    await expect(secretStore.load("secret:remote")).resolves.toBe("remote-secret");
-  });
-
-  it("migrates app secrets stored in managedSecretsByRef by older builds", async () => {
-    const first = await loadModules();
-    first.stateStorageModule.getDesktopStateStorage().updateState((state) => {
-      // 과거 빌드가 앱 시크릿을 sync 교체 대상 맵에 저장하던 레이아웃을 재현
-      state.secure.managedSecretsByRef["auth:vault-dek"] = {
-        encrypted: true,
-        value: Buffer.from("legacy-dek", "utf8").toString("base64"),
-      };
-    });
-
-    const second = await loadModules();
-    const secretStore = new second.secretStoreModule.SecretStore();
-    await expect(secretStore.load("auth:vault-dek")).resolves.toBe("legacy-dek");
-
-    // 이전 후에는 sync 통째 교체가 일어나도 지워지지 않는다
-    second.stateStorageModule.getDesktopStateStorage().updateState((state) => {
-      state.secure.managedSecretsByRef = {};
-    });
-    await expect(secretStore.load("auth:vault-dek")).resolves.toBe("legacy-dek");
+  it("carries over app secrets that older builds kept next to the synced ones", async () => {
+    const legacy = { encrypted: true, value: Buffer.from("legacy-dek", "utf8").toString("base64") };
+    mkdirSync(path.join(tempDir, "storage"), { recursive: true });
+    writeFileSync(
+      path.join(tempDir, "storage", "state.json"),
+      JSON.stringify({ schemaVersion: 1, secure: { managedSecretsByRef: { "auth:vault-dek": legacy } } }),
+    );
+    const { secretStoreModule } = await loadModules();
+    await expect(new secretStoreModule.SecretStore().load("auth:vault-dek")).resolves.toBe("legacy-dek");
+    // 다시 켜도 그대로다.
+    const again = await loadModules();
+    await expect(new again.secretStoreModule.SecretStore().load("auth:vault-dek")).resolves.toBe("legacy-dek");
   });
 });
 
@@ -147,6 +123,12 @@ describe("isSecureStorageUsable", () => {
     encryptionAvailable = false;
     const { secretStoreModule } = await loadModules();
     expect(secretStoreModule.isSecureStorageUsable()).toBe(false);
+  });
+
+  it("is false when the user does not allow keychain access", async () => {
+    keychainDenied = true;
+    const { secretStoreModule } = await loadModules();
+    expect(withPlatform("darwin", () => secretStoreModule.isSecureStorageUsable())).toBe(false);
   });
 
   it("treats the Linux basic_text fallback (locked keyring) as unusable", async () => {

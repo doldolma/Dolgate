@@ -137,6 +137,9 @@ impl EgfxSurface {
     }
 
     /// 화면 크기가 정해졌다. 내용은 사라진다 — 서버가 곧 전부 다시 그린다.
+    ///
+    /// 떠 둔 조각은 남긴다. 서버는 크기가 바뀐 뒤에도 전에 채운 칸에서 도구 모음·아이콘·글자를 꺼내
+    /// 붙이므로, 버리면 그 자리가 검게 남는다. 칸을 비우는 것은 서버가 따로 알려 준다(`cache_evict`).
     pub fn try_resize(
         &mut self,
         width: u16,
@@ -156,10 +159,6 @@ impl EgfxSurface {
         self.pixels = pixels;
         self.painted = false;
         self.dirty.clear();
-        // 캐시는 화면과 함께 버린다. 크기가 바뀌었다는 것은 서버가 세션을 다시 그린다는 뜻이라,
-        // 옛 화면에서 떠 둔 조각을 들고 있어 봐야 엉뚱한 그림만 나온다.
-        self.cache.clear();
-        self.cache_bytes = 0;
         Ok(true)
     }
 
@@ -752,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn forgets_everything_when_the_screen_is_resized() {
+    fn forgets_the_picture_but_keeps_cached_tiles_when_the_screen_is_resized() {
         let mut surface = EgfxSurface::new();
         surface.resize(4, 4);
         assert!(!surface.screen().painted);
@@ -765,8 +764,9 @@ mod tests {
         assert!(!surface.screen().painted);
         assert_eq!(surface.size(), (8, 8));
         assert_eq!(pixel(&surface, 0, 0), [0, 0, 0, 0]);
-        // 옛 화면에서 떠 둔 조각은 새 화면에 놓을 자리가 없다.
-        assert!(!surface.cache_restore(1, 0, 0));
         assert_eq!(only_dirty(&mut surface), None);
+        // Windows 는 크기를 바꾼 뒤에도 전에 채운 칸을 다시 쓴다. 버리면 그 자리가 검게 남는다.
+        assert!(surface.cache_restore(1, 6, 6));
+        assert_eq!(pixel(&surface, 7, 7), [9, 9, 9, 255]);
     }
 }

@@ -3,7 +3,7 @@ import {
   installAwsEc2AuthorizedKeyOverSsm,
   installSshPublicKeyWithAwsSupport,
 } from "./aws-ec2-authorized-key";
-import { withVaults } from "../vault-catalog.test-support";
+import { sshHost, vaultsWith } from "../vaults.test-support";
 
 vi.mock("../aws-ws-proxy", () => ({
   buildAwsServerProxyStartMessage: vi.fn().mockResolvedValue({ kind: "start" }),
@@ -147,10 +147,6 @@ describe("installSshPublicKeyWithAwsSupport", () => {
   it("routes ssh hosts to the coordinator and ec2 hosts over SSH-over-SSM, merging in order", async () => {
     const awsHost = createAwsHost();
     const { ctx, installAuthorizedKey } = createCtx(awsHost);
-    const hostsById: Record<string, unknown> = {
-      "ssh-1": { id: "ssh-1", kind: "ssh", label: "Prod" },
-      "aws-host-1": awsHost,
-    };
     const installSshPublicKey = vi.fn().mockResolvedValue({
       secretRef: "key-ref",
       mode: "installOnly",
@@ -162,12 +158,12 @@ describe("installSshPublicKeyWithAwsSupport", () => {
     });
     const fullCtx = {
       ...ctx,
-      hosts: { getById: vi.fn((id: string) => hostsById[id] ?? null) },
+      vaults: vaultsWith({ hosts: [sshHost("ssh-1"), awsHost] }),
       installSshPublicKey,
       resolveSshPublicKey,
     };
 
-    const result = await installSshPublicKeyWithAwsSupport(withVaults(fullCtx) as any, {
+    const result = await installSshPublicKeyWithAwsSupport(fullCtx as any, {
       secretRef: "key-ref",
       hostIds: ["ssh-1", "aws-host-1"],
       mode: "installAndUse",
@@ -196,9 +192,7 @@ describe("installSshPublicKeyWithAwsSupport", () => {
       results: [{ hostId: "ssh-1", hostLabel: "Prod", status: "installed" }],
     });
     const fullCtx = {
-      hosts: {
-        getById: vi.fn(() => ({ id: "ssh-1", kind: "ssh", label: "Prod" })),
-      },
+      vaults: vaultsWith({ hosts: [sshHost("ssh-1")] }),
       installSshPublicKey,
     };
     const input = {
@@ -207,7 +201,7 @@ describe("installSshPublicKeyWithAwsSupport", () => {
       mode: "installAndUse" as const,
     };
 
-    const result = await installSshPublicKeyWithAwsSupport(withVaults(fullCtx) as any, input);
+    const result = await installSshPublicKeyWithAwsSupport(fullCtx as any, input);
 
     expect(installSshPublicKey).toHaveBeenCalledWith(input);
     expect(result.results).toHaveLength(1);
@@ -227,12 +221,12 @@ describe("installSshPublicKeyWithAwsSupport", () => {
     });
     const fullCtx = {
       ...ctx,
-      hosts: { getById: vi.fn(() => awsHost) },
+      vaults: vaultsWith({ hosts: [awsHost] }),
       installSshPublicKey: vi.fn(),
       resolveSshPublicKey,
     };
 
-    const result = await installSshPublicKeyWithAwsSupport(withVaults(fullCtx) as any, {
+    const result = await installSshPublicKeyWithAwsSupport(fullCtx as any, {
       secretRef: "key-ref",
       hostIds: ["aws-host-1"],
       mode: "installOnly",

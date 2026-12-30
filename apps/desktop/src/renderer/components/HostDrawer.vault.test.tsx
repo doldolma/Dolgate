@@ -31,7 +31,6 @@ function renderDrawer(vaultId?: string) {
       mode="edit"
       host={host}
       keychainEntries={[]}
-      serverSupportsDataFloor
       groupOptions={[{ value: null, label: 'Ungrouped' }]}
       vaultId={vaultId}
       onClose={vi.fn()}
@@ -72,7 +71,6 @@ describe('HostDrawer edit header vault chip', () => {
         mode="edit"
         host={host}
         keychainEntries={[]}
-        serverSupportsDataFloor
         groupOptions={[{ value: null, label: 'Ungrouped' }]}
         vaultId={vaultId}
         vaultChoices={vaultChoices}
@@ -115,7 +113,6 @@ describe('HostDrawer vault picker', () => {
         mode="create"
         host={null}
         keychainEntries={[]}
-        serverSupportsDataFloor
         groupOptions={[{ value: null, label: 'Ungrouped' }]}
         vaultId="team-1"
         vaultChoices={choices}

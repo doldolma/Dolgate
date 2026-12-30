@@ -1,4 +1,3 @@
-import type { McpHostRuleStore } from "../mcp-host-rules";
 import type {
   ActivityLogRecord,
   AppSettings,
@@ -22,6 +21,7 @@ import type {
   KnownHostProbeInput,
   ManagedSecretPayload,
   PortForwardDraft,
+  PortForwardRuleRecord,
   PortForwardRuntimeRecord,
   ResolvedJumpHost,
   SshKeyGenerateInput,
@@ -29,6 +29,9 @@ import type {
   SshKeyInstallResult,
   SshKeyMaterialResult,
   SshCertificateInfo,
+  VaultScope,
+  VaultLogs,
+  VaultSet,
 } from "@shared";
 import type { BrowserWindow, WebContents } from "electron";
 import type { AuthService } from "../auth-service";
@@ -36,34 +39,19 @@ import type { AwsSsmTunnelService } from "../aws-ssm-tunnel-service";
 import type { AiService } from "../ai-service";
 import type { AwsService } from "../aws-service";
 import type { CoreManager } from "../core-manager";
-import type {
-  ActivityLogRepository,
-  DnsOverrideRepository,
-  GroupRepository,
-  HostRepository,
-  KnownHostRepository,
-  PortForwardRepository,
-  SecretMetadataRepository,
-  SettingsRepository,
-  TailnetRepository,
-  SnippetRepository,
-  SavedWorkspaceRepository,
-  SyncOutboxRepository,
-} from "../database";
+import type { ActivityLogRepository } from "../activity-log-repository";
 import type { LocalFileService } from "../file-service";
 import type { HostsOverrideManager } from "../hosts-override-manager";
 import type { OpenSshImportService } from "../openssh-import-service";
 import type { PortForwardLifecycleLogger } from "../port-forward-lifecycle-logger";
 import type { SecretStore } from "../secret-store";
+import type { SettingsRepository } from "../settings-repository";
 import type { SessionReplayService } from "../session-replay-service";
 import type { SessionShareService } from "../session-share-service";
 import type { SyncService } from "../sync-service";
 import type { TeamService } from "../team-service";
-import type { TeamHistoryService } from "../team-history-service";
-import type { PersonalHistoryService } from "../personal-history-service";
 import type { TermiusImportService } from "../termius-import-service";
 import type { UpdateService } from "../update-service";
-import type { VaultCatalog, VaultScope } from "../vault-catalog";
 import type { VaultHistoryService } from "../vault-history-service";
 import type { WarpgateService } from "../warpgate-service";
 import type { XshellImportService } from "../xshell-import-service";
@@ -134,22 +122,13 @@ export type AwsConnectionProgressEmitter = (event: {
 }) => void;
 
 export interface MainIpcContext {
-  /** 호스트를 읽을 때는 이것을 쓴다(쓰기는 아직 hosts). */
-  vaults: VaultCatalog;
-  hosts: HostRepository;
-  groups: GroupRepository;
+  /** 볼트 — 호스트·그룹·자격 증명 등 저장된 것은 모두 이것으로 읽고 고친다. 고치면 저절로 저장되고 동기화된다. */
+  vaults: VaultSet;
+  /** 볼트의 로그. 이 기기에서 한 일은 activityLogs 에 적으면 저절로 여기에도 들어간다. */
+  logs: VaultLogs;
   settings: SettingsRepository;
-  tailnets: TailnetRepository;
-  portForwards: PortForwardRepository;
-  dnsOverrides: DnsOverrideRepository;
-  snippets: SnippetRepository;
-  savedWorkspaces: SavedWorkspaceRepository;
-  knownHosts: KnownHostRepository;
   activityLogs: ActivityLogRepository;
-  secretMetadata: SecretMetadataRepository;
-  syncOutbox: SyncOutboxRepository;
-  /** MCP 호스트 권한 규칙(개인 설정). 없으면 규칙이 없는 것(모두 허용)으로 본다. */
-  mcpHostRules?: McpHostRuleStore;
+  /** 앱 자체의 비밀값(토큰·AI 키). */
   secretStore: SecretStore;
   awsService: AwsService;
   awsSsmTunnelService: AwsSsmTunnelService;
@@ -161,10 +140,6 @@ export interface MainIpcContext {
   syncService: SyncService;
   /** 팀 볼트 관리(만들기·멤버·초대 링크·참여). */
   teams: TeamService;
-  /** 팀 기록(서버의 팀 기록 읽기·녹화 상태). 시험에서는 없을 수 있다. */
-  teamHistory?: TeamHistoryService;
-  /** 개인 기록·리플레이 동기화(다른 기기의 개인 기록 합치기, 설정). 시험에서는 없을 수 있다. */
-  personalHistory?: PersonalHistoryService;
   /** 볼트 이력 보기와 복원. 시험에서는 없을 수 있다. */
   vaultHistory?: VaultHistoryService;
   termiusImportService: TermiusImportService;
@@ -175,9 +150,6 @@ export interface MainIpcContext {
   aiService: AiService;
   localFiles: LocalFileService;
   portForwardLifecycleLogger: PortForwardLifecycleLogger;
-  queueSync: () => void;
-  /** 저장하기 전에 못 받은 것을 받는다(길어야 2초). 다 받은 상태면 바로 풀린다. 저장 창구는 handleSave 가 부른다. */
-  pullFirst: () => Promise<void>;
   /** 화면의 기록 목록 — 이 기기의 기록에 다른 기기의 개인 기록을 합친다. 앱을 켤 때도 다시 읽을 때도 이것이다. */
   listActivityLogs: () => ActivityLogRecord[];
   getInitialBootstrapSnapshot: (
@@ -185,7 +157,7 @@ export interface MainIpcContext {
   ) => Promise<DesktopBootstrapSnapshot>;
   getSyncedWorkspaceSnapshot: () => Promise<DesktopSyncedWorkspaceSnapshot>;
   listPortForwardSnapshot: () => {
-    rules: ReturnType<PortForwardRepository["list"]>;
+    rules: PortForwardRuleRecord[];
     runtimes: ReturnType<CoreManager["listPortForwardRuntimes"]>;
   };
   listResolvedDnsOverrides: () => DnsOverrideResolvedRecord[];
@@ -293,7 +265,7 @@ export interface MainIpcContext {
   persistSecret: (
     label: string,
     secrets?: HostSecretInput,
-    target?: Pick<VaultScope, "secrets" | "secretMetadata">,
+    target?: Pick<VaultScope, "credentials">,
   ) => Promise<string | null>;
   persistImportedSecret: (
     label: string,
@@ -362,15 +334,15 @@ export interface MainIpcContext {
     tailnetName?: string;
   };
   buildKnownSshDuplicateKeys: () => Set<string>;
-  assertSshHost: (host: ReturnType<HostRepository["getById"]>) => void;
+  assertSshHost: (host: HostRecord | null) => void;
   assertSftpCompatibleHost: (
-    host: ReturnType<HostRepository["getById"]>,
+    host: HostRecord | null,
   ) => void;
-  assertAwsEc2Host: (host: ReturnType<HostRepository["getById"]>) => void;
-  assertAwsEcsHost: (host: ReturnType<HostRepository["getById"]>) => void;
+  assertAwsEc2Host: (host: HostRecord | null) => void;
+  assertAwsEcsHost: (host: HostRecord | null) => void;
   describeHostLabel: (host: HostDraft | HostRecord) => string;
   describeHostTarget: (
-    host: HostDraft | ReturnType<HostRepository["getById"]>,
+    host: HostDraft | HostRecord | null,
   ) => string | null;
   buildHostKeyProbeResult: (
     emitProgress: AwsConnectionProgressEmitter,

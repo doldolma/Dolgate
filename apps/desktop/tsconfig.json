@@ -11,6 +11,7 @@
   "include": [
     "src",
     "e2e",
+    "../../packages/shared-core/src/**/*.test.ts",
     "forge.config.ts",
     "playwright.config.ts",
     "vite.*.config.ts"

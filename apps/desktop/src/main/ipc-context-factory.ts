@@ -2,39 +2,20 @@ import type { AuthService } from "./auth-service";
 import type { AwsSsmTunnelService } from "./aws-ssm-tunnel-service";
 import type { AwsService } from "./aws-service";
 import type { CoreManager } from "./core-manager";
-import type {
-  ActivityLogRepository,
-  AwsProfileRepository,
-  DnsOverrideRepository,
-  GroupRepository,
-  HostRepository,
-  KnownHostRepository,
-  PortForwardRepository,
-  SecretMetadataRepository,
-  SettingsRepository,
-  TailnetRepository,
-  SnippetRepository,
-  SavedWorkspaceRepository,
-  SyncOutboxRepository,
-} from "./database";
+import type { VaultLogs, VaultSet } from "@shared";
+import type { ActivityLogRepository } from "./activity-log-repository";
 import { LocalFileService } from "./file-service";
 import type { HostsOverrideManager } from "./hosts-override-manager";
 import type { OpenSshImportService } from "./openssh-import-service";
 import { PortForwardLifecycleLogger } from "./port-forward-lifecycle-logger";
 import type { SecretStore } from "./secret-store";
-import type { PersonalHistoryService } from "./personal-history-service";
 import type { SessionReplayService } from "./session-replay-service";
 import type { SessionShareService } from "./session-share-service";
+import type { SettingsRepository } from "./settings-repository";
 import type { SyncService } from "./sync-service";
 import type { TeamService } from "./team-service";
-import type { TeamSyncService } from "./team-sync-service";
 import type { TermiusImportService } from "./termius-import-service";
 import type { UpdateService } from "./update-service";
-import {
-  createVaultCatalog,
-  pickVaultRepositories,
-  type TeamVaultSource,
-} from "./vault-catalog";
 import type { WarpgateService } from "./warpgate-service";
 import type { XshellImportService } from "./xshell-import-service";
 import type { AwsConnectionProgressEmitter, MainIpcContext } from "./ipc/context";
@@ -51,22 +32,10 @@ import { AiService } from "./ai-service";
 import { buildAiToolHelpers } from "./ai/host-exec-helpers";
 
 export interface RegisterIpcDependencies {
-  hosts: HostRepository;
-  groups: GroupRepository;
+  vaults: VaultSet;
+  logs: VaultLogs;
   settings: SettingsRepository;
-  tailnets: TailnetRepository;
-  portForwards: PortForwardRepository;
-  dnsOverrides: DnsOverrideRepository;
-  snippets: SnippetRepository;
-  savedWorkspaces: SavedWorkspaceRepository;
-  knownHosts: KnownHostRepository;
   activityLogs: ActivityLogRepository;
-  secretMetadata: SecretMetadataRepository;
-  syncOutbox: SyncOutboxRepository;
-  awsProfiles: AwsProfileRepository;
-  /** 이 기기의 팀 볼트들. 없으면 개인 볼트만 본다(시험). */
-  teamVaults?: TeamVaultSource;
-  teamSync: TeamSyncService;
   teams: TeamService;
   secretStore: SecretStore;
   awsService: AwsService;
@@ -82,26 +51,16 @@ export interface RegisterIpcDependencies {
   xshellImportService: XshellImportService;
   sessionShareService: SessionShareService;
   sessionReplayService: SessionReplayService;
-  /** 다른 기기의 개인 기록. 시험에서는 없을 수 있다. */
-  personalHistory?: PersonalHistoryService;
 }
 
 export function createMainIpcContext(
   deps: RegisterIpcDependencies,
 ): MainIpcContext {
   const {
-    hosts,
-    groups,
+    vaults,
+    logs,
     settings,
-    dnsOverrides,
-    snippets,
-    savedWorkspaces,
-    knownHosts,
     activityLogs,
-    secretMetadata,
-    syncOutbox,
-    teamVaults,
-    teamSync,
     secretStore,
     awsService,
     awsSsmTunnelService,
@@ -110,46 +69,23 @@ export function createMainIpcContext(
     hostsOverrideManager,
     updater,
     authService,
-    syncService,
     termiusImportService,
     opensshImportService,
     xshellImportService,
     sessionShareService,
     sessionReplayService,
-    personalHistory,
   } = deps;
-
-  const vaults = createVaultCatalog(
-    pickVaultRepositories(deps, secretStore),
-    teamVaults,
-  );
   const localFiles = new LocalFileService();
   const aiService = new AiService(
     settings,
     secretStore,
-    buildAiToolHelpers({ coreManager, hosts, activityLogs }),
+    buildAiToolHelpers(coreManager),
   );
-  const queueSync = () => {
-    void syncService.pushDirty().catch(() => undefined);
-    // 팀 볼트에 쓴 것(팀 호스트 편집·팀 호스트의 내 즐겨찾기 등)은 그 팀으로 올린다.
-    void teamSync.pushDirty();
-  };
-  /** 저장 앞뒤에 부르는 것 — 먼저 받고, 저장하고, 올린다. */
-  const saving = { queueSync, pullFirst: () => syncService.pullFirst() };
-  const portForwardLifecycleLogger = new PortForwardLifecycleLogger(
-    activityLogs,
-    // 팀 규칙의 이름도 기록에 남게 모든 볼트에서 찾는다.
-    { getById: (id) => vaults.getPortForward(id) },
-    vaults,
-  );
+  const portForwardLifecycleLogger = new PortForwardLifecycleLogger(activityLogs, vaults);
 
   const secretCoordinator = createSecretCoordinator({
-    secretStore,
-    secretMetadata,
-    hosts,
     vaults,
     activityLogs,
-    ...saving,
     inspectCertificate: (certificateText) =>
       coreManager.inspectCertificate(certificateText),
   });
@@ -162,10 +98,8 @@ export function createMainIpcContext(
 
   let emitSftpConnectionProgress: AwsConnectionProgressEmitter = () => undefined;
   const awsSftpCoordinator = createAwsSftpCoordinator({
-    hosts,
     vaults,
     awsService,
-    ...saving,
     emitSftpConnectionProgress: (event) => emitSftpConnectionProgress(event),
     isLocalOnly: () => authService.getState().status === "local-only",
   });
@@ -206,21 +140,16 @@ export function createMainIpcContext(
     emitContainersConnectionProgress:
       coreEventBridge.emitContainersConnectionProgress,
   });
-  const listActivityLogs = () =>
-    personalHistory?.listForDisplay(activityLogs.list()) ?? activityLogs.list();
+  const listActivityLogs = () => logs.withOthers(activityLogs.list());
   const snapshotCoordinator = createSnapshotCoordinator({
     vaults,
-    groups,
     settings,
-    knownHosts,
     listActivityLogs,
-    secretMetadata,
     coreManager,
     localFiles,
     dnsPortForwardCoordinator,
   });
   const sshKeyCoordinator = createSshKeyCoordinator({
-    hosts,
     vaults,
     persistSecret: secretCoordinator.persistSecret,
     loadSecrets: secretCoordinator.loadSecrets,
@@ -236,17 +165,14 @@ export function createMainIpcContext(
     // 시도조차 하지 않는다("responder is not configured"). 실제로 그렇게 깨졌다.
     installAuthorizedKey: (payload, correlationId) =>
       coreManager.installAuthorizedKey(payload, correlationId),
-    queueSync,
   });
 
   return {
     ...deps,
-    vaults,
     resolveJumpHostTarget: hostCoordinator.resolveJumpHostTarget,
     localFiles,
     aiService,
     portForwardLifecycleLogger,
-    ...saving,
     listActivityLogs,
     getInitialBootstrapSnapshot:
       snapshotCoordinator.getInitialBootstrapSnapshot,

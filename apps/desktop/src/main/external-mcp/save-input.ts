@@ -12,10 +12,10 @@ import {
   HOST_AUTH_TYPES,
   MAX_HOST_ENV_VARS,
   MAX_HOST_STARTUP_COMMAND_LENGTH,
+  isTerminalThemeId,
   type HostKind,
   type HostSecretInput,
 } from "@shared";
-import { isTerminalThemeId } from "../state-storage";
 import { Fault } from "./operations";
 
 type Fields = Record<string, unknown>;

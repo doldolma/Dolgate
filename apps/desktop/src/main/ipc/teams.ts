@@ -5,16 +5,18 @@ import type {
   TeamActivityItem,
   TeamActivityQuery,
   TeamAssignableRole,
+  TeamHostCredentials,
   TeamInviteRole,
   TeamReplayStatus,
   VaultCopyRequest,
   VaultIndex,
 } from "@shared";
+import { PERSONAL_VAULT_ID, type VaultKindName } from "@shared";
 import { ipcChannels } from "../../common/ipc-channels";
 import { logMessage } from "../activity-log-message";
 import { getTeamInviteInbox } from "../team-invite-inbox";
-import type { TeamHostCredentials } from "../team-member-prefs";
 import { VaultCopyService } from "../vault-copy-service";
+import { t } from "../i18n";
 import type { MainIpcContext } from "./context";
 import { handleSave } from "./handle-save";
 import { clearRuntimeSecretCache } from "./coordinators/secret-coordinator";
@@ -63,7 +65,7 @@ export function registerTeamsIpcHandlers(ctx: MainIpcContext): void {
   // 브라우저의 링크 페이지가 넘긴 초대 링크(main.ts 의 딥 링크가 넣는다). 한 창만 가져간다.
   ipcMain.handle(ipcChannels.teams.takePendingInviteLink, async () => getTeamInviteInbox().take());
 
-  // 볼트 사이 복사(공유 = 복사). 쓰고 나면 기록을 남기고 개인·팀 동기화를 건다.
+  // 볼트 사이 복사(공유 = 복사). 쓰고 나면 기록을 남긴다.
   const vaultCopies = new VaultCopyService({
     vaults: ctx.vaults,
     onCopied: ({ request, counts }) => {
@@ -72,66 +74,79 @@ export function registerTeamsIpcHandlers(ctx: MainIpcContext): void {
         targetVaultId: request.targetVaultId,
         hosts: counts.hosts,
       });
-      ctx.queueSync();
     },
   });
   ipcMain.handle(ipcChannels.teams.previewCopy, async (_event, request: VaultCopyRequest) =>
     vaultCopies.preview(request),
   );
-  handleSave(ctx, ipcChannels.teams.copy, async (_event, request: VaultCopyRequest) => vaultCopies.copy(request));
+  handleSave(ipcChannels.teams.copy, async (_event, request: VaultCopyRequest) => vaultCopies.copy(request));
 
   // 팀 호스트에 쓰는 내 자격 증명(멤버 개인 칸). 비밀값은 화면으로 돌려주지 않는다.
+  const mineOf = (hostId: string) => {
+    const { mine } = ctx.vaults.scopeOfHost(hostId);
+    if (!mine) {
+      throw new Error(t("teams.myCredentialsTeamOnly"));
+    }
+    return mine;
+  };
   ipcMain.handle(ipcChannels.teams.getMyCredentials, async (_event, hostId: string) =>
-    summarizeMyCredentials(ctx.vaults.getMyHostCredentials(hostId)),
+    summarizeMyCredentials(ctx.vaults.scopeOfHost(hostId).mine?.credentials(hostId) ?? null),
   );
   handleSave(
-    ctx,
     ipcChannels.teams.setMyCredentials,
     async (_event, hostId: string, credentials: MyHostCredentialsInput) => {
-      ctx.vaults.setMyHostCredentials(
-        hostId,
-        mergeMyHostCredentials(ctx.vaults.getMyHostCredentials(hostId), credentials),
-      );
+      const mine = mineOf(hostId);
+      mine.setCredentials(hostId, mergeMyHostCredentials(mine.credentials(hostId), credentials));
       // 이 실행 동안 붙은 값(재연결용 캐시)은 버린다 — 바꾼 내 것이 이기고, 남는 것이 없으면 다시 묻는다.
       clearRuntimeSecretCache(hostId);
       ctx.activityLogs.append("info", "audit", logMessage("teams.myCredentialsSaved"), { hostId });
-      ctx.queueSync();
-      return summarizeMyCredentials(ctx.vaults.getMyHostCredentials(hostId));
+      return summarizeMyCredentials(mine.credentials(hostId));
     },
   );
-  handleSave(ctx, ipcChannels.teams.clearMyCredentials, async (_event, hostId: string) => {
-    ctx.vaults.setMyHostCredentials(hostId, null);
+  handleSave(ipcChannels.teams.clearMyCredentials, async (_event, hostId: string) => {
+    mineOf(hostId).setCredentials(hostId, null);
     // 지웠는데 이 실행 동안 붙은 값으로 계속 붙으면 지운 것이 아니다 — 다음 접속은 다시 묻는다.
     clearRuntimeSecretCache(hostId);
     ctx.activityLogs.append("info", "audit", logMessage("teams.myCredentialsCleared"), { hostId });
-    ctx.queueSync();
   });
   ipcMain.handle(
     ipcChannels.teams.listActivity,
-    async (_event, teamId: string, query?: TeamActivityQuery): Promise<TeamActivityItem[]> =>
-      ctx.teamHistory ? ctx.teamHistory.listActivity(teamId, query ?? {}) : [],
+    async (_event, teamId: string, query?: TeamActivityQuery): Promise<TeamActivityItem[]> => ctx.syncService.readLog(teamId, query),
   );
   ipcMain.handle(
     ipcChannels.teams.getReplayStatuses,
-    async (_event, teamId: string, recordingIds: unknown): Promise<TeamReplayStatus[]> =>
-      ctx.teamHistory && Array.isArray(recordingIds)
-        ? ctx.teamHistory.getReplayStatuses(
-            teamId,
-            recordingIds.filter((id): id is string => typeof id === "string"),
-          )
-        : [],
+    async (_event, teamId: string, recordingIds: string[]): Promise<TeamReplayStatus[]> => ctx.syncService.replayStatuses(teamId, recordingIds),
   );
 }
 
 /**
- * 화면이 레코드의 볼트를 찾는 표. 팀 이름·역할·상태는 팀 목록에서, 그룹과 레코드의 임자는 카탈로그에서 온다 —
- * 둘 다 이 기기의 상태 파일을 읽으므로 같은 팀들을 본다.
+ * 화면이 레코드의 볼트를 찾는 표 — 팀마다 그룹과, 팀이 가진 레코드. id 가 겹치면 목록과 같은 규칙으로 앞 볼트가 가진다. 그래서 목록에
+ * 나온 레코드와 표가 늘 맞는다.
  */
-function buildVaultIndex(ctx: Pick<MainIpcContext, "teams" | "vaults">): VaultIndex {
-  const { groupsByTeamId, ...index } = ctx.vaults.describeTeamVaults();
+function buildVaultIndex({ teams, vaults }: Pick<MainIpcContext, "teams" | "vaults">): VaultIndex {
+  const teamOf = (kind: VaultKindName): Record<string, string> => {
+    const owners = new Map<string, string>();
+    for (const { id: vaultId, vault } of vaults.listScopes()) {
+      for (const record of vault.list(kind)) {
+        const id = String(record.id);
+        owners.set(id, owners.get(id) ?? vaultId);
+      }
+    }
+    return Object.fromEntries([...owners].filter(([, vaultId]) => vaultId !== PERSONAL_VAULT_ID));
+  };
+  const teamIdByHostId = teamOf("hosts");
+  const myUsernames = Object.entries(teamIdByHostId).flatMap(([hostId, teamId]) => {
+    const username = vaults.getScope(teamId)?.mine?.credentials(hostId)?.username?.trim();
+    return username ? [[hostId, username]] : [];
+  });
   return {
-    teams: ctx.teams.list().map((team) => ({ ...team, groups: groupsByTeamId[team.id] ?? [] })),
-    ...index,
+    teams: teams.list().map((team) => ({ ...team, groups: vaults.getScope(team.id)?.groups.list() ?? [] })),
+    teamIdByHostId,
+    teamIdByWorkspaceId: teamOf("workspaces"),
+    teamIdByPortForwardId: teamOf("portForwards"),
+    teamIdByDnsOverrideId: teamOf("dnsOverrides"),
+    teamIdBySnippetId: teamOf("snippets"),
+    myUsernameByHostId: Object.fromEntries(myUsernames) as Record<string, string>,
   };
 }
 

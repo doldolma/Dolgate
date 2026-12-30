@@ -1,5 +1,4 @@
-import type { HostDraft, HostRecord } from "@shared";
-import type { VaultCatalog, VaultScope } from "./vault-catalog";
+import type { HostDraft, HostRecord, VaultScope, VaultSet } from "@shared";
 
 /** 호스트가 가리키는 다른 레코드의 종류. */
 export type VaultReferenceKind = "jumpHost" | "tunnelHost" | "tailnet" | "awsProfile" | "snippet" | "secret";
@@ -57,13 +56,13 @@ function isHostReference(reference: VaultReference): boolean {
 function holds(scope: VaultScope, reference: RecordReference): boolean {
   switch (reference.kind) {
     case "tailnet":
-      return scope.tailnets.list().some((record) => record.id === reference.id);
+      return Boolean(scope.tailnets.getById(reference.id));
     case "awsProfile":
-      return Boolean(scope.awsProfiles.getMetadataById(reference.id));
+      return Boolean(scope.awsProfiles.getById(reference.id));
     case "snippet":
       return Boolean(scope.snippets.getById(reference.id));
     case "secret":
-      return Boolean(scope.secretMetadata.getBySecretRef(reference.id));
+      return Boolean(scope.credentials.getById(reference.id));
   }
 }
 
@@ -78,7 +77,7 @@ function holds(scope: VaultScope, reference: RecordReference): boolean {
  * 팀이 없으면 넘을 볼트가 없다.
  */
 export function findCrossVaultReference(
-  vaults: Pick<VaultCatalog, "listScopes" | "getHost" | "scopeOfHost">,
+  vaults: VaultSet,
   scope: VaultScope,
   host: HostDraft,
   current: HostRecord | null = null,
@@ -95,7 +94,7 @@ export function findCrossVaultReference(
       continue;
     }
     if (isHostReference(reference)) {
-      // 호스트는 볼트 카탈로그로 찾는다 — 어느 볼트에 든 것인지도 카탈로그가 안다.
+      // 호스트는 어느 볼트에 든 것인지까지 본다.
       if (vaults.getHost(reference.id) && vaults.scopeOfHost(reference.id).id !== scope.id) {
         return reference;
       }

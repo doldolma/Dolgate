@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipcChannels } from "../../common/ipc-channels";
 import { registerSerialIpcHandlers } from "./serial";
-import { withVaults } from "../vault-catalog.test-support";
+import { createTestVaults } from "../vaults.test-support";
 
 const electronSpies = vi.hoisted(() => ({
   ipcMainHandle: vi.fn(),
@@ -27,33 +27,30 @@ describe("registerSerialIpcHandlers", () => {
     const connectSerialSession = vi.fn().mockResolvedValue({ sessionId: "serial-session-1" });
     const noteSessionConfigured = vi.fn();
 
-    registerSerialIpcHandlers(withVaults({
-      hosts: {
-        getById: vi.fn().mockReturnValue({
-          id: "serial-1",
-          kind: "serial",
-          label: "Console",
-          transport: "local",
-          devicePath: "/dev/tty.usbserial-0001",
-          host: null,
-          port: null,
-          baudRate: 115200,
-          dataBits: 8,
-          parity: "none",
-          stopBits: 1,
-          flowControl: "none",
-          transmitLineEnding: "none",
-          localEcho: false,
-          localLineEditing: false,
-        }),
-      },
+    const vaults = createTestVaults();
+    vaults.personal.hosts.create("serial-1", {
+      kind: "serial",
+      label: "Console",
+      transport: "local",
+      devicePath: "/dev/tty.usbserial-0001",
+      baudRate: 115200,
+      dataBits: 8,
+      parity: "none",
+      stopBits: 1,
+      flowControl: "none",
+      transmitLineEnding: "none",
+      localEcho: false,
+      localLineEditing: false,
+    });
+    registerSerialIpcHandlers({
+      vaults,
       coreManager: {
         connectSerialSession,
       },
       sessionReplayService: {
         noteSessionConfigured,
       },
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.serial.connect);
     expect(handler).toBeTypeOf("function");
@@ -100,11 +97,11 @@ describe("registerSerialIpcHandlers", () => {
       },
     ]);
 
-    registerSerialIpcHandlers(withVaults({
+    registerSerialIpcHandlers({
       coreManager: {
         listSerialPorts,
       },
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.serial.listPorts);
     expect(handler).toBeTypeOf("function");
@@ -132,11 +129,11 @@ describe("registerSerialIpcHandlers", () => {
 
     const controlSerialSession = vi.fn().mockResolvedValue(undefined);
 
-    registerSerialIpcHandlers(withVaults({
+    registerSerialIpcHandlers({
       coreManager: {
         controlSerialSession,
       },
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.serial.control);
     expect(handler).toBeTypeOf("function");

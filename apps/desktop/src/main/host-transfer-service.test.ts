@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import type {
-  AwsProfileMetadataRecord,
   HostRecord,
   ManagedAwsProfilePayload,
   SavedWorkspaceRecord,
@@ -13,10 +12,7 @@ import {
   mergeHostBundles,
   parseDolgateBundle,
 } from "./host-transfer-service";
-import type { DesktopStateFile } from "./state-storage";
-
-// auth key 는 OS 암호화 저장소에 들어간다. 테스트에는 그것이 없으므로 평문 폴백을 연다.
-process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
+import type { VaultListing } from "./vault-listing";
 
 const timestamp = "2026-07-22T00:00:00.000Z";
 
@@ -97,45 +93,18 @@ function vncHost(id: string, label: string): HostRecord {
   } as unknown as HostRecord;
 }
 
-function stateWithHosts(hosts: HostRecord[]): DesktopStateFile {
+function vaultWithHosts(hosts: HostRecord[]): VaultListing {
   return {
-    data: {
-      groups: [],
-      hosts,
-      knownHosts: [],
-      portForwards: [],
-      dnsOverrides: [],
-      secretMetadata: [],
-      awsProfiles: [],
-      snippets: [],
-      savedWorkspaces: [],
-      tailnets: [],
-      syncOutbox: [],
-    },
-    secure: {
-      refreshToken: null,
-      appSecretsByAccount: {},
-      managedSecretsByRef: {},
-      managedAwsProfilesById: {},
-      tailnetAuthKeysById: {},
-    },
-  } as unknown as DesktopStateFile;
-}
-
-function addAwsProfile(
-  state: DesktopStateFile,
-  payload: ManagedAwsProfilePayload,
-): void {
-  const metadata: AwsProfileMetadataRecord = {
-    id: payload.id,
-    name: payload.name,
-    kind: payload.kind,
-    updatedAt: payload.updatedAt,
-  };
-  state.data.awsProfiles.push(metadata);
-  state.secure.managedAwsProfilesById[payload.id] = {
-    encrypted: false,
-    value: Buffer.from(JSON.stringify(payload), "utf8").toString("base64"),
+    groups: [],
+    hosts,
+    workspaces: [],
+    secrets: [],
+    knownHosts: [],
+    portForwards: [],
+    dnsOverrides: [],
+    awsProfiles: [],
+    snippets: [],
+    tailnets: [],
   };
 }
 
@@ -165,7 +134,7 @@ describe("buildHostTransferImportPlan", () => {
 
     const plan = buildHostTransferImportPlan(
       bundleWithHosts([sameId, sameNameDifferentId]),
-      stateWithHosts([existing]),
+      vaultWithHosts([existing]),
     );
 
     expect(plan.hosts.map((record) => record.id)).toEqual(["host-imported"]);
@@ -176,85 +145,61 @@ describe("buildHostTransferImportPlan", () => {
 
 describe("buildDolgateHostBundle", () => {
   it("exports an AWS profile only when the host references its exact ID", () => {
-    const previousInsecureOverride =
-      process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-    process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
-    try {
-      const record = awsHost("host-aws", "Production EC2", "current-profile-id");
-      const state = stateWithHosts([record]);
-      addAwsProfile(state, {
-        id: "current-profile-id",
-        name: "legacy-profile",
-        kind: "static",
-        region: "ap-northeast-2",
-        accessKeyId: "AKIAEXAMPLE",
-        secretAccessKey: "secret",
-        updatedAt: timestamp,
-      });
+    const record = awsHost("host-aws", "Production EC2", "current-profile-id");
+    const vault = vaultWithHosts([record]);
+    vault.awsProfiles.push({
+      id: "current-profile-id",
+      name: "legacy-profile",
+      kind: "static",
+      region: "ap-northeast-2",
+      accessKeyId: "AKIAEXAMPLE",
+      secretAccessKey: "secret",
+      updatedAt: timestamp,
+    });
 
-      const bundle = buildDolgateHostBundle(state, [record.id]);
+    const bundle = buildDolgateHostBundle(vault, [record.id]);
 
-      expect(bundle.awsProfiles).toHaveLength(1);
-      expect(bundle.awsProfiles[0]).toMatchObject({
-        id: "current-profile-id",
-        name: "legacy-profile",
-      });
-      expect(bundle.hosts[0]).toMatchObject({
-        id: record.id,
-        awsProfileId: "current-profile-id",
-        awsProfileName: "legacy-profile",
-      });
-    } finally {
-      if (previousInsecureOverride === undefined) {
-        delete process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-      } else {
-        process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS =
-          previousInsecureOverride;
-      }
-    }
+    expect(bundle.awsProfiles).toHaveLength(1);
+    expect(bundle.awsProfiles[0]).toMatchObject({
+      id: "current-profile-id",
+      name: "legacy-profile",
+    });
+    expect(bundle.hosts[0]).toMatchObject({
+      id: record.id,
+      awsProfileId: "current-profile-id",
+      awsProfileName: "legacy-profile",
+    });
   });
 
   it("does not resolve a stale AWS profile ID by a matching display name", () => {
-    const previousInsecureOverride =
-      process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-    process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
-    try {
-      const record = awsHost("host-aws", "Production EC2", "stale-profile-id");
-      const state = stateWithHosts([record]);
-      addAwsProfile(state, {
-        id: "current-profile-id",
-        name: "legacy-profile",
-        kind: "static",
-        region: "ap-northeast-2",
-        accessKeyId: "AKIAEXAMPLE",
-        secretAccessKey: "secret",
-        updatedAt: timestamp,
-      });
+    const record = awsHost("host-aws", "Production EC2", "stale-profile-id");
+    const vault = vaultWithHosts([record]);
+    vault.awsProfiles.push({
+      id: "current-profile-id",
+      name: "legacy-profile",
+      kind: "static",
+      region: "ap-northeast-2",
+      accessKeyId: "AKIAEXAMPLE",
+      secretAccessKey: "secret",
+      updatedAt: timestamp,
+    });
 
-      const bundle = buildDolgateHostBundle(state, [record.id]);
+    const bundle = buildDolgateHostBundle(vault, [record.id]);
 
-      expect(bundle.awsProfiles).toEqual([]);
-      expect(bundle.hosts[0]).toMatchObject({
-        id: record.id,
-        awsProfileId: null,
-        awsProfileName: "",
-      });
-    } finally {
-      if (previousInsecureOverride === undefined) {
-        delete process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-      } else {
-        process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS =
-          previousInsecureOverride;
-      }
-    }
+    expect(bundle.awsProfiles).toEqual([]);
+    expect(bundle.hosts[0]).toMatchObject({
+      id: record.id,
+      awsProfileId: null,
+      awsProfileName: "",
+    });
   });
 
   // 비밀번호·키를 빼고 팀에 공유한 정적 프로필은 키가 둘 다 비어 있다. 복사·내보내기·가져오기가 그것에
   // 막히면 안 된다 — 키 하나만 빈 것은 여전히 깨진 파일이다.
   it("carries a static profile whose keys were left out, but not one missing only one key", () => {
     const record = awsHost("host-aws", "Production EC2", "keyless");
-    const state = stateWithHosts([record]);
-    addAwsProfile(state, {
+    const vault = vaultWithHosts([record]);
+    vault.awsProfiles.push({
       id: "keyless",
       name: "team",
       kind: "static",
@@ -264,7 +209,7 @@ describe("buildDolgateHostBundle", () => {
       updatedAt: timestamp,
     });
 
-    const bundle = buildDolgateHostBundle(state, [record.id]);
+    const bundle = buildDolgateHostBundle(vault, [record.id]);
     expect(bundle.awsProfiles).toEqual([expect.objectContaining({ id: "keyless", accessKeyId: "", secretAccessKey: "" })]);
     expect(parseDolgateBundle(JSON.parse(JSON.stringify(bundle))).bundle.awsProfiles).toEqual([
       expect.objectContaining({ id: "keyless", accessKeyId: "", secretAccessKey: "" }),
@@ -277,7 +222,7 @@ describe("buildDolgateHostBundle", () => {
   it("exports an AWS host without a profile reference when the profile is missing", () => {
     const record = awsHost("host-aws", "Production EC2", "missing-profile");
 
-    const bundle = buildDolgateHostBundle(stateWithHosts([record]), [record.id]);
+    const bundle = buildDolgateHostBundle(vaultWithHosts([record]), [record.id]);
 
     expect(bundle.awsProfiles).toEqual([]);
     expect(bundle.hosts).toHaveLength(1);
@@ -287,7 +232,7 @@ describe("buildDolgateHostBundle", () => {
       awsProfileName: "",
     });
 
-    const importPlan = buildHostTransferImportPlan(bundle, stateWithHosts([]));
+    const importPlan = buildHostTransferImportPlan(bundle, vaultWithHosts([]));
     expect(importPlan.hosts[0]).toMatchObject({
       id: record.id,
       awsProfileId: null,
@@ -298,7 +243,7 @@ describe("buildDolgateHostBundle", () => {
   it("exports an AWS host that already has no profile id", () => {
     const record = awsHost("host-aws", "Production EC2", null);
 
-    const bundle = buildDolgateHostBundle(stateWithHosts([record]), [record.id]);
+    const bundle = buildDolgateHostBundle(vaultWithHosts([record]), [record.id]);
 
     expect(bundle.awsProfiles).toEqual([]);
     expect(bundle.hosts[0]).toMatchObject({
@@ -380,8 +325,8 @@ describe("Saved Workspace transfer", () => {
       agentEdit: true,
       history: [{ time: timestamp, at: 0, was: "old", length: 5, email: "me@example.com" }],
     };
-    const state = stateWithHosts([{ ...host("host-app", "App"), groupName: "Prod", notes }]);
-    state.data.groups.push({
+    const vault = vaultWithHosts([{ ...host("host-app", "App"), groupName: "Prod", notes }]);
+    vault.groups.push({
       id: "group-prod",
       name: "Prod",
       path: "Prod",
@@ -391,17 +336,17 @@ describe("Saved Workspace transfer", () => {
       updatedAt: timestamp,
     });
 
-    const file = JSON.stringify(buildDolgateHostBundle(state, { hostIds: ["host-app"], workspaceIds: [] }));
+    const file = JSON.stringify(buildDolgateHostBundle(vault, { hostIds: ["host-app"], workspaceIds: [] }));
     expect(file).not.toContain("me@example.com");
-    const plan = buildHostTransferImportPlan(parseDolgateBundle(JSON.parse(file)).bundle, stateWithHosts([]));
+    const plan = buildHostTransferImportPlan(parseDolgateBundle(JSON.parse(file)).bundle, vaultWithHosts([]));
     expect(plan.hosts[0].notes).toEqual({ text: notes.text });
     expect(plan.groups[0].notes).toEqual({ text: notes.text });
   });
 
   it("exports a selected Workspace, its existing Host dependencies, and group ancestry", () => {
-    const state = stateWithHosts([host("host-app", "App")]);
-    state.data.savedWorkspaces.push(workspace("workspace-1"));
-    state.data.groups.push(
+    const vault = vaultWithHosts([host("host-app", "App")]);
+    vault.workspaces.push(workspace("workspace-1"));
+    vault.groups.push(
       {
         id: "group-layouts",
         name: "Layouts",
@@ -420,7 +365,7 @@ describe("Saved Workspace transfer", () => {
       },
     );
 
-    const bundle = buildDolgateHostBundle(state, {
+    const bundle = buildDolgateHostBundle(vault, {
       hostIds: [],
       workspaceIds: ["workspace-1"],
     });
@@ -440,7 +385,7 @@ describe("Saved Workspace transfer", () => {
     const parsedWorkspace = parsed.workspaces?.[0];
     expect(JSON.stringify(parsedWorkspace?.root)).toContain("host-missing");
 
-    const plan = buildHostTransferImportPlan(parsed, stateWithHosts([]));
+    const plan = buildHostTransferImportPlan(parsed, vaultWithHosts([]));
     expect(plan.hosts.map((record) => record.id)).toEqual(["host-app"]);
     expect(plan.workspaces.map((record) => record.id)).toEqual([
       "workspace-1",
@@ -450,8 +395,8 @@ describe("Saved Workspace transfer", () => {
 
   it("skips an existing Workspace UUID and accepts legacy Host-only bundles", () => {
     const existing = workspace("workspace-1");
-    const target = stateWithHosts([]);
-    target.data.savedWorkspaces.push(existing);
+    const target = vaultWithHosts([]);
+    target.workspaces.push(existing);
     const bundle: DolgateHostBundleV1 = {
       ...bundleWithHosts([]),
       rootWorkspaceIds: [existing.id],
@@ -485,17 +430,10 @@ describe("tailnet transfer", () => {
     updatedAt: timestamp,
   };
 
-  function stateWithTailnet(hosts: HostRecord[], authKey?: string): DesktopStateFile {
-    const state = stateWithHosts(hosts);
-    const { authKey: _drop, ...record } = tailnet;
-    state.data.tailnets.push({ ...record, hasAuthKey: Boolean(authKey) });
-    if (authKey) {
-      state.secure.tailnetAuthKeysById[tailnet.id] = {
-        encrypted: false,
-        value: Buffer.from(authKey, "utf8").toString("base64"),
-      };
-    }
-    return state;
+  function stateWithTailnet(hosts: HostRecord[], authKey?: string): VaultListing {
+    const vault = vaultWithHosts(hosts);
+    vault.tailnets.push({ ...tailnet, hasAuthKey: Boolean(authKey), ...(authKey ? { authKey } : {}) });
+    return vault;
   }
 
   function tailnetHost(): HostRecord {
@@ -540,7 +478,7 @@ describe("tailnet transfer", () => {
     const bundle = buildDolgateHostBundle(stateWithTailnet([record], "tskey-abc"), [
       record.id,
     ]);
-    const plan = buildHostTransferImportPlan(bundle, stateWithHosts([]));
+    const plan = buildHostTransferImportPlan(bundle, vaultWithHosts([]));
     expect(plan.tailnets).toHaveLength(1);
     expect(plan.tailnets[0].authKey).toBe("tskey-abc");
     expect(plan.warnings).toHaveLength(0);
@@ -565,7 +503,7 @@ describe("tailnet transfer", () => {
       record.id,
     ]);
     const legacy = { ...bundle, tailnets: [] };
-    const plan = buildHostTransferImportPlan(legacy, stateWithHosts([]));
+    const plan = buildHostTransferImportPlan(legacy, vaultWithHosts([]));
     expect(plan.hosts).toHaveLength(1);
     // tailnetId 를 비우지 않는다 — 비우면 그 호스트는 tailnet 밖으로 조용히 붙는다.
     expect((plan.hosts[0] as { tailnetId?: string | null }).tailnetId).toBe("tn-1");
@@ -585,98 +523,72 @@ describe("rdp transfer", () => {
     updatedAt: timestamp,
   };
 
-  function stateWithRdpHost(): DesktopStateFile {
+  function stateWithRdpHost(): VaultListing {
     const record = rdpHost("host-rdp", "Work PC");
-    const state = stateWithHosts([record]);
-    const { hasAuthKey: _drop, ...tailnetRecord } = rdpTailnet;
-    state.data.tailnets.push({ ...tailnetRecord, hasAuthKey: false });
-    state.secure.managedSecretsByRef["secret:rdp-cred"] = {
-      encrypted: false,
-      value: Buffer.from(
-        JSON.stringify({
-          secretRef: "secret:rdp-cred",
-          label: "Work PC",
-          updatedAt: timestamp,
-          kind: "rdp",
-          username: "admin",
-          domain: "WORKGROUP",
-          password: "hunter2",
-        }),
-        "utf8",
-      ).toString("base64"),
-    };
-    return state;
+    const vault = vaultWithHosts([record]);
+    vault.tailnets.push(rdpTailnet);
+    vault.secrets.push({
+      secretRef: "secret:rdp-cred",
+      label: "Work PC",
+      updatedAt: timestamp,
+      kind: "rdp",
+      username: "admin",
+      domain: "WORKGROUP",
+      password: "hunter2",
+    });
+    return vault;
   }
 
   // VNC 도 자격증명·tailnet 을 참조로 갖는다. 참조를 세는 조건에서 빠지면 **자격증명이 조용히
   // 빠진 파일**이 만들어진다(아무도 안 쓰는 자격증명으로 걸러진다) — 받는 쪽은 비밀번호 없는
   // 호스트를 얻는다.
   it("round-trips a VNC host with its credential and tailnet", () => {
-    const previousInsecureOverride =
-      process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-    process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
-    try {
-      const state = stateWithHosts([vncHost("host-vnc", "Lab Screen")]);
-      const { hasAuthKey: _drop, ...tailnetRecord } = rdpTailnet;
-      state.data.tailnets.push({ ...tailnetRecord, hasAuthKey: false });
-      state.secure.managedSecretsByRef["secret:vnc-cred"] = {
-        encrypted: false,
-        value: Buffer.from(
-          JSON.stringify({
-            secretRef: "secret:vnc-cred",
-            label: "Lab Screen",
-            updatedAt: timestamp,
-            kind: "vnc",
-            username: "operator",
-            password: "여덟자넘는긴비밀번호",
-          }),
-          "utf8",
-        ).toString("base64"),
-      };
+    const vault = vaultWithHosts([vncHost("host-vnc", "Lab Screen")]);
+    vault.tailnets.push(rdpTailnet);
+    vault.secrets.push({
+      secretRef: "secret:vnc-cred",
+      label: "Lab Screen",
+      updatedAt: timestamp,
+      kind: "vnc",
+      username: "operator",
+      password: "여덟자넘는긴비밀번호",
+    });
 
-      const bundle = buildDolgateHostBundle(state, ["host-vnc"]);
-      expect(bundle.hosts).toHaveLength(1);
-      expect(bundle.hosts[0].kind).toBe("vnc");
-      expect(bundle.secrets.map((record) => record.secretRef)).toEqual([
-        "secret:vnc-cred",
-      ]);
-      expect(bundle.tailnets.map((record) => record.id)).toEqual(["tailnet-1"]);
+    const bundle = buildDolgateHostBundle(vault, ["host-vnc"]);
+    expect(bundle.hosts).toHaveLength(1);
+    expect(bundle.hosts[0].kind).toBe("vnc");
+    expect(bundle.secrets.map((record) => record.secretRef)).toEqual([
+      "secret:vnc-cred",
+    ]);
+    expect(bundle.tailnets.map((record) => record.id)).toEqual(["tailnet-1"]);
 
-      const parsed = parseDolgateBundle(JSON.parse(JSON.stringify(bundle))).bundle;
-      const host = parsed.hosts[0] as unknown as {
-        kind: string;
-        imageQuality?: string | null;
-        viewOnly?: boolean | null;
-      };
-      expect(host.kind).toBe("vnc");
-      // 화질·보기전용도 살아남아야 한다 — 정규화 화이트리스트가 VNC 필드를 알아야 한다.
-      expect(host.imageQuality).toBe("balanced");
-      expect(host.viewOnly).toBe(true);
+    const parsed = parseDolgateBundle(JSON.parse(JSON.stringify(bundle))).bundle;
+    const host = parsed.hosts[0] as unknown as {
+      kind: string;
+      imageQuality?: string | null;
+      viewOnly?: boolean | null;
+    };
+    expect(host.kind).toBe("vnc");
+    // 화질·보기전용도 살아남아야 한다 — 정규화 화이트리스트가 VNC 필드를 알아야 한다.
+    expect(host.imageQuality).toBe("balanced");
+    expect(host.viewOnly).toBe(true);
 
-      const secret = parsed.secrets[0] as unknown as {
-        username?: string;
-        password?: string;
-      };
-      expect(secret.username).toBe("operator");
-      // 8자 넘는 비밀번호가 잘리지 않아야 한다(VeNCrypt Plain·ARD 로 쓰인다).
-      expect(secret.password).toBe("여덟자넘는긴비밀번호");
+    const secret = parsed.secrets[0] as unknown as {
+      username?: string;
+      password?: string;
+    };
+    expect(secret.username).toBe("operator");
+    // 8자 넘는 비밀번호가 잘리지 않아야 한다(VeNCrypt Plain·ARD 로 쓰인다).
+    expect(secret.password).toBe("여덟자넘는긴비밀번호");
 
-      const plan = buildHostTransferImportPlan(parsed, stateWithHosts([]));
-      expect(plan.hosts.map((record) => record.id)).toEqual(["host-vnc"]);
-      expect(plan.secretMetadata[0]).toMatchObject({
-        secretRef: "secret:vnc-cred",
-        kind: "vnc",
-        username: "operator",
-        hasPassword: true,
-      });
-    } finally {
-      if (previousInsecureOverride === undefined) {
-        delete process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-      } else {
-        process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS =
-          previousInsecureOverride;
-      }
-    }
+    const plan = buildHostTransferImportPlan(parsed, vaultWithHosts([]));
+    expect(plan.hosts.map((record) => record.id)).toEqual(["host-vnc"]);
+    expect(plan.secrets[0]).toMatchObject({
+      secretRef: "secret:vnc-cred",
+      kind: "vnc",
+      username: "operator",
+      password: "여덟자넘는긴비밀번호",
+    });
   });
 
   // VNC 는 SSH 호스트를 골라 터널로 거친다(QEMU·libvirt 콘솔은 5900 을 localhost 에만 바인딩하는
@@ -689,10 +601,10 @@ describe("rdp transfer", () => {
       tailnetId: null,
       sshTunnelHostId: "host-gate",
     } as unknown as HostRecord;
-    const state = stateWithHosts([tunneled, host("host-gate", "Gate")]);
+    const vault = vaultWithHosts([tunneled, host("host-gate", "Gate")]);
 
     // VNC 호스트만 골랐다.
-    const bundle = buildDolgateHostBundle(state, ["host-vnc"]);
+    const bundle = buildDolgateHostBundle(vault, ["host-vnc"]);
 
     expect(bundle.hosts.map((record) => record.id).sort()).toEqual([
       "host-gate",
@@ -712,57 +624,44 @@ describe("rdp transfer", () => {
       sshTunnelHostId: "host-deleted",
     } as unknown as HostRecord;
 
-    const bundle = buildDolgateHostBundle(stateWithHosts([dangling]), ["host-vnc"]);
+    const bundle = buildDolgateHostBundle(vaultWithHosts([dangling]), ["host-vnc"]);
 
     expect(bundle.hosts.map((record) => record.id)).toEqual(["host-vnc"]);
   });
 
   it("round-trips an RDP host with its credential and tailnet", () => {
-    const previousInsecureOverride =
-      process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-    process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
-    try {
-      const bundle = buildDolgateHostBundle(stateWithRdpHost(), ["host-rdp"]);
+    const bundle = buildDolgateHostBundle(stateWithRdpHost(), ["host-rdp"]);
 
-      expect(bundle.hosts).toHaveLength(1);
-      expect(bundle.hosts[0].kind).toBe("rdp");
-      expect(bundle.secrets.map((record) => record.secretRef)).toEqual([
-        "secret:rdp-cred",
-      ]);
-      expect(bundle.tailnets.map((record) => record.id)).toEqual(["tailnet-1"]);
+    expect(bundle.hosts).toHaveLength(1);
+    expect(bundle.hosts[0].kind).toBe("rdp");
+    expect(bundle.secrets.map((record) => record.secretRef)).toEqual([
+      "secret:rdp-cred",
+    ]);
+    expect(bundle.tailnets.map((record) => record.id)).toEqual(["tailnet-1"]);
 
-      // 파일을 거쳐 돌아와도(직렬화→파싱) RDP 호스트와 자격증명 필드가 살아남아야 한다.
-      const parsed = parseDolgateBundle(JSON.parse(JSON.stringify(bundle))).bundle;
-      expect(parsed.hosts[0].kind).toBe("rdp");
-      const secret = parsed.secrets[0] as unknown as {
-        username?: string;
-        domain?: string;
-        password?: string;
-      };
-      expect(secret.username).toBe("admin");
-      expect(secret.domain).toBe("WORKGROUP");
-      expect(secret.password).toBe("hunter2");
+    // 파일을 거쳐 돌아와도(직렬화→파싱) RDP 호스트와 자격증명 필드가 살아남아야 한다.
+    const parsed = parseDolgateBundle(JSON.parse(JSON.stringify(bundle))).bundle;
+    expect(parsed.hosts[0].kind).toBe("rdp");
+    const secret = parsed.secrets[0] as unknown as {
+      username?: string;
+      domain?: string;
+      password?: string;
+    };
+    expect(secret.username).toBe("admin");
+    expect(secret.domain).toBe("WORKGROUP");
+    expect(secret.password).toBe("hunter2");
 
-      const plan = buildHostTransferImportPlan(parsed, stateWithHosts([]));
-      expect(plan.hosts.map((record) => record.id)).toEqual(["host-rdp"]);
-      // 메타데이터 투영이 kind/계정을 빠뜨리면 가져온 자격증명이 RDP 폼 목록에 안 나온다
-      // (kind 없는 메타데이터는 SSH 로 간주된다).
-      expect(plan.secretMetadata).toHaveLength(1);
-      expect(plan.secretMetadata[0]).toMatchObject({
-        secretRef: "secret:rdp-cred",
-        kind: "rdp",
-        username: "admin",
-        domain: "WORKGROUP",
-        hasPassword: true,
-      });
-    } finally {
-      if (previousInsecureOverride === undefined) {
-        delete process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-      } else {
-        process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS =
-          previousInsecureOverride;
-      }
-    }
+    const plan = buildHostTransferImportPlan(parsed, vaultWithHosts([]));
+    expect(plan.hosts.map((record) => record.id)).toEqual(["host-rdp"]);
+    // kind/계정을 빠뜨리면 가져온 자격증명이 RDP 폼 목록에 안 나온다(kind 가 없으면 SSH 로 본다).
+    expect(plan.secrets).toHaveLength(1);
+    expect(plan.secrets[0]).toMatchObject({
+      secretRef: "secret:rdp-cred",
+      kind: "rdp",
+      username: "admin",
+      domain: "WORKGROUP",
+      password: "hunter2",
+    });
   });
 
   it("rejects a bundle whose RDP host lost its credential", () => {
@@ -840,7 +739,7 @@ describe("parseDolgateBundle unknown host kinds", () => {
     expect(parsed.warnings).toHaveLength(2);
 
     // 살아남은 번들은 그대로 가져올 수 있어야 한다.
-    const plan = buildHostTransferImportPlan(parsed.bundle, stateWithHosts([]));
+    const plan = buildHostTransferImportPlan(parsed.bundle, vaultWithHosts([]));
     expect(plan.hosts.map((record) => record.id)).toEqual(["host-ssh"]);
   });
 
@@ -862,33 +761,21 @@ describe("parseDolgateBundle unknown host kinds", () => {
   });
 
   it("keeps a secret an unknown-kind host shares with a surviving host", () => {
-    const previousInsecureOverride =
-      process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-    process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
-    try {
-      const sharing = {
-        ...unknownKindHost("host-future"),
-        secretRef: "secret:rdp-cred",
-      } as unknown as HostRecord;
-      const bundle = {
-        ...bundleWithHosts([rdpHost("host-rdp", "Work PC"), sharing]),
-        secrets: [{ secretRef: "secret:rdp-cred", label: "Shared cred", updatedAt: timestamp }],
-      };
+    const sharing = {
+      ...unknownKindHost("host-future"),
+      secretRef: "secret:rdp-cred",
+    } as unknown as HostRecord;
+    const bundle = {
+      ...bundleWithHosts([rdpHost("host-rdp", "Work PC"), sharing]),
+      secrets: [{ secretRef: "secret:rdp-cred", label: "Shared cred", updatedAt: timestamp }],
+    };
 
-      const parsed = parseDolgateBundle(bundle);
+    const parsed = parseDolgateBundle(bundle);
 
-      expect(parsed.bundle.hosts.map((record) => record.id)).toEqual(["host-rdp"]);
-      expect(parsed.bundle.secrets.map((record) => record.secretRef)).toEqual([
-        "secret:rdp-cred",
-      ]);
-    } finally {
-      if (previousInsecureOverride === undefined) {
-        delete process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS;
-      } else {
-        process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS =
-          previousInsecureOverride;
-      }
-    }
+    expect(parsed.bundle.hosts.map((record) => record.id)).toEqual(["host-rdp"]);
+    expect(parsed.bundle.secrets.map((record) => record.secretRef)).toEqual([
+      "secret:rdp-cred",
+    ]);
   });
 
   it("still rejects malformed host entries (missing kind is a broken file, not a new one)", () => {

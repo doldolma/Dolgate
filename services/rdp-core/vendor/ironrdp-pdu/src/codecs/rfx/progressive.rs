@@ -397,6 +397,10 @@ pub struct ProgressiveContextPdu {
 /// Bit 0 of context flags: use reduce-extrapolate DWT.
 pub const FLAG_DWT_REDUCE_EXTRAPOLATE: u8 = 0x01;
 
+/// PATCH (Dolgate): `RFX_TILE_DIFFERENCE` (MS-RDPEGFX 2.2.4.2.1.5.3). The 0.12.0 decoder in our
+/// ironrdp-graphics reads it from here, and 0.9.0 does not define it.
+pub const TILE_FLAG_DIFFERENCE: u8 = 0x01;
+
 impl ProgressiveContextPdu {
     const NAME: &'static str = "ProgressiveContext";
     const FIXED_PART_SIZE: usize = 1 /* ctxId */ + 2 /* tileSize */ + 1 /* flags */;

@@ -13,10 +13,12 @@ import type {
   AwsSftpDiagnosticReasonCode,
   HostDraft,
   HostKeyProbeResult,
+  HostRecord,
   HostSecretInput,
   KnownHostProbeInput,
   ResolvedJumpHost,
   SshCertificateInfo,
+  VaultSet,
 } from "@shared";
 import type { AwsService } from "../../aws-service";
 import type { AuthService } from "../../auth-service";
@@ -27,8 +29,6 @@ import {
 } from "../../aws-ws-proxy";
 import type { AwsSsmTunnelService } from "../../aws-ssm-tunnel-service";
 import type { CoreManager } from "../../core-manager";
-import type { HostRepository } from "../../database";
-import type { VaultCatalog } from "../../vault-catalog";
 import type { AwsSftpCoordinator } from "./aws-sftp-coordinator";
 import {
   isTransientAwsSsmSshError,
@@ -53,15 +53,15 @@ export interface HostCoordinator {
   resolveTrustedHostKeys: (host: TrustedHostKeyTarget) => string[];
   requireTrustedHostKeys: (host: TrustedHostKeyTarget) => string[];
   buildKnownSshDuplicateKeys: () => Set<string>;
-  assertSshHost: (host: ReturnType<HostRepository["getById"]>) => void;
+  assertSshHost: (host: HostRecord | null) => void;
   assertSftpCompatibleHost: (
-    host: ReturnType<HostRepository["getById"]>,
+    host: HostRecord | null,
   ) => void;
-  assertAwsEc2Host: (host: ReturnType<HostRepository["getById"]>) => void;
-  assertAwsEcsHost: (host: ReturnType<HostRepository["getById"]>) => void;
+  assertAwsEc2Host: (host: HostRecord | null) => void;
+  assertAwsEcsHost: (host: HostRecord | null) => void;
   describeHostLabel: (host: HostDraft | SftpCompatibleHostRecord | AwsEcsHostRecord) => string;
   describeHostTarget: (
-    host: HostDraft | ReturnType<HostRepository["getById"]>,
+    host: HostDraft | HostRecord | null,
   ) => string | null;
   buildHostKeyProbeResult: (
     emitProgress: AwsConnectionProgressEmitter,
@@ -79,7 +79,7 @@ export interface HostCoordinator {
 }
 
 export function createHostCoordinator(deps: {
-  vaults: VaultCatalog;
+  vaults: VaultSet;
   coreManager: CoreManager;
   awsService: AwsService;
   authService: AuthService;
@@ -115,13 +115,9 @@ export function createHostCoordinator(deps: {
   const resolveTrustedHostKeys = (host: TrustedHostKeyTarget): string[] => {
     // 신뢰는 tailnet 범위 안에서만 유효하다. 이것을 안 넘기면 다른 tailnet(또는 일반
     // 네트워크)의 같은 이름 호스트 키를 신뢰한 것으로 착각한다.
-    const tailnetId = host.tailnetId ?? undefined;
     const { knownHosts } = vaults.scopeOfHost(host.id);
-    const trusted = knownHosts.listByHostPort(host.hostname, host.port, tailnetId);
-    if (trusted.length === 0) {
-      return [];
-    }
-    knownHosts.touch(host.hostname, host.port, undefined, tailnetId);
+    const trusted = knownHosts.listByHostPort(host.hostname, host.port, host.tailnetId);
+    trusted.forEach((record) => knownHosts.touch(record));
     return trusted.map((record) => record.publicKeyBase64);
   };
 
@@ -205,10 +201,7 @@ export function createHostCoordinator(deps: {
     if (!tailnetId) {
       return {};
     }
-    const record = vaults
-      .scopeOfHost(host.id)
-      .tailnets.list()
-      .find((entry) => entry.id === tailnetId);
+    const record = vaults.scopeOfHost(host.id).tailnets.getById(tailnetId);
     if (!record) {
       throw new Error(t("hostIpc.tailnetMissing"));
     }
@@ -216,7 +209,7 @@ export function createHostCoordinator(deps: {
   };
 
   const assertSshHost = (
-    host: ReturnType<HostRepository["getById"]>,
+    host: HostRecord | null,
   ): asserts host is SshHostRecord => {
     if (!host) {
       throw new Error("Host not found");
@@ -227,7 +220,7 @@ export function createHostCoordinator(deps: {
   };
 
   const assertSftpCompatibleHost = (
-    host: ReturnType<HostRepository["getById"]>,
+    host: HostRecord | null,
   ): asserts host is SftpCompatibleHostRecord => {
     if (!host) {
       throw new Error("Host not found");
@@ -244,7 +237,7 @@ export function createHostCoordinator(deps: {
   };
 
   const assertAwsEc2Host = (
-    host: ReturnType<HostRepository["getById"]>,
+    host: HostRecord | null,
   ): asserts host is AwsEc2HostRecord => {
     if (!host) {
       throw new Error("Host not found");
@@ -255,7 +248,7 @@ export function createHostCoordinator(deps: {
   };
 
   const assertAwsEcsHost = (
-    host: ReturnType<HostRepository["getById"]>,
+    host: HostRecord | null,
   ): asserts host is AwsEcsHostRecord => {
     if (!host) {
       throw new Error("Host not found");
@@ -294,7 +287,7 @@ export function createHostCoordinator(deps: {
   };
 
   const describeHostTarget = (
-    host: HostDraft | ReturnType<HostRepository["getById"]>,
+    host: HostDraft | HostRecord | null,
   ): string | null => {
     if (!host) {
       return null;
@@ -473,19 +466,15 @@ export function createHostCoordinator(deps: {
           instanceId: hydratedHost.awsInstanceId,
         });
         const { knownHosts } = vaults.scopeOfHost(hydratedHost.id);
-        const existing = knownHosts.getByHostPortAlgorithm(
-          knownHost,
-          knownHostPort,
-          probed.algorithm,
-        );
+        const existing = knownHosts.find({ host: knownHost, port: knownHostPort, algorithm: probed.algorithm });
         const status = !existing
           ? "untrusted"
           : existing.publicKeyBase64 === probed.publicKeyBase64
             ? "trusted"
             : "mismatch";
 
-        if (status === "trusted") {
-          knownHosts.touch(knownHost, knownHostPort, probed.algorithm);
+        if (existing && status === "trusted") {
+          knownHosts.touch(existing);
         }
         if (endpointId) {
           awsSftpCoordinator.storePreflight(endpointId, hydratedHost);
@@ -582,24 +571,17 @@ export function createHostCoordinator(deps: {
     );
     // 신뢰 조회는 이 호스트가 속한 tailnet 안에서만 해야 한다. 범위를 빼면 다른 tailnet 의
     // 같은 이름 호스트 키를 이 호스트의 것으로 읽는다.
-    const probeTailnetId = isSshHostRecord(host)
-      ? (host.tailnetId ?? undefined)
-      : undefined;
+    const tailnetId = isSshHostRecord(host) ? host.tailnetId : null;
     const { knownHosts } = vaults.scopeOfHost(host.id);
-    const existing = knownHosts.getByHostPortAlgorithm(
-      probeHost,
-      probePort,
-      probed.algorithm,
-      probeTailnetId,
-    );
+    const existing = knownHosts.find({ host: probeHost, port: probePort, algorithm: probed.algorithm, tailnetId });
     const status = !existing
       ? "untrusted"
       : existing.publicKeyBase64 === probed.publicKeyBase64
         ? "trusted"
         : "mismatch";
 
-    if (status === "trusted") {
-      knownHosts.touch(probeHost, probePort, probed.algorithm, probeTailnetId);
+    if (existing && status === "trusted") {
+      knownHosts.touch(existing);
     }
 
     return {

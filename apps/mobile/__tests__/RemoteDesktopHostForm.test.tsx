@@ -10,6 +10,7 @@ import {
 } from "../src/lib/mobile";
 import { HostFormScreen } from "../src/screens/HostFormScreen";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
+import { setAppState } from "../test-support/app-vaults";
 
 // RDP·VNC 호스트는 접속만 되고 주소 하나 못 고쳤다. 필드가 SSH 와 겹치지 않아 화면을 나눴다.
 
@@ -46,12 +47,6 @@ jest.mock("@react-navigation/native", () => ({
   useRoute: () => ({ params: mockRouteParams }),
 }));
 jest.mock("react-native-vector-icons/Ionicons", () => "Ionicons");
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
 jest.mock("../src/lib/screen-layout", () => ({
   useScreenPadding: () => ({
     paddingLeft: 16,
@@ -94,28 +89,23 @@ afterEach(() => {
   });
 });
 
+const { saveRemoteDesktopHost } = useMobileAppStore.getState();
+
 function resetStore(hosts: HostRecord[] = []): void {
-  useMobileAppStore.setState({
+  setAppState({
+    saveRemoteDesktopHost,
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
     secureStateReady: true,
     auth: createUnauthenticatedState(),
     settings: createDefaultMobileSettings(),
-    // RDP·VNC 는 서버가 계정 데이터 수준을 판정할 때만 만들 수 있다. 기본은 그런 서버로 둔다
-    // — 막힌 경우는 아래에서 따로 본다.
-    syncStatus: {
-      ...createDefaultSyncStatus(),
-      dataFloorServerSupport: "supported",
-    },
+    syncStatus: createDefaultSyncStatus(),
     groups: [],
     hosts,
     tailnets: [],
     snippets: [],
     secretsByRef: {},
-    secretMetadata: [],
-    syncOutbox: [],
-    changes: [],
   });
 }
 
@@ -234,6 +224,7 @@ describe("원격 데스크톱 호스트 폼", () => {
         imageQuality: "lossless",
         viewOnly: true,
       }),
+      expect.objectContaining({ id: host.id }),
     );
   });
 
@@ -258,39 +249,8 @@ describe("원격 데스크톱 호스트 폼", () => {
 
     expect(saveMock).toHaveBeenCalledWith(
       expect.objectContaining({ credentialMode: "preserve", credentials: null }),
+      expect.objectContaining({ id: host.id }),
     );
-  });
-
-  it("수준을 판정 못 하는 서버에서는 RDP·VNC 칸이 막힌다", async () => {
-    // 못 막는 서버에서 만들면 같은 계정의 옛 기기가 그 레코드를 받고 조용히 망가진다.
-    mockRouteParams = {};
-    resetStore();
-    useMobileAppStore.setState({
-      syncStatus: {
-        ...useMobileAppStore.getState().syncStatus,
-        dataFloorServerSupport: "unsupported",
-      },
-    });
-
-    let tree: renderer.ReactTestRenderer;
-    await act(async () => {
-      tree = render();
-    });
-
-    const rdp = findPressableByText(tree!.root, "RDP");
-    expect(rdp.props.disabled).toBe(true);
-    // 눌리지 않는 칸은 이유가 안 보이면 고장으로 읽힌다.
-    expect(
-      tree!.root.findAll(
-        node =>
-          typeof node.props?.children === "string" &&
-          node.props.children.includes("서버를 업데이트하면"),
-      ).length,
-    ).toBeGreaterThan(0);
-
-    await act(async () => {
-      tree!.unmount();
-    });
   });
 
   it("종류를 RDP 로 바꿔 새로 만든다", async () => {
@@ -335,6 +295,7 @@ describe("원격 데스크톱 호스트 폼", () => {
           password: "hunter2",
         }),
       }),
+      undefined,
     );
   });
 
@@ -379,6 +340,7 @@ describe("원격 데스크톱 호스트 폼", () => {
     // 기본값인 쪽은 명시값으로 굳히지 않는다(데스크톱이 디스크에 쓰는 정규형과 같다).
     expect(saveMock).toHaveBeenCalledWith(
       expect.objectContaining({ shared: true, imageQuality: "lossless" }),
+      expect.objectContaining({ id: host.id }),
     );
   });
 
@@ -387,7 +349,7 @@ describe("원격 데스크톱 호스트 폼", () => {
   it("RDP 계정을 저장된 자격증명에서 채우고, 계정만 고쳐도 저장한다", async () => {
     const host = rdpHost();
     resetStore([host]);
-    useMobileAppStore.setState({
+    setAppState({
       secretsByRef: {
         "secret-rdp": {
           secretRef: "secret-rdp",
@@ -423,6 +385,7 @@ describe("원격 데스크톱 호스트 폼", () => {
         credentialMode: "replace",
         credentials: expect.objectContaining({ username: "doyoung" }),
       }),
+      expect.objectContaining({ id: host.id }),
     );
   });
 
@@ -457,7 +420,7 @@ describe("원격 데스크톱 호스트 폼", () => {
   it("RDP 고급에서 고친 값이 호스트에 저장된다", async () => {
     const host = rdpHost();
     resetStore([host]);
-    useMobileAppStore.setState({
+    setAppState({
       secretsByRef: {
         "secret-rdp": {
           secretRef: "secret-rdp",
@@ -498,6 +461,7 @@ describe("원격 데스크톱 호스트 폼", () => {
         audioEnabled: true,
         clipboardEnabled: true,
       }),
+      expect.objectContaining({ id: host.id }),
     );
     // 폼에 없는 것은 **보내지 않는다** — 저장부가 생략을 보존으로 읽어, 데스크톱에서 켜 둔
     // 마이크·카메라가 폰에서 저장했다고 꺼지면 안 된다.
@@ -513,7 +477,7 @@ describe("원격 데스크톱 호스트 폼", () => {
     // 데스크톱에서 붙인 태그를 모바일이 보존만 하고 있었다 — 여기서도 고칠 수 있어야 한다.
     const host = rdpHost();
     resetStore([host]);
-    useMobileAppStore.setState({
+    setAppState({
       secretsByRef: {
         "secret-rdp": {
           secretRef: "secret-rdp",
@@ -549,13 +513,14 @@ describe("원격 데스크톱 호스트 폼", () => {
 
     expect(saveMock).toHaveBeenCalledWith(
       expect.objectContaining({ hostId: "rdp-1", tags: ["사무실"] }),
+      expect.objectContaining({ id: host.id }),
     );
   });
 
   it("SSM 경유 호스트는 인스턴스·리전·프로파일을 보여준다", async () => {
     const host = rdpHost();
     resetStore([host]);
-    useMobileAppStore.setState({
+    setAppState({
       awsProfiles: [
         {
           id: "profile-1",
@@ -636,7 +601,7 @@ describe("원격 데스크톱 호스트 폼", () => {
   it("RDP 계정을 비우면 저장을 막고 자격증명을 떼지 않는다", async () => {
     const host = rdpHost();
     resetStore([host]);
-    useMobileAppStore.setState({
+    setAppState({
       secretsByRef: {
         "secret-rdp": {
           secretRef: "secret-rdp",
@@ -730,6 +695,7 @@ describe("원격 데스크톱 호스트 폼", () => {
     });
     expect(saveMock).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "vnc", port: 5900 }),
+      undefined,
     );
   });
 
@@ -778,6 +744,7 @@ describe("원격 데스크톱 호스트 폼", () => {
 
     expect(saveMock).toHaveBeenCalledWith(
       expect.objectContaining({ groupName: "work/aws" }),
+      undefined,
     );
   });
 });

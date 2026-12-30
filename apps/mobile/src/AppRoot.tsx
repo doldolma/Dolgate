@@ -20,7 +20,7 @@ import { StartupVarsPromptModal } from "./components/StartupVarsPromptModal";
 import { AwsSsoWaitingModal } from "./components/AwsSsoWaitingModal";
 import { ServerKeyPromptModal } from "./components/ServerKeyPromptModal";
 import { RdpCertificatePromptModal } from "./components/RdpCertificatePromptModal";
-import { recordAwsSsoCallbackUrl } from "./lib/aws-session";
+import { receiveAwsSsoCallback } from "./lib/aws-sso-login";
 import { RootNavigator } from "./navigation/RootNavigator";
 import { useMobileAppStore } from "./store/useMobileAppStore";
 import { createNavigationTheme, getPalette, resolveAppTheme } from "./theme";
@@ -129,13 +129,13 @@ export function AppRoot(): React.JSX.Element {
     }
 
     const subscription = Linking.addEventListener("url", ({ url }) => {
-      recordAwsSsoCallbackUrl(url);
+      receiveAwsSsoCallback(url);
       void handleAuthCallbackUrl(url);
     });
 
     void Linking.getInitialURL().then((url) => {
       if (url) {
-        recordAwsSsoCallbackUrl(url);
+        receiveAwsSsoCallback(url);
         void handleAuthCallbackUrl(url);
       }
     });

@@ -1,0 +1,577 @@
+{
+  "schemaVersion": 1,
+  "settings": {
+    "theme": "dark",
+    "language": "system",
+    "homeHostViewMode": "grid",
+    "sftpBrowserColumnWidths": {
+      "name": 360,
+      "dateModified": 168,
+      "size": 96,
+      "kind": 96
+    },
+    "sftpConflictPolicy": "ask",
+    "sftpPreserveMtime": true,
+    "sftpPreservePermissions": false,
+    "sessionReplayRetentionCount": 1000,
+    "commandNotificationsEnabled": true,
+    "commandNotificationThresholdSeconds": 30,
+    "commandNotificationOnlyWhenUnfocused": true,
+    "commandNotificationOnFailure": false,
+    "commandNotificationSound": false,
+    "hostMetricsEnabled": true,
+    "autoReconnectEnabled": true,
+    "autoReconnectMaxAttempts": 10,
+    "autoReconnectBaseDelayMs": 1000,
+    "autoReconnectMaxDelayMs": 8000,
+    "tmuxPrefixKey": "C-b",
+    "subshellReinjectEnabled": true,
+    "subshellReinjectPatterns": [],
+    "ai": null,
+    "serverUrlOverride": null,
+    "tailnetHostname": null,
+    "rdpMonitorsByHostId": {
+      "h5": [
+        {
+          "id": 1,
+          "label": "주 모니터",
+          "width": 100,
+          "height": 100
+        }
+      ]
+    },
+    "rdpDrivesByHostId": {},
+    "updatedAt": "2026-12-29T23:59:03.744Z"
+  },
+  "terminal": {
+    "globalThemeId": "kanagawa-wave",
+    "localThemeId": null,
+    "globalThemeUpdatedAt": "2026-12-29T23:59:03.744Z",
+    "fontFamily": "sf-mono",
+    "fontSize": 13,
+    "scrollbackLines": 5000,
+    "lineHeight": 1,
+    "letterSpacing": 0,
+    "minimumContrastRatio": 1,
+    "altIsMeta": false,
+    "webglEnabled": true,
+    "autocompleteEnabled": true,
+    "localUpdatedAt": "2026-12-29T23:59:03.659Z"
+  },
+  "updater": {
+    "dismissedVersion": null,
+    "updatedAt": "2026-12-29T23:59:03.659Z"
+  },
+  "auth": {
+    "status": "unknown",
+    "updatedAt": "2026-12-29T23:59:03.681Z"
+  },
+  "client": {
+    "installationId": "11111111-1111-4111-8111-111111111111",
+    "updatedAt": "2026-12-29T23:59:03.708Z"
+  },
+  "sync": {
+    "lastSuccessfulSyncAt": null,
+    "pendingPush": false,
+    "errorMessage": null,
+    "awsProfilesServerSupport": "unknown",
+    "dataFloorServerSupport": "unknown",
+    "dataFloorServerUrl": null,
+    "ownerUserId": "user-1",
+    "ownerServerUrl": "https://sync.example.test",
+    "updatedAt": "2026-12-29T23:59:03.704Z"
+  },
+  "data": {
+    "groups": [
+      {
+        "id": "g1",
+        "name": "운영",
+        "path": "운영",
+        "parentPath": null,
+        "sortRank": 3,
+        "notes": {
+          "text": "그룹 메모",
+          "agentEdit": true
+        },
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z"
+      }
+    ],
+    "hosts": [
+      {
+        "id": "h0",
+        "label": "SSH 호스트",
+        "groupName": "운영",
+        "tags": [
+          "prod",
+          "서울"
+        ],
+        "terminalThemeId": "dolssh-dark",
+        "favorite": true,
+        "detectedOs": {
+          "id": "ubuntu",
+          "like": "debian",
+          "prettyName": "Ubuntu 24.04"
+        },
+        "notes": {
+          "text": "재시작 전에 알릴 것",
+          "agentEdit": true
+        },
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-12-29T23:59:03.712Z",
+        "kind": "ssh",
+        "tailnetId": "tailnet-1",
+        "hostname": "10.0.0.1",
+        "port": 22,
+        "username": "ubuntu",
+        "authType": "privateKey",
+        "privateKeyPath": "/keys/id",
+        "certificatePath": "/keys/id-cert.pub",
+        "secretRef": "secret:1",
+        "jumpHostId": "host-2",
+        "jumpHostIds": [
+          "host-2",
+          "host-3"
+        ],
+        "startupCommand": {
+          "type": "command",
+          "command": "tmux a"
+        },
+        "useMosh": true,
+        "agentForwarding": true,
+        "env": [
+          {
+            "key": "LANG",
+            "value": "ko_KR.UTF-8"
+          },
+          {
+            "key": "TZ",
+            "value": "Asia/Seoul"
+          }
+        ]
+      },
+      {
+        "id": "h1",
+        "label": "EC2 호스트",
+        "groupName": "운영",
+        "tags": [
+          "prod",
+          "서울"
+        ],
+        "terminalThemeId": "dolssh-dark",
+        "favorite": true,
+        "detectedOs": {
+          "id": "ubuntu",
+          "like": "debian",
+          "prettyName": "Ubuntu 24.04"
+        },
+        "notes": {
+          "text": "재시작 전에 알릴 것",
+          "agentEdit": true
+        },
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z",
+        "kind": "aws-ec2",
+        "awsProfileId": "profile-1",
+        "awsProfileName": "prod",
+        "awsRegion": "ap-northeast-2",
+        "awsInstanceId": "i-0123456789",
+        "awsAvailabilityZone": "ap-northeast-2a",
+        "awsInstanceName": "web-1",
+        "awsPlatform": "linux",
+        "awsPrivateIp": "10.0.1.1",
+        "awsState": "running",
+        "awsSshUsername": "ec2-user",
+        "awsSshPort": 22,
+        "awsSshMetadataStatus": "ready",
+        "awsSshMetadataError": "없음",
+        "awsSsmServerProxyEnabled": true,
+        "agentForwarding": true,
+        "startupCommand": {
+          "type": "snippet",
+          "snippetId": "snippet-1"
+        }
+      },
+      {
+        "id": "h2",
+        "label": "ECS 호스트",
+        "groupName": null,
+        "tags": [
+          "prod",
+          "서울"
+        ],
+        "terminalThemeId": "dolssh-dark",
+        "favorite": true,
+        "detectedOs": {
+          "id": "ubuntu",
+          "like": "debian",
+          "prettyName": "Ubuntu 24.04"
+        },
+        "notes": {
+          "text": "재시작 전에 알릴 것",
+          "agentEdit": true
+        },
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z",
+        "kind": "aws-ecs",
+        "awsProfileId": "profile-1",
+        "awsProfileName": "prod",
+        "awsRegion": "ap-northeast-2",
+        "awsEcsClusterArn": "arn:aws:ecs:ap-northeast-2:000000000000:cluster/main",
+        "awsEcsClusterName": "main"
+      },
+      {
+        "id": "h3",
+        "label": "Warpgate 호스트",
+        "groupName": null,
+        "tags": [
+          "prod",
+          "서울"
+        ],
+        "terminalThemeId": "dolssh-dark",
+        "favorite": true,
+        "detectedOs": {
+          "id": "ubuntu",
+          "like": "debian",
+          "prettyName": "Ubuntu 24.04"
+        },
+        "notes": {
+          "text": "재시작 전에 알릴 것",
+          "agentEdit": true
+        },
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z",
+        "kind": "warpgate-ssh",
+        "warpgateBaseUrl": "https://gate.example.test",
+        "warpgateSshHost": "gate.example.test",
+        "warpgateSshPort": 2222,
+        "warpgateTargetId": "target-1",
+        "warpgateTargetName": "web",
+        "warpgateUsername": "admin",
+        "startupCommand": {
+          "type": "command",
+          "command": "htop"
+        }
+      },
+      {
+        "id": "h4",
+        "label": "시리얼 호스트",
+        "groupName": null,
+        "tags": [
+          "prod",
+          "서울"
+        ],
+        "terminalThemeId": "dolssh-dark",
+        "favorite": true,
+        "detectedOs": {
+          "id": "ubuntu",
+          "like": "debian",
+          "prettyName": "Ubuntu 24.04"
+        },
+        "notes": {
+          "text": "재시작 전에 알릴 것",
+          "agentEdit": true
+        },
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z",
+        "kind": "serial",
+        "transport": "raw-tcp",
+        "devicePath": "/dev/ttyUSB0",
+        "host": "10.0.0.9",
+        "port": 4001,
+        "baudRate": 115200,
+        "dataBits": 7,
+        "parity": "even",
+        "stopBits": 2,
+        "flowControl": "rts-cts",
+        "transmitLineEnding": "crlf",
+        "localEcho": true,
+        "localLineEditing": true
+      },
+      {
+        "id": "h5",
+        "label": "RDP 호스트",
+        "groupName": null,
+        "tags": [
+          "prod",
+          "서울"
+        ],
+        "terminalThemeId": "dolssh-dark",
+        "favorite": true,
+        "detectedOs": {
+          "id": "ubuntu",
+          "like": "debian",
+          "prettyName": "Ubuntu 24.04"
+        },
+        "notes": {
+          "text": "재시작 전에 알릴 것",
+          "agentEdit": true
+        },
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z",
+        "kind": "rdp",
+        "hostname": "10.0.0.2",
+        "port": 3389,
+        "secretRef": "secret:2",
+        "certificateFingerprint": "AA:BB",
+        "drives": [
+          {
+            "path": "/Users/me/공유",
+            "readOnly": true
+          },
+          {
+            "path": "/tmp",
+            "readOnly": true
+          }
+        ],
+        "drivePath": "/old",
+        "driveReadOnly": true,
+        "adminSession": true,
+        "monitors": [
+          {
+            "id": 1,
+            "label": "왼쪽",
+            "width": 1920,
+            "height": 1080
+          },
+          {
+            "id": 2,
+            "label": "오른쪽",
+            "width": 2560,
+            "height": 1440
+          }
+        ],
+        "useAllMonitors": true,
+        "audioEnabled": false,
+        "microphoneEnabled": true,
+        "cameraEnabled": true,
+        "clipboardEnabled": false,
+        "colorDepth": 16,
+        "tailnetId": "tailnet-1",
+        "awsSsm": {
+          "profileId": "profile-1",
+          "profileName": "prod",
+          "region": "ap-northeast-2",
+          "instanceId": "i-1"
+        }
+      },
+      {
+        "id": "h6",
+        "label": "VNC 호스트",
+        "groupName": null,
+        "tags": [
+          "prod",
+          "서울"
+        ],
+        "terminalThemeId": "dolssh-dark",
+        "favorite": true,
+        "detectedOs": {
+          "id": "ubuntu",
+          "like": "debian",
+          "prettyName": "Ubuntu 24.04"
+        },
+        "notes": {
+          "text": "재시작 전에 알릴 것",
+          "agentEdit": true
+        },
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z",
+        "kind": "vnc",
+        "hostname": "10.0.0.3",
+        "port": 5900,
+        "secretRef": "secret:3",
+        "shared": false,
+        "viewOnly": true,
+        "tailnetId": "tailnet-1",
+        "sshTunnelHostId": "host-1",
+        "imageQuality": "fast"
+      }
+    ],
+    "knownHosts": [
+      {
+        "id": "k1",
+        "tailnetId": "tailnet-1",
+        "host": "10.0.0.1",
+        "port": 22,
+        "algorithm": "ssh-ed25519",
+        "publicKeyBase64": "AAAA",
+        "fingerprintSha256": "SHA256:abc",
+        "lastSeenAt": "2026-06-03T00:00:00.000Z",
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z"
+      }
+    ],
+    "portForwards": [
+      {
+        "id": "f1",
+        "label": "DB",
+        "hostId": "host-1",
+        "bindPort": 15432,
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z",
+        "transport": "ssh",
+        "mode": "local",
+        "bindAddress": "127.0.0.1",
+        "targetHost": "db.internal",
+        "targetPort": 5432
+      },
+      {
+        "id": "f2",
+        "label": "DB",
+        "hostId": "host-1",
+        "bindPort": 15432,
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z",
+        "transport": "container",
+        "bindAddress": "127.0.0.1",
+        "containerId": "0123abcd",
+        "containerName": "app",
+        "containerRuntime": "docker",
+        "networkName": "bridge",
+        "targetPort": 8080
+      }
+    ],
+    "dnsOverrides": [
+      {
+        "id": "d1",
+        "type": "static",
+        "hostname": "web.local",
+        "address": "10.0.0.1",
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z"
+      }
+    ],
+    "secretMetadata": [
+      {
+        "secretRef": "secret:1",
+        "label": "비밀번호",
+        "hasPassword": true,
+        "linkedHostCount": 0,
+        "updatedAt": "2026-06-01T00:00:00.000Z"
+      },
+      {
+        "secretRef": "secret-1700000000000-phone",
+        "label": "폰이 만든 것",
+        "hasPassword": true,
+        "linkedHostCount": 0,
+        "updatedAt": "2026-06-01T00:00:00.000Z"
+      }
+    ],
+    "awsProfiles": [
+      {
+        "id": "p1",
+        "name": "prod",
+        "kind": "static",
+        "updatedAt": "2026-06-01T00:00:00.000Z"
+      }
+    ],
+    "tailnets": [
+      {
+        "id": "t1",
+        "label": "회사",
+        "controlUrl": "https://headscale.example.test",
+        "ephemeral": false,
+        "hasAuthKey": true,
+        "tailnetName": "example.test",
+        "loginName": "me@example.test",
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-12-29T23:59:03.697Z"
+      }
+    ],
+    "snippets": [
+      {
+        "id": "s1",
+        "label": "올린 스니펫",
+        "command": "tail -f /var/log/syslog",
+        "keyword": "log",
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z"
+      },
+      {
+        "id": "21ed0aa3-4f44-46dd-9906-efafe9ce5ba3",
+        "label": "안 올린 스니펫",
+        "command": "date",
+        "keyword": null,
+        "createdAt": "2026-12-29T23:59:03.716Z",
+        "updatedAt": "2026-12-29T23:59:03.716Z"
+      }
+    ],
+    "savedWorkspaces": [
+      {
+        "version": 1,
+        "id": "w1",
+        "name": "배포",
+        "root": {
+          "id": "node-1",
+          "kind": "split",
+          "axis": "horizontal",
+          "ratio": 0.5,
+          "first": {
+            "id": "node-2",
+            "kind": "leaf",
+            "target": {
+              "kind": "host",
+              "hostId": "host-1",
+              "label": "웹"
+            }
+          },
+          "second": {
+            "id": "node-3",
+            "kind": "leaf",
+            "target": {
+              "kind": "host",
+              "hostId": "host-2",
+              "label": "DB"
+            }
+          }
+        },
+        "favorite": true,
+        "groupName": "회사",
+        "lastOpenedAt": "2026-06-02T00:00:00.000Z",
+        "createdAt": "2026-06-01T00:00:00.000Z",
+        "updatedAt": "2026-06-01T00:00:00.000Z"
+      }
+    ],
+    "syncOutbox": [
+      {
+        "kind": "snippets",
+        "recordId": "s2",
+        "deletedAt": "2026-12-29T23:59:03.720Z"
+      }
+    ]
+  },
+  "secure": {
+    "refreshToken": {
+      "encrypted": true,
+      "value": "7Yag7YGw"
+    },
+    "appSecretsByAccount": {
+      "secret-1700000000000-phone": {
+        "encrypted": true,
+        "value": "eyJzZWNyZXRSZWYiOiJzZWNyZXQtMTcwMDAwMDAwMDAwMC1waG9uZSIsImxhYmVsIjoi7Y+w7J20IOunjOuToCDqsoMiLCJwYXNzd29yZCI6InAtMiIsInVwZGF0ZWRBdCI6IjIwMjYtMDYtMDFUMDA6MDA6MDAuMDAwWiJ9"
+      },
+      "ai:key": {
+        "encrypted": true,
+        "value": "c2st7JWx7J2YIOyXtOyHoA=="
+      }
+    },
+    "managedSecretsByRef": {
+      "secret:1": {
+        "encrypted": true,
+        "value": "eyJzZWNyZXRSZWYiOiJzZWNyZXQ6MSIsImxhYmVsIjoi67mE67CA67KI7Zi4IiwicGFzc3dvcmQiOiJwLTEt67CU6r+IIiwia2luZCI6InNzaCIsInVwZGF0ZWRBdCI6IjIwMjYtMTItMjlUMjM6NTk6MDMuNzM1WiJ9"
+      }
+    },
+    "managedAwsProfilesById": {
+      "p1": {
+        "encrypted": true,
+        "value": "eyJpZCI6InAxIiwibmFtZSI6InByb2QiLCJyZWdpb24iOiJhcC1ub3J0aGVhc3QtMiIsInVwZGF0ZWRBdCI6IjIwMjYtMDYtMDFUMDA6MDA6MDAuMDAwWiIsImtpbmQiOiJzdGF0aWMiLCJhY2Nlc3NLZXlJZCI6IkFLLeuCtOqygyIsInNlY3JldEFjY2Vzc0tleSI6InNrLeuCtOqygyIsImNyZWF0ZWRBdCI6IjIwMjYtMDYtMDFUMDA6MDA6MDAuMDAwWiJ9"
+      }
+    },
+    "tailnetAuthKeysById": {
+      "t1": {
+        "encrypted": true,
+        "value": "dHNrZXkt64K06rKD"
+      }
+    }
+  }
+}

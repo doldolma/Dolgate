@@ -8,7 +8,6 @@ import {
   discardOpenSshSnapshot,
   discardTermiusSnapshot,
   discardXshellSnapshot,
-  getSyncStatus,
   getExternalAwsProfileDetails,
   getAwsProfileDetails,
   getAwsProfileStatus,
@@ -44,7 +43,6 @@ export function useAwsImportController() {
     () => ({
       listAwsProfiles,
       listTeamAwsProfiles,
-      getSyncStatus,
       listExternalAwsProfiles,
       createAwsProfile,
       prepareAwsSsoProfile,
@@ -81,7 +79,6 @@ export function useAwsProfilesController() {
     () => ({
       listAwsProfiles,
       listTeamAwsProfiles,
-      getSyncStatus,
       listExternalAwsProfiles,
       createAwsProfile,
       prepareAwsSsoProfile,

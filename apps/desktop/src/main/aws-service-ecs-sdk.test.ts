@@ -5,6 +5,7 @@ import type { AwsEcsServiceActionContext } from "@shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AwsService } from "./aws-service";
 import { resetDesktopStateStorageForTests } from "./state-storage";
+import { createTestVaults } from "./vaults.test-support";
 
 vi.mock("electron", () => ({
   app: {
@@ -94,7 +95,7 @@ function createActionContext(
 }
 
 function createEcsHarness() {
-  const service = new AwsService() as unknown as {
+  const service = new AwsService(createTestVaults()) as unknown as {
     getCloudWatchClient: ReturnType<typeof vi.fn>;
     getCloudWatchLogsClient: ReturnType<typeof vi.fn>;
     getEcsClient: ReturnType<typeof vi.fn>;

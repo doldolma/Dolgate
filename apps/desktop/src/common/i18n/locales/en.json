@@ -674,7 +674,6 @@
       "ssoLogin": "AWS SSO sign-in",
       "ssoLoggingIn": "Starting sign-in…"
     },
-    "syncUnsupported": "This server does not support AWS profile sync yet. Until it is updated, profiles are stored on this device only.",
     "loadingList": "Loading the AWS profile list.",
     "loadingDetails": "Loading the AWS profile details.",
     "empty": {
@@ -699,7 +698,6 @@
       "createDescription": "Saved as an AWS CLI profile owned by this app.",
       "editDescription": "Only static access key profiles can be edited.",
       "wizardTitle": "Create a new AWS profile",
-      "wizardSyncUnsupported": "This server does not support AWS profile sync, so the profile is stored on this device only.",
       "staticEditTitle": "Edit static AWS profile",
       "staticEditDescription": "Credentials are re-verified with an STS call before saving.",
       "updateSubmit": "Update profile",
@@ -1161,15 +1159,12 @@
       "missingRuleHost": "{{label}}: the linked host is not in the file.",
       "missingDnsRule": "{{label}}: the linked port forward is not in the file.",
       "secureValueMissing": "The secure stored value for {{label}} could not be found.",
-      "secureValueUnreadable": "The secure stored value for {{label}} could not be read.",
-      "secureValueCorrupt": "The stored value for {{label}} is corrupted.",
       "selectHostRequired": "Choose the hosts to export.",
       "selectAssetRequired": "Choose at least one host or Workspace to export.",
       "selectedHostMissing": "The selected host could not be found. Refresh the list.",
       "selectedWorkspaceMissing": "The selected Workspace could not be found. Refresh the list.",
       "jumpHostCycle": "{{label}}: the jump host chain has a circular reference.",
       "awsRoleCycle": "The AWS role profile chain has a circular reference.",
-      "secretIdMismatch": "The credential ID does not match the stored value.",
       "startupSnippetMissing": "The linked startup snippet could not be found.",
       "awsProfileRenamed": "The AWS profile {{from}} was renamed to {{to}}.",
       "dnsOverrideSkipped": "A DNS override for {{hostname}} already exists, so it was not imported.",
@@ -1410,8 +1405,6 @@
     "profile": {
       "wizardTitle": "Create a new AWS profile",
       "wizardDescription": "Saved as an AWS CLI profile owned by this app.",
-      "wizardSyncUnsupported": "This server does not support AWS profile sync, so the profile is stored on this device only.",
-      "syncUnsupported": "This server does not support AWS profile sync yet. Until it is updated, profiles are stored on this device only.",
       "ssoLoginNeeded": "This profile is not signed in yet. Finish the AWS SSO sign-in in the browser.",
       "credentialsNeeded": "This profile needs AWS CLI credentials."
     },
@@ -2893,7 +2886,6 @@
     "hostKeyReplaced": "Replaced the host key.",
     "hostKeyRemoved": "Removed the host key from the trust list.",
     "secretNotFound": "The saved credential was not found.",
-    "secretLoadFailed": "Could not load the saved credential.",
     "noStoredPassword": "This credential has no stored password.",
     "secretRemoved": "Removed the host secret.",
     "sharedSecretUpdated": "Updated the shared secret.",
@@ -2937,8 +2929,6 @@
     "strongRed": "Strong red console"
   },
   "sync": {
-    "generationChanged": "The account or vault generation of the sync job changed.",
-    "decryptFailed": "Could not decrypt the sync data.",
     "htmlResponse": "{{fallback}} The server returned an HTML page instead of an API response. Check the deployment URL or the reverse proxy configuration. ({{status}})",
     "pausedOffline": "Syncing is paused in offline mode.",
     "pausedNeedsVault": "Enter the sync passphrase to start syncing.",
@@ -3531,6 +3521,7 @@
     "keychainTitle": "Cannot access the OS keychain",
     "keychainMessage": "The OS keychain (secure storage) is unavailable, so saved hosts and sign-in data cannot be loaded.",
     "keychainDetail": "On Linux auto-login sessions the keyring (GNOME Keyring/KWallet) may start locked. Sign out and sign in with your password, or unlock the keyring, then restart the app.",
+    "keychainDetailMac": "Restart the app and allow keychain access when macOS asks.",
     "ok": "OK",
     "newWindow": "New window",
     "newWindowDescription": "Open a new Dolgate window",
@@ -4182,7 +4173,6 @@
     "workspaceDetail": "Can't show this Workspace — {{label}}"
   },
   "hostDrawer": {
-    "kindNeedsServerUpdate": "Your sync server does not support {{kind}} hosts yet. Update the server to enable it.",
     "vault": "Vault"
   },
   "vnc": {

@@ -149,6 +149,30 @@ export function installBlobArrayBufferPolyfill(
   return true;
 }
 
+interface AwsClientStack {
+  add(
+    middleware: (next: (args: AwsBuildArgs) => unknown) => (args: AwsBuildArgs) => unknown,
+    options: { step: "build"; name: string },
+  ): void;
+}
+type AwsBuildArgs = { request: { headers: Record<string, string> } };
+
+/**
+ * 이 클라이언트가 받는 답을 기기에 파일로 남기지 않는다. 토큰과 임시 키가 든 답도, 막지 않으면 아이폰·안드로이드의 웹
+ * 캐시가 저장한다. 서버 쪽 지시를 믿지 않고 요청에 붙인다 — 두 쪽 다 요청의 no-store 를 따른다.
+ */
+export function keepAnswersOffDisk<Client>(client: Client): Client {
+  const { middlewareStack } = client as unknown as { middlewareStack: AwsClientStack };
+  middlewareStack.add(
+    (next) => (args) => {
+      args.request.headers["cache-control"] = "no-store";
+      return next(args);
+    },
+    { step: "build", name: "keepAnswersOffDisk" },
+  );
+  return client;
+}
+
 export function assertAwsRuntimeReady(
   target: AwsRuntimeGlobalTarget = globalThis as AwsRuntimeGlobalTarget,
 ): void {

@@ -280,7 +280,6 @@ function canEditAwsProfileRegion(kind: AwsProfileDetails['kind']): boolean {
 export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
   const { t: translate } = useTranslation();
   const {
-    getSyncStatus,
     listAwsProfiles,
     listTeamAwsProfiles,
     listExternalAwsProfiles,
@@ -358,9 +357,6 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
   const [externalImportSummary, setExternalImportSummary] = useState<string | null>(
     awsProfilesPanelCache.externalImportSummary,
   )
-  const [awsProfilesServerSupport, setAwsProfilesServerSupport] = useState<
-    'unknown' | 'supported' | 'unsupported'
-  >('unknown')
   const requestIdRef = useRef(0)
   const isRefreshingProfileDetails =
     Object.keys(loadingDetailsByProfileName).length > 0
@@ -563,14 +559,6 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
     selectedProfileName,
     teamProfiles,
   ])
-
-  useEffect(() => {
-    void getSyncStatus()
-      .then((status) => {
-        setAwsProfilesServerSupport(status.awsProfilesServerSupport ?? 'unknown')
-      })
-      .catch(() => undefined)
-  }, [getSyncStatus])
 
   // 팀이 생기거나 빠지면(볼트 표가 바뀌면) 다시 읽는다. 들고 있던 것이 다른 팀들로 읽은 것이어도 다시 읽는다.
   const teamKey = (vaultIndex?.teams ?? []).map((team) => team.id).sort().join('\n')
@@ -892,12 +880,6 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
         <NoticeCard tone="info">{externalImportSummary}</NoticeCard>
       ) : null}
 
-      {awsProfilesServerSupport === 'unsupported' ? (
-        <NoticeCard tone="warning">
-          {translate('awsProfiles.syncUnsupported')}
-        </NoticeCard>
-      ) : null}
-
       <div className="grid gap-5 xl:grid-cols-[minmax(0,20rem)_minmax(0,1fr)]">
         <section className="grid content-start gap-3 rounded-[12px] border border-[color-mix(in_srgb,var(--border)_82%,white_18%)] bg-[var(--surface-elevated)] p-[1.3rem] shadow-[var(--shadow-soft)]">
           <div className="flex items-center justify-between gap-3">
@@ -1155,11 +1137,7 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
                   testId="aws-profiles-create-form"
                   title={translate('awsProfiles.form.wizardTitle')}
                   showTitle={false}
-                  descriptions={[
-                    ...(awsProfilesServerSupport === 'unsupported'
-                      ? [translate('awsProfiles.form.wizardSyncUnsupported')]
-                      : []),
-                  ]}
+                  descriptions={[]}
                   // 역할의 원본은 같은 볼트 것만 고른다(메인도 볼트를 넘어 잇지 않는다).
                   profiles={profileFormVaultId ? (teamProfiles[profileFormVaultId] ?? []) : profiles}
                   vaultId={profileFormVaultId}

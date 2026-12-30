@@ -1,21 +1,20 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createDecipheriv, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ActivityLogRecord, SessionReplaySegment } from "@shared";
-import { attachTeamSyncLoop } from "./team-sync.test-support";
+import { unwrapTeamDek, type ActivityLogRecord, type HostDraft, type SessionReplaySegment } from "@shared";
 
 /*
  * 팀 볼트를 실제 서버(services/sync-api)에 붙여 처음부터 끝까지 돌린다.
  *
  * 다른 팀 시험은 가짜 서버에 붙는다. 그 가짜는 실제 서버를 보고 따라 만든 것이라, 필드 이름·헤더·
  * ETag·감시 응답이 어긋나도 그 시험들은 통과한다. 여기서는 서버를 빌드해 임시 SQLite 로 띄우고, 계정
- * 둘(A·B)을 API 로 만든 뒤 앱의 실제 코드(팀 동기화·팀 관리·카탈로그·저장소·실제 상태 파일)를 기기
+ * 둘(A·B)을 API 로 만든 뒤 앱의 실제 코드(볼트·동기화·팀 관리·실제 볼트 파일)를 기기
  * 셋(A 의 기기 둘, B)에 붙인다. 팀 기록·녹화(올리기·보기)도 기기마다 실제 코드로 붙인다 — 서버는 녹화를 둘만
  * 남기게 띄워 오래된 녹화가 지워지는 것까지 본다. 나가는 멤버는 C 다(B 는 마지막에 내보낸다).
  *
@@ -26,7 +25,7 @@ import { attachTeamSyncLoop } from "./team-sync.test-support";
 const RUN = process.env.DOLGATE_TEAM_E2E === "1";
 const SYNC_API_DIR = fileURLToPath(new URL("../../../../services/sync-api", import.meta.url));
 const PASSWORD = "team-e2e-password-1234";
-const CLIENT_HEADERS = { "X-Dolgate-Client": "desktop", "X-Dolgate-Client-Version": "1.9.14" };
+const CLIENT_HEADERS = { "X-Dolgate-Client": "desktop", "X-Dolgate-Client-Version": "1.10.2" };
 /** 서버가 팀에 남기는 녹화 수. 셋째 녹화가 시작하면 가장 오래된 것이 지워진다. */
 const REPLAY_MAX_COUNT = 2;
 /** 셸 통합 표시가 있는 짧은 세션 — 명령 둘(ls -la, uptime). */
@@ -43,7 +42,7 @@ const SESSION_LINES: Array<[number, string]> = [
 vi.mock("electron", () => ({
   app: {
     getPath: vi.fn(() => os.tmpdir()),
-    getVersion: vi.fn(() => "1.9.14-e2e"),
+    getVersion: vi.fn(() => "1.10.2-e2e"),
     isPackaged: false,
   },
   safeStorage: {
@@ -97,8 +96,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   let secretRef = "";
   /** 앞단이 멈춘 것처럼 — 참이면 서버로 가는 요청이 닿지 않는다(fetch 가 undici 처럼 던진다). */
   let unreachable = false;
-  /** 기기마다 띄운 동기화 루프 — 끝에 멈춘다(서버를 내리기 전에). */
-  const liveLoops: Array<{ stop(): void }> = [];
+  /** 기기마다 띄운 동기화 — 끝에 멈춘다(서버를 내리기 전에). */
+  const running: Array<{ pause(): void }> = [];
 
   async function api(
     token: string | null,
@@ -155,24 +154,21 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     };
   }
 
-  /** 기기 하나 — 자기 상태 파일과 모듈(저장소 싱글턴 포함)을 따로 가진다. */
-  async function createDevice(name: string, account: Account) {
+  /** 기기 하나 — 자기 데이터 폴더와 모듈(저장소 싱글턴 포함)을 따로 가진다. former 는 옛 앱이 남긴 상태 파일이다. */
+  async function createDevice(name: string, account: Account, former?: object) {
     const dataDir = mkdtempSync(path.join(workDir, `${name}-`));
     process.env.DOLSSH_USER_DATA_DIR = dataDir;
+    if (former) {
+      mkdirSync(path.join(dataDir, "storage"));
+      writeFileSync(path.join(dataDir, "storage", "state.json"), JSON.stringify(former));
+    }
     vi.resetModules();
-    const stateStorage = await import("./state-storage");
-    stateStorage.resetDesktopStateStorageForTests();
-    // 데이터 폴더는 만들어질 때 정해진다 — 다른 기기를 만들어도 이 기기는 제 폴더에 쓴다.
-    const storage = stateStorage.getDesktopStateStorage();
-    storage.getState();
-    const database = await import("./database");
-    const vaultRoot = await import("./vault-root");
-    const vaultCatalog = await import("./vault-catalog");
-    const teamVaultScope = await import("./team-vault-scope");
-    const { TeamSyncService } = await import("./team-sync-service");
+    const { createDesktopVaults } = await import("./vaults");
+    const { SyncService } = await import("./sync-service");
     const { TeamService } = await import("./team-service");
     const { SecretStore } = await import("./secret-store");
     const { VaultCopyService } = await import("./vault-copy-service");
+    const { createDesktopServerInfoReader } = await import("./server-info");
 
     const context = {
       userId: account.userId,
@@ -184,6 +180,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     const auth = {
       getState: () => ({ status: "authenticated" }),
       getVaultStatus: () => "unlocked",
+      isVaultReadyForSync: () => true,
       captureSyncContext: () => ({ ...context }),
       isSyncContextCurrent: (candidate: typeof context) =>
         candidate.userId === context.userId &&
@@ -191,105 +188,98 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
         candidate.vaultKeyBase64 === context.vaultKeyBase64 &&
         candidate.vaultEpoch === context.vaultEpoch,
       refreshSession: async () => ({ status: "authenticated" }),
+      forceUnauthenticated: async () => undefined,
+      handleVaultDekRejected: async () => undefined,
+      noteServerVaultSupport: () => undefined,
+      noteServerWebauthnSupport: () => undefined,
       getAccessToken: () => context.accessToken,
+      getServerUrl: () => context.serverUrl,
       getClientIdentificationHeaders: () => ({ ...CLIENT_HEADERS }),
     };
-    const secretStore = new SecretStore();
-    // 팀을 잃으면 그 팀의 기록 대기열·녹화 올리기·녹화 캐시를 지운다(main.ts 의 연결 그대로).
+    // 앱처럼 연결한다(main.ts). 팀을 잃으면 그 팀의 로그·녹화 올리기·녹화 캐시를 지운다.
+    const { vaults, open } = createDesktopVaults();
+    open();
+    const { VaultLogs } = await import("@shared");
+    const { LogFiles } = await import("./log-files");
+    /** 이 기기의 활동 기록. */
+    const records: ActivityLogRecord[] = [];
+    const logs = new VaultLogs({ vaults, device: { id: `${name}-device`, name, platform: "darwin" }, records: () => records, queueBytes: 1024 * 1024 });
+    logs.open(new LogFiles(path.join(dataDir, "logs")));
+    const act = (record: ActivityLogRecord) => {
+      const known = records.findIndex(({ id }) => id === record.id);
+      records.splice(Math.max(known, 0), known < 0 ? 0 : 1, record);
+      logs.note(record);
+    };
     let forgetTeamHistory: (teamId: string) => void = () => undefined;
-    const service = new TeamSyncService({
-      auth,
-      secretStore,
-      onTeamForgotten: (forgotten) => forgetTeamHistory(forgotten),
+    const serverInfo = createDesktopServerInfoReader();
+    const sync: InstanceType<typeof SyncService> = new SyncService({
+      auth: auth as never,
+      vaults,
+      logs,
+      serverInfo,
+      finishJoin: (forTeam) => teams.finishJoin(forTeam),
+      onTeamRemoved: (forgotten) => forgetTeamHistory(forgotten),
+      onTeamsChanged: () => undefined,
+      onIdle: () => undefined,
+      // 다른 기기의 로그를 1분씩 기다리지 않는다.
+      timing: { logPollMs: 0 },
     });
-    // 앱처럼 동기화 루프 하나가 이 기기의 팀 볼트를 맞추고 실제 서버의 감시를 기다린다. 다시 하기는 짧게(시험 시간).
-    const { loop, activeLoops } = attachTeamSyncLoop(service, auth, baseUrl, {
-      retryMs: [100, 200, 400, 800],
-      watchTimeoutMs: 60_000,
-      quickAnswerMs: 0,
-      noWatchPollMs: 1_000,
-    });
-    liveLoops.push(loop);
-    const teams = new TeamService({ auth, teamSync: service });
-    const catalog = vaultCatalog.createVaultCatalog(
-      vaultCatalog.pickVaultRepositories(
-        {
-          hosts: new database.HostRepository(),
-          groups: new database.GroupRepository(),
-          tailnets: new database.TailnetRepository(),
-          portForwards: new database.PortForwardRepository(),
-          dnsOverrides: new database.DnsOverrideRepository(),
-          snippets: new database.SnippetRepository(),
-          savedWorkspaces: new database.SavedWorkspaceRepository(),
-          knownHosts: new database.KnownHostRepository(),
-          secretMetadata: new database.SecretMetadataRepository(),
-          awsProfiles: new database.AwsProfileRepository(),
-          syncOutbox: new database.SyncOutboxRepository(),
-        },
-        secretStore,
-      ),
-      teamVaultScope.createStoredTeamVaults(),
-    );
-    // 복사하는 IPC 가 하는 일 그대로 — 쓰고 나서 동기화는 시험이 직접 건다.
-    const copies = new VaultCopyService({ vaults: catalog, onCopied: () => undefined });
+    const teams: InstanceType<typeof TeamService> = new TeamService({ auth, vaults, sync, secretStore: new SecretStore(), serverInfo });
+    running.push(sync);
+    const copies = new VaultCopyService({ vaults, onCopied: () => undefined });
 
-    // 팀 기록·녹화 — 타이머 대신 시험이 보내기를 직접 건다(flush·pump).
+    // 녹화 — 타이머 대신 시험이 보내기를 직접 건다(pump).
     const { TeamApi } = await import("./team-api");
-    const { TeamHistoryService, resolveLogTeamId } = await import("./team-history-service");
     const { TeamReplayUploads } = await import("./team-replay-uploads");
     const { TeamReplayViewer } = await import("./team-replay-viewer");
     const { TeamReplayCache } = await import("./team-replay-cache");
     const { createInProcessScanHost } = await import("./replay-scan-host");
     const teamApi = new TeamApi(auth);
-    const openTeamAccess = (forTeam: string) => service.openTeamAccess(forTeam);
+    const openTeamAccess = (vaultId: string) => sync.openVaultAccess(vaultId);
     const manualTimer = () => ({ cancel: () => undefined });
-    const history = new TeamHistoryService({ api: teamApi, openTeamAccess, setTimer: manualTimer });
-    history.setTeamResolver((metadata) => resolveLogTeamId(catalog, metadata));
-    history.activate(dataDir);
+    const replayStateDir = path.join(dataDir, "team-history");
     /** 이 기기에서 지금 녹화 중인 것(세션 서비스의 isRecordingActive). */
     const recording = new Set<string>();
     const uploads = new TeamReplayUploads({
       api: teamApi,
-      getHistoryLimits: (access) => history.getHistoryLimits(access.lease),
+      getHistoryLimits: (_access, vaultId) => sync.replayLimits(vaultId),
       openTeamAccess,
       scanHost: createInProcessScanHost(),
       isRecordingActive: (recordingId) => recording.has(recordingId),
       onTruncated: () => undefined,
       setTimer: manualTimer,
     });
-    uploads.activate(history.stateDirectoryPath!);
+    uploads.activate(replayStateDir);
     const viewer = new TeamReplayViewer({ api: teamApi, openTeamAccess, cache: new TeamReplayCache() });
-    viewer.activate(history.stateDirectoryPath!);
+    viewer.activate(replayStateDir);
     // 볼트 이력 — ipc.ts 의 연결 그대로(올리기는 시험이 직접 건다). 저장 하나는 save 로 묶는다(ipc/handle-save.ts).
     const { asOneSave: save, setChangeAuthor } = await import("./vault-history");
     setChangeAuthor(() => ({ userId: account.userId, email: account.email }));
     const { VaultHistoryService } = await import("./vault-history-service");
-    const vaultHistory = new VaultHistoryService({ vaults: catalog, onRestored: () => undefined });
+    const vaultHistory = new VaultHistoryService({ vaults, onRestored: () => undefined });
     forgetTeamHistory = (forgotten) => {
-      history.forgetTeam(forgotten);
       uploads.forgetTeam(forgotten);
       viewer.forgetTeam(forgotten);
     };
-    /** 팀 목록과 모든 볼트를 지금 맞춘다(감시가 알려 받는 것을 기다리지 않고). */
-    const tick = () => service.refreshTeams();
+    /** 고친 것을 올리고, 팀 목록과 모든 볼트를 받아 다 맞출 때까지 기다린다. */
+    const settle = () => sync.bootstrap();
     return {
       name,
       account,
-      storage,
-      service,
+      vaults,
+      sync,
+      settle,
       teams,
-      catalog,
       copies,
-      secretStore,
-      database,
-      vaultRoot,
-      tick,
-      activeLoops,
-      history,
+      logs,
+      records,
+      act,
       uploads,
       viewer,
       recording,
-      replayCacheDir: path.join(history.stateDirectoryPath!, "replay-cache"),
+      dataDir,
+      replayCacheDir: path.join(replayStateDir, "replay-cache"),
+      vaultDir: path.join(dataDir, "storage", "vaults"),
       api: teamApi,
       vaultHistory,
       save,
@@ -298,8 +288,14 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
 
   type Device = Awaited<ReturnType<typeof createDevice>>;
 
+  /** 서버가 준, 이 계정의 열쇠로 감싼 팀 열쇠를 연다. */
+  function teamKeyOf({ vaults, account }: Device): string {
+    const wrapped = vaults.getTeam(teamId)!.team.wrappedTeamDek!;
+    return Buffer.from(unwrapTeamDek(wrapped, Buffer.from(account.dekBase64, "base64"), teamId)).toString("base64");
+  }
+
   /** 팀 호스트 접속 줄(core-manager 가 남기는 수명 기록). */
-  function sessionRecord(sessionId: string, status: "connected" | "closed", recordingId: string, connectedAt: string): ActivityLogRecord {
+  function sessionRecord(sessionId: string, status: "connected" | "closed", recordingId: string, connectedAt: string, hostId = "team-host"): ActivityLogRecord {
     return {
       id: `session:${sessionId}`,
       level: "info",
@@ -310,7 +306,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       messageParams: { kind: "SSH" },
       metadata: {
         sessionId,
-        hostId: "team-host",
+        hostId,
         hostLabel: "from-b",
         title: "from-b",
         connectionKind: "ssh",
@@ -329,20 +325,20 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
    * 팀 호스트 세션 하나 — 세션 서비스가 하는 일 그대로: 접속 줄을 남기고, 실제 녹화 쓰기가 구간을 끊어 넘기는 대로
    * 올리기에 주고, 세션 동안 한 번 보낸 뒤 끝을 알린다. 로컬 녹화 파일 자리를 돌려준다.
    */
-  async function recordTeamSession(device: Device, recordingId: string, onLive?: () => Promise<void>) {
+  async function recordTeamSession(device: Device, recordingId: string, onLive?: () => Promise<void>, { vaultId = teamId, hostId = "team-host" } = {}) {
     // 세션마다 다른 ID — 접속 줄의 기록 ID 가 여기서 나오고, 서버는 같은 기록 ID 를 다시 보낸 것으로 본다.
     const sessionId = `session-${recordingId}`;
     const connectedAt = new Date().toISOString();
     const replayDir = mkdtempSync(path.join(workDir, `${device.name}-replays-`));
-    device.history.mirror(sessionRecord(sessionId, "connected", recordingId, connectedAt));
+    device.act(sessionRecord(sessionId, "connected", recordingId, connectedAt, hostId));
     device.recording.add(recordingId);
     device.uploads.onRecordingStarted({
       recordingId,
-      teamId,
+      teamId: vaultId,
       replayDirectoryPath: replayDir,
       startMeta: {
         sessionId,
-        hostId: "team-host",
+        hostId,
         hostLabel: "from-b",
         title: "from-b",
         connectionDetails: "ops@prod.internal:22",
@@ -363,7 +359,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     }
     await writer.end();
     // 세션 동안 — 끝난 구간은 벌써 팀에 간다.
-    await device.history.flush();
+    await device.sync.flushLogs(10_000);
     await device.uploads.pump();
     await onLive?.();
     device.uploads.onRecordingEnded(recordingId, {
@@ -372,8 +368,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       lastSegment: writer.segments.length - 1,
     });
     device.recording.delete(recordingId);
-    device.history.mirror(sessionRecord(sessionId, "closed", recordingId, connectedAt));
-    await device.history.flush();
+    device.act(sessionRecord(sessionId, "closed", recordingId, connectedAt, hostId));
+    await device.sync.flushLogs(10_000);
     await device.uploads.pump();
     return { replayDir, segments: writer.segments.length };
   }
@@ -392,12 +388,12 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   }
 
   /** 팀 녹화를 보는 쪽처럼 연다: 녹화 정보와 구간 전부. */
-  async function playTeamRecording(device: Device, recordingId: string) {
+  async function playTeamRecording(device: Device, recordingId: string, vaultId = teamId) {
     const { concatReplaySegments } = await import("./replay-segment-groups");
-    const view = await device.viewer.load(teamId, recordingId);
+    const view = await device.viewer.load(vaultId, recordingId);
     const parts: SessionReplaySegment[] = [];
     for (let index = 0; index < view.segments.length; index += 1) {
-      parts.push(await device.viewer.readSegment(teamId, recordingId, index));
+      parts.push(await device.viewer.readSegment(vaultId, recordingId, index));
     }
     return { view, played: concatReplaySegments(parts) };
   }
@@ -451,9 +447,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   }, 300_000);
 
   afterAll(async () => {
-    for (const loop of liveLoops) {
-      loop.stop();
-    }
+    running.forEach((sync) => sync.pause());
     vi.unstubAllGlobals();
     // 끝난 것을 보고 지운다 — 윈도우는 돌고 있는 실행 파일을 지우지 못한다.
     if (server && server.exitCode === null && server.signalCode === null) {
@@ -473,15 +467,10 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect(created).toMatchObject({ name: "Acme", role: "owner", syncState: "ready" });
 
     // 호스트를 만드는 IPC 가 하는 일 그대로: 비밀값은 그 팀 볼트에, 호스트는 그 팀에.
-    const scope = deviceA1.catalog.getScope(teamId)!;
+    const scope = deviceA1.vaults.getScope(teamId)!;
     secretRef = "secret:team-e2e-password";
-    await scope.secrets.save(
-      secretRef,
-      JSON.stringify({ secretRef, label: "prod", password: "hunter2", updatedAt: new Date().toISOString() }),
-    );
-    scope.secretMetadata.upsert({ secretRef, label: "prod", hasPassword: true, hasPassphrase: false });
-    deviceA1.catalog.createHost(
-      teamId,
+    scope.credentials.save({ secretRef, label: "prod", password: "hunter2" });
+    deviceA1.vaults.getScope(teamId)!.hosts.create(
       "team-host",
       {
         kind: "ssh",
@@ -495,12 +484,10 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       },
       secretRef,
     );
-    await deviceA1.service.pushDirty();
+    await deviceA1.settle();
 
     // 서버에는 팀 키로 잠긴 것만 있고, 사람마다 다른 값은 들어 있지 않다.
-    const { unwrapTeamDek } = await import("@shared");
-    const wrapped = deviceA1.storage.getTeamState(teamId)!.info.wrappedTeamDek!;
-    const teamKey = Buffer.from(unwrapTeamDek(wrapped, Buffer.from(accountA.dekBase64, "base64"), teamId)).toString("base64");
+    const teamKey = teamKeyOf(deviceA1);
     const snapshot = await api(accountA.accessToken, "GET", `/teams/${teamId}/sync`);
     expect(snapshot.status).toBe(200);
     const hosts = snapshot.body.hosts as Array<{ id: string; encrypted_payload: string }>;
@@ -530,14 +517,14 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       alreadyJoined: false,
     });
     await expect(deviceB.teams.join(link)).resolves.toMatchObject({ id: teamId, role: "member", syncState: "ready" });
-    await deviceB.tick();
+    await deviceB.settle();
     // 링크 목록(다시 복사)은 관리자 이상의 일이다 — 멤버인 B 는 받지 못하고, A 는 서버의 잠근 비밀값을 팀 키로 연다.
     await expect(deviceB.teams.listInvites(teamId)).rejects.toMatchObject({ code: "team_admin_only" });
     const invites = await deviceA1.teams.listInvites(teamId);
     expect(invites.find((invite) => link.includes(`/invite/${invite.code}#`))?.link).toBe(link);
 
-    expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "prod", agentForwarding: null, terminalThemeId: null });
-    await expect(deviceB.catalog.loadSecret(secretRef)).resolves.toContain("hunter2");
+    expect(deviceB.vaults.getHost("team-host")).toMatchObject({ label: "prod", agentForwarding: null, terminalThemeId: null });
+    expect(deviceB.vaults.getCredential(secretRef)).toMatchObject({ password: "hunter2" });
     const members = await deviceA1.teams.listMembers(teamId);
     expect(members.map((member) => [member.email, member.role, member.hasKey]).sort()).toEqual([
       [accountA.email, "owner", true],
@@ -546,21 +533,21 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   }, 60_000);
 
   it("recovers B's unreadable key using a valid invite without another membership", async () => {
-    const access = deviceB.service.openTeamAccess(teamId)!;
+    const access = deviceB.sync.openVaultAccess(teamId)!;
     await deviceB.api.putTeamKey(access.lease, teamId, "invalid-copy");
     await deviceB.teams.refresh();
     expect(await deviceB.teams.previewInvite(link)).toMatchObject({ alreadyJoined: false });
     await expect(deviceB.teams.join(link)).resolves.toMatchObject({ role: "member", syncState: "ready" });
-    expect(deviceB.service.openTeamAccess(teamId)?.teamKeyBase64).toBe(access.teamKeyBase64);
+    expect(deviceB.sync.openVaultAccess(teamId)?.teamKeyBase64).toBe(access.teamKeyBase64);
     expect(await deviceA1.teams.listMembers(teamId)).toHaveLength(2);
   }, 60_000);
 
   it("A's rename reaches B by waking B's waiting watch", async () => {
     // B 의 루프는 바뀐 것이 없으니 서버의 감시에 붙들려 있다. A 가 올리면 B 를 부르지 않아도 그 자리에서 깨어 받아야 한다.
-    await deviceB.tick();
+    await deviceB.settle();
     await new Promise((resolve) => setTimeout(resolve, 500));
     const started = Date.now();
-    deviceA1.catalog.updateHost("team-host", {
+    deviceA1.vaults.scopeOfHost("team-host").hosts.update("team-host", {
       kind: "ssh",
       label: "prod-renamed",
       hostname: "prod.internal",
@@ -570,9 +557,9 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       agentForwarding: true,
       terminalThemeId: "night-owl",
     }, secretRef);
-    await deviceA1.service.pushDirty();
+    await deviceA1.settle();
 
-    await vi.waitFor(() => expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "prod-renamed" }), {
+    await vi.waitFor(() => expect(deviceB.vaults.getHost("team-host")).toMatchObject({ label: "prod-renamed" }), {
       timeout: 10_000,
       interval: 50,
     });
@@ -580,28 +567,28 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   }, 60_000);
 
   it("keeps each member's favorite with that member, synced only across their own devices", async () => {
-    deviceB.catalog.setHostFavorite("team-host", true);
-    await deviceB.service.pushDirty();
+    deviceB.vaults.scopeOfHost("team-host").hosts.setFavorite("team-host", true);
+    await deviceB.settle();
 
     // A 의 두 번째 기기 — 같은 계정·같은 개인 DEK 로 새로 들어온다.
     deviceA2 = await createDevice("a2", accountA);
-    await deviceA2.service.refreshTeams();
-    await deviceA2.tick();
-    expect(deviceA2.catalog.getHost("team-host")).toMatchObject({ label: "prod-renamed", favorite: null });
-    expect(deviceA1.catalog.getHost("team-host")).toMatchObject({ favorite: null });
+    await deviceA2.settle();
+    await deviceA2.settle();
+    expect(deviceA2.vaults.getHost("team-host")).toMatchObject({ label: "prod-renamed", favorite: null });
+    expect(deviceA1.vaults.getHost("team-host")).toMatchObject({ favorite: null });
     // A 가 A1 에서 정한 agent forwarding 은 A2 로 온다(내 개인 칸). B 에게는 안 간다.
-    expect(deviceA2.catalog.getHost("team-host")).toMatchObject({ agentForwarding: true });
-    expect(deviceB.catalog.getHost("team-host")).toMatchObject({ agentForwarding: null });
+    expect(deviceA2.vaults.getHost("team-host")).toMatchObject({ agentForwarding: true });
+    expect(deviceB.vaults.getHost("team-host")).toMatchObject({ agentForwarding: null });
 
-    deviceA1.catalog.setHostFavorite("team-host", true);
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
-    expect(deviceA2.catalog.getHost("team-host")).toMatchObject({ favorite: true });
+    deviceA1.vaults.scopeOfHost("team-host").hosts.setFavorite("team-host", true);
+    await deviceA1.settle();
+    await deviceA2.settle();
+    expect(deviceA2.vaults.getHost("team-host")).toMatchObject({ favorite: true });
 
-    deviceB.catalog.setHostFavorite("team-host", false);
-    await deviceB.service.pushDirty();
-    expect(deviceB.catalog.getHost("team-host")).toMatchObject({ favorite: null });
-    expect(deviceA1.catalog.getHost("team-host")).toMatchObject({ favorite: true });
+    deviceB.vaults.scopeOfHost("team-host").hosts.setFavorite("team-host", false);
+    await deviceB.settle();
+    expect(deviceB.vaults.getHost("team-host")).toMatchObject({ favorite: null });
+    expect(deviceA1.vaults.getHost("team-host")).toMatchObject({ favorite: true });
   }, 60_000);
 
   it("settles two members' edits of the same host on the later one, even when the older one is pushed last", async () => {
@@ -613,23 +600,23 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       username: "ubuntu",
       authType: "password" as const,
     });
-    deviceA1.catalog.updateHost("team-host", draft("from-a"), secretRef);
+    deviceA1.vaults.scopeOfHost("team-host").hosts.update("team-host", draft("from-a"), secretRef);
     await new Promise((resolve) => setTimeout(resolve, 20));
-    deviceB.catalog.updateHost("team-host", draft("from-b"), secretRef);
-    await deviceB.service.pushDirty();
+    deviceB.vaults.scopeOfHost("team-host").hosts.update("team-host", draft("from-b"), secretRef);
+    await deviceB.settle();
     // A 의 편집이 먼저였다 — 나중에 올려도 지고, A 는 B 의 것을 받는다.
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    await deviceA1.settle();
+    await deviceA2.settle();
 
     for (const device of [deviceA1, deviceA2, deviceB]) {
-      expect(device.catalog.getHost("team-host"), device.name).toMatchObject({ label: "from-b" });
+      expect(device.vaults.getHost("team-host"), device.name).toMatchObject({ label: "from-b" });
     }
   }, 60_000);
 
   it("pushes nothing when nothing changed", async () => {
     const before = await api(accountA.accessToken, "GET", `/teams/${teamId}/sync`);
-    await deviceA1.service.pushDirty();
-    await deviceB.service.pushDirty();
+    await deviceA1.settle();
+    await deviceB.settle();
     const after = await api(accountA.accessToken, "GET", `/teams/${teamId}/sync`);
     expect(after.etag).toBe(before.etag);
   }, 60_000);
@@ -646,17 +633,15 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       authType: "password" as const,
     });
     const serverLabel = async () => {
-      const { unwrapTeamDek } = await import("@shared");
-      const wrapped = deviceA1.storage.getTeamState(teamId)!.info.wrappedTeamDek!;
-      const teamKey = Buffer.from(unwrapTeamDek(wrapped, Buffer.from(accountA.dekBase64, "base64"), teamId)).toString("base64");
+      const teamKey = teamKeyOf(deviceA1);
       const snapshot = await api(accountA.accessToken, "GET", `/teams/${teamId}/sync`);
       const host = (snapshot.body.hosts as Array<{ id: string; encrypted_payload: string }>).find((record) => record.id === "team-host")!;
       return decrypt<{ label: string }>(host.encrypted_payload, teamKey).label;
     };
     unreachable = true;
     try {
-      deviceA1.catalog.updateHost("team-host", draft("edited-offline"), secretRef);
-      await deviceA1.service.pushDirty();
+      deviceA1.vaults.scopeOfHost("team-host").hosts.update("team-host", draft("edited-offline"), secretRef);
+      await deviceA1.settle();
     } finally {
       unreachable = false;
     }
@@ -664,23 +649,20 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
 
     // 다시 닿는다 — 다른 부름 없이 A 의 루프가 다시 해 올린다.
     await vi.waitFor(async () => expect(await serverLabel()).toBe("edited-offline"), { timeout: 10_000, interval: 200 });
-    await deviceB.tick();
-    expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "edited-offline" });
+    await deviceB.settle();
+    expect(deviceB.vaults.getHost("team-host")).toMatchObject({ label: "edited-offline" });
 
     // 뒤의 시험은 B 가 붙인 이름을 본다 — 되돌려 둔다.
-    deviceA1.catalog.updateHost("team-host", draft("from-b"), secretRef);
-    await deviceA1.service.pushDirty();
-    await deviceB.tick();
-    expect(deviceB.catalog.getHost("team-host")).toMatchObject({ label: "from-b" });
+    deviceA1.vaults.scopeOfHost("team-host").hosts.update("team-host", draft("from-b"), secretRef);
+    await deviceA1.settle();
+    await deviceB.settle();
+    expect(deviceB.vaults.getHost("team-host")).toMatchObject({ label: "from-b" });
   }, 60_000);
 
   it("A copies a personal host and its jump host into the team, and B connects with the copied password", async () => {
     // A1 의 개인 볼트: 점프 호스트를 거치는 호스트, 둘이 함께 쓰는 비밀번호.
-    await deviceA1.secretStore.save(
-      "secret:a-personal",
-      JSON.stringify({ secretRef: "secret:a-personal", label: "mine", password: "a-personal-pw", updatedAt: new Date().toISOString() }),
-    );
-    const personalHosts = new deviceA1.database.HostRepository();
+    const { credentials, hosts: personalHosts } = deviceA1.vaults.personal;
+    credentials.save({ secretRef: "secret:a-personal", label: "mine", password: "a-personal-pw" });
     const draft = (label: string) => ({
       kind: "ssh" as const,
       label,
@@ -698,37 +680,35 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       selection: { kind: "hosts", hostIds: ["copy-web"] },
       targetGroupPath: "Shared",
     });
-    await deviceA1.service.pushDirty();
-    await deviceB.tick();
+    await deviceA1.settle();
+    await deviceB.settle();
 
     // B 는 팀 볼트에서 복사본을 받고, 점프 호스트도 복사본끼리 이어져 있으며, 비밀번호를 연다.
-    const webOnB = deviceB.catalog.getHost(result.hostIds["copy-web"]) as Record<string, unknown> | null;
+    const webOnB = deviceB.vaults.getHost(result.hostIds["copy-web"]) as Record<string, unknown> | null;
     expect(webOnB).toMatchObject({
       label: "web",
       groupName: "Shared",
       jumpHostIds: [result.hostIds["copy-bastion"]],
     });
-    expect(deviceB.catalog.scopeOfHost(result.hostIds["copy-web"]).id).toBe(teamId);
-    expect(deviceB.catalog.getHostInSameVault(result.hostIds["copy-web"], result.hostIds["copy-bastion"])).not.toBeNull();
-    await expect(deviceB.catalog.loadSecret(String(webOnB?.secretRef))).resolves.toContain("a-personal-pw");
+    expect(deviceB.vaults.scopeOfHost(result.hostIds["copy-web"]).id).toBe(teamId);
+    expect(deviceB.vaults.getHostInSameVault(result.hostIds["copy-web"], result.hostIds["copy-bastion"])).not.toBeNull();
+    expect(deviceB.vaults.getCredential(String(webOnB?.secretRef))).toMatchObject({ password: "a-personal-pw" });
     // A 의 개인 원본은 그대로이고, B 의 개인 볼트에는 아무것도 오지 않는다.
-    expect(deviceA1.storage.getState().data.hosts.map((host) => host.id).sort()).toEqual(["copy-bastion", "copy-web"]);
-    expect(deviceB.storage.getState().data.hosts).toEqual([]);
+    expect(personalHosts.list().map((host) => host.id).sort()).toEqual(["copy-bastion", "copy-web"]);
+    expect(deviceB.vaults.personal.hosts.list()).toEqual([]);
   }, 60_000);
 
   it("A's own login to a team host follows A to A2, locked with A's key, and never reaches B", async () => {
-    deviceA1.catalog.setMyHostCredentials("team-host", { username: "alice", authType: "password", password: "a-own-pw" });
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    deviceA1.vaults.scopeOfHost("team-host").mine!.setCredentials("team-host", { username: "alice", authType: "password", password: "a-own-pw" });
+    await deviceA1.settle();
+    await deviceA2.settle();
     // settled() also resolves before backoff. Wait for the watch to apply this change without forcing another push.
     await vi.waitFor(() => {
-      expect(deviceA2.catalog.getMyHostCredentials("team-host")).toMatchObject({ username: "alice", password: "a-own-pw" });
+      expect(deviceA2.vaults.scopeOfHost("team-host").mine!.credentials("team-host")).toMatchObject({ username: "alice", password: "a-own-pw" });
     }, { timeout: 10_000, interval: 100 });
 
     // 서버에는 A 의 개인 칸에만, A 의 개인 DEK 로 잠겨 있다 — 팀 키로는 안 열린다.
-    const { unwrapTeamDek } = await import("@shared");
-    const wrapped = deviceA1.storage.getTeamState(teamId)!.info.wrappedTeamDek!;
-    const teamKey = Buffer.from(unwrapTeamDek(wrapped, Buffer.from(accountA.dekBase64, "base64"), teamId)).toString("base64");
+    const teamKey = teamKeyOf(deviceA1);
     const mine = await api(accountA.accessToken, "GET", `/teams/${teamId}/me`);
     const records = mine.body.hostCredentials as Array<{ id: string; encrypted_payload: string }>;
     expect(records.map((record) => record.id)).toEqual(["team-host"]);
@@ -742,23 +722,20 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     const team = await api(accountB.accessToken, "GET", `/teams/${teamId}/sync`);
     expect(team.body.hostCredentials ?? []).toEqual([]);
     expect(JSON.stringify(team.body)).not.toContain("a-own-pw");
-    expect(deviceB.catalog.getMyHostCredentials("team-host")).toBeNull();
+    expect(deviceB.vaults.scopeOfHost("team-host").mine!.credentials("team-host")).toBeNull();
 
     // 지우면 A2 에서도 지워진다.
-    deviceA1.catalog.setMyHostCredentials("team-host", null);
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
-    await vi.waitFor(() => expect(deviceA2.catalog.getMyHostCredentials("team-host")).toBeNull(), {
+    deviceA1.vaults.scopeOfHost("team-host").mine!.setCredentials("team-host", null);
+    await deviceA1.settle();
+    await deviceA2.settle();
+    await vi.waitFor(() => expect(deviceA2.vaults.scopeOfHost("team-host").mine!.credentials("team-host")).toBeNull(), {
       timeout: 10_000, interval: 100,
     });
   }, 60_000);
 
   it("A shares a host without its password: B gets the host only, while A and A2 connect with A's own", async () => {
-    await deviceA1.secretStore.save(
-      "secret:a-quiet",
-      JSON.stringify({ secretRef: "secret:a-quiet", label: "quiet", password: "a-quiet-pw", updatedAt: new Date().toISOString() }),
-    );
-    new deviceA1.database.HostRepository().create(
+    deviceA1.vaults.personal.credentials.save({ secretRef: "secret:a-quiet", label: "quiet", password: "a-quiet-pw" });
+    deviceA1.vaults.personal.hosts.create(
       "quiet",
       { kind: "ssh", label: "quiet", hostname: "quiet.internal", port: 22, username: "ops", authType: "password" },
       "secret:a-quiet",
@@ -770,21 +747,19 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       selection: { kind: "hosts", hostIds: ["quiet"] },
       shareSecrets: false,
     });
-    await deviceA1.service.pushDirty();
-    await deviceB.tick();
-    await deviceA2.tick();
+    await deviceA1.settle();
+    await deviceB.settle();
+    await deviceA2.settle();
 
     const copyId = result.hostIds.quiet;
     // B 는 호스트만 받는다 — 비밀값도 A 의 자격 증명도 없어서, 처음 접속할 때 자기 것을 넣는다.
-    expect(deviceB.catalog.getHost(copyId)).toMatchObject({ label: "quiet", username: "ops", secretRef: null });
-    expect(deviceB.catalog.getMyHostCredentials(copyId)).toBeNull();
+    expect(deviceB.vaults.getHost(copyId)).toMatchObject({ label: "quiet", username: "ops", secretRef: null });
+    expect(deviceB.vaults.scopeOfHost(copyId).mine!.credentials(copyId)).toBeNull();
     // A 의 두 기기는 A 의 자격 증명으로 그대로 붙는다.
-    expect(deviceA1.catalog.getMyHostCredentials(copyId)).toEqual({ password: "a-quiet-pw" });
-    expect(deviceA2.catalog.getMyHostCredentials(copyId)).toEqual({ password: "a-quiet-pw" });
+    expect(deviceA1.vaults.scopeOfHost(copyId).mine!.credentials(copyId)).toEqual({ password: "a-quiet-pw" });
+    expect(deviceA2.vaults.scopeOfHost(copyId).mine!.credentials(copyId)).toEqual({ password: "a-quiet-pw" });
     // 서버의 팀 레코드에는 어디에도 없다.
-    const { unwrapTeamDek } = await import("@shared");
-    const wrapped = deviceA1.storage.getTeamState(teamId)!.info.wrappedTeamDek!;
-    const teamKey = Buffer.from(unwrapTeamDek(wrapped, Buffer.from(accountA.dekBase64, "base64"), teamId)).toString("base64");
+    const teamKey = teamKeyOf(deviceA1);
     const snapshot = await api(accountB.accessToken, "GET", `/teams/${teamId}/sync`);
     const opened = Object.values(snapshot.body)
       .filter((records): records is Array<{ encrypted_payload: string }> => Array.isArray(records))
@@ -799,17 +774,16 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
   // 않으니 공유한 기기(A1)에만 남아 거기서 바로 쓰고, A 의 다른 기기와 B 에는 없다.
   it("A shares an EC2 host and a tailnet host: the team gets the settings, the keys stay on the device that shared them", async () => {
     const at = new Date().toISOString();
-    new deviceA1.database.AwsProfileRepository().upsert({
+    const { awsProfiles, tailnets, hosts: personalHosts } = deviceA1.vaults.personal;
+    awsProfiles.save({
       id: "a-static",
       kind: "static",
       name: "a-prod",
       region: "ap-northeast-2",
       accessKeyId: "AKIAAONLY",
       secretAccessKey: "a-only-secret",
-      updatedAt: at,
     });
-    new deviceA1.database.TailnetRepository().save({ id: "a-tailnet", label: "corp", createdAt: at, updatedAt: at }, "tskey-a-only");
-    const personalHosts = new deviceA1.database.HostRepository();
+    tailnets.save({ id: "a-tailnet", label: "corp", createdAt: at, updatedAt: at }, "tskey-a-only");
     personalHosts.create("a-ec2", {
       kind: "aws-ec2",
       label: "a-ec2",
@@ -834,20 +808,18 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       targetVaultId: teamId,
       selection: { kind: "hosts", hostIds: ["a-ec2", "a-tn"] },
     });
-    await deviceA1.service.pushDirty();
-    await deviceB.tick();
-    await deviceA2.tick();
+    await deviceA1.settle();
+    await deviceB.settle();
+    await deviceA2.settle();
 
-    const ec2OnB = deviceB.catalog.getHost(result.hostIds["a-ec2"]) as Record<string, unknown> | null;
-    const tnOnB = deviceB.catalog.getHost(result.hostIds["a-tn"]) as Record<string, unknown> | null;
+    const ec2OnB = deviceB.vaults.getHost(result.hostIds["a-ec2"]) as Record<string, unknown> | null;
+    const tnOnB = deviceB.vaults.getHost(result.hostIds["a-tn"]) as Record<string, unknown> | null;
     const profileId = String(ec2OnB?.awsProfileId);
     const tailnetId = String(tnOnB?.tailnetId);
     expect(ec2OnB).toMatchObject({ awsProfileName: "a-prod" });
 
     // 서버의 팀 레코드에는 설정만 있다.
-    const { unwrapTeamDek } = await import("@shared");
-    const wrapped = deviceA1.storage.getTeamState(teamId)!.info.wrappedTeamDek!;
-    const teamKey = Buffer.from(unwrapTeamDek(wrapped, Buffer.from(accountA.dekBase64, "base64"), teamId)).toString("base64");
+    const teamKey = teamKeyOf(deviceA1);
     const snapshot = await api(accountB.accessToken, "GET", `/teams/${teamId}/sync`);
     const opened = Object.values(snapshot.body)
       .filter((records): records is Array<{ encrypted_payload: string }> => Array.isArray(records))
@@ -866,8 +838,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     // 공유한 A1 에서는 키가 채워져 바로 쓴다. A 의 다른 기기(A2)와 B 에는 없다 — 거기서는 넣어야 한다(Tailscale 은
     // 비워 두면 브라우저 로그인).
     const keysOn = (device: typeof deviceA1) => ({
-      aws: device.catalog.getScope(teamId)!.awsProfiles.getPayloadById(profileId),
-      authKey: device.catalog.listTailnetPayloads().find((tailnet) => tailnet.id === tailnetId)?.authKey,
+      aws: device.vaults.getScope(teamId)!.awsProfiles.getById(profileId),
+      authKey: device.vaults.getScope(teamId)!.tailnets.getById(tailnetId)?.authKey,
     });
     expect(keysOn(deviceA1)).toEqual({
       aws: expect.objectContaining({ accessKeyId: "AKIAAONLY", secretAccessKey: "a-only-secret" }),
@@ -885,16 +857,16 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     const { DesktopBackend } = await import("./external-mcp/backend");
     const { Operations } = await import("./external-mcp/operations");
     const backend = new DesktopBackend({
-      vaults: deviceA1.catalog,
+      vaults: deviceA1.vaults,
       settings: { get: () => ({ serverUrl: baseUrl }) },
       activityLogs: {
         upsertAppend(record: ActivityLogRecord) {
-          deviceA1.history.mirror(record);
+          deviceA1.act(record);
         },
       },
     } as unknown as import("./ipc/context").MainIpcContext);
     const execute = vi.spyOn(backend, "run").mockResolvedValue({ stdout: "private-output", exitCode: 0 });
-    const ops = new Operations(path.join(deviceA1.history.stateDirectoryPath!, "mcp-test.json"), backend);
+    const ops = new Operations(path.join(deviceA1.dataDir, "mcp-test.json"), backend);
     const caller = { account: "A", program: "codex", owner: "bridge", valid: () => true };
     const command = { hostId: "team-host", requestId: "cmd", command: "pwd" } as import("./external-mcp/operations").Args;
     const first = await ops.call(caller, "run_command", command);
@@ -905,8 +877,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     const transfer = await ops.call(caller, "upload_file", {
       hostId: "team-host", requestId: "file", localPath, remotePath: "/tmp/target",
     } as import("./external-mcp/operations").Args);
-    await deviceA1.history.flush();
-    const rows = await deviceB.history.listActivity(teamId, { limit: 10 });
+    await deviceA1.sync.flushLogs(10_000);
+    const rows = await deviceB.sync.readLog(teamId, { limit: 10 });
     for (const id of [first.operationId, transfer.operationId]) {
       const lines = rows.filter(row => (row.activity?.record.metadata as Record<string, unknown> | undefined)?.operationId === id);
       expect(lines.map(row => row.activity!.phase).sort()).toEqual(["end", "start"]);
@@ -929,10 +901,10 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     let sawLive = false;
     const { replayDir, segments } = await recordTeamSession(deviceA1, recordingIds[0]!, async () => {
       // 아직 세션 중 — B 는 이미 접속 줄을 보고 녹화를 열 수 있다.
-      const [status] = await deviceB.history.getReplayStatuses(teamId, [recordingIds[0]!]);
+      const [status] = await deviceB.sync.replayStatuses(teamId, [recordingIds[0]!]);
       expect(status).toMatchObject({ state: "live", authorEmail: accountA.email });
       expect(status!.segmentCount).toBeGreaterThan(0);
-      const [start] = await deviceB.history.listActivity(teamId, { limit: 1 });
+      const [start] = await deviceB.sync.readLog(teamId, { limit: 1 });
       expect(start).toMatchObject({ authorEmail: accountA.email, activity: { phase: "start" } });
       expect(start!.activity!.record.metadata).toMatchObject({ status: "connected", recordingId: recordingIds[0] });
       sawLive = true;
@@ -941,17 +913,17 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect(segments).toBeGreaterThan(1);
 
     // 끝난 뒤 — 끝 줄과 끝난 녹화.
-    const [end] = await deviceB.history.listActivity(teamId, { limit: 1 });
+    const [end] = await deviceB.sync.readLog(teamId, { limit: 1 });
     expect(end).toMatchObject({ authorEmail: accountA.email, activity: { phase: "end" } });
     expect(end!.activity!.record.metadata).toMatchObject({ status: "closed", recordingId: recordingIds[0] });
     // 멤버는 남의 녹화를 받지 못한다(관리자 이상과 녹화한 사람만). 기록과 녹화가 있다는 것은 본다.
-    expect((await deviceB.history.getReplayStatuses(teamId, [recordingIds[0]!]))[0]).toMatchObject({ state: "ended", viewable: false });
+    expect((await deviceB.sync.replayStatuses(teamId, [recordingIds[0]!]))[0]).toMatchObject({ state: "ended", viewable: false });
     await expect(deviceB.viewer.load(teamId, recordingIds[0]!)).rejects.toMatchObject({ code: "team_replay_forbidden" });
     // A 가 B 를 관리자로 올리면 B 도 모두의 녹화를 본다.
     await deviceA1.teams.setMemberRole(teamId, accountB.userId, "admin");
-    await deviceB.tick();
-    expect(deviceB.storage.getTeamState(teamId)?.info.role).toBe("admin");
-    expect((await deviceB.history.getReplayStatuses(teamId, [recordingIds[0]!]))[0]).toMatchObject({ viewable: true });
+    await deviceB.settle();
+    expect(deviceB.vaults.getTeam(teamId)?.team.role).toBe("admin");
+    expect((await deviceB.sync.replayStatuses(teamId, [recordingIds[0]!]))[0]).toMatchObject({ viewable: true });
     const { view, played } = await playTeamRecording(deviceB, recordingIds[0]!);
     expect(view.team).toMatchObject({ teamId, authorEmail: accountA.email, state: "ended" });
     expect(view.team!.commands!.blocks.map((block) => block.command)).toEqual(["ls -la", "uptime"]);
@@ -971,7 +943,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     await recordTeamSession(deviceA1, recordingIds[1]!);
     await recordTeamSession(deviceA1, recordingIds[2]!);
 
-    const statuses = await deviceB.history.getReplayStatuses(teamId, recordingIds.slice(0, 3));
+    const statuses = await deviceB.sync.replayStatuses(teamId, recordingIds.slice(0, 3));
     expect(Object.fromEntries(statuses.map((status) => [status.recordingId, status.state]))).toEqual({
       [recordingIds[0]!]: "deleted",
       [recordingIds[1]!]: "ended",
@@ -988,8 +960,8 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     const deviceC = await createDevice("c", accountC);
     const invite = await deviceA1.teams.createInvite(teamId);
     await expect(deviceC.teams.join(invite.link)).resolves.toMatchObject({ id: teamId, role: "member" });
-    await deviceC.tick();
-    expect(deviceC.catalog.scopeOfHost("team-host").id).toBe(teamId);
+    await deviceC.settle();
+    expect(deviceC.vaults.scopeOfHost("team-host").id).toBe(teamId);
 
     const { replayDir } = await recordTeamSession(deviceC, recordingIds[3]!);
     // 멤버라 A 의 녹화는 못 받고, 자기 녹화는 받는다.
@@ -1001,7 +973,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect(existsSync(path.join(deviceC.replayCacheDir, teamId))).toBe(false);
     expect(deviceC.uploads.isPending(recordingIds[3]!)).toBe(false);
 
-    const recent = await deviceA1.history.listActivity(teamId, { limit: 10 });
+    const recent = await deviceA1.sync.readLog(teamId, { limit: 10 });
     expect(recent[0]).toMatchObject({ source: "server", memberChange: { type: "member_left", email: accountC.email } });
     expect(recent.some((item) => item.memberChange?.type === "member_joined" && item.memberChange.email === accountC.email)).toBe(true);
     const sessionOfC = recent.filter((item) => item.authorEmail === accountC.email && item.activity?.record.kind === "session-lifecycle");
@@ -1013,18 +985,68 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     expect((await deviceA1.teams.listMembers(teamId)).map((member) => member.email).sort()).toEqual([accountA.email, accountB.email]);
   }, 60_000);
 
+  it("A's own devices see each other's activity and recordings once A turns it on, and keep it to themselves once A turns it off", async () => {
+    const shown = (device: Device) => new Map(device.logs.withOthers([]).map((record) => [record.id, record]));
+    const personal = (id: string) => ({ ...sessionRecord(id, "closed", "", new Date().toISOString(), "a-own-host"), id, kind: "generic" }) as ActivityLogRecord;
+    const rawEvents = () => api(accountA.accessToken, "GET", "/me/history/events");
+    deviceA1.act(personal("before-turning-on"));
+    await deviceA1.sync.flushLogs(10_000);
+    expect((await rawEvents()).body.events).toEqual([]);
+
+    // A2 에서 켜면 A1 도 따른다. 켜기 전의 일도 서로 보인다. 팀의 일은 섞이지 않는다.
+    deviceA2.vaults.personal.settings.setHistory({ enabled: true, excludedDeviceIds: [] });
+    await deviceA2.settle();
+    await deviceA1.settle();
+    await vi.waitFor(() => expect(deviceA1.logs.sendsPersonal).toBe(true), { timeout: 10_000 });
+    await vi.waitFor(
+      async () => {
+        await deviceA2.settle();
+        expect(shown(deviceA2).get("before-turning-on")).toMatchObject({ deviceName: "a1" });
+      },
+      { timeout: 20_000, interval: 200 },
+    );
+    expect([...shown(deviceA2).values()].some(({ metadata }) => metadata?.hostId === "team-host")).toBe(false);
+
+    // 접속과 녹화 — 본문은 열 때 받는다.
+    const recordingId = "5e1f0c3a-1b2c-4d5e-8f60-000000000011";
+    const { replayDir } = await recordTeamSession(deviceA1, recordingId, undefined, { vaultId: "personal", hostId: "a-own-host" });
+    await vi.waitFor(
+      async () => {
+        await deviceA2.settle();
+        expect(shown(deviceA2).get(`session:session-${recordingId}`)).toMatchObject({ metadata: { status: "closed", hasReplay: true, replaySource: "personal" } });
+      },
+      { timeout: 20_000, interval: 200 },
+    );
+    const { view, played } = await playTeamRecording(deviceA2, recordingId, "personal");
+    expect(view.team!.commands!.blocks.map((block) => block.command)).toEqual(["ls -la", "uptime"]);
+    expect(sameEntries(played, await readLocalRecording(replayDir, recordingId))).toBe(true);
+    // 서버에는 잠긴 것만 있고, 다른 계정은 볼 수 없다.
+    const sealed = await rawEvents();
+    expect(sealed.body.events).toHaveLength(3);
+    expect(JSON.stringify(sealed.body)).not.toMatch(/before-turning-on|a-own-host/);
+    expect((await api(accountB.accessToken, "GET", "/me/history/events")).body.events).toEqual([]);
+
+    // A1 에서 끄면 A2 가 받아 둔 것도 사라지고, 그 뒤의 일은 이 기기에만 남는다.
+    deviceA1.vaults.personal.settings.setHistory({ enabled: false, excludedDeviceIds: [] });
+    await deviceA1.settle();
+    await vi.waitFor(() => expect(shown(deviceA2).size).toBe(0), { timeout: 10_000 });
+    deviceA1.act(personal("after-turning-off"));
+    await deviceA1.sync.flushLogs(10_000);
+    expect((await rawEvents()).body.events).toHaveLength(3);
+  }, 90_000);
+
   it("a viewer reads and trusts but never writes the team, until A makes them a member", async () => {
     const accountD = await createAccount("d@team-e2e.test");
     const deviceD = await createDevice("d", accountD);
     const invite = await deviceA1.teams.createInvite(teamId, { role: "viewer" });
     await expect(deviceD.teams.previewInvite(invite.link)).resolves.toMatchObject({ status: "ok", role: "viewer" });
     await expect(deviceD.teams.join(invite.link)).resolves.toMatchObject({ id: teamId, role: "viewer" });
-    await deviceD.tick();
-    expect(deviceD.catalog.getHost("team-host")).toMatchObject({ label: "from-b" });
+    await deviceD.settle();
+    expect(deviceD.vaults.getHost("team-host")).toMatchObject({ label: "from-b" });
 
     // 읽기 전용은 팀 것을 고치지 못한다 — 메인이 먼저 막고, 서버도 거절한다.
-    expect(() => deviceD.catalog.createHost(teamId, "d-host", { kind: "ssh", label: "d", hostname: "d.internal", port: 22, username: "u", authType: "password" } as never, null)).toThrow(
-      deviceD.vaultRoot.TeamVaultReadOnlyError,
+    expect(() => deviceD.vaults.getScope(teamId)!.hosts.create("d-host", { kind: "ssh", label: "d", hostname: "d.internal", port: 22, username: "u", authType: "password" } as never, null)).toThrow(
+      expect.objectContaining({ name: "VaultReadOnlyError" }),
     );
     const forced = await api(accountD.accessToken, "POST", `/teams/${teamId}/sync`, {
       hosts: [{ id: "forced", encrypted_payload: "x", updated_at: new Date().toISOString() }],
@@ -1033,8 +1055,9 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     await expect(deviceD.teams.createInvite(teamId)).rejects.toMatchObject({ code: "team_admin_only" });
 
     // 접속하며 신뢰한 호스트 키는 D 의 내 칸에 간다. 팀의 호스트 키에는 없다.
-    const before = deviceA1.storage.getState().teams[teamId]!.data.knownHosts.length;
-    deviceD.catalog.scopeOfHost("team-host").knownHosts.trust({
+    const teamKnownHosts = () => deviceA1.vaults.getTeam(teamId)!.vault.list("knownHosts").length;
+    const before = teamKnownHosts();
+    deviceD.vaults.scopeOfHost("team-host").knownHosts.trust({
       hostId: "team-host",
       hostLabel: "from-b",
       host: "prod.internal",
@@ -1043,28 +1066,28 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       publicKeyBase64: "AAAAC3NzaC1lZDI1NTE5AAAAID",
       fingerprintSha256: "SHA256:viewer-trusted",
     });
-    await deviceD.service.pushDirty();
-    expect(deviceD.catalog.scopeOfHost("team-host").knownHosts.getByHostPortAlgorithm("prod.internal", 22, "ssh-ed25519")).toMatchObject({
+    await deviceD.settle();
+    expect(deviceD.vaults.scopeOfHost("team-host").knownHosts.find({ host: "prod.internal", port: 22, algorithm: "ssh-ed25519" })).toMatchObject({
       fingerprintSha256: "SHA256:viewer-trusted",
     });
     const privateSlot = await api(accountD.accessToken, "GET", `/teams/${teamId}/me`);
     expect((privateSlot.body.hostPrefs as unknown[]).length).toBeGreaterThan(0);
-    await deviceA1.tick();
-    expect(deviceA1.storage.getState().teams[teamId]!.data.knownHosts.length).toBe(before);
+    await deviceA1.settle();
+    expect(teamKnownHosts()).toBe(before);
 
     // A 가 멤버로 올리면 D 의 기기는 팀 감시로 알고, 그때부터 고친 것이 팀에 간다.
     await deviceA1.teams.setMemberRole(teamId, accountD.userId, "member");
-    await deviceD.tick();
-    expect(deviceD.storage.getTeamState(teamId)?.info.role).toBe("member");
-    deviceD.catalog.createHost(teamId, "d-host", { kind: "ssh", label: "from-d", hostname: "d.internal", port: 22, username: "u", authType: "password" } as never, null);
-    await deviceD.service.pushDirty();
-    await deviceA1.tick();
-    expect(deviceA1.catalog.getHost("d-host")).toMatchObject({ label: "from-d" });
+    await deviceD.settle();
+    expect(deviceD.vaults.getTeam(teamId)?.team.role).toBe("member");
+    deviceD.vaults.getScope(teamId)!.hosts.create("d-host", { kind: "ssh", label: "from-d", hostname: "d.internal", port: 22, username: "u", authType: "password" } as never, null);
+    await deviceD.settle();
+    await deviceA1.settle();
+    expect(deviceA1.vaults.getHost("d-host")).toMatchObject({ label: "from-d" });
 
     // 멤버가 지운 것은 볼트 이력에 남아 팀이 함께 본다.
-    deviceD.save(() => deviceD.catalog.removeHosts(["d-host"]));
-    await deviceD.service.pushDirty();
-    await deviceA1.tick();
+    deviceD.save(() => deviceD.vaults.removeHosts(["d-host"]));
+    await deviceD.settle();
+    await deviceA1.settle();
     expect(deviceA1.vaultHistory.list(teamId).sets[0]).toMatchObject({
       by: { userId: accountD.userId, email: accountD.email },
       items: [{ kind: "hosts", recordId: "d-host", label: "from-d", deleted: true }],
@@ -1079,36 +1102,29 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     await deviceA1.teams.setMemberRole(teamId, accountB.userId, "member");
     expect(await deviceA1.teams.previewInvite(adminLink.link)).toEqual({ status: "expired" });
     expect(await deviceA1.teams.previewInvite(ownerLink.link)).toMatchObject({ status: "ok" });
-    await deviceB.tick();
-    expect(deviceB.storage.getTeamState(teamId)?.info.role).toBe("member");
-    const scope = deviceA1.catalog.getScope(teamId)!;
+    await deviceB.settle();
+    expect(deviceB.vaults.getTeam(teamId)?.team.role).toBe("member");
+    const scope = deviceA1.vaults.getScope(teamId)!;
     const dbSecret = "secret:e2e-restore-db";
-    await scope.secrets.save(
-      dbSecret,
-      JSON.stringify({ secretRef: dbSecret, label: "restore-db", password: "s3cret", updatedAt: new Date().toISOString() }),
-    );
-    scope.secretMetadata.upsert({ secretRef: dbSecret, label: "restore-db", hasPassword: true, hasPassphrase: false });
+    scope.credentials.save({ secretRef: dbSecret, label: "restore-db", password: "s3cret" });
     const ssh = (label: string, hostname: string, extra: Record<string, unknown> = {}) =>
       ({ kind: "ssh", label, hostname, port: 22, username: "ops", authType: "password", ...extra }) as never;
-    deviceA1.catalog.createHost(teamId, "restore-jump", ssh("restore-jump", "jump.internal"), null);
-    deviceA1.catalog.createHost(teamId, "restore-db", ssh("restore-db", "db.internal", { jumpHostIds: ["restore-jump"] }), dbSecret);
-    await deviceA1.service.pushDirty();
-    await deviceB.tick();
-    expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db" });
+    deviceA1.vaults.getScope(teamId)!.hosts.create("restore-jump", ssh("restore-jump", "jump.internal"), null);
+    deviceA1.vaults.getScope(teamId)!.hosts.create("restore-db", ssh("restore-db", "db.internal", { jumpHostIds: ["restore-jump"] }), dbSecret);
+    await deviceA1.settle();
+    await deviceB.settle();
+    expect(deviceB.vaults.getHost("restore-db")).toMatchObject({ label: "restore-db" });
 
     // B 가 앱의 지우기처럼 지운다 — 호스트를 먼저 올리고, 안 쓰게 된 비밀번호와 점프 호스트는 다음 올리기에.
-    deviceB.save(() => deviceB.catalog.removeHosts(["restore-db"]));
-    await deviceB.service.pushDirty();
-    const scopeB = deviceB.catalog.getScope(teamId)!;
-    await deviceB.save(async () => {
-      scopeB.syncOutbox.upsertDeletions("secrets", [dbSecret]);
-      await scopeB.secrets.remove(dbSecret);
-      scopeB.secretMetadata.removeMany([dbSecret]);
-      deviceB.catalog.removeHosts(["restore-jump"]);
+    deviceB.save(() => deviceB.vaults.removeHosts(["restore-db"]));
+    await deviceB.settle();
+    deviceB.save(() => {
+      deviceB.vaults.getScope(teamId)!.credentials.remove(dbSecret);
+      deviceB.vaults.removeHosts(["restore-jump"]);
     });
-    await deviceB.service.pushDirty();
-    await deviceA1.tick();
-    expect(deviceA1.catalog.getHost("restore-db")).toBeNull();
+    await deviceB.settle();
+    await deviceA1.settle();
+    expect(deviceA1.vaults.getHost("restore-db")).toBeNull();
 
     const [cleanup, removal] = deviceA1.vaultHistory.list(teamId).sets;
     expect(deviceB.vaultHistory.list(teamId).sets.slice(0, 2)).toEqual([cleanup, removal]);
@@ -1123,16 +1139,16 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       restored: false,
     });
 
-    const outcome = await deviceA1.vaultHistory.restore(teamId, removal!);
+    const outcome = deviceA1.vaultHistory.restore(teamId, removal!);
     expect(outcome).toMatchObject({ status: "restored", restored: [{ recordId: "restore-db" }], skipped: [] });
     expect(outcome.status === "restored" ? outcome.dependencies.map((record) => record.recordId).sort() : null).toEqual(
       ["restore-jump", dbSecret].sort(),
     );
-    await deviceA1.service.pushDirty();
-    await deviceB.tick();
-    expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db", jumpHostIds: ["restore-jump"] });
-    expect(deviceB.catalog.getHost("restore-jump")).toMatchObject({ label: "restore-jump" });
-    await expect(deviceB.catalog.loadSecret(dbSecret)).resolves.toContain("s3cret");
+    await deviceA1.settle();
+    await deviceB.settle();
+    expect(deviceB.vaults.getHost("restore-db")).toMatchObject({ label: "restore-db", jumpHostIds: ["restore-jump"] });
+    expect(deviceB.vaults.getHost("restore-jump")).toMatchObject({ label: "restore-jump" });
+    expect(deviceB.vaults.getCredential(dbSecret)).toMatchObject({ password: "s3cret" });
     expect(deviceB.vaultHistory.list(teamId).sets.find((set) => set.set === removal!.set)).toMatchObject({ restored: true });
   }, 60_000);
 
@@ -1140,19 +1156,19 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     const draft = (label: string, hostname: string) =>
       ({ kind: "ssh", label, hostname, port: 22, username: "ops", authType: "password", jumpHostIds: ["restore-jump"] }) as never;
     const edit = (device: Device, label: string, hostname: string) =>
-      device.save(() => device.catalog.updateHost("restore-db", draft(label, hostname), "secret:e2e-restore-db"));
+      device.save(() => device.vaults.scopeOfHost("restore-db").hosts.update("restore-db", draft(label, hostname), "secret:e2e-restore-db"));
     edit(deviceB, "restore-db-2", "db.internal");
     edit(deviceB, "restore-db-2", "db2.internal");
-    await deviceB.service.pushDirty();
-    await deviceA1.tick();
+    await deviceB.settle();
+    await deviceA1.settle();
 
     const [addressEdit, rename] = deviceA1.vaultHistory.listRecord(teamId, "hosts", "restore-db");
     expect(addressEdit!.items[0]!.fields).toEqual([{ name: "hostname", was: "db.internal", now: "db2.internal" }]);
     expect(rename).toMatchObject({ changedLater: false, by: { email: accountB.email } });
-    await expect(deviceA1.vaultHistory.restore(teamId, rename!)).resolves.toMatchObject({ status: "restored" });
-    await deviceA1.service.pushDirty();
-    await deviceB.tick();
-    expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db", hostname: "db2.internal" });
+    expect(deviceA1.vaultHistory.restore(teamId, rename!)).toMatchObject({ status: "restored" });
+    await deviceA1.settle();
+    await deviceB.settle();
+    expect(deviceB.vaults.getHost("restore-db")).toMatchObject({ label: "restore-db", hostname: "db2.internal" });
     // 되돌린 것도 A 의 새 변경으로 남아 다시 되돌릴 수 있다.
     expect(deviceB.vaultHistory.list(teamId).sets[0]).toMatchObject({
       by: { email: accountA.email },
@@ -1160,133 +1176,81 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     });
 
     edit(deviceB, "restore-db-3", "db2.internal");
-    await deviceB.service.pushDirty();
-    await deviceA1.tick();
-    const asked = await deviceA1.vaultHistory.restore(teamId, rename!);
+    await deviceB.settle();
+    await deviceA1.settle();
+    const asked = deviceA1.vaultHistory.restore(teamId, rename!);
     expect(asked).toMatchObject({ status: "needs-confirm", overwrites: [{ recordId: "restore-db", by: { email: accountB.email } }] });
-    expect(deviceA1.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db-3" });
-    await expect(deviceA1.vaultHistory.restore(teamId, rename!, { overwrite: true })).resolves.toMatchObject({ status: "restored" });
-    await deviceA1.service.pushDirty();
-    await deviceB.tick();
-    expect(deviceB.catalog.getHost("restore-db")).toMatchObject({ label: "restore-db", hostname: "db2.internal" });
+    expect(deviceA1.vaults.getHost("restore-db")).toMatchObject({ label: "restore-db-3" });
+    expect(deviceA1.vaultHistory.restore(teamId, rename!, { overwrite: true })).toMatchObject({ status: "restored" });
+    await deviceA1.settle();
+    await deviceB.settle();
+    expect(deviceB.vaults.getHost("restore-db")).toMatchObject({ label: "restore-db", hostname: "db2.internal" });
   }, 60_000);
 
   it("A and B edit different fields of the same host while both are offline, and both edits survive", async () => {
     const draft = (extra: object) =>
       ({ kind: "ssh", label: "restore-db", hostname: "db2.internal", port: 22, username: "ops", authType: "password", jumpHostIds: ["restore-jump"], ...extra }) as never;
-    deviceA1.save(() => deviceA1.catalog.updateHost("restore-db", draft({ port: 2222 }), "secret:e2e-restore-db"));
-    deviceB.save(() => deviceB.catalog.updateHost("restore-db", draft({ username: "deploy" }), "secret:e2e-restore-db"));
-    await deviceB.service.pushDirty();
-    await deviceA1.service.pushDirty();
-    await deviceA1.tick();
-    await deviceB.tick();
-    await deviceA1.tick();
+    deviceA1.save(() => deviceA1.vaults.scopeOfHost("restore-db").hosts.update("restore-db", draft({ port: 2222 }), "secret:e2e-restore-db"));
+    deviceB.save(() => deviceB.vaults.scopeOfHost("restore-db").hosts.update("restore-db", draft({ username: "deploy" }), "secret:e2e-restore-db"));
+    await deviceB.settle();
+    await deviceA1.settle();
+    await deviceA1.settle();
+    await deviceB.settle();
+    await deviceA1.settle();
     for (const device of [deviceA1, deviceB]) {
-      expect(device.catalog.getHost("restore-db")).toMatchObject({ port: 2222, username: "deploy" });
+      expect(device.vaults.getHost("restore-db")).toMatchObject({ port: 2222, username: "deploy" });
     }
   }, 60_000);
 
   it("removing B wipes B's copy and the old link stops working", async () => {
     await deviceA1.teams.removeMember(teamId, accountB.userId);
-    await deviceB.tick();
+    await deviceB.settle();
 
-    expect(deviceB.storage.listTeamIds()).toEqual([]);
-    expect(deviceB.catalog.getHost("team-host")).toBeNull();
-    await expect(deviceB.catalog.loadSecret(secretRef)).resolves.toBeNull();
-    expect(deviceB.activeLoops()).toBe(0);
+    expect(deviceB.vaults.listTeams()).toEqual([]);
+    expect(readdirSync(deviceB.vaultDir)).toEqual(["personal.json"]);
+    expect(deviceB.vaults.getHost("team-host")).toBeNull();
+    expect(deviceB.vaults.getCredential(secretRef)).toBeNull();
     await expect(deviceB.teams.getInviteInfo(link)).rejects.toMatchObject({ code: "team_invite_invalid" });
     // 취소된 링크는 다시 복사할 수도 없다.
     const invites = await deviceA1.teams.listInvites(teamId);
     expect(invites.length).toBeGreaterThan(0);
     expect(invites.map((invite) => invite.link)).toEqual(invites.map(() => null));
     // A 쪽은 그대로다.
-    expect(deviceA1.catalog.getHost("team-host")).toMatchObject({ label: "from-b" });
+    expect(deviceA1.vaults.getHost("team-host")).toMatchObject({ label: "from-b" });
     expect((await deviceA1.teams.listMembers(teamId)).map((member) => member.email)).toEqual([accountA.email]);
   }, 60_000);
 
-  // 2026-10-23 사고: 옛 메인이 인증 정보 지움 기록의 id 자리에 배열을 썼다(새 화면이 배열을 보냈다). 서버는 push 를
-  // 통째로 400 으로 거절했고 앱은 같은 것을 다시 보냈다 — 그 뒤의 변경이 하나도 올라가지 않은 채 로그아웃이 지웠다.
-  // 잘못된 기록은 빼고 올리고, 대기열에서도 치워야 한다. 팀 볼트도 같다.
-  it("keeps uploading past a malformed deletion an old build left in the queue", async () => {
+  // 옛 앱을 올려 처음 켠 기기다. 옛 상태 파일의 것이 볼트로 들어와, 못 올렸던 것이 올라가고 서버의 것과 합쳐진다. 옛 메인이 지움 기록의
+  // id 자리에 배열을 쓴 적이 있다(서버가 묶음째 거절한다) — 그런 것이 있어도 나머지는 올라간다.
+  it("takes over what an older build left on the device and uploads what it could not", async () => {
     const account = await createAccount("p@team-e2e.test");
-    const device = await createDevice("p", account);
-    const { SyncService } = await import("./sync-service");
-    const context = {
-      userId: account.userId,
-      serverUrl: baseUrl,
-      accessToken: account.accessToken,
-      vaultKeyBase64: account.dekBase64,
-      vaultEpoch: account.epoch as number | null,
-    };
-    const auth = {
-      getState: () => ({ status: "authenticated" }),
-      getVaultStatus: () => "unlocked",
-      isVaultReadyForSync: () => true,
-      captureSyncContext: () => ({ ...context }),
-      isSyncContextCurrent: (candidate: typeof context) =>
-        candidate.userId === context.userId && candidate.vaultKeyBase64 === context.vaultKeyBase64,
-      getClientIdentificationHeaders: () => ({ ...CLIENT_HEADERS }),
-      getAccessToken: () => context.accessToken,
-      refreshSession: async () => ({ status: "authenticated" }),
-      handleVaultDekRejected: async () => undefined,
-      forceUnauthenticated: async () => undefined,
-      noteServerVaultSupport: () => undefined,
-      noteServerWebauthnSupport: () => undefined,
-      noteServerDataFloorSupport: () => undefined,
-    };
-    const { database } = device;
-    const sync = new SyncService(
-      auth as never,
-      new database.HostRepository(),
-      new database.GroupRepository(),
-      new database.PortForwardRepository(),
-      new database.DnsOverrideRepository(),
-      new database.SnippetRepository(),
-      new database.KnownHostRepository(),
-      new database.SecretMetadataRepository(),
-      new database.AwsProfileRepository(),
-      new database.SettingsRepository(),
-      device.secretStore,
-      new database.SyncOutboxRepository(),
-      new database.TailnetRepository(),
-      new database.SavedWorkspaceRepository(),
-    );
-    const draft = (label: string) => ({
-      kind: "ssh" as const,
-      label,
-      hostname: `${label}.internal`,
-      port: 22,
-      username: "ubuntu",
-      authType: "password" as const,
-    });
-    const liveIds = (body: Record<string, unknown>, kind: string) =>
-      ((body[kind] ?? []) as Array<{ id: string; deleted_at?: string | null }>)
-        .filter((record) => !record.deleted_at)
-        .map((record) => record.id)
-        .sort();
-    // 옛 메인이 쓴 모양 그대로 — 지움 기록의 id 자리에 배열.
-    const poisoned = { kind: "secrets", recordId: ["secret:a", "secret:b"] as unknown as string, deletedAt: new Date().toISOString() };
+    const draft = (label: string): HostDraft => ({ kind: "ssh", label, hostname: `${label}.internal`, port: 22, username: "ubuntu", authType: "password" });
+    const first = await createDevice("p1", account);
+    first.vaults.personal.hosts.create("p-deleted", draft("gone"));
+    first.vaults.personal.hosts.create("p-server", draft("server"));
+    await first.settle();
 
-    // 올리고 받기를 기다린다(pushDirty 는 루프를 깨우기만 한다).
-    device.catalog.createHost("personal", "p-first", draft("first"), null);
-    await expect(sync.bootstrap()).resolves.toMatchObject({ status: "ready" });
-    device.storage.updateState((state) => {
-      state.data.syncOutbox.push(poisoned as never);
+    const at = new Date().toISOString();
+    const record = (id: string, label: string) => ({ id, ...draft(label), createdAt: at, updatedAt: at });
+    const upgraded = await createDevice("p2", account, {
+      schemaVersion: 1,
+      settings: { updatedAt: at },
+      data: {
+        hosts: [record("p-first", "first"), record("p-second", "second")],
+        syncOutbox: [
+          { kind: "secrets", recordId: ["secret:a", "secret:b"], deletedAt: at },
+          { kind: "hosts", recordId: "p-deleted", deletedAt: at },
+        ],
+      },
     });
-    device.catalog.createHost("personal", "p-second", draft("second"), null);
-    await expect(sync.bootstrap()).resolves.toMatchObject({ status: "ready", errorMessage: null });
-    expect(liveIds((await api(account.accessToken, "GET", "/sync")).body, "hosts")).toEqual(["p-first", "p-second"]);
-    expect(device.storage.getState().data.syncOutbox).toEqual([]);
+    await expect(upgraded.settle()).resolves.toMatchObject({ status: "ready", errorMessage: null, pendingPush: false });
 
-    const team = await device.teams.create("P team");
-    device.storage.updateState((state) => {
-      state.teams[team.id]!.data.syncOutbox.push(poisoned as never);
-    });
-    device.catalog.createHost(team.id, "p-team-host", draft("team"), null);
-    await device.service.pushDirty();
-    expect(liveIds((await api(account.accessToken, "GET", `/teams/${team.id}/sync`)).body, "hosts")).toEqual(["p-team-host"]);
-    expect(device.storage.getTeamState(team.id)!.data.syncOutbox).toEqual([]);
-    sync.pause();
+    const { hosts } = (await api(account.accessToken, "GET", "/sync")).body as { hosts: Array<{ id: string; deleted_at?: string | null }> };
+    expect(hosts.filter((host) => !host.deleted_at).map((host) => host.id).sort()).toEqual(["p-first", "p-second", "p-server"]);
+    await first.settle();
+    for (const device of [first, upgraded]) {
+      expect(device.vaults.personal.hosts.list().map((host) => host.id).sort(), device.name).toEqual(["p-first", "p-second", "p-server"]);
+    }
   }, 60_000);
 
   // 다른 기기(다른 멤버의 기기도 같다)의 시계가 빠르면 그 기기가 고친 레코드의 시각이 내 '지금'보다 뒤다. 예전에는 그 레코드를
@@ -1300,9 +1264,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       username: "ubuntu",
       authType: "password" as const,
     });
-    const { unwrapTeamDek } = await import("@shared");
-    const wrapped = deviceA1.storage.getTeamState(teamId)!.info.wrappedTeamDek!;
-    const teamKey = Buffer.from(unwrapTeamDek(wrapped, Buffer.from(accountA.dekBase64, "base64"), teamId)).toString("base64");
+    const teamKey = teamKeyOf(deviceA1);
     const serverLabel = async () => {
       const body = (await api(accountA.accessToken, "GET", `/teams/${teamId}/sync`)).body;
       const row = (body.hosts as Array<{ id: string; encrypted_payload: string; deleted_at?: string | null }>).find(
@@ -1320,34 +1282,34 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
       }
     };
 
-    deviceA1.catalog.createHost(teamId, "skew-host", draft("first"), null);
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    deviceA1.vaults.getScope(teamId)!.hosts.create("skew-host", draft("first"), null);
+    await deviceA1.settle();
+    await deviceA2.settle();
 
     await onFastClock(async () => {
-      deviceA2.catalog.updateHost("skew-host", draft("from-fast-clock"), null);
-      await deviceA2.service.pushDirty();
+      deviceA2.vaults.scopeOfHost("skew-host").hosts.update("skew-host", draft("from-fast-clock"), null);
+      await deviceA2.settle();
     });
-    await deviceA1.tick();
-    expect(deviceA1.catalog.getHost("skew-host")).toMatchObject({ label: "from-fast-clock" });
+    await deviceA1.settle();
+    expect(deviceA1.vaults.getHost("skew-host")).toMatchObject({ label: "from-fast-clock" });
 
-    deviceA1.catalog.updateHost("skew-host", draft("from-a1-after"), null);
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    deviceA1.vaults.scopeOfHost("skew-host").hosts.update("skew-host", draft("from-a1-after"), null);
+    await deviceA1.settle();
+    await deviceA2.settle();
     expect(await serverLabel()).toBe("from-a1-after");
-    expect(deviceA2.catalog.getHost("skew-host")).toMatchObject({ label: "from-a1-after" });
+    expect(deviceA2.vaults.getHost("skew-host")).toMatchObject({ label: "from-a1-after" });
 
     await onFastClock(async () => {
-      deviceA2.catalog.updateHost("skew-host", draft("again-fast"), null);
-      await deviceA2.service.pushDirty();
+      deviceA2.vaults.scopeOfHost("skew-host").hosts.update("skew-host", draft("again-fast"), null);
+      await deviceA2.settle();
     });
-    await deviceA1.tick();
-    deviceA1.catalog.removeHosts(["skew-host"]);
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    await deviceA1.settle();
+    deviceA1.vaults.removeHosts(["skew-host"]);
+    await deviceA1.settle();
+    await deviceA2.settle();
     expect(await serverLabel()).toBe("(deleted)");
-    expect(deviceA1.catalog.getHost("skew-host")).toBeNull();
-    expect(deviceA2.catalog.getHost("skew-host")).toBeNull();
+    expect(deviceA1.vaults.getHost("skew-host")).toBeNull();
+    expect(deviceA2.vaults.getHost("skew-host")).toBeNull();
   }, 60_000);
 
   // 내 칸(별표·내 자격 증명)도 같다. 예전에는 시계 빠른 내 다른 기기가 둔 것을 받은 뒤 이 기기에서 고치거나, 그 기기가 지운
@@ -1374,57 +1336,56 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
         vi.useRealTimers();
       }
     };
-    deviceA1.catalog.createHost(
-      teamId,
+    deviceA1.vaults.getScope(teamId)!.hosts.create(
       "skew-mine",
       { kind: "ssh", label: "mine", hostname: "mine.internal", port: 22, username: "ubuntu", authType: "password" },
       null,
     );
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    await deviceA1.settle();
+    await deviceA2.settle();
 
     // 시계 빠른 A2 가 별표와 내 자격 증명을 두고, A1 이 받는다.
     await onFastClock(async () => {
-      deviceA2.catalog.setHostFavorite("skew-mine", true);
-      deviceA2.catalog.setMyHostCredentials("skew-mine", credentials("from-fast-clock"));
-      await deviceA2.service.pushDirty();
+      deviceA2.vaults.scopeOfHost("skew-mine").hosts.setFavorite("skew-mine", true);
+      deviceA2.vaults.scopeOfHost("skew-mine").mine!.setCredentials("skew-mine", credentials("from-fast-clock"));
+      await deviceA2.settle();
     });
-    await deviceA1.tick();
-    expect(deviceA1.catalog.getHost("skew-mine")).toMatchObject({ favorite: true });
-    expect(deviceA1.catalog.getMyHostCredentials("skew-mine")).toEqual(credentials("from-fast-clock"));
+    await deviceA1.settle();
+    expect(deviceA1.vaults.getHost("skew-mine")).toMatchObject({ favorite: true });
+    expect(deviceA1.vaults.scopeOfHost("skew-mine").mine!.credentials("skew-mine")).toEqual(credentials("from-fast-clock"));
 
     // A1 에서 고친 것이 서버와 A2 로 간다.
-    deviceA1.catalog.setHostFavorite("skew-mine", false);
-    deviceA1.catalog.setMyHostCredentials("skew-mine", credentials("from-a1-after"));
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    deviceA1.vaults.scopeOfHost("skew-mine").hosts.setFavorite("skew-mine", false);
+    deviceA1.vaults.scopeOfHost("skew-mine").mine!.setCredentials("skew-mine", credentials("from-a1-after"));
+    await deviceA1.settle();
+    await deviceA2.settle();
     expect(await serverCredentials()).toBe("from-a1-after");
-    expect(deviceA2.catalog.getHost("skew-mine")).toMatchObject({ favorite: null });
-    expect(deviceA2.catalog.getMyHostCredentials("skew-mine")).toEqual(credentials("from-a1-after"));
+    expect(deviceA2.vaults.getHost("skew-mine")).toMatchObject({ favorite: null });
+    expect(deviceA2.vaults.scopeOfHost("skew-mine").mine!.credentials("skew-mine")).toEqual(credentials("from-a1-after"));
 
     // 시계 빠른 A2 가 지운 것을 A1 이 받고 다시 둔다.
     await onFastClock(async () => {
-      deviceA2.catalog.setMyHostCredentials("skew-mine", null);
-      await deviceA2.service.pushDirty();
+      deviceA2.vaults.scopeOfHost("skew-mine").mine!.setCredentials("skew-mine", null);
+      await deviceA2.settle();
     });
-    await deviceA1.tick();
-    expect(deviceA1.catalog.getMyHostCredentials("skew-mine")).toBeNull();
-    deviceA1.catalog.setMyHostCredentials("skew-mine", credentials("again-on-a1"));
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    await deviceA1.settle();
+    expect(deviceA1.vaults.scopeOfHost("skew-mine").mine!.credentials("skew-mine")).toBeNull();
+    deviceA1.vaults.scopeOfHost("skew-mine").mine!.setCredentials("skew-mine", credentials("again-on-a1"));
+    await deviceA1.settle();
+    await deviceA2.settle();
     expect(await serverCredentials()).toBe("again-on-a1");
-    expect(deviceA2.catalog.getMyHostCredentials("skew-mine")).toEqual(credentials("again-on-a1"));
+    expect(deviceA2.vaults.scopeOfHost("skew-mine").mine!.credentials("skew-mine")).toEqual(credentials("again-on-a1"));
 
     // A1 이 지웠다가 다시 둔다 — 그 칸의 시각은 A2 의 시계 쪽에 있다.
-    deviceA1.catalog.setMyHostCredentials("skew-mine", null);
-    await deviceA1.service.pushDirty();
+    deviceA1.vaults.scopeOfHost("skew-mine").mine!.setCredentials("skew-mine", null);
+    await deviceA1.settle();
     expect(await serverCredentials()).toBe("(deleted)");
-    deviceA1.catalog.setMyHostCredentials("skew-mine", credentials("third-on-a1"));
-    await deviceA1.service.pushDirty();
-    await deviceA2.tick();
+    deviceA1.vaults.scopeOfHost("skew-mine").mine!.setCredentials("skew-mine", credentials("third-on-a1"));
+    await deviceA1.settle();
+    await deviceA2.settle();
     expect(await serverCredentials()).toBe("third-on-a1");
     for (const device of [deviceA1, deviceA2]) {
-      expect(device.catalog.getMyHostCredentials("skew-mine"), device.name).toEqual(credentials("third-on-a1"));
+      expect(device.vaults.scopeOfHost("skew-mine").mine!.credentials("skew-mine"), device.name).toEqual(credentials("third-on-a1"));
     }
   }, 60_000);
 });

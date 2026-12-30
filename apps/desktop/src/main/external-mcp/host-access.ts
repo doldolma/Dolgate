@@ -1,5 +1,5 @@
 // MCP 호스트 권한을 도구에 거는 데 쓰는 것 — 거절 이유와 매번 확인을 기다리는 시간. 규칙 자체는 shared-core 의
-// mcp-host-access.ts, 저장은 main/mcp-host-rules.ts 에 있다.
+// mcp-host-access.ts, 저장은 개인 볼트(AccountSettings)에 있다.
 
 import type { McpHostAccess } from "@shared";
 import { Fault } from "./operations";

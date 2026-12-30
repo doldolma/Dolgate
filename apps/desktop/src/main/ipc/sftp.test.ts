@@ -13,7 +13,8 @@ vi.mock("electron", () => ({
 }));
 
 import { connectSftpEndpoint, registerSftpIpcHandlers } from "./sftp";
-import { withVaults } from "../vault-catalog.test-support";
+import type { VaultSet } from "@shared";
+import { vaultsWith } from "../vaults.test-support";
 import { withCoreErrorCodes } from "../core-manager";
 import { HostGoneError } from "../host-gone-error";
 
@@ -45,10 +46,8 @@ function createAwsHost(overrides = {}) {
 
 function createContext(host = createAwsHost()) {
   const emitSftpConnectionProgress = vi.fn();
-  return withVaults({
-    hosts: {
-      getById: vi.fn().mockReturnValue(host),
-    },
+  return {
+    vaults: vaultsWith({ hosts: [host] }),
     assertSftpCompatibleHost: vi.fn(),
     consumeAwsSftpPreflight: vi.fn().mockReturnValue(host),
     resolveAwsSftpPreflight: vi.fn(),
@@ -114,7 +113,12 @@ function createContext(host = createAwsHost()) {
     },
     trackAwsSftpTunnelRuntime: vi.fn(),
     clearAwsSftpPreflight: vi.fn(),
-  }) as any;
+  } as any;
+}
+
+/** 붙는 사이 호스트가 없어졌다(지웠거나 팀에서 빠졌다). */
+function leave(ctx: { vaults: VaultSet }) {
+  ctx.vaults.personal.hosts.removeMany(ctx.vaults.listHosts().map(({ id }) => id));
 }
 
 describe("registerSftpIpcHandlers", () => {
@@ -182,7 +186,7 @@ describe("registerSftpIpcHandlers", () => {
 
     function chainContext() {
       const ctx = createContext(target as never);
-      ctx.hosts.getById = vi.fn((id: string) => ({ bastion, target })[id as "bastion" | "target"]);
+      ctx.vaults = vaultsWith({ hosts: [bastion, target] });
       ctx.resolveSshAuth = vi.fn(async (host: { username: string; authType: string }, provided?: { password?: string }) => ({
         username: host.username,
         authType: host.authType,
@@ -236,7 +240,7 @@ describe("registerSftpIpcHandlers", () => {
         { hostId: "target", endpointId: "endpoint-chain", secrets: { password: "app-pw" }, jumpSecrets: { bastion: { password: "jump-pw" } } },
       );
 
-      expect(ctx.resolveJumpHostTarget).toHaveBeenCalledWith(target, { bastion: { password: "jump-pw" } });
+      expect(ctx.resolveJumpHostTarget).toHaveBeenCalledWith(expect.objectContaining(target), { bastion: { password: "jump-pw" } });
       expect(ctx.persistHostSpecificSecret).toHaveBeenCalledWith("target", "Target", { password: "app-pw" }, null);
       expect(ctx.persistHostSpecificSecret).toHaveBeenCalledWith("bastion", "Bastion", { password: "jump-pw" }, null);
     });
@@ -471,7 +475,7 @@ describe("registerSftpIpcHandlers", () => {
 
       const result = connect(ctx);
       await vi.waitFor(() => expect(ctx.resolveAwsSftpPreflight).toHaveBeenCalled());
-      ctx.hosts.getById.mockReturnValue(null);
+      leave(ctx);
       preflight.resolve(createAwsHost());
 
       await expect(result).rejects.toThrow(new HostGoneError("Host not found"));
@@ -486,7 +490,7 @@ describe("registerSftpIpcHandlers", () => {
 
       const result = connect(ctx);
       await vi.waitFor(() => expect(ctx.awsService.sendSshPublicKey).toHaveBeenCalled());
-      ctx.hosts.getById.mockReturnValue(null);
+      leave(ctx);
       keyPush.resolve();
 
       await expect(result).rejects.toThrow(new HostGoneError("Host not found"));
@@ -501,7 +505,7 @@ describe("registerSftpIpcHandlers", () => {
 
       const result = connect(ctx);
       await vi.waitFor(() => expect(ctx.awsSsmTunnelService.start).toHaveBeenCalled());
-      ctx.hosts.getById.mockReturnValue(null);
+      leave(ctx);
       opening.resolve({ runtimeId: "aws-sftp-runtime", bindAddress: "127.0.0.1", bindPort: 2222 });
 
       await expect(result).rejects.toThrow(new HostGoneError("Host not found"));
@@ -521,7 +525,7 @@ describe("registerSftpIpcHandlers", () => {
 
       const result = connect(ctx);
       await vi.waitFor(() => expect(ctx.awsService.buildServerProxySessionEnvSpec).toHaveBeenCalled());
-      ctx.hosts.getById.mockReturnValue(null);
+      leave(ctx);
       envSpec.resolve({ env: {}, unsetEnv: [] });
 
       await expect(result).rejects.toThrow(new HostGoneError("Host not found"));

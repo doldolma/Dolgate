@@ -1,46 +1,39 @@
-import { randomUUID } from "node:crypto";
 import {
   getGroupLabel,
   getParentGroupPath,
   isGroupWithinPath,
+  newId as createId,
   normalizeGroupPath,
   normalizeJumpHostIds,
+  normalizeTeamHostCredentials,
   portableNotes,
-  projectSecretMetadata,
+  stripHostMemberPrefs,
   type DnsOverrideRecord,
   type GroupRecord,
   type HostRecord,
   type HostStartupCommand,
   type KnownHostRecord,
+  type MyTeamValues,
   type ManagedAwsProfilePayload,
   type ManagedSecretPayload,
   type PortForwardRuleRecord,
   type SavedWorkspaceNode,
   type SavedWorkspaceRecord,
-  type SecretMetadataRecord,
   type SnippetRecord,
   type TailnetPayload,
+  type TeamHostCredentials,
   type TerminalThemeId,
   type VaultCopyCounts,
   type VaultCopySelection,
+  type VaultSet,
 } from "@shared";
 import type { DolgateHostBundleV1 } from "./host-transfer-format";
 import { buildDolgateHostBundle, type TeamExportSource } from "./host-transfer-service";
-import { createEmptyVaultData, getDesktopStateStorage, type DesktopVaultContents } from "./state-storage";
-import type { VaultCatalog } from "./vault-catalog";
-import { PERSONAL_VAULT_ID } from "./vault-root";
-import {
-  normalizeTeamHostCredentials,
-  overlayHostMemberPrefs,
-  stripHostMemberPrefs,
-  type TeamHostCredentials,
-  type TeamMemberPrefs,
-  type TeamMemberPrefsStore,
-} from "./team-member-prefs";
+import { EMPTY_LISTING, listVault, type VaultListing } from "./vault-listing";
 
 // 볼트 사이 복사(공유 = 복사). 원본은 그대로 두고, 고른 것과 그것이 쓰는 것(점프 호스트·비밀값·known
 // hosts·포트 포워딩·DNS 덮어쓰기·스니펫·AWS 프로필·tailnet)을 새 id 로 만들어 복사본끼리 다시 잇는다.
-// 여기서는 계획만 만든다 — 쓰기는 상태 저장소가 한 번에 한다.
+// 여기서는 계획만 만든다 — 쓰기는 vault-copy-service.ts 가 한다.
 
 /** 계획이 받는 고르기 — 복사 창의 셋에 더해, 내보내기는 호스트와 워크스페이스를 함께 고른다. */
 export type VaultCopyPlanSelection =
@@ -60,13 +53,11 @@ export interface VaultCopyOptions {
    * 상관없이 대상 볼트에 그대로 따라가고, 팀이면 동기화가 올리지 않는다(아래 6).
    */
   shareSecrets?: boolean;
-  /** 원본이 팀 볼트면 내 개인 칸 — 복사본에 내 즐겨찾기·agent forwarding·테마를 얹는다. */
-  sourceMemberPrefs?: TeamMemberPrefs | null;
   /**
    * 원본이 팀 볼트면 그 팀에 둔 내 자격 증명. 복사본으로 따라간다 — 개인으로 가면 복사본의 비밀값이 되고,
    * 팀으로 가면 그 팀의 내 칸에 간다(팀 비밀값이 되지 않는다).
    */
-  sourceMyCredentials?: Pick<TeamMemberPrefsStore, "readHostCredentials"> | null;
+  sourceMyCredentials?: Pick<MyTeamValues, "credentials"> | null;
   now?: string;
   newId?: () => string;
 }
@@ -83,7 +74,6 @@ export interface VaultCopyPlan {
   groups: GroupRecord[];
   hosts: HostRecord[];
   secrets: ManagedSecretPayload[];
-  secretMetadata: SecretMetadataRecord[];
   knownHosts: KnownHostRecord[];
   portForwards: PortForwardRuleRecord[];
   dnsOverrides: DnsOverrideRecord[];
@@ -171,13 +161,13 @@ function uniqueProfileName(name: string, taken: ReadonlySet<string>): string {
 }
 
 export function planVaultCopy(
-  source: DesktopVaultContents,
-  target: DesktopVaultContents,
+  source: VaultListing,
+  target: VaultListing,
   selection: VaultCopyPlanSelection,
   options: VaultCopyOptions,
 ): VaultCopyPlan {
   const now = options.now ?? new Date().toISOString();
-  const newId = options.newId ?? randomUUID;
+  const newId = options.newId ?? createId;
   const keepGroupPaths = options.keepGroupPaths === true;
   const targetGroupPath = keepGroupPaths ? null : normalizeGroupPath(options.targetGroupPath);
   const selectedGroupPaths = selection.kind === "groups" ? outermostGroupPaths(selection.groupPaths) : [];
@@ -192,12 +182,12 @@ export function planVaultCopy(
   //    (원본 볼트에 있는 것만 — 지워진 호스트를 가리키는 창도 있다).
   const selectedWorkspaces =
     selection.kind === "workspaces" || selection.kind === "assets"
-      ? source.data.savedWorkspaces.filter((workspace) => selection.workspaceIds.includes(workspace.id))
+      ? source.workspaces.filter((workspace) => selection.workspaceIds.includes(workspace.id))
       : [];
   if (selection.kind === "workspaces" && selectedWorkspaces.length === 0) {
     throw new Error("vault copy needs at least one workspace");
   }
-  const sourceHostIds = new Set(source.data.hosts.map((host) => host.id));
+  const sourceHostIds = new Set(source.hosts.map((host) => host.id));
   const workspaceRootHostIds = [
     ...new Set(selectedWorkspaces.flatMap((workspace) => workspaceHostIds(workspace.root))),
   ].filter((id) => sourceHostIds.has(id));
@@ -208,7 +198,7 @@ export function planVaultCopy(
         ? workspaceRootHostIds
         : selection.kind === "assets"
           ? [...new Set([...selection.hostIds, ...workspaceRootHostIds])]
-          : source.data.hosts
+          : source.hosts
               .filter((host) => selectedRootOf(normalizeGroupPath(host.groupName)) !== null)
               .map((host) => host.id);
   if (selection.kind === "hosts" && rootHostIds.length === 0) {
@@ -221,9 +211,7 @@ export function planVaultCopy(
     rootHostIds.length > 0
       ? buildDolgateHostBundle(source, rootHostIds, { includeRdpAwsSsmProfiles: true })
       : null;
-  const sourceHosts = (bundle?.hosts ?? []).map((host) =>
-    options.sourceMemberPrefs ? overlayHostMemberPrefs(host, options.sourceMemberPrefs) : host,
-  );
+  const sourceHosts = bundle?.hosts ?? [];
 
   // 2. 새 id.
   const hostIdMap = new Map(sourceHosts.map((host) => [host.id, newId()]));
@@ -231,7 +219,7 @@ export function planVaultCopy(
   const snippetIdMap = new Map((bundle?.snippets ?? []).map((snippet) => [snippet.id, newId()]));
   const tailnetIdMap = new Map((bundle?.tailnets ?? []).map((tailnet) => [tailnet.id, newId()]));
   const portForwardIdMap = new Map((bundle?.portForwards ?? []).map((rule) => [rule.id, newId()]));
-  const takenProfileNames = new Set(target.data.awsProfiles.map((profile) => profile.name));
+  const takenProfileNames = new Set(target.awsProfiles.map((profile) => profile.name));
   const profileMap = new Map<string, { id: string; name: string }>();
   for (const profile of bundle?.awsProfiles ?? []) {
     const name = uniqueProfileName(profile.name, takenProfileNames);
@@ -345,7 +333,7 @@ export function planVaultCopy(
     }
     const sourceSecretRef = "secretRef" in source ? source.secretRef : null;
     const vaultSecret = sourceSecretRef ? (sourceSecretByRef.get(sourceSecretRef) ?? null) : null;
-    const myCredentials = mine?.readHostCredentials(source.id) ?? null;
+    const myCredentials = mine?.credentials(source.id) ?? null;
     const secretFields = copy.kind === "ssh" ? SSH_SECRET_FIELDS : ACCOUNT_SECRET_FIELDS;
     if (!options.targetIsTeam) {
       if (!myCredentials) {
@@ -423,7 +411,7 @@ export function planVaultCopy(
   for (const root of selectedGroupPaths) {
     addWithAncestors(reroot(root));
   }
-  for (const group of source.data.groups) {
+  for (const group of source.groups) {
     if (selectedRootOf(group.path)) {
       const newPath = reroot(group.path);
       addWithAncestors(newPath);
@@ -437,7 +425,7 @@ export function planVaultCopy(
   }
   if (keepGroupPaths) {
     // 경로를 그대로 두면 원본의 같은 경로 그룹이 그 자리다(순서도 따라간다).
-    for (const group of source.data.groups) {
+    for (const group of source.groups) {
       sourceGroupByNewPath.set(group.path, group);
     }
     for (const workspace of selectedWorkspaces) {
@@ -446,7 +434,7 @@ export function planVaultCopy(
   } else if (selectedWorkspaces.length > 0) {
     addWithAncestors(targetGroupPath);
   }
-  const targetGroupPaths = new Set(target.data.groups.map((group) => group.path));
+  const targetGroupPaths = new Set(target.groups.map((group) => group.path));
   const groups: GroupRecord[] = [...neededPaths]
     .filter((path) => !targetGroupPaths.has(path))
     .sort()
@@ -470,9 +458,8 @@ export function planVaultCopy(
       .filter((secret) => usedSecretRefs.has(secret.secretRef)),
     ...ownSecrets,
   ];
-  const secretMetadata = secrets.map((secret) => projectSecretMetadata(secret, { linkedHostCount: 0, updatedAt: now }));
-  // AWS 정적 키와 tailnet auth key 는 그대로 따라간다. 대상 볼트에 개인 것과 똑같이 두고, 팀이면 팀 동기화가 올리지
-  // 않을 뿐이다(team-member-prefs.ts) — 그래서 내 것을 팀으로 공유한 이 기기에서는 바로 쓴다. 팀에서 가져올 때는 이
+  // AWS 정적 키와 tailnet auth key 는 그대로 따라간다. 팀이면 이 기기에만 두고 올리지
+  // 않는다(shared-core TeamAwsProfiles·TeamTailnets) — 그래서 내 것을 팀으로 공유한 이 기기에서는 바로 쓴다. 팀에서 가져올 때는 이
   // 기기에 넣어 둔 키가 따라온다.
   const awsProfiles = (bundle?.awsProfiles ?? []).map((profile): ManagedAwsProfilePayload => {
     const mapped = profileMap.get(profile.id) as { id: string; name: string };
@@ -507,7 +494,7 @@ export function planVaultCopy(
       }) as PortForwardRuleRecord,
   );
   // DNS 이름은 볼트 안에서 겹치면 안 된다 — 대상에 이미 있는 이름은 넣지 않는다.
-  const targetDnsHostnames = new Set(target.data.dnsOverrides.map((record) => record.hostname));
+  const targetDnsHostnames = new Set(target.dnsOverrides.map((record) => record.hostname));
   const dnsOverrides = (bundle?.dnsOverrides ?? []).flatMap((record): DnsOverrideRecord[] => {
     if (record.type !== "linked" || targetDnsHostnames.has(record.hostname)) {
       return [];
@@ -526,13 +513,13 @@ export function planVaultCopy(
   // 7. known hosts — 복사하는 SSH 호스트의 주소(호스트·포트·tailnet)로 찾고, 대상에 같은 것이 없을 때만.
   //    AWS SSM 경유 호스트 키는 펼친 프로필 이름이 열쇠에 들어가 볼트를 넘으면 맞지 않으므로 옮기지 않는다
   //    (처음 접속할 때 한 번 묻는다).
-  const targetKnownHostKeys = new Set(target.data.knownHosts.map(knownHostKey));
+  const targetKnownHostKeys = new Set(target.knownHosts.map(knownHostKey));
   const knownHosts: KnownHostRecord[] = [];
   for (const host of sourceHosts) {
     if (host.kind !== "ssh") {
       continue;
     }
-    for (const record of source.data.knownHosts) {
+    for (const record of source.knownHosts) {
       if (
         record.host !== host.hostname ||
         record.port !== host.port ||
@@ -587,7 +574,6 @@ export function planVaultCopy(
     groups,
     hosts,
     secrets,
-    secretMetadata,
     knownHosts,
     portForwards,
     dnsOverrides,
@@ -634,25 +620,20 @@ export function planVaultCopy(
  * (놓을 자리가 없다)과 known hosts 를 담지 않는 것(내보내기 규칙 — buildDolgateHostBundle)뿐이다.
  */
 export function planVaultExport(
-  source: DesktopVaultContents,
+  source: VaultListing,
   selection: { hostIds: string[]; workspaceIds: string[] },
-  options: Pick<VaultCopyOptions, "sourceMemberPrefs" | "sourceMyCredentials" | "now" | "newId"> = {},
+  options: Pick<VaultCopyOptions, "sourceMyCredentials" | "now" | "newId"> = {},
 ): DolgateHostBundleV1 {
   const now = options.now ?? new Date().toISOString();
-  const empty: DesktopVaultContents = {
-    data: createEmptyVaultData(),
-    secure: { managedSecretsByRef: {}, managedAwsProfilesById: {}, tailnetAuthKeysById: {} },
-  };
   const plan = planVaultCopy(
     source,
-    empty,
+    EMPTY_LISTING,
     { kind: "assets", hostIds: selection.hostIds, workspaceIds: selection.workspaceIds },
     {
       targetGroupPath: null,
       keepGroupPaths: true,
       targetIsTeam: false,
       shareSecrets: true,
-      sourceMemberPrefs: options.sourceMemberPrefs ?? null,
       sourceMyCredentials: options.sourceMyCredentials ?? null,
       now,
       newId: options.newId,
@@ -677,23 +658,14 @@ export function planVaultExport(
   };
 }
 
-/**
- * 내보내기 서비스가 팀 것을 다루는 길 — 볼트는 카탈로그로 찾고, 팀 것은 그 팀 볼트를 읽어 그 팀의 내 칸을 얹어
- * 묶는다(IPC 와 시험이 같은 것을 쓴다).
- */
-export function createTeamExportSource(
-  vaults: Pick<VaultCatalog, "getScope" | "scopeOfHost" | "listScopes">,
-): TeamExportSource {
+/** 내보내기 서비스가 팀 것을 다루는 길 — 그 팀 볼트를 읽어 그 팀의 내 칸을 얹어 묶는다(IPC 와 시험이 같은 것을 쓴다). */
+export function createTeamExportSource(vaults: VaultSet): TeamExportSource {
   return {
     vaultOfHost: (hostId) => vaults.scopeOfHost(hostId).id,
-    vaultOfWorkspace: (workspaceId) =>
-      vaults.listScopes().find((scope) => scope.savedWorkspaces.getById(workspaceId))?.id ?? PERSONAL_VAULT_ID,
+    vaultOfWorkspace: (workspaceId) => vaults.scopeOf("workspaces", workspaceId).id,
     exportTeamAssets: (teamId, selection) => {
-      const memberPrefs = vaults.getScope(teamId)?.memberPrefs ?? null;
-      return planVaultExport(getDesktopStateStorage().readVaultContents(teamId), selection, {
-        sourceMemberPrefs: memberPrefs?.read() ?? null,
-        sourceMyCredentials: memberPrefs,
-      });
+      const scope = vaults.getScope(teamId)!;
+      return planVaultExport(listVault(scope), selection, { sourceMyCredentials: scope.mine });
     },
   };
 }

@@ -10,13 +10,6 @@ import {
 } from '@dolssh/react-native-remote-desktop';
 
 // 스토어를 타고 들어오는 persist 미들웨어가 네이티브 저장소를 찾으므로 여기서 막는다.
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-
 // 프레임버퍼는 damage rect 로만 갱신된다. 탭을 옮겨 둔 사이 갱신을 놓치면 그 영역이 낡은
 // 그림으로 남으므로, 다시 활성화될 때 화면을 통째로 다시 받아야 한다. setActive 만으로는
 // 화면이 요청되지 않는다(표시 정책만 되돌린다) — 이 연결이 끊기면 증상은 "일부만 옛 화면".

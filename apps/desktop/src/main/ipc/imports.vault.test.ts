@@ -2,10 +2,12 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GroupRecord, HostDraft, HostSecretInput } from "@shared";
+import type { SshHostRecord } from "@shared";
 import type { OpenSshImportService } from "../openssh-import-service";
 import { buildTermiusEntityKey, type TermiusExportHost, type TermiusSnapshot } from "../termius-import-service";
+import { vaultsWith } from "../vaults.test-support";
 import type { XshellSnapshot, XshellSnapshotHost } from "../xshell-import-service";
+import { createSecretCoordinator } from "./coordinators/secret-coordinator";
 
 /**
  * 가져오기 셋(OpenSSH·Xshell·Termius)은 개인 볼트로만 쓴다 — 요청에서 저장소까지. 팀에는 가져온 뒤 공유한다(2026-11-25
@@ -43,10 +45,6 @@ writeFileSync(keyPath, KEY);
 afterAll(() => {
   rmSync(tempDir, { recursive: true, force: true });
 });
-
-function group(name: string, parentPath: string | null): GroupRecord {
-  return { id: `group:${name}`, name, path: parentPath ? `${parentPath}/${name}` : name, parentPath } as GroupRecord;
-}
 
 function opensshSnapshot() {
   const host = (key: string, identityFilePath: string | null) => ({
@@ -127,51 +125,31 @@ function termiusSnapshot(): TermiusSnapshot {
   } as TermiusSnapshot;
 }
 
-function harness({ editable = true } = {}) {
-  const personal = {
-    groups: { list: vi.fn(() => [] as GroupRecord[]), create: vi.fn((_id: string, name: string, parent: string | null) => group(name, parent)) },
-    hosts: { create: vi.fn((id: string, draft: HostDraft, secretRef?: string | null) => ({ id, ...draft, secretRef })) },
-  };
-  const teamGroups = {
-    list: vi.fn(() => [group("Prod", null)]),
-    create: vi.fn((_id: string, name: string, parent: string | null) => group(name, parent)),
-  };
-  const scope = { groups: teamGroups, secrets: {}, secretMetadata: {} };
-  const vaults = {
-    getScope: vi.fn((vaultId: string) => (vaultId === TEAM ? scope : null)),
-    canEditVault: vi.fn(() => editable),
-    createHost: vi.fn((_vaultId: string, id: string, draft: HostDraft, secretRef?: string | null) => ({ id, ...draft, secretRef })),
-    setMyHostCredentials: vi.fn(),
-  };
+function harness() {
+  const vaults = vaultsWith({}, { [TEAM]: { groups: [{ id: "g", name: "Prod", path: "Prod" }] } });
+  const team = vaults.getScope(TEAM)!;
+  const before = [...team.vault.stored()];
   const services = {
     opensshImportService: { getSnapshot: vi.fn(() => opensshSnapshot()), discardSnapshot: vi.fn() } as unknown as OpenSshImportService,
     xshellImportService: { getSnapshot: vi.fn(() => xshellSnapshot()), discardSnapshot: vi.fn() },
     termiusImportService: { getSnapshot: vi.fn(() => termiusSnapshot()), discardSnapshot: vi.fn() },
   };
-  const ctx = {
-    ...services,
-    groups: personal.groups,
-    hosts: personal.hosts,
-    persistImportedSecret: vi.fn(async (_label: string, _secrets: HostSecretInput) => "secret:personal"),
-    persistSecret: vi.fn(async (_label: string, _secrets: HostSecretInput, _target?: unknown) => "secret:team"),
-    hasSecretValue: (secrets: HostSecretInput) => Object.values(secrets).some(Boolean),
-    vaults,
-    activityLogs: { append: vi.fn() },
-    queueSync: vi.fn(),
-    pullFirst: vi.fn(async () => undefined),
-  };
-  registerImportIpcHandlers(ctx as never);
+  const activityLogs = { append: vi.fn() };
+  const { persistImportedSecret, hasSecretValue } = createSecretCoordinator({ vaults, activityLogs: activityLogs as never, inspectCertificate: vi.fn() });
+  registerImportIpcHandlers({ ...services, vaults, persistImportedSecret, hasSecretValue, activityLogs } as never);
   const call = (channel: string, input: object) => handlers.get(channel)!({}, input);
-  return { ctx, personal, teamGroups, scope, vaults, services, call };
-}
-
-/** 팀에는 아무것도 쓰지 않았다 — 볼트를 찾지도, 팀 비밀값·내 자격 증명을 두지도 않는다. */
-function expectNothingInTeams(h: ReturnType<typeof harness>) {
-  expect(h.vaults.getScope).not.toHaveBeenCalled();
-  expect(h.teamGroups.create).not.toHaveBeenCalled();
-  expect(h.vaults.createHost).not.toHaveBeenCalled();
-  expect(h.vaults.setMyHostCredentials).not.toHaveBeenCalled();
-  expect(h.ctx.persistSecret).not.toHaveBeenCalled();
+  /** 개인 볼트에 생긴 호스트마다 이름과 쓰는 비밀값의 번호(같은 것이면 같은 번호). */
+  const imported = () => {
+    const { hosts, credentials } = vaults.personal;
+    const refs = credentials.list().map(({ secretRef }) => secretRef);
+    return Object.fromEntries((hosts.list() as SshHostRecord[]).map(({ label, secretRef }) => [label, secretRef ? refs.indexOf(secretRef) : null]));
+  };
+  /** 팀에는 아무것도 쓰지 않았다. */
+  const expectNothingInTeams = () => {
+    expect([...team.vault.stored()]).toEqual(before);
+    expect(vaults.getTeam(TEAM)!.mine.pending()).toEqual([]);
+  };
+  return { vaults, personal: vaults.personal, services, call, imported, expectNothingInTeams };
 }
 
 beforeEach(() => {
@@ -188,25 +166,21 @@ describe("OpenSSH 가져오기 — 개인으로만", () => {
     groupPath: "Prod/Web",
   };
 
-  it("writes into your own vault", async () => {
+  it("writes into your own vault, one secret for hosts that share a key file", async () => {
     const h = harness();
     await h.call("openssh:import-selection", input);
-
-    expect(h.personal.hosts.create.mock.calls.map(([, , secretRef]) => secretRef)).toEqual([
-      "secret:personal",
-      "secret:personal",
-      null,
-    ]);
-    expectNothingInTeams(h);
+    expect(h.imported()).toEqual({ "web-1": 0, "web-2": 0, db: null });
+    expect(h.personal.credentials.list()).toEqual([expect.objectContaining({ privateKeyPem: KEY })]);
+    expect(h.personal.hosts.list().map(({ groupName }) => groupName)).toEqual(["Prod/Web", "Prod/Web", "Prod/Web"]);
+    h.expectNothingInTeams();
     expect(h.services.opensshImportService.discardSnapshot).toHaveBeenCalledWith("snapshot-1");
   });
 
   it("still writes into your own vault when an older app names a team", async () => {
     const h = harness();
     await h.call("openssh:import-selection", { ...input, ...OLD_TEAM_REQUEST });
-
-    expect(h.personal.hosts.create).toHaveBeenCalledTimes(3);
-    expectNothingInTeams(h);
+    expect(h.personal.hosts.list()).toHaveLength(3);
+    h.expectNothingInTeams();
   });
 });
 
@@ -216,11 +190,10 @@ describe("Xshell 가져오기 — 개인으로만", () => {
   it("writes the group, secrets and hosts into your own vault, even when an older app names a team", async () => {
     const h = harness();
     await h.call("xshell:import-selection", { ...input, ...OLD_TEAM_REQUEST });
-
-    expect(h.personal.groups.create).toHaveBeenCalled();
-    expect(h.personal.hosts.create.mock.calls.map(([, draft]) => (draft as HostDraft).label).sort()).toEqual(["db", "web"]);
-    expect(h.ctx.persistImportedSecret).toHaveBeenCalled();
-    expectNothingInTeams(h);
+    expect(h.personal.groups.list().map(({ path: groupPath }) => groupPath)).toEqual(["Servers"]);
+    expect(Object.keys(h.imported()).sort()).toEqual(["db", "web"]);
+    expect(h.personal.credentials.list().map(({ password, privateKeyPem }) => password ?? privateKeyPem).sort()).toEqual([KEY, "db-pw"].sort());
+    h.expectNothingInTeams();
   });
 });
 
@@ -230,13 +203,8 @@ describe("Termius 가져오기 — 개인으로만", () => {
   it("writes one secret for an identity two hosts share into your own vault, even when an older app names a team", async () => {
     const h = harness();
     const result = await h.call("termius:import-selection", { ...input, ...OLD_TEAM_REQUEST });
-
     expect(result).toMatchObject({ createdHostCount: 2, createdSecretCount: 1 });
-    expect(h.ctx.persistImportedSecret).toHaveBeenCalledTimes(1);
-    expect(h.personal.hosts.create.mock.calls.map(([, , secretRef]) => secretRef)).toEqual([
-      "secret:personal",
-      "secret:personal",
-    ]);
-    expectNothingInTeams(h);
+    expect(h.imported()).toEqual({ "web-1": 0, "web-2": 0 });
+    h.expectNothingInTeams();
   });
 });

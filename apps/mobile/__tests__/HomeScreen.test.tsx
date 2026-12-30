@@ -23,10 +23,14 @@ import {
 } from "../src/components/SwipeableRow";
 import { GroupNamePromptModal } from "../src/components/GroupNamePromptModal";
 import { HomeScreen } from "../src/screens/HomeScreen";
-import * as textCompare from "../src/lib/text-compare";
+import * as textCompare from "@dolssh/shared-core/src/text-compare";
 import * as swipeableRowModule from "../src/components/SwipeableRow";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
-import type { MobileTeamVault } from "../src/store/team-sync";
+import {
+  removeTeamVault,
+  setAppState,
+  type TeamVaultLists,
+} from "../test-support/app-vaults";
 
 const mockNavigate = jest.fn();
 // 실제 앱의 navigation 은 렌더마다 같은 객체다. 렌더마다 새 객체를 주면 그것에 기대는 콜백이 매번 새로 만들어져
@@ -57,12 +61,6 @@ jest.mock("@react-navigation/native", () => ({
   },
 }));
 jest.mock("react-native-vector-icons/Ionicons", () => "Ionicons");
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
 let mockTopRow: TopRowLayout | null = null;
 jest.mock("../src/lib/screen-layout", () => ({
   useScreenPadding: () => ({
@@ -268,7 +266,7 @@ describe("HomeScreen group browsing", () => {
     jest
       .spyOn(FlatList.prototype, "scrollToOffset")
       .mockImplementation(mockFlatListScrollToOffset);
-    useMobileAppStore.setState({
+    setAppState({
       hydrated: true,
       bootstrapping: false,
       authGateResolved: true,
@@ -282,7 +280,6 @@ describe("HomeScreen group browsing", () => {
       groups,
       hosts,
       knownHosts: [],
-      secretMetadata: [],
       sessions,
       activeSessionTabId: null,
       secretsByRef: {},
@@ -359,7 +356,7 @@ describe("HomeScreen group browsing", () => {
         updatedAt: new Date().toISOString(),
       },
     ];
-    useMobileAppStore.setState({ groups: [], hosts: remoteHosts, sessions: [] });
+    setAppState({ groups: [], hosts: remoteHosts, sessions: [] });
 
     let tree: renderer.ReactTestRenderer;
     await act(async () => {
@@ -390,7 +387,7 @@ describe("HomeScreen group browsing", () => {
         groupName: null,
       }),
     );
-    useMobileAppStore.setState({
+    setAppState({
       groups: [],
       hosts: orderedHosts,
       // 가장 최근 활동을 가진 호스트다. 예전 규칙이라면 맨 위로 올라온다.
@@ -424,7 +421,7 @@ describe("HomeScreen group browsing", () => {
   // 정렬해 둔 순서대로 거른다 — 순서는 이름 오름차순 그대로다.
   it("sorts search results by name once and only filters them while typing", async () => {
     const labels = ["Zulu box", "alpha box", "Bravo box", "가나 box", "box 10", "box 9", "Nas"];
-    useMobileAppStore.setState({
+    setAppState({
       groups: [],
       sessions: [],
       hosts: labels.map((label, index) => ({
@@ -508,7 +505,7 @@ describe("HomeScreen group browsing", () => {
   // 글자마다 화면에 붙은 카드(밀기 줄·애니메이션 포함)를 전부 다시 그리면 호스트가 많을 때 글자마다 0.5~2초씩
   // 멈췄다. 결과가 같은 글자에서는 카드를 다시 그리지 않는다.
   it("does not redraw host cards while more typing keeps the same results", async () => {
-    useMobileAppStore.setState({
+    setAppState({
       groups: [],
       sessions: [],
       hosts: ["box 1", "box 2", "box 3", "box 4"].map((label, index) => ({
@@ -579,7 +576,7 @@ describe("HomeScreen group browsing", () => {
   // 다시 그리지 않는 대신, 카드가 보여 주는 것(이름·최근 사용·테마)이 바뀌면 그 카드는 다시 그려야 한다.
   it("redraws a host card when what it shows changes", async () => {
     const box = { ...hosts[0], id: "host-box", label: "box", groupName: null };
-    useMobileAppStore.setState({ groups: [], sessions: [], hosts: [box] });
+    setAppState({ groups: [], sessions: [], hosts: [box] });
 
     let tree: renderer.ReactTestRenderer;
     await act(async () => {
@@ -608,7 +605,7 @@ describe("HomeScreen group browsing", () => {
     expect(cardText("box").join(" ")).not.toContain("세션 없음");
 
     await act(async () => {
-      useMobileAppStore.setState({ hosts: [{ ...box, label: "box renamed" }] });
+      setAppState({ hosts: [{ ...box, label: "box renamed" }] });
     });
     expect(cardText("box renamed")).toContain("box renamed");
 
@@ -659,7 +656,7 @@ describe("HomeScreen group browsing", () => {
   // 호스트 목록으로 들어간다. 데스크톱에서 켠 host.favorite 이 동기화로 넘어온 값이다.
   it("pins favorites as the first group and opens it like a folder", async () => {
     act(() => {
-      useMobileAppStore.setState({
+      setAppState({
         hosts: hosts.map((host) =>
           // 그룹 안에 있는 호스트를 즐겨찾기로 — 루트에는 원래 안 보이던 것이다.
           host.id === "host-servers" ? { ...host, favorite: true } : host,
@@ -999,7 +996,7 @@ describe("HomeScreen group browsing", () => {
     expect(text.some((line) => line.includes("동기화 대기"))).toBe(false);
 
     act(() => {
-      useMobileAppStore.setState({ syncOutbox: [], syncStatus: syncStatusBefore });
+      useMobileAppStore.setState({ syncStatus: syncStatusBefore });
     });
   });
 
@@ -1090,7 +1087,7 @@ describe("HomeScreen group browsing", () => {
 
     // 이미 즐겨찾기인 호스트 → "제거".
     act(() => {
-      useMobileAppStore.setState({
+      setAppState({
         hosts: hosts.map((host) =>
           host.id === "host-root" ? { ...host, favorite: true } : host,
         ),
@@ -1464,25 +1461,6 @@ describe("HomeScreen vaults", () => {
     };
   }
 
-  function team(overrides: Partial<MobileTeamVault>): MobileTeamVault {
-    return {
-      id: "team-acme",
-      name: "Acme Infra",
-      role: "member",
-      wrappedTeamDek: "wrapped",
-      state: "ready",
-      errorMessage: null,
-      hosts: [],
-      groups: [],
-      knownHosts: [],
-      awsProfiles: [],
-      tailnets: [],
-      snippets: [],
-      hostPrefs: [],
-      ...overrides,
-    };
-  }
-
   const personalGroups: GroupRecord[] = [
     { id: "group-servers", path: "Servers", name: "Servers", createdAt: now, updatedAt: now },
   ];
@@ -1491,7 +1469,9 @@ describe("HomeScreen vaults", () => {
     ssh("host-servers", "Server Jump", "jump.example.com", { username: "ops", groupName: "Servers" }),
     ssh("host-lab", "Lab Node", "lab.example.com"),
   ];
-  const acme = team({
+  const acme: TeamVaultLists = {
+    id: "team-acme",
+    name: "Acme Infra",
     groups: [{ id: "team-group-prod", path: "Prod", name: "Prod", createdAt: now, updatedAt: now }],
     hosts: [
       ssh("team-web-1", "prod-web-1", "10.0.1.11", { groupName: "Prod" }),
@@ -1509,14 +1489,16 @@ describe("HomeScreen vaults", () => {
         updatedAt: now,
       },
     ],
-  });
-  const data = team({
+  };
+  const data: TeamVaultLists = {
     id: "team-data",
     name: "Data Platform",
     role: "viewer",
     hosts: [ssh("team-airflow", "data-airflow", "10.20.0.5")],
-  });
-  const legacy = team({ id: "team-legacy", name: "Legacy Ops", state: "outdated" });
+  };
+  const legacy: TeamVaultLists = { id: "team-legacy", name: "Legacy Ops" };
+  /** 이 팀은 앱을 올려야 한다. */
+  const outdated = { "team-legacy": { state: "outdated" as const, errorMessage: null } };
 
   /** 누를 수 있는 것 중 그 이름의 첫째. 없으면 undefined. */
   function findPressable(
@@ -1578,7 +1560,7 @@ describe("HomeScreen vaults", () => {
     jest
       .spyOn(FlatList.prototype, "scrollToOffset")
       .mockImplementation(() => undefined);
-    useMobileAppStore.setState({
+    setAppState({
       hydrated: true,
       bootstrapping: false,
       authGateResolved: true,
@@ -1591,10 +1573,9 @@ describe("HomeScreen vaults", () => {
       syncStatus: createDefaultSyncStatus(),
       groups: personalGroups,
       hosts: personalHosts,
-      teamVaults: [acme, data, legacy],
-      teamSecrets: {},
+      teams: [acme, data, legacy],
+      teamSyncStatuses: outdated,
       knownHosts: [],
-      secretMetadata: [],
       sessions: [],
       activeSessionTabId: null,
       secretsByRef: {},
@@ -1611,10 +1592,6 @@ describe("HomeScreen vaults", () => {
     });
     jest.restoreAllMocks();
     jest.useRealTimers();
-    // 트리는 바깥 afterEach 가 걷어내므로 아직 붙어 있다 — 다시 그리는 것도 act() 안에서.
-    act(() => {
-      useMobileAppStore.setState({ teamVaults: [], teamSecrets: {} });
-    });
   });
 
   it("puts favorites, Personal and each team at the top, with no roles", async () => {
@@ -1776,14 +1753,18 @@ describe("HomeScreen vaults", () => {
 
     act(() => {
       useMobileAppStore.setState({
-        teamVaults: [acme, data, { ...legacy, state: "needs-rejoin" }],
+        teamSyncStatuses: {
+          "team-legacy": { state: "needs-rejoin", errorMessage: null },
+        },
       });
     });
     expect(texts(tree)).toContain("이 팀의 키가 없습니다.");
 
     act(() => {
       useMobileAppStore.setState({
-        teamVaults: [acme, data, { ...legacy, state: "error", errorMessage: "network down" }],
+        teamSyncStatuses: {
+          "team-legacy": { state: "error", errorMessage: "network down" },
+        },
       });
     });
     const text = texts(tree).join(" | ");
@@ -1797,13 +1778,14 @@ describe("HomeScreen vaults", () => {
     await press(findPressable(tree, "Acme Infra 볼트 열기"));
 
     act(() => {
-      useMobileAppStore.setState({ teamVaults: [data, legacy] });
+      removeTeamVault("team-acme");
     });
     expect(texts(tree).join(" | ")).toContain("3개 볼트");
     expect(findPressable(tree, "Acme Infra 볼트 열기")).toBeUndefined();
 
     act(() => {
-      useMobileAppStore.setState({ teamVaults: [] });
+      removeTeamVault("team-data");
+      removeTeamVault("team-legacy");
     });
     // 팀이 없으면 지금 홈 그대로 — 볼트 카드 없이 개인 볼트의 뿌리.
     expect(findPressable(tree, "Personal 볼트 열기")).toBeUndefined();

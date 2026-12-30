@@ -5,21 +5,6 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 import { FormScrollView } from "../src/components/FormScrollView";
 
 // 팔레트가 스토어를 타고 들어와서 저장소·키체인까지 딸려 온다. 이 시험은 바탕 하나만 본다.
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
-
 describe("FormScrollView", () => {
   const { OS, Version } = Platform;
   const listeners = new Map<string, (event?: unknown) => void>();

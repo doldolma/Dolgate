@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { SshKeyGenerateInput } from '@shared';
 import {
   Button,
@@ -26,6 +26,8 @@ interface SshKeyGenerateDialogProps {
   submitLabel?: string;
   busy?: boolean;
   error?: string | null;
+  /** 만든 키를 이어서 설치하는 창이 호스트의 물음을 두는 자리. */
+  children?: ReactNode;
   onDismiss: () => void;
   onSubmit: (input: SshKeyGenerateInput) => void | Promise<void>;
 }
@@ -102,6 +104,7 @@ export function SshKeyGenerateDialog({
   submitLabel = 'Generate',
   busy = false,
   error,
+  children,
   onDismiss,
   onSubmit,
 }: SshKeyGenerateDialogProps) {
@@ -128,6 +131,8 @@ export function SshKeyGenerateDialog({
           <h3 id="generate-ssh-key-title">{title}</h3>
         </ModalHeader>
         <ModalBody className="grid gap-5">
+          {children}
+
           <div className="grid gap-4 rounded-[12px] bg-[var(--surface-elevated)] p-4">
             <label className="grid gap-2">
               <span className="text-sm font-semibold">Label</span>

@@ -119,11 +119,11 @@ import type {
   WarpgateImportEvent,
   WarpgateTargetSummary,
 } from "@dolssh/shared-core";
-import type { ChangeAuthor, ChangedKind, SyncPayloadV2 } from "@dolssh/shared-core";
+import type { ChangeAuthor, ChangedKind } from "@dolssh/shared-core";
 // 팀 역할은 shared-core 에 있다(모바일도 같은 규칙을 쓴다). 여기서는 받아 쓰기만 한다 — @shared 가 shared-core 를 함께 내보낸다.
 import type { TeamAssignableRole, TeamInviteRole, TeamRole } from "@dolssh/shared-core";
-// 팀 기록 본문도 모바일이 같은 모양으로 올리므로 shared-core 에 있다(team-history-crypto.ts).
-import type { TeamActivityBody } from "@dolssh/shared-core";
+// 볼트의 로그는 코어가 다룬다.
+import type { TeamActivityItem, TeamActivityQuery, TeamReplayState, TeamReplayStatus } from "@dolssh/shared-core";
 import type {
   AiApiKeyStatus,
   AiApprovalResponse,
@@ -1358,34 +1358,6 @@ export type TabCommandPayload =
  */
 export type TeamSyncStateName = "idle" | "ready" | "needs-rejoin" | "outdated" | "error";
 
-/** 서버가 남긴 멤버 변화(평문). 이메일은 그때의 것이다. */
-export interface TeamMemberChange {
-  type: "member_joined" | "member_left" | "member_removed" | "owner_changed" | "role_changed" | (string & {});
-  userId: string;
-  email?: string;
-  byUserId?: string;
-  byEmail?: string;
-  /** member_left 의 까닭(vault_reset·account_deleted)이나, 소유자가 저절로 바뀐 까닭(successor). */
-  reason?: string;
-  /** 들어온 사람의 역할(member_joined)이나 바뀐 역할(role_changed). */
-  role?: string;
-}
-
-/** 화면에 주는 팀 기록 한 줄. 앱 활동이면 activity, 멤버 변화면 memberChange 가 있다. */
-export interface TeamActivityItem {
-  seq: number;
-  id: string;
-  source: "app" | "server";
-  authorUserId: string;
-  authorEmail: string;
-  createdAt: string;
-  receivedAt: string;
-  activity: TeamActivityBody | null;
-  memberChange: TeamMemberChange | null;
-  /** 풀지 못한 줄 — 더 새 형식이면(업데이트하면 보인다) unsupported-version, 아니면 broken. */
-  unreadable: "unsupported-version" | "broken" | null;
-}
-
 /** 기록 화면의 CSV 내보내기 — 글은 화면이 지금 거른 줄로 만든다. */
 export interface LogsCsvExportInput {
   content: string;
@@ -1400,29 +1372,6 @@ export interface LogsCsvExportInput {
 export interface LogsCsvExportResult {
   canceled: boolean;
   savedPath: string | null;
-}
-
-export interface TeamActivityQuery {
-  before?: number;
-  after?: number;
-  limit?: number;
-}
-
-/**
- * 팀 녹화 상태. live 는 아직 받는 중(열면 그때까지 재생), cut 은 끝을 알리지 못하고 끊김, truncated 는 한 개
- * 최대를 넘어 앞부분만, deleted 는 팀 녹화 한도로 지워짐.
- */
-export type TeamReplayState = "live" | "ended" | "cut" | "truncated" | "deleted";
-
-/** 서버에 있는 팀 녹화 하나의 상태 — 기록 화면의 Replay 단추가 본다. */
-export interface TeamReplayStatus {
-  recordingId: string;
-  state: TeamReplayState;
-  authorEmail: string;
-  /** 서버에 온 구간 수. 0 이면 아직 볼 것이 없다(녹화한 쪽 앱이 첫 구간을 보내는 중). */
-  segmentCount: number;
-  /** 내가 받아 볼 수 있는지 — 관리자 이상이거나 내가 녹화한 것. 아니면 서버가 내주지 않는다. */
-  viewable: boolean;
 }
 
 /** 개인 기록·리플레이 동기화의 기기 하나(설정 화면의 기기 목록). */
@@ -1778,16 +1727,8 @@ export interface DesktopApi {
     onEvent: (listener: (state: AuthState) => void) => () => void;
   };
   sync: {
+    /** 맞추기를 켜거나 깨우고, 다 맞출 때까지 기다린다. */
     bootstrap: () => Promise<SyncStatus>;
-    /**
-     * 다른 기기의 변경을 기다린다(서버 롱폴링). 'changed' 면 지금 bootstrap 으로 당긴다.
-     * 서버가 대기를 모르면 30초마다 'changed' 가 온다(live: false).
-     */
-    pushDirty: () => Promise<SyncStatus>;
-    /** 저장할 내용을 화면이 통째로 만들기 전에 — 못 받은 것을 받는다(길어야 2초). */
-    pullFirst: () => Promise<void>;
-    status: () => Promise<SyncStatus>;
-    exportDecryptedSnapshot: () => Promise<SyncPayloadV2>;
   };
   bootstrap: {
     getInitialSnapshot: () => Promise<DesktopBootstrapSnapshot>;
@@ -1802,10 +1743,12 @@ export interface DesktopApi {
       secrets?: HostSecretInput,
       vaultId?: string | null,
     ) => Promise<HostRecord>;
+    /** opened 는 폼을 열었을 때의 입력이다. 폼을 열어 둔 사이 다른 기기가 고친 칸이 남는다(아래 저장들도 같다). */
     update: (
       id: string,
       draft: HostDraft,
       secrets?: HostSecretInput,
+      opened?: HostDraft,
     ) => Promise<HostRecord>;
     /** 한 번에 지운다 — 동기화와 다른 창 알림도 한 번이다. */
     remove: (ids: string[]) => Promise<void>;
@@ -2372,6 +2315,7 @@ export interface DesktopApi {
     update: (
       id: string,
       draft: PortForwardDraft,
+      opened?: PortForwardDraft,
     ) => Promise<PortForwardRuleRecord>;
     remove: (id: string) => Promise<void>;
     /** 그 홉의 자격 증명을 넣어야 붙으면(없음·거절) 오류 대신 그 홉을 알린다. attempt 는 요청 창에 넣은 값. */
@@ -2386,7 +2330,7 @@ export interface DesktopApi {
     list: () => Promise<DnsOverrideResolvedRecord[]>;
     /** Linked 는 규칙의 볼트에 만든다. Static 은 vaultId 볼트에(없으면 개인). */
     create: (draft: DnsOverrideDraft, vaultId?: string) => Promise<DnsOverrideResolvedRecord>;
-    update: (id: string, draft: DnsOverrideDraft) => Promise<DnsOverrideResolvedRecord>;
+    update: (id: string, draft: DnsOverrideDraft, opened?: DnsOverrideDraft) => Promise<DnsOverrideResolvedRecord>;
     setStaticActive: (id: string, active: boolean) => Promise<DnsOverrideResolvedRecord>;
     remove: (id: string) => Promise<void>;
   };
@@ -2394,7 +2338,7 @@ export interface DesktopApi {
     list: () => Promise<SnippetRecord[]>;
     /** vaultId 볼트에 만든다(없으면 개인). */
     create: (draft: SnippetDraft, vaultId?: string) => Promise<SnippetRecord>;
-    update: (id: string, draft: SnippetDraft) => Promise<SnippetRecord>;
+    update: (id: string, draft: SnippetDraft, opened?: SnippetDraft) => Promise<SnippetRecord>;
     remove: (id: string) => Promise<void>;
   };
   teams: {

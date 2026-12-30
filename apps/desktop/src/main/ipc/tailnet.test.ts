@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TailnetConfig, TailnetRecord, TailnetStatus } from '@shared';
 import { ipcChannels } from '../../common/ipc-channels';
-import { withVaults } from '../vault-catalog.test-support';
+import { addTeam, seed, vaultsWith } from '../vaults.test-support';
 
 const electronMocks = vi.hoisted(() => ({
   ipcHandlers: new Map<string, (...args: any[]) => any>(),
@@ -39,23 +39,11 @@ function record(overrides: Partial<TailnetRecord> = {}): TailnetRecord {
 }
 
 function createContext() {
-  // 팀이 없는 카탈로그를 붙인다 — 코어에 넘기는 tailnet 설정은 이 tailnets 목에서 나온다.
-  return withVaults({
-    tailnets: {
-      list: vi.fn(() => [record({ hasAuthKey: true })]),
-      listPayloads: vi.fn(() => [{ ...record({ hasAuthKey: true }), authKey: 'tskey-secret' }]),
-      save: vi.fn((next: TailnetRecord) => next),
-      remove: vi.fn(),
-      readAuthKey: vi.fn<(id: string) => string | null>(() => 'tskey-secret'),
-    },
+  return {
+    vaults: vaultsWith({ tailnets: [{ ...record(), authKey: 'tskey-secret' }] }),
     settings: {
       get: vi.fn(() => ({ tailnetHostname: null }) as never),
     },
-    syncOutbox: {
-      upsertDeletion: vi.fn(),
-    },
-    queueSync: vi.fn(),
-    pullFirst: vi.fn(async () => undefined),
     coreManager: {
       testTailnet: vi.fn<
         (
@@ -71,7 +59,7 @@ function createContext() {
       setTailnetConfigProvider: vi.fn<(provider: () => TailnetConfig[]) => void>(),
       pushTailnetConfigs: vi.fn(),
     },
-  });
+  };
 }
 
 type Context = ReturnType<typeof createContext>;
@@ -86,6 +74,8 @@ function invoke(channel: string, ...args: unknown[]) {
 
 describe('tailnet ipc handlers', () => {
   let ctx: Context;
+  const stored = () => ctx.vaults.personal.tailnets.getById('net-1');
+  const clearStoredKey = () => ctx.vaults.personal.tailnets.save(record(), '');
 
   beforeEach(() => {
     ipcHandlers.clear();
@@ -103,37 +93,12 @@ describe('tailnet ipc handlers', () => {
   });
 
   it('lists the tailnets of the vault the settings screen picks', async () => {
-    const teamTailnets = [record({ id: 'net-team', hasAuthKey: false })];
-    ipcHandlers.clear();
-    const picked = withVaults(createContext(), { 'team-1': { tailnets: { list: vi.fn(() => teamTailnets) } } });
-    registerTailnetIpcHandlers(picked as never);
-
-    await expect(invoke(ipcChannels.tailnet.list)).resolves.toEqual([expect.objectContaining({ id: 'net-1' })]);
-    await expect(invoke(ipcChannels.tailnet.list, 'personal')).resolves.toEqual([
-      expect.objectContaining({ id: 'net-1' }),
-    ]);
-    await expect(invoke(ipcChannels.tailnet.list, 'team-1')).resolves.toBe(teamTailnets);
-    await expect(invoke(ipcChannels.tailnet.list, 'team-gone')).resolves.toEqual([]);
-  });
-
-  // 저장했다고 동기화에 알리지 않으면 **그 레코드가 사라진다.**
-  //
-   // 다음 기동의 pull 이 서버 스냅샷으로 목록을 통째로 갈아 끼우고, 서버에 없는 것은 삭제로
-  // 취급된다. 실기기에서 정확히 그렇게 잃었다 — 저장한 tailnet 이 앱을 껐다 켜면 목록에서
-  // 사라졌고, 종료 전에 다른 것(호스트·스니펫 …)을 건드린 경우에만 살아남았다(그때 그쪽의
-  // queueSync 가 전체 스냅샷을 올려 준다).
-  it('저장하면 동기화 push 를 예약한다', async () => {
-    await invoke(ipcChannels.tailnet.save, { record: record(), authKey: 'tskey-new' });
-
-    expect(ctx.queueSync).toHaveBeenCalled();
-  });
-
-  // 삭제는 툼스톤을 남기지만, 그것도 올려 주지 않으면 다른 기기에서 되살아난다.
-  it('삭제하면 동기화 push 를 예약한다', async () => {
-    await invoke(ipcChannels.tailnet.remove, 'net-1');
-
-    expect(ctx.syncOutbox.upsertDeletion).toHaveBeenCalledWith('tailnets', 'net-1');
-    expect(ctx.queueSync).toHaveBeenCalled();
+    seed(addTeam(ctx.vaults, 'team-1'), { tailnets: [record({ id: 'net-team' })] });
+    const idsOf = async (...args: unknown[]) => (await invoke(ipcChannels.tailnet.list, ...args)).map(({ id }: TailnetRecord) => id);
+    expect(await idsOf()).toEqual(['net-1']);
+    expect(await idsOf('personal')).toEqual(['net-1']);
+    expect(await idsOf('team-1')).toEqual(['net-team']);
+    expect(await idsOf('team-gone')).toEqual([]);
   });
 
   it('reads the stored auth key on the main side when testing', async () => {
@@ -149,7 +114,7 @@ describe('tailnet ipc handlers', () => {
   });
 
   it('leaves authKey undefined when none is stored', async () => {
-    ctx.tailnets.readAuthKey.mockReturnValue(null);
+    clearStoredKey();
 
     await invoke(ipcChannels.tailnet.test, { id: 'net-1', ephemeral: true });
 
@@ -181,7 +146,6 @@ describe('tailnet ipc handlers', () => {
     expect(ctx.coreManager.testTailnet.mock.calls[0]?.[0]).toMatchObject({
       authKey: 'tskey-typed',
     });
-    expect(ctx.tailnets.readAuthKey).not.toHaveBeenCalled();
   });
 
   it('falls back to the stored key when the form left the field blank', async () => {
@@ -204,7 +168,7 @@ describe('tailnet ipc handlers', () => {
       ephemeral: false,
     });
 
-    ctx.tailnets.readAuthKey.mockReturnValue(null);
+    clearStoredKey();
     await invoke(ipcChannels.tailnet.test, { id: 'net-1' });
     expect(ctx.coreManager.testTailnet.mock.calls[1]?.[0]).toMatchObject({
       ephemeral: false,
@@ -243,27 +207,20 @@ describe('tailnet ipc handlers', () => {
   });
 
   it('unregisters the node before deleting the config', async () => {
-    const order: string[] = [];
-    ctx.coreManager.forgetTailnet.mockImplementation(async () => {
-      order.push('forget');
-    });
-    ctx.tailnets.remove.mockImplementation(() => {
-      order.push('remove');
-    });
-
-    await invoke(ipcChannels.tailnet.remove, 'net-1');
-
     // 반대 순서면 컨트롤 플레인에 노드가 남는데, 그것을 지울 자격증명은 이미 사라진 뒤다.
-    expect(order).toEqual(['forget', 'remove']);
-    // 툼스톤이 없으면 다른 기기에서 되살아난다.
-    expect(ctx.syncOutbox.upsertDeletion).toHaveBeenCalledWith('tailnets', 'net-1');
+    ctx.coreManager.forgetTailnet.mockImplementation(async () => {
+      expect(stored()).not.toBeNull();
+    });
+    await invoke(ipcChannels.tailnet.remove, 'net-1');
+    expect(ctx.coreManager.forgetTailnet).toHaveBeenCalledWith('net-1');
+    expect(stored()).toBeNull();
   });
 
   it('still deletes the config when the node cannot be unregistered', async () => {
     ctx.coreManager.forgetTailnet.mockRejectedValue(new Error('control plane down'));
 
     await expect(invoke(ipcChannels.tailnet.remove, 'net-1')).resolves.toBeUndefined();
-    expect(ctx.tailnets.remove).toHaveBeenCalledWith('net-1');
+    expect(stored()).toBeNull();
   });
 
   // 코어 오류는 진단용이라 식별자와 영어가 섞여 있다. 그대로 화면에 띄우면 사용자가 할 수
@@ -288,7 +245,7 @@ describe('tailnet ipc handlers', () => {
     );
 
     await expect(invoke(ipcChannels.tailnet.remove, 'net-1')).rejects.toThrow();
-    expect(ctx.tailnets.remove).not.toHaveBeenCalled();
+    expect(stored()).not.toBeNull();
   });
 
   // 몇 개가 붙잡고 있는지 말해야 한다.
@@ -312,31 +269,28 @@ describe('tailnet ipc handlers', () => {
     );
 
     await expect(invoke(ipcChannels.tailnet.remove, 'net-1')).resolves.toBeUndefined();
-    expect(ctx.tailnets.remove).toHaveBeenCalledWith('net-1');
+    expect(stored()).toBeNull();
   });
 
   it('keeps the config when only the node is forgotten', async () => {
     await invoke(ipcChannels.tailnet.forget, 'net-1');
 
     expect(ctx.coreManager.forgetTailnet).toHaveBeenCalledWith('net-1');
-    expect(ctx.tailnets.remove).not.toHaveBeenCalled();
+    expect(stored()).not.toBeNull();
   });
 
-  it('passes the auth key through on save but not the record back', async () => {
-    const saved = record();
-    await invoke(ipcChannels.tailnet.save, {
-      record: saved,
-      authKey: 'tskey-new',
-    });
+  it('stores the auth key on save but does not hand it back', async () => {
+    const saved = await invoke(ipcChannels.tailnet.save, { record: record({ label: 'Home' }), authKey: 'tskey-new' });
 
-    expect(ctx.tailnets.save).toHaveBeenCalledWith(saved, 'tskey-new');
+    expect(saved).toMatchObject({ label: 'Home', hasAuthKey: true });
+    expect(JSON.stringify(saved)).not.toContain('tskey');
+    expect(stored()).toMatchObject({ label: 'Home', authKey: 'tskey-new' });
   });
 
-  it('omits the auth key on save so the stored one survives an edit', async () => {
-    const saved = record();
-    await invoke(ipcChannels.tailnet.save, { record: saved });
+  it('keeps the stored key when an edit omits it', async () => {
+    await invoke(ipcChannels.tailnet.save, { record: record({ label: 'Home' }) });
 
-    expect(ctx.tailnets.save).toHaveBeenCalledWith(saved, undefined);
+    expect(stored()).toMatchObject({ label: 'Home', authKey: 'tskey-secret' });
   });
 });
 
@@ -366,11 +320,7 @@ describe('tailnet config push', () => {
   // 팀 호스트는 팀 tailnet 으로 붙는다 — 코어에 그 설정도 넘겨야 한다.
   it('hands the core the tailnets of every vault', () => {
     const ctx = createContext();
-    const teamTailnet = { ...record({ hasAuthKey: true }), id: 'net-team', authKey: 'tskey-team' };
-    vi.spyOn(ctx.vaults, 'listTailnetPayloads').mockReturnValue([
-      ...ctx.tailnets.listPayloads(),
-      teamTailnet,
-    ]);
+    addTeam(ctx.vaults, 'team-1').tailnets.save(record({ id: 'net-team' }), 'tskey-team');
     registerTailnetIpcHandlers(ctx as never);
 
     const provider = ctx.coreManager.setTailnetConfigProvider.mock.calls[0]?.[0];
@@ -442,63 +392,46 @@ describe('team vault tailnets', () => {
   function createTeamContext() {
     ipcHandlers.clear();
     const ctx = createContext();
-    const teamTailnets = [record({ id: 'net-team', hasAuthKey: false })];
-    const team = {
-      tailnets: {
-        list: vi.fn(() => teamTailnets),
-        save: vi.fn((next: TailnetRecord) => next),
-        remove: vi.fn(),
-        // 팀 저장소는 키를 주지 않는다 — 팀 tailnet 은 브라우저 로그인이다.
-        readAuthKey: vi.fn(() => null),
-        listPayloads: vi.fn(() => []),
-      },
-      syncOutbox: { upsertDeletion: vi.fn() },
-      memberPrefs: { read: vi.fn() },
-    };
-    withVaults(ctx, { 'team-1': team });
+    const team = addTeam(ctx.vaults, 'team-1');
+    seed(team, { tailnets: [record({ id: 'net-team' })] });
     registerTailnetIpcHandlers(ctx as never);
-    return { ctx, team };
+    const labels = () => [ctx.vaults.personal, team].map(({ tailnets }) => tailnets.list().map(({ id, label }) => `${id}:${label}`));
+    return { ctx, team, labels };
   }
 
   it('saves a new tailnet into the vault the screen picked, an existing one where it already is', async () => {
-    const { ctx, team } = createTeamContext();
+    const { ctx, team, labels } = createTeamContext();
 
-    await invoke(ipcChannels.tailnet.save, { record: record({ id: 'net-new' }), authKey: 'tskey-new', vaultId: 'team-1' });
-    expect(team.tailnets.save).toHaveBeenCalledWith(expect.objectContaining({ id: 'net-new' }), 'tskey-new');
-    expect(ctx.tailnets.save).not.toHaveBeenCalled();
+    await invoke(ipcChannels.tailnet.save, { record: record({ id: 'net-new', label: 'New' }), authKey: 'tskey-new', vaultId: 'team-1' });
+    expect(labels()).toEqual([['net-1:Work'], ['net-new:New', 'net-team:Work']]);
+    // 키는 이 기기에만 있고 팀 기록에는 없다.
+    expect(team.tailnets.getById('net-new')).toMatchObject({ authKey: 'tskey-new' });
+    expect(JSON.stringify(team.vault.list('tailnets'))).not.toContain('tskey');
 
     // 있는 팀 것을 고치면 볼트를 주지 않아도 팀에, 있는 개인 것은 팀을 줘도 개인에 둔다.
-    await invoke(ipcChannels.tailnet.save, { record: record({ id: 'net-team', label: 'renamed' }) });
-    expect(team.tailnets.save).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'net-team', label: 'renamed' }), undefined);
-    await invoke(ipcChannels.tailnet.save, { record: record({ id: 'net-1' }), vaultId: 'team-1' });
-    expect(ctx.tailnets.save).toHaveBeenCalledWith(expect.objectContaining({ id: 'net-1' }), undefined);
-    expect(team.tailnets.save).toHaveBeenCalledTimes(2);
+    await invoke(ipcChannels.tailnet.save, { record: record({ id: 'net-team', label: 'Renamed' }) });
+    await invoke(ipcChannels.tailnet.save, { record: record({ id: 'net-1', label: 'Mine' }), vaultId: 'team-1' });
+    expect(labels()).toEqual([['net-1:Mine'], ['net-new:New', 'net-team:Renamed']]);
     expect(ctx.coreManager.pushTailnetConfigs).toHaveBeenCalledTimes(3);
-    expect(ctx.queueSync).toHaveBeenCalledTimes(3);
 
     // 이 기기에 없는 팀이면 저장하지 않는다.
     await expect(
       invoke(ipcChannels.tailnet.save, { record: record({ id: 'net-other' }), vaultId: 'team-gone' }),
-    ).rejects.toThrow();
+    ).rejects.toThrow('이 기기에 없는 팀입니다.');
   });
 
   it('removes a team tailnet from the team and tests it without an auth key', async () => {
-    const { ctx, team } = createTeamContext();
+    const { ctx, labels } = createTeamContext();
 
     await invoke(ipcChannels.tailnet.test, { id: 'net-team', controlUrl: 'https://vpn.acme.test' });
-    expect(team.tailnets.readAuthKey).toHaveBeenCalledWith('net-team');
+    // 개인 볼트의 키를 빌려 오지 않는다.
     expect(ctx.coreManager.testTailnet).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'net-team', authKey: undefined }),
       expect.any(Function),
     );
-    // 개인 저장소의 키를 빌려 오지 않는다.
-    expect(ctx.tailnets.readAuthKey).not.toHaveBeenCalled();
 
     await invoke(ipcChannels.tailnet.remove, 'net-team');
     expect(ctx.coreManager.forgetTailnet).toHaveBeenCalledWith('net-team');
-    expect(team.tailnets.remove).toHaveBeenCalledWith('net-team');
-    expect(team.syncOutbox.upsertDeletion).toHaveBeenCalledWith('tailnets', 'net-team');
-    expect(ctx.tailnets.remove).not.toHaveBeenCalled();
-    expect(ctx.syncOutbox.upsertDeletion).not.toHaveBeenCalled();
+    expect(labels()).toEqual([['net-1:Work'], []]);
   });
 });

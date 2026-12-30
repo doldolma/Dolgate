@@ -1,0 +1,145 @@
+{
+ "personal-history/backfill.json": {
+  "version": 1,
+  "logs": {
+   "epoch": 3,
+   "deviceId": "this-device",
+   "cursor": "2026-12-20T09:59:00.000Z\u000000000000-0000-4000-8000-000000000599",
+   "done": true
+  },
+  "replays": null
+ },
+ "personal-history/events-outbox.json": {
+  "version": 1,
+  "teams": {
+   "personal": [
+    {
+     "eventId": "c403a6f6-6980-4f75-be69-fb76d2a08c02",
+     "createdAt": "2026-12-20T08:20:00.000Z",
+     "body": {
+      "v": 1,
+      "phase": "end",
+      "device": {
+       "id": "this-device",
+       "name": "여기",
+       "platform": "darwin"
+      },
+      "record": {
+       "id": "00000000-0000-4000-8000-000000000500",
+       "level": "info",
+       "category": "session",
+       "kind": "session-lifecycle",
+       "message": "00000000-0000-4000-8000-000000000500",
+       "messageKey": "core.sessionLog",
+       "messageParams": null,
+       "metadata": {
+        "hostId": "h",
+        "status": "closed"
+       },
+       "createdAt": "2026-12-20T08:20:00.000Z",
+       "updatedAt": "2026-12-20T08:20:00.000Z"
+      }
+     }
+    },
+    {
+     "eventId": "bded40f5-a71f-4a6b-96e1-46a7461e4274",
+     "createdAt": "2026-12-20T10:50:00.000Z",
+     "body": {
+      "v": 1,
+      "phase": "start",
+      "device": {
+       "id": "this-device",
+       "name": "여기",
+       "platform": "darwin"
+      },
+      "record": {
+       "id": "끊긴 동안의 일",
+       "level": "info",
+       "category": "session",
+       "kind": "session-lifecycle",
+       "message": "끊긴 동안의 일",
+       "messageKey": "core.sessionLog",
+       "messageParams": null,
+       "metadata": {
+        "hostId": "h",
+        "status": "connected"
+       },
+       "createdAt": "2026-12-20T10:50:00.000Z",
+       "updatedAt": "2026-12-20T10:50:00.000Z"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "personal-history/remote-events.json": {
+  "version": 1,
+  "epoch": 3,
+  "cursor": 1,
+  "clearedAt": "2026-12-20T11:40:00.000Z",
+  "lines": [],
+  "devices": {
+   "there": {
+    "name": "저기",
+    "platform": null,
+    "lastSeenAt": "2026-12-20T00:01:00.000Z"
+   }
+  },
+  "replays": {}
+ },
+ "team-history/events-outbox.json": {
+  "version": 1,
+  "teams": {
+   "22222222-2222-4222-8222-222222222222": [
+    {
+     "eventId": "db9c2ca1-aaa5-4d45-9cb2-3e061eca79ec",
+     "createdAt": "2026-12-20T00:01:00.000Z",
+     "body": {
+      "v": 1,
+      "phase": "start",
+      "record": {
+       "id": "팀 접속",
+       "level": "info",
+       "category": "session",
+       "kind": "session-lifecycle",
+       "message": "팀 접속",
+       "messageKey": "core.sessionLog",
+       "messageParams": null,
+       "metadata": {
+        "hostId": "team-host",
+        "status": "connected",
+        "recordingId": "00000000-0000-4000-8000-000000000009"
+       },
+       "createdAt": "2026-12-20T00:01:00.000Z",
+       "updatedAt": "2026-12-20T00:01:00.000Z"
+      }
+     }
+    },
+    {
+     "eventId": "99a28cb7-454d-401b-b163-4eb75642f918",
+     "createdAt": "2026-12-20T00:05:00.000Z",
+     "body": {
+      "v": 1,
+      "phase": "end",
+      "record": {
+       "id": "팀 접속",
+       "level": "info",
+       "category": "session",
+       "kind": "session-lifecycle",
+       "message": "팀 접속",
+       "messageKey": "core.sessionLog",
+       "messageParams": null,
+       "metadata": {
+        "hostId": "team-host",
+        "status": "closed",
+        "recordingId": "00000000-0000-4000-8000-000000000009"
+       },
+       "createdAt": "2026-12-20T00:01:00.000Z",
+       "updatedAt": "2026-12-20T00:05:00.000Z"
+      }
+     }
+    }
+   ]
+  }
+ }
+}

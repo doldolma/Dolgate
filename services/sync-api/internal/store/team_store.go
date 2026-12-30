@@ -1548,7 +1548,7 @@ func upsertTeamRecordsTx(tx *gorm.DB, teamID string, userID string, kind syncmod
 			return written, readErr
 		}
 		if readErr == nil {
-			if current.UpdatedAt.After(row.UpdatedAt) {
+			if changedSinceBase(record, current.UpdatedAt) || current.UpdatedAt.After(row.UpdatedAt) {
 				continue
 			}
 			if current.UpdatedAt.Equal(row.UpdatedAt) &&
@@ -1695,7 +1695,7 @@ func upsertTeamPrivateRecordsTx(reader *gorm.DB, tx *gorm.DB, teamID string, use
 			return written, readErr
 		}
 		if readErr == nil {
-			if current.UpdatedAt.After(row.UpdatedAt) {
+			if changedSinceBase(record, current.UpdatedAt) || current.UpdatedAt.After(row.UpdatedAt) {
 				continue
 			}
 			if current.UpdatedAt.Equal(row.UpdatedAt) &&

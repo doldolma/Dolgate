@@ -1,15 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("electron", () => ({
-  app: { getPath: () => "/tmp/dolgate-test-user-data", isPackaged: false },
-}));
-
 import { closeTeamConnections, type HostConnectionCloser } from "./team-connections";
-
-const storage = {
-  getTeamState: (teamId: string) =>
-    teamId === "team-1" ? ({ info: { name: "Acme Infra" } } as never) : null,
-};
 
 function closer(count: number) {
   const calls: Array<{ hostIds: string[]; notice: string }> = [];
@@ -28,7 +19,7 @@ describe("closeTeamConnections", () => {
     const rdp = closer(1);
     const appendLog = vi.fn();
 
-    const closed = closeTeamConnections("team-1", new Set(["h1", "h2"]), [core.value, rdp.value], appendLog, storage);
+    const closed = closeTeamConnections("Acme Infra", new Set(["h1", "h2"]), [core.value, rdp.value], appendLog);
 
     expect(closed).toBe(3);
     expect(core.calls).toEqual([{ hostIds: ["h1", "h2"], notice: "팀에서 빠져 이 연결을 닫았습니다." }]);
@@ -45,10 +36,10 @@ describe("closeTeamConnections", () => {
     const core = closer(0);
     const appendLog = vi.fn();
 
-    expect(closeTeamConnections("team-1", new Set(), [core.value], appendLog, storage)).toBe(0);
+    expect(closeTeamConnections("Acme Infra", new Set(), [core.value], appendLog)).toBe(0);
     expect(core.calls).toEqual([]);
 
-    expect(closeTeamConnections("team-1", new Set(["h1"]), [core.value], appendLog, storage)).toBe(0);
+    expect(closeTeamConnections("Acme Infra", new Set(["h1"]), [core.value], appendLog)).toBe(0);
     expect(core.calls).toHaveLength(1);
     expect(appendLog).not.toHaveBeenCalled();
   });

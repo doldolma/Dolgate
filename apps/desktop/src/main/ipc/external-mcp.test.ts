@@ -8,7 +8,8 @@ import type {
   McpRequestItem,
 } from "../../common/external-mcp";
 import type { McpWindows } from "../external-mcp/backend";
-import { notifyMcpHostRulesChanged } from "../mcp-host-rules";
+import type { VaultSet } from "@shared";
+import { sshHost, vaultsWith } from "../vaults.test-support";
 import { registerExternalMcp } from "./external-mcp";
 
 const f = vi.hoisted(() => {
@@ -224,14 +225,18 @@ const from = (w: InstanceType<typeof f.FakeWindow>) => ({
 });
 const mcpWindows = () => f.mcpWindows as McpWindows;
 
+let vaults: VaultSet;
+
 function register(
   windows?: Parameters<typeof registerExternalMcp>[1],
   screens?: Parameters<typeof registerExternalMcp>[2],
+  given: VaultSet = vaultsWith(),
 ) {
   for (const quit of f.quitters.splice(0)) quit();
   f.listeners.clear();
   f.handlers.clear();
-  registerExternalMcp({} as Parameters<typeof registerExternalMcp>[0], windows, screens);
+  vaults = given;
+  registerExternalMcp({ vaults } as Parameters<typeof registerExternalMcp>[0], windows, screens);
 }
 
 beforeEach(() => {
@@ -425,8 +430,11 @@ describe("원격 화면", () => {
 
   it("호스트 권한이 바뀌면 백엔드와 화면에 알린다", () => {
     f.accessChanged.mockClear();
-    notifyMcpHostRulesChanged();
-    expect(f.accessChanged).toHaveBeenCalled();
+    // 다른 것이 바뀐 것은 알리지 않는다.
+    vaults.personal.hosts.create("h", { kind: "ssh", label: "h", hostname: "h", port: 22, username: "u", authType: "password" });
+    expect(f.accessChanged).not.toHaveBeenCalled();
+    vaults.personal.settings.setMcpHostRule("host", "h", "block");
+    expect(f.accessChanged).toHaveBeenCalledTimes(1);
     expect(win(1).webContents.send).toHaveBeenCalledWith(ipcChannels.settings.mcpChanged);
   });
 
@@ -570,71 +578,45 @@ describe("매번 확인", () => {
 });
 
 describe("호스트 권한 규칙", () => {
-  function withRules(options: { editable?: boolean } = {}) {
-    for (const quit of f.quitters.splice(0)) quit();
-    f.listeners.clear();
-    f.handlers.clear();
-    const set = vi.fn();
-    const replaceAll = vi.fn();
-    const hosts = [
-      { id: "h1", groupName: "lab/x" },
-      { id: "h2", groupName: "prod" },
-    ];
-    const context = {
-      queueSync: vi.fn(),
-      pullFirst: vi.fn(async () => undefined),
-      mcpHostRules: { list: () => [{ id: "host:h1" }], set },
-      vaults: {
-        getHost: (id: string) => hosts.find((h) => h.id === id) ?? null,
-        listHosts: () => hosts,
-        scopeOfHost: () => ({ id: "personal" }),
-        canEditVault: () => options.editable ?? true,
-        getScope: (id: string) =>
-          id === "personal"
-            ? {
-                id,
-                groups: {
-                  list: () => [{ id: "g-prod", name: "prod", path: "prod", parentPath: null }],
-                  replaceAll,
-                },
-              }
-            : null,
-      },
+  /** 볼트 하나에 h1(lab/x — 그룹 기록 없음)과 h2(prod)가 있다. */
+  function withRules(vaultId: "personal" | "team-1", role: "member" | "viewer" = "member") {
+    const records = {
+      hosts: [sshHost("h1", { groupName: "lab/x" }), sshHost("h2", { groupName: "prod" })],
+      groups: [{ id: "g-prod", name: "prod", path: "prod" }],
     };
-    registerExternalMcp(context as unknown as Parameters<typeof registerExternalMcp>[0]);
-    const call = (input: unknown) =>
-      f.handlers.get(ipcChannels.settings.mcpSetHostRule)!(from(win(1)), input);
-    return { context, set, replaceAll, call };
+    const inTeam = vaultId === "team-1";
+    register(undefined, undefined, inTeam ? vaultsWith({}, { "team-1": records }) : vaultsWith(records));
+    if (inTeam) vaults.putTeam({ id: "team-1", name: "팀", role, wrappedTeamDek: null });
+    const call = (input: unknown) => f.handlers.get(ipcChannels.settings.mcpSetHostRule)!(from(win(1)), input);
+    const rules = () => Object.fromEntries(vaults.personal.settings.mcpHostRules.map(({ id, access }) => [id, access]));
+    return { call, rules, groups: vaults.getScope(vaultId)!.groups };
   }
 
   it("호스트는 id 로, 그룹은 볼트와 경로로 받아 그 그룹의 id 에 묶는다", async () => {
-    const { set, call, context } = withRules();
-    expect(await call({ target: "host", hostId: "h1", access: "block" })).toEqual([{ id: "host:h1" }]);
-    expect(set).toHaveBeenCalledWith("host", "h1", "block");
+    const { rules, call } = withRules("personal");
+    expect(await call({ target: "host", hostId: "h1", access: "block" })).toEqual([expect.objectContaining({ id: "host:h1", access: "block" })]);
     await call({ target: "group", vaultId: "personal", path: " prod ", access: "ask" });
-    expect(set).toHaveBeenCalledWith("group", "g-prod", "ask");
+    expect(rules()).toEqual({ "host:h1": "block", "group:g-prod": "ask" });
     await call({ target: "host", hostId: "h1", access: null });
-    expect(set).toHaveBeenCalledWith("host", "h1", null);
-    expect(context.queueSync).toHaveBeenCalledTimes(3);
+    expect(rules()).toEqual({ "group:g-prod": "ask" });
     // 모르는 단계·없는 호스트·없는 볼트는 아무것도 하지 않는다.
     await call({ target: "host", hostId: "h1", access: "sometimes" });
     await call({ target: "host", hostId: "gone", access: "block" });
     await call({ target: "group", vaultId: "team-x", path: "prod", access: "block" });
-    expect(set).toHaveBeenCalledTimes(3);
+    expect(rules()).toEqual({ "group:g-prod": "ask" });
   });
 
   it("기록 없이 호스트 경로로만 있는 그룹은 고칠 수 있는 볼트면 기록으로 만들어 id 를 굳힌다", async () => {
-    const editable = withRules();
-    await editable.call({ target: "group", vaultId: "personal", path: "lab", access: "block" });
-    const id = editable.set.mock.calls[0][1] as string;
-    expect(id).toMatch(/^implicit-/);
-    expect(editable.replaceAll).toHaveBeenCalledWith(
-      expect.arrayContaining([expect.objectContaining({ id, path: "lab" })]),
-    );
-    const viewer = withRules({ editable: false });
-    await viewer.call({ target: "group", vaultId: "personal", path: "lab", access: "block" });
-    expect(viewer.set).toHaveBeenCalledWith("group", id, "block");
-    expect(viewer.replaceAll).not.toHaveBeenCalled();
+    const editable = withRules("team-1");
+    await editable.call({ target: "group", vaultId: "team-1", path: "lab", access: "block" });
+    const [id] = Object.keys(editable.rules());
+    expect(id).toMatch(/^group:implicit-/);
+    expect(editable.groups.getByPath("lab")).toMatchObject({ id: id.slice("group:".length) });
+    // 볼 수만 있으면 기기마다 같게 정해지는 id 를 그대로 쓴다. 팀에는 아무것도 쓰지 않는다.
+    const viewer = withRules("team-1", "viewer");
+    await viewer.call({ target: "group", vaultId: "team-1", path: "lab", access: "block" });
+    expect(viewer.rules()).toEqual({ [id]: "block" });
+    expect(viewer.groups.getByPath("lab")).toBeNull();
   });
 });
 

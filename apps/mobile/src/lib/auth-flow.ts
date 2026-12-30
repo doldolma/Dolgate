@@ -14,18 +14,3 @@ export function getAuthCallbackStateErrorMessage(
   }
   return null;
 }
-
-export function getSyncFailureMessage(
-  error: unknown,
-  context: "login" | "sync",
-): string {
-  const fallback =
-    context === "login"
-      ? t("authFlow.syncFailedAfterLogin")
-      : t("authFlow.syncFailed");
-  const detail = error instanceof Error ? error.message.trim() : "";
-  if (!detail) {
-    return fallback;
-  }
-  return context === "login" ? `${fallback} ${detail}` : detail;
-}

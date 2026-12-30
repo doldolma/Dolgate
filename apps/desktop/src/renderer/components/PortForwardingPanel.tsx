@@ -107,9 +107,14 @@ interface PortForwardingPanelProps {
   runtimes: PortForwardRuntimeRecord[];
   interactiveAuth: PendingPortForwardInteractiveAuth | null;
   discoveryInteractiveAuth: PendingContainersInteractiveAuth | null;
-  onSave: (ruleId: string | null, draft: PortForwardDraft) => Promise<void>;
+  onSave: (ruleId: string | null, draft: PortForwardDraft, opened?: PortForwardDraft) => Promise<void>;
   /** 새 Static 덮어쓰기는 vaultId 볼트에 만든다(Linked 는 규칙의 볼트). */
-  onSaveDnsOverride: (overrideId: string | null, draft: DnsOverrideDraft, vaultId?: string) => Promise<void>;
+  onSaveDnsOverride: (
+    overrideId: string | null,
+    draft: DnsOverrideDraft,
+    vaultId?: string,
+    opened?: DnsOverrideDraft,
+  ) => Promise<void>;
   onSetStaticDnsOverrideActive: (overrideId: string, active: boolean) => Promise<void>;
   onRemove: (ruleId: string) => Promise<void>;
   onRemoveDnsOverride: (overrideId: string) => Promise<void>;
@@ -861,6 +866,9 @@ export function PortForwardingPanel({
   const [editingDnsOverrideId, setEditingDnsOverrideId] = useState<string | null>(null);
   const [draft, setDraft] = useState<PortForwardDraft>(() => emptySshDraft(sshHosts[0]?.id));
   const [dnsDraft, setDnsDraft] = useState<DnsOverrideDraft>(() => emptyDnsDraft());
+  /** 고치려고 연 그대로의 입력 — 여기서 달라진 칸이 고친 칸이다. */
+  const openedDraftRef = useRef<PortForwardDraft | undefined>(undefined);
+  const openedDnsDraftRef = useRef<DnsOverrideDraft | undefined>(undefined);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1657,7 +1665,8 @@ export function PortForwardingPanel({
     setEditingDnsOverrideId(null);
     setActiveTab(rule.transport);
     setIsContainerPickerOpen(false);
-    setDraft(toDraft(rule));
+    openedDraftRef.current = toDraft(rule);
+    setDraft(openedDraftRef.current);
     setIsSubmitting(false);
     setError(null);
     resetDiscoveryState();
@@ -1671,19 +1680,18 @@ export function PortForwardingPanel({
     setEditingDnsOverrideId(override.id);
     setActiveTab('dns');
     setIsContainerPickerOpen(false);
-    setDnsDraft(
-      isLinkedDnsOverrideRecord(override)
-        ? {
-            type: 'linked',
-            hostname: override.hostname,
-            portForwardRuleId: override.portForwardRuleId,
-          }
-        : {
-            type: 'static',
-            hostname: override.hostname,
-            address: override.address,
-          },
-    );
+    openedDnsDraftRef.current = isLinkedDnsOverrideRecord(override)
+      ? {
+          type: 'linked',
+          hostname: override.hostname,
+          portForwardRuleId: override.portForwardRuleId,
+        }
+      : {
+          type: 'static',
+          hostname: override.hostname,
+          address: override.address,
+        };
+    setDnsDraft(openedDnsDraftRef.current);
     setIsSubmitting(false);
     setError(null);
     resetDiscoveryState();
@@ -1986,8 +1994,10 @@ export function PortForwardingPanel({
               address: dnsDraft.address.trim(),
             };
         // 새 Static 은 이 창의 볼트에(Linked 는 메인이 규칙의 볼트로 정한다). 팀이 없으면 지금과 같은 호출이다.
-        if (editingDnsOverrideId || !teamsExist) {
-          await onSaveDnsOverride(editingDnsOverrideId, nextDnsDraft);
+        if (editingDnsOverrideId) {
+          await onSaveDnsOverride(editingDnsOverrideId, nextDnsDraft, undefined, openedDnsDraftRef.current);
+        } else if (!teamsExist) {
+          await onSaveDnsOverride(null, nextDnsDraft);
         } else {
           await onSaveDnsOverride(null, nextDnsDraft, editorVaultId);
         }
@@ -2010,7 +2020,8 @@ export function PortForwardingPanel({
     setIsSubmitting(true);
     setError(null);
     try {
-      await onSave(editingRuleId, tidyPortForwardDraft(draft));
+      const nextDraft = tidyPortForwardDraft(draft);
+      await (editingRuleId ? onSave(editingRuleId, nextDraft, openedDraftRef.current) : onSave(null, nextDraft));
       await closeModal();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : translate('portForward.error.ruleSaveFailed'));

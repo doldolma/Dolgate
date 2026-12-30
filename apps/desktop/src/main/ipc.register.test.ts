@@ -95,17 +95,10 @@ vi.mock("./ipc/window-updater-settings-files", () => ({
     moduleSpies.windowUpdaterSettingsFiles,
 }));
 
-import type { TailnetRepository } from "./database";
 import { registerIpcHandlers } from "./ipc";
+import { sshHost, vaultsWith } from "./vaults.test-support";
 
 function createDependencySet() {
-  const tailnets = {
-    list: vi.fn(() => []),
-    listPayloads: vi.fn(() => []),
-    save: vi.fn(),
-    remove: vi.fn(),
-    readAuthKey: vi.fn(() => null),
-  } as unknown as TailnetRepository;
   const coreManager = {
     setTerminalEventHandler: vi.fn(),
     setPortForwardEventHandler: vi.fn(),
@@ -120,25 +113,15 @@ function createDependencySet() {
   };
 
   return {
-    hosts: { getById: vi.fn((id: string) => (id === "present-host" ? { id } : null)) } as any,
-    groups: {} as any,
+    vaults: vaultsWith({ hosts: [sshHost("present-host")] }),
     settings: {} as any,
-    portForwards: {} as any,
-    dnsOverrides: {} as any,
-    snippets: {} as any,
-    savedWorkspaces: {} as any,
-    knownHosts: {} as any,
     activityLogs: {} as any,
-    secretMetadata: {} as any,
-    syncOutbox: {} as any,
-    awsProfiles: {} as any,
-    teamSync: { pushDirty: vi.fn() } as any,
+    teams: {} as any,
     secretStore: {} as any,
     awsService: {} as any,
     awsSsmTunnelService: {} as any,
     warpgateService: {} as any,
     coreManager,
-    tailnets,
     hostsOverrideManager: {} as any,
     updater: {} as any,
     authService: {} as any,
@@ -170,38 +153,7 @@ describe("registerIpcHandlers", () => {
   it("builds the IPC composition root by delegating to every feature module", () => {
     const deps = createDependencySet();
 
-    registerIpcHandlers(
-      deps.hosts,
-      deps.groups,
-      deps.settings,
-      deps.portForwards,
-      deps.dnsOverrides,
-      deps.snippets,
-      deps.savedWorkspaces,
-      deps.knownHosts,
-      deps.activityLogs,
-      deps.secretMetadata,
-      deps.syncOutbox,
-      deps.secretStore,
-      deps.awsService,
-      deps.awsSsmTunnelService,
-      deps.warpgateService,
-      deps.coreManager as any,
-      deps.hostsOverrideManager,
-      deps.updater,
-      deps.authService,
-      deps.syncService,
-      deps.termiusImportService,
-      deps.opensshImportService,
-      deps.xshellImportService,
-      deps.sessionShareService,
-      deps.sessionReplayService,
-      deps.tailnets,
-      deps.rdpManager,
-      deps.vncManager,
-      deps.awsProfiles,
-      deps.teamSync,
-    );
+    registerIpcHandlers(deps as never);
 
     expect(deps.coreManager.setTerminalEventHandler).toHaveBeenCalledTimes(1);
     expect(deps.coreManager.setPortForwardEventHandler).toHaveBeenCalledTimes(

@@ -13,6 +13,7 @@ import {
 import type {
   AwsEc2HostRecord,
   AuthState,
+  HostRecord,
   MobileSessionRecord,
   MobileSftpSessionRecord,
   MobileRemoteDesktopSessionRecord,
@@ -32,9 +33,13 @@ import { terminalPasteSequence } from '../src/lib/terminal-gestures';
 import { AwsKeyModal } from '../src/components/AwsKeyModal';
 import { SessionScreen } from '../src/screens/SessionScreen';
 import { useMobileAppStore } from '../src/store/useMobileAppStore';
-import type { MobileTeamVault } from '../src/store/team-sync';
-import * as vaultCatalog from '../src/store/vault-catalog';
+import * as vaultLookup from '../src/store/vault-lookup';
 import { getPalette } from '../src/theme';
+import {
+  putTeamVault,
+  setAppState,
+  type TeamVaultLists,
+} from '../test-support/app-vaults';
 
 const mockNavigationGoBack = jest.fn();
 const mockNavigationCanGoBack = jest.fn(() => true);
@@ -118,12 +123,6 @@ const mockOpenInAppBrowser = jest.fn<Promise<void>, [string]>(
 );
 jest.mock('../src/lib/in-app-browser', () => ({
   openInAppBrowser: (url: string) => mockOpenInAppBrowser(url),
-}));
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
 }));
 jest.mock('../src/components/TerminalInputView', () => {
   const mockReact = require('react') as typeof React;
@@ -341,7 +340,7 @@ describe('SessionScreen', () => {
       fit: jest.fn(),
     };
     act(() => {
-      useMobileAppStore.setState({
+      setAppState({
         hydrated: true,
         bootstrapping: false,
         authGateResolved: true,
@@ -355,7 +354,6 @@ describe('SessionScreen', () => {
         groups: [],
         hosts,
         knownHosts: [],
-        secretMetadata: [],
         sessions: [session, secondSession],
         sftpSessions: [],
         sftpTransfers: [],
@@ -793,23 +791,13 @@ describe('SessionScreen', () => {
 
   // 재연결 목록은 볼트가 섞인 목록이다 — 팀 호스트에는 홈의 검색·즐겨찾기처럼 어느 팀인지 단다.
   it('marks a team host in the recent list with its team', async () => {
-    const acme: MobileTeamVault = {
+    const acme: TeamVaultLists = {
       id: 'team-acme',
       name: 'Acme Infra',
-      role: 'member',
-      wrappedTeamDek: 'wrapped',
-      state: 'ready',
-      errorMessage: null,
       hosts: [{ ...hosts[1], id: 'team-web', label: 'prod-web-1' }],
-      groups: [],
-      knownHosts: [],
-      awsProfiles: [],
-      tailnets: [],
-      snippets: [],
-      hostPrefs: [],
     };
     act(() => {
-      useMobileAppStore.setState({
+      setAppState({
         sessions: [
           { ...session, status: 'closed', isRestorable: true },
           {
@@ -822,7 +810,7 @@ describe('SessionScreen', () => {
             isRestorable: true,
           },
         ],
-        teamVaults: [acme],
+        teams: [acme],
       });
     });
     const textIn = (node: renderer.ReactTestInstance) =>
@@ -852,7 +840,6 @@ describe('SessionScreen', () => {
     } finally {
       await act(async () => {
         tree!.unmount();
-        useMobileAppStore.setState({ teamVaults: [] });
       });
     }
   });
@@ -1010,24 +997,14 @@ describe('SessionScreen', () => {
 
   // 개인 호스트만 보고 '없다'고 하면 팀 호스트의 재연결까지 사라진다 — 팀 호스트가 이 기기에 그대로면 낸다.
   it('keeps reconnect for a team host that is still on this device', async () => {
-    const acme: MobileTeamVault = {
+    const acme: TeamVaultLists = {
       id: 'team-acme',
       name: 'Acme Infra',
-      role: 'member',
-      wrappedTeamDek: 'wrapped',
-      state: 'ready',
-      errorMessage: null,
       hosts: [{ ...hosts[1], id: 'team-web', label: 'prod-web-1' }],
-      groups: [],
-      knownHosts: [],
-      awsProfiles: [],
-      tailnets: [],
-      snippets: [],
-      hostPrefs: [],
     };
     act(() => {
-      useMobileAppStore.setState({
-        teamVaults: [acme],
+      setAppState({
+        teams: [acme],
         sessions: [
           {
             ...session,
@@ -1093,14 +1070,14 @@ describe('SessionScreen', () => {
     } finally {
       await act(async () => {
         tree!.unmount();
-        useMobileAppStore.setState({ remoteDesktopSessions: [], teamVaults: [] });
+        useMobileAppStore.setState({ remoteDesktopSessions: [] });
       });
     }
   });
 
   // 자동 완성 스니펫은 지금 보이는 세션 호스트의 볼트 것이 먼저다(작업 8-4) — 화면이 그 호스트로 고르는지.
   it('asks the catalog for snippets of the shown session host', async () => {
-    const spy = jest.spyOn(vaultCatalog, 'snippetsForSession');
+    const spy = jest.spyOn(vaultLookup, 'snippetsForSession');
     act(() => {
       useMobileAppStore.setState({ sessions: [session] });
     });
@@ -1110,7 +1087,7 @@ describe('SessionScreen', () => {
       tree = renderer.create(<SessionScreen />);
     });
     try {
-      expect(spy).toHaveBeenCalledWith(expect.anything(), 'host-1');
+      expect(spy).toHaveBeenCalledWith('host-1');
     } finally {
       spy.mockRestore();
       await act(async () => {
@@ -2238,7 +2215,7 @@ describe('SessionScreen', () => {
     };
     const openSftpForSession = jest.fn(async () => 'sftp-aws');
     act(() => {
-      useMobileAppStore.setState({
+      setAppState({
         hosts: [awsHost],
         sessions: [awsSession],
         activeSessionTabId: awsSession.id,
@@ -3272,17 +3249,14 @@ describe('SessionScreen', () => {
   // 알아서 다시 붙인다.
   const AWS_KEY = { accessKeyId: 'AKIAMINE', secretAccessKey: 'mine-secret' };
 
-  function awsTeam(hosts: MobileTeamVault['hosts']): MobileTeamVault {
+  function awsTeam(
+    hosts: TeamVaultLists['hosts'],
+    key?: typeof AWS_KEY,
+  ): TeamVaultLists {
     return {
       id: 'team-acme',
       name: 'Acme Infra',
-      role: 'member',
-      wrappedTeamDek: 'wrapped',
-      state: 'ready',
-      errorMessage: null,
       hosts,
-      groups: [],
-      knownHosts: [],
       awsProfiles: [
         {
           id: 'acme-aws',
@@ -3294,25 +3268,13 @@ describe('SessionScreen', () => {
           updatedAt: '2026-10-27T00:00:00.000Z',
         },
       ],
-      tailnets: [],
-      snippets: [],
-      hostPrefs: [],
+      awsKeys: key && { 'acme-aws': key },
     };
   }
 
   /** 저장하면 키가 생겨 '키 없음'이 풀린다 — 스토어가 하는 대로. */
-  const savingKey = () =>
-    jest.fn(async () => {
-      useMobileAppStore.setState({
-        teamSecrets: {
-          'team-acme': {
-            secretsByRef: {},
-            hostCredentials: {},
-            awsKeys: { 'acme-aws': AWS_KEY },
-          },
-        },
-      });
-    });
+  const savingKey = (host: HostRecord) =>
+    jest.fn(async () => putTeamVault(awsTeam([host], AWS_KEY)));
 
   it('offers to add a team AWS key on the terminal failure banner and reconnects after saving', async () => {
     const ec2: AwsEc2HostRecord = {
@@ -3326,10 +3288,10 @@ describe('SessionScreen', () => {
       createdAt: '2026-10-27T00:00:00.000Z',
       updatedAt: '2026-10-27T00:00:00.000Z',
     };
-    const saveTeamAwsKey = savingKey();
+    const saveTeamAwsKey = savingKey(ec2);
     const resumeSession = jest.fn(async () => 'session-ec2');
     act(() => {
-      useMobileAppStore.setState({
+      setAppState({
         sessions: [
           session,
           {
@@ -3344,10 +3306,7 @@ describe('SessionScreen', () => {
         ],
         activeSessionTabId: 'session-ec2',
         activeConnectionTab: { kind: 'terminal', id: 'session-ec2' },
-        teamVaults: [awsTeam([ec2])],
-        teamSecrets: {
-          'team-acme': { secretsByRef: {}, hostCredentials: {} },
-        },
+        teams: [awsTeam([ec2])],
         saveTeamAwsKey,
         resumeSession,
       });
@@ -3383,7 +3342,6 @@ describe('SessionScreen', () => {
     } finally {
       await act(async () => {
         tree!.unmount();
-        useMobileAppStore.setState({ teamVaults: [], teamSecrets: {} });
       });
     }
   });
@@ -3403,20 +3361,12 @@ describe('SessionScreen', () => {
     const oldKey = { accessKeyId: 'AKIAOLD', secretAccessKey: 'old-secret' };
     // 저장하면 키를 갈아 끼우고 거절 표시를 지운다 — 스토어가 하는 대로.
     const saveTeamAwsKey = jest.fn(async () => {
-      useMobileAppStore.setState({
-        teamSecrets: {
-          'team-acme': {
-            secretsByRef: {},
-            hostCredentials: {},
-            awsKeys: { 'acme-aws': AWS_KEY },
-          },
-        },
-        teamAwsKeyRejections: {},
-      });
+      putTeamVault(awsTeam([ec2], AWS_KEY));
+      useMobileAppStore.setState({ teamAwsKeyRejections: {} });
     });
     const resumeSession = jest.fn(async () => 'session-ec2');
     act(() => {
-      useMobileAppStore.setState({
+      setAppState({
         sessions: [
           session,
           {
@@ -3431,14 +3381,7 @@ describe('SessionScreen', () => {
         ],
         activeSessionTabId: 'session-ec2',
         activeConnectionTab: { kind: 'terminal', id: 'session-ec2' },
-        teamVaults: [awsTeam([ec2])],
-        teamSecrets: {
-          'team-acme': {
-            secretsByRef: {},
-            hostCredentials: {},
-            awsKeys: { 'acme-aws': oldKey },
-          },
-        },
+        teams: [awsTeam([ec2], oldKey)],
         teamAwsKeyRejections: {},
         saveTeamAwsKey,
         resumeSession,
@@ -3481,8 +3424,6 @@ describe('SessionScreen', () => {
       await act(async () => {
         tree!.unmount();
         useMobileAppStore.setState({
-          teamVaults: [],
-          teamSecrets: {},
           teamAwsKeyRejections: {},
         });
       });
@@ -3504,7 +3445,7 @@ describe('SessionScreen', () => {
       },
       createdAt: '2026-10-27T00:00:00.000Z',
       updatedAt: '2026-10-27T00:00:00.000Z',
-    } as MobileTeamVault['hosts'][number];
+    } as HostRecord;
     const rdSession: MobileRemoteDesktopSessionRecord = {
       id: 'rd-team',
       hostId: 'team-rdp',
@@ -3519,19 +3460,16 @@ describe('SessionScreen', () => {
       lastConnectedAt: null,
       lastDisconnectedAt: null,
     };
-    const saveTeamAwsKey = savingKey();
+    const saveTeamAwsKey = savingKey(rdp);
     const reconnectRemoteDesktopSession = jest.fn(async () => undefined);
     act(() => {
-      useMobileAppStore.setState({
+      setAppState({
         remoteDesktopSessions: [
           rdSession,
           { ...rdSession, id: 'rd-mine', hostId: 'host-1', title: 'My RDP' },
         ],
         activeConnectionTab: { kind: 'rdp', id: 'rd-mine' },
-        teamVaults: [awsTeam([rdp])],
-        teamSecrets: {
-          'team-acme': { secretsByRef: {}, hostCredentials: {} },
-        },
+        teams: [awsTeam([rdp])],
         saveTeamAwsKey,
         reconnectRemoteDesktopSession,
       });
@@ -3585,8 +3523,6 @@ describe('SessionScreen', () => {
         tree!.unmount();
         useMobileAppStore.setState({
           remoteDesktopSessions: [],
-          teamVaults: [],
-          teamSecrets: {},
           teamAwsKeyRejections: {},
         });
       });

@@ -1,6 +1,7 @@
 import { it, expect, vi, afterAll, afterEach, beforeEach } from "vitest";
 import { DesktopBackend, page, type SudoAsk } from "./backend";
 import type { MainIpcContext } from "../ipc/context";
+import { seed, vaultsWith } from "../vaults.test-support";
 import type { Args } from "./operations";
 vi.mock("electron", () => ({ ipcMain: {} }));
 // 이 시험의 localPath 는 macOS·Linux 의 경로(/…)다 — Windows 에서 돌려도 같게 본다.
@@ -14,6 +15,7 @@ it("lists every host kind with the tools it supports and binds the page cursor t
     kind: "ssh",
     hostname: "server",
     port: 22,
+    username: "me",
     label: "prod",
     groupName: "AWS/Seoul",
     tags: ["db"],
@@ -28,12 +30,8 @@ it("lists every host kind with the tools it supports and binds the page cursor t
   ];
   const backend = new DesktopBackend({
     settings: { get: () => ({ serverUrl: "local" }) },
-    vaults: {
-      getHost: (id: string) => hosts.find((h) => h.id === id),
-      listHosts: () => hosts,
-      listScopes: () => [],
-      scopeOfHost: () => ({ id: "team" }),
-    },
+    vaults: vaultsWith({}, { team: { hosts } }),
+    teams: { list: () => [{ id: "team", name: "Ops" }] },
   } as unknown as MainIpcContext);
   const args = { search: "SERV", tag: "db", group: "AWS", limit: 1 } as Args;
   const first = backend.hosts(args, "account");
@@ -336,25 +334,14 @@ it("words connection drops for the tool that failed", () => {
 });
 
 it("labels each host with its vault", () => {
-  const hosts = [
-    { kind: "ssh", id: "mine", label: "a", hostname: "a", port: 22 },
-    { kind: "ssh", id: "shared", label: "b", hostname: "b", port: 22 },
-    { kind: "ssh", id: "gone", label: "c", hostname: "c", port: 22 },
-  ];
-  const scopes: Record<string, string> = {
-    mine: "personal",
-    shared: "team-1",
-    gone: "team-2",
-  };
+  const host = (id: string) => ({ kind: "ssh", id, label: id, hostname: id, port: 22, username: "me" });
   const backend = new DesktopBackend({
     settings: { get: () => ({ serverUrl: "local" }) },
     teams: { list: () => [{ id: "team-1", name: "Ops" }] },
-    vaults: {
-      getHost: (id: string) => hosts.find((h) => h.id === id),
-      listHosts: () => hosts,
-      listScopes: () => [],
-      scopeOfHost: (id: string) => ({ id: scopes[id] }),
-    },
+    vaults: vaultsWith(
+      { hosts: [host("mine")] },
+      { "team-1": { hosts: [host("shared")] }, "team-2": { hosts: [host("gone")] } },
+    ),
   } as unknown as MainIpcContext);
   const vaults = Object.fromEntries(
     backend.hosts({} as Args, "account").items.map((h) => [h.hostId, h.vault]),
@@ -474,13 +461,7 @@ function backendFor(
       coreManager: env.core,
       activityLogs: { append },
       settings: { get: () => ({ serverUrl: "local" }) },
-      vaults: {
-        getHost: (id: string) => hosts.find((h) => h.id === id),
-        getHostInSameVault: (_anchor: string, id: string) =>
-          hosts.find((h) => h.id === id) ?? null,
-        listHosts: () => hosts,
-        scopeOfHost: () => ({ id: "personal" }),
-      },
+      vaults: vaultsWith({ hosts }),
       resolveTailnetRoute: () => ({}),
       stopAwsSftpTunnelForEndpoint: async () => {},
       ...extra,
@@ -525,6 +506,8 @@ function sftpBackend(options: {
     kind: "warpgate-ssh",
     id: "w",
     label: "nas",
+    warpgateBaseUrl: "https://nas",
+    warpgateTargetId: "t",
     warpgateSshHost: "nas",
     warpgateSshPort: 22,
     warpgateUsername: "me",
@@ -559,11 +542,7 @@ function sftpBackend(options: {
       coreManager: core,
       activityLogs: { append },
       settings: { get: () => ({ serverUrl: "local" }) },
-      vaults: {
-        getHost: () => host,
-        listHosts: () => [host],
-        scopeOfHost: () => ({ id: "personal" }),
-      },
+      vaults: vaultsWith({ hosts: [host] }),
       stopAwsSftpTunnelForEndpoint: async () => {},
     } as unknown as MainIpcContext,
     env.windows,
@@ -1861,59 +1840,27 @@ it("keeps at most 20 connections and 10 running commands", async () => {
 // 사람이 연결 탭에서 비밀번호를 넣어 로그인하면 앱은 그것을 호스트에 저장하고 인증 방식을 바꾼다 — 그래도 같은 호스트다.
 // 어디에 누구로 붙는지가 바뀌면 다른 호스트다(점프 호스트도 같다).
 it("treats saved credentials as the same host but a new address or user as a changed one", () => {
-  const hosts: Record<string, Record<string, unknown>> = {
-    jump: {
-      id: "jump",
-      kind: "ssh",
-      hostname: "bastion",
-      port: 22,
-      username: "ops",
-      authType: "password",
-      secretRef: null,
-    },
-    h: {
-      id: "h",
-      kind: "ssh",
-      hostname: "nas",
-      port: 22,
-      username: "me",
-      authType: "keyboardInteractive",
-      secretRef: null,
-      jumpHostIds: ["jump"],
-    },
-  };
+  const jump = { id: "jump", kind: "ssh", label: "bastion", hostname: "bastion", port: 22, username: "ops", authType: "password" };
+  const nas = { id: "h", kind: "ssh", label: "nas", hostname: "nas", port: 22, username: "me", authType: "keyboardInteractive", jumpHostIds: ["jump"] };
+  const vaults = vaultsWith({ hosts: [jump, nas] });
+  const change = (host: object, fields: object) => seed(vaults.personal, { hosts: [{ ...host, ...fields }] });
   const backend = new DesktopBackend({
     settings: { get: () => ({ serverUrl: "local" }) },
-    vaults: {
-      getHost: (id: string) => hosts[id],
-      getHostInSameVault: (_: string, id: string) => hosts[id],
-      listHosts: () => Object.values(hosts),
-      scopeOfHost: () => ({ id: "personal" }),
-    },
+    vaults,
   } as unknown as MainIpcContext);
   const stamp = () => backend.describe("h").stamp;
   const before = stamp();
-  hosts.h = {
-    ...hosts.h,
-    authType: "password",
-    secretRef: "secret:1",
-    updatedAt: "now",
-    notes: { text: "메모" },
-    label: "renamed",
-  };
-  hosts.jump = { ...hosts.jump, secretRef: "secret:2", privateKeyPath: "/k" };
+  const edited = { authType: "password", secretRef: "secret:1", notes: { text: "메모" }, label: "renamed" };
+  change(nas, edited);
+  change(jump, { secretRef: "secret:2", privateKeyPath: "/k" });
   expect(stamp()).toBe(before);
-  for (const change of [
-    { hostname: "other" },
-    { port: 2222 },
-    { username: "root" },
-  ]) {
-    const saved = hosts.h;
-    hosts.h = { ...saved, ...change };
+  for (const moved of [{ hostname: "other" }, { port: 2222 }, { username: "root" }]) {
+    change(nas, { ...edited, ...moved });
     expect(stamp()).not.toBe(before);
-    hosts.h = saved;
   }
-  hosts.jump = { ...hosts.jump, hostname: "elsewhere" };
+  change(nas, edited);
+  expect(stamp()).toBe(before);
+  change(jump, { hostname: "elsewhere" });
   expect(stamp()).not.toBe(before);
 });
 
@@ -2108,7 +2055,7 @@ it("waits for an idle connection instead of opening more than 20", async () => {
 
 // EC2 의 SSH 사용자·포트는 도장에 없다 — 붙은 뒤의 값을 기억했다가 바뀌면 그 연결을 버리고 새로 연다.
 it("reconnects an EC2 host after its SSH user or port changes", async () => {
-  const ec2: Record<string, unknown> = {
+  const ec2 = {
     kind: "aws-ec2",
     id: "e",
     label: "web",
@@ -2118,11 +2065,12 @@ it("reconnects an EC2 host after its SSH user or port changes", async () => {
     awsSshUsername: "ec2-user",
   };
   const env = environment({ transport: "aws-ec2-ssh" });
-  const { backend, job } = backendFor(env, [ec2]);
+  const vaults = vaultsWith({ hosts: [ec2] });
+  const { backend, job } = backendFor(env, [], { vaults });
   await backend.run(job({ hostId: "e" }));
   await backend.run(job({ hostId: "e" }));
   expect(env.windows.openConnection).toHaveBeenCalledOnce();
-  ec2.awsSshUsername = "ubuntu";
+  seed(vaults.personal, { hosts: [{ ...ec2, awsSshUsername: "ubuntu" }] });
   await backend.run(job({ hostId: "e" }));
   expect(env.windows.openConnection).toHaveBeenCalledTimes(2);
   expect(env.core.disconnect).toHaveBeenCalledWith("session-1");

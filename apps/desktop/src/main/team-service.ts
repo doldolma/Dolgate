@@ -7,6 +7,7 @@ import {
   hashTeamInviteJoinToken,
   isTeamCryptoError,
   normalizeServerUrl,
+  openTeamInviteBox,
   openTeamInviteSecret,
   parseTeamInviteLink,
   sealTeamInviteBox,
@@ -23,19 +24,21 @@ import {
   type TeamListItem,
   type TeamMember,
   type TeamRole,
+  type ServerInfoReader,
   type TeamVaultResetItem,
+  type VaultSet,
 } from "@shared";
 import { isDeveloperModeOn } from "./developer-mode";
 import { t } from "./i18n";
-import { getDesktopStateStorage } from "./state-storage";
-import { isTeamApiError, TeamApi, type TeamRequestLease } from "./team-api";
-import { captureTeamContext, type TeamSyncAuth, type TeamSyncService } from "./team-sync-service";
+import type { SecretStore } from "./secret-store";
+import type { SyncService } from "./sync-service";
+import { captureTeamContext, isTeamApiError, TeamApi, type TeamRequestLease, type TeamSyncAuth } from "./team-api";
 
 /*
  * 팀 관리 — 만들기·이름·삭제·소유권·멤버·나가기·초대 링크·참여. 화면(작업 4)은 IPC(ipc/teams.ts)로
  * 이것을 부른다.
  *
- * 서버가 바꾼 것은 팀 동기화(team-sync-service.ts)가 다시 읽어 이 기기에 맞춘다. 내 목록에서 바로
+ * 서버가 바꾼 것은 동기화(sync-service.ts)가 다시 읽어 이 기기에 맞춘다. 내 목록에서 바로
  * 보여야 하는 것(만든 팀·나간 팀·이름·역할)은 서버에 반영되면 로컬 목록도 곧장 고친다 — 그 뒤 목록
  * 다시 읽기가 실패해도 화면이 어긋나지 않게.
  */
@@ -45,30 +48,30 @@ export const DEFAULT_TEAM_INVITE_HOURS = 7 * 24;
 export const MAX_TEAM_INVITE_HOURS = 30 * 24;
 const HOUR_MS = 60 * 60 * 1000;
 
-type DesktopStateStorage = ReturnType<typeof getDesktopStateStorage>;
-
 interface ManagementLease extends TeamRequestLease {
   personalDek: Uint8Array;
 }
 
 export interface TeamServiceOptions {
   auth: TeamSyncAuth;
-  teamSync: Pick<
-    TeamSyncService,
-    | "refreshTeams"
-    | "joinWithLink"
-    | "listStatuses"
-    | "notifyChanged"
-    | "forgetTeamLocally"
-    | "getAvailability"
-    | "applyDeveloperMode"
-  >;
+  vaults: VaultSet;
+  sync: Pick<SyncService, "applyDeveloperMode" | "bootstrap" | "noteTeamsChanged" | "removeTeam" | "teamStatuses">;
+  /** 참여를 마치지 못한 초대 링크를 두는 곳(앱 비밀값). */
+  secretStore: Pick<SecretStore, "load" | "save" | "remove">;
+  serverInfo: ServerInfoReader;
   api?: TeamApi;
-  storage?: DesktopStateStorage;
   /** 로그인한 동기화 서버. 볼트가 잠겨 있어도 읽힌다 — 초기화 확인 창이 서버의 팀 목록을 묻는 데 쓴다. */
   serverUrl?: () => string;
-  /** 이 기기에서 팀을 쓰는가(개발자 모드). 없으면 상태의 설정을 읽는다. */
-  teamsEnabled?: () => boolean;
+}
+
+/** 참여를 마치지 못한 초대 링크의 자리. 앱이 꺼졌으면 다음에 켤 때 이것으로 마저 들어간다. */
+function pendingJoinAccount(teamId: string): string {
+  return `team-join:${teamId}`;
+}
+
+/** 이 링크로는 더 들어갈 수 없다 — 만료됐거나, 취소됐거나, 상자가 안 열린다. */
+function isDeadLink(error: unknown): boolean {
+  return isTeamCryptoError(error) || isTeamApiError(error, "team_invite_invalid");
 }
 
 /** 초기화 확인 창이 서버의 팀 목록을 기다리는 시간. 넘으면 이 기기 목록으로 알린다. */
@@ -76,24 +79,20 @@ const VAULT_RESET_TEAMS_TIMEOUT_MS = 5_000;
 
 export class TeamService {
   private readonly auth: TeamSyncAuth;
-  private readonly teamSync: TeamServiceOptions["teamSync"];
+  private readonly vaults: VaultSet;
+  private readonly sync: TeamServiceOptions["sync"];
   private readonly api: TeamApi;
-  private readonly storage: DesktopStateStorage;
-  private readonly serverUrl: (() => string) | null;
-  private readonly teamsEnabled: () => boolean;
 
-  constructor(options: TeamServiceOptions) {
+  constructor(private readonly options: TeamServiceOptions) {
     this.auth = options.auth;
-    this.teamSync = options.teamSync;
+    this.vaults = options.vaults;
+    this.sync = options.sync;
     this.api = options.api ?? new TeamApi(options.auth);
-    this.storage = options.storage ?? getDesktopStateStorage();
-    this.serverUrl = options.serverUrl ?? null;
-    this.teamsEnabled = options.teamsEnabled ?? isDeveloperModeOn;
   }
 
-  /** 개발자 모드를 바꿨다 — 팀 동기화가 팀을 열거나 닫고 화면·코어 설정을 다시 맞춘다. */
-  applyDeveloperMode(on: boolean): void {
-    this.teamSync.applyDeveloperMode(on);
+  /** 개발자 모드를 바꿨다 — 팀을 보이거나 감추고 화면·코어 설정을 다시 맞춘다. */
+  applyDeveloperMode(): void {
+    this.sync.applyDeveloperMode();
   }
 
   /**
@@ -102,7 +101,7 @@ export class TeamService {
    * 쓰므로 볼트가 잠겨 있어도 된다. 못 읽으면 이 기기 목록이고, 혼자인지는 모른다(null).
    */
   async listForVaultReset(): Promise<TeamVaultResetItem[]> {
-    const serverUrl = this.serverUrl?.();
+    const serverUrl = this.options.serverUrl?.();
     if (serverUrl && this.auth.getState().status === "authenticated") {
       try {
         const teams = await this.api.listTeams({
@@ -119,45 +118,54 @@ export class TeamService {
         // 서버에 못 닿았다(오프라인·옛 서버 등) — 이 기기가 아는 팀으로 알린다.
       }
     }
-    return this.storage.listTeamIds().flatMap((id) => {
-      const info = this.storage.getTeamState(id)?.info;
-      return info ? [{ name: info.name, soleMember: null }] : [];
-    }).sort((a, b) => a.name.localeCompare(b.name));
+    return this.vaults
+      .listTeams()
+      .map(({ name }) => ({ name, soleMember: null }))
+      .sort((left, right) => left.name.localeCompare(right.name));
   }
 
   /** 이 기기의 팀 목록. 개발자 모드가 꺼져 있으면 비어 있다 — 팀 데이터는 그대로 두고 화면에 보이지 않게만 한다. */
   list(): TeamListItem[] {
-    if (!this.teamsEnabled()) {
+    if (!isDeveloperModeOn()) {
       return [];
     }
-    const statuses = this.teamSync.listStatuses();
-    return this.storage
-      .listTeamIds()
-      .map((teamId): TeamListItem | null => {
-        const info = this.storage.getTeamState(teamId)?.info;
-        if (!info) {
-          return null;
-        }
-        const status = statuses[teamId];
-        return {
-          id: teamId,
-          name: info.name,
-          role: info.role,
-          syncState: status?.state ?? "idle",
-          syncError: status?.errorMessage ?? null,
-        };
-      })
-      .filter((team): team is TeamListItem => team !== null)
+    const statuses = this.sync.teamStatuses();
+    return this.vaults
+      .listTeams()
+      .map(({ id, name, role }): TeamListItem => ({
+        id,
+        name,
+        role,
+        syncState: statuses[id]?.state ?? "idle",
+        syncError: statuses[id]?.errorMessage ?? null,
+      }))
       .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
   }
 
   /** 이 계정으로 팀을 쓸 수 있는지(로그인·E2EE 볼트·서버). */
-  getAvailability(): Promise<TeamAvailability> {
-    return this.teamSync.getAvailability();
+  async getAvailability(): Promise<TeamAvailability> {
+    if (!isDeveloperModeOn()) {
+      return { available: false, reason: "developer-mode-off" };
+    }
+    if (this.auth.getState().status !== "authenticated") {
+      return { available: false, reason: "signed-out" };
+    }
+    if (this.auth.getVaultStatus() !== "unlocked") {
+      return { available: false, reason: "vault-locked" };
+    }
+    const context = captureTeamContext(this.auth);
+    if (!context) {
+      return { available: false, reason: "unsupported-vault" };
+    }
+    const read = await this.options.serverInfo.read(context.serverUrl).catch(() => null);
+    // 못 읽었으면(끊김·5xx) 쓸 수 있는 것으로 둔다. 정보가 없는 옛 서버는 팀도 없다.
+    return !read || (read.kind === "info" && read.info.capabilities?.teams?.enabled === true)
+      ? { available: true }
+      : { available: false, reason: "server-unsupported" };
   }
 
   async refresh(): Promise<TeamListItem[]> {
-    await this.teamSync.refreshTeams();
+    await this.sync.bootstrap();
     return this.list();
   }
 
@@ -169,16 +177,10 @@ export class TeamService {
     const teamId = randomUUID();
     const wrappedTeamDek = wrapTeamDek(createTeamDek(), lease.personalDek, teamId);
     const created = await this.api.createTeam(lease, { id: teamId, name: teamName, wrappedTeamDek });
-    this.storage.upsertTeamInfo(teamId, {
-      name: created.name,
-      role: "owner",
-      wrappedTeamDek,
-      dataFloor: created.dataFloor,
-      updatedAt: new Date().toISOString(),
-    });
-    this.teamSync.notifyChanged();
-    // 팀 키를 풀어 동기화를 시작한다. 실패해도 팀은 만들어졌다 — 다음 목록 읽기가 이어 간다.
-    await this.teamSync.refreshTeams().catch(() => undefined);
+    this.vaults.putTeam({ id: teamId, name: created.name, role: "owner", wrappedTeamDek });
+    this.sync.noteTeamsChanged();
+    // 팀 키를 풀어 맞추기 시작한다. 실패해도 팀은 만들어졌다 — 동기화가 이어 간다.
+    await this.sync.bootstrap();
     return this.require(teamId);
   }
 
@@ -191,7 +193,7 @@ export class TeamService {
 
   async remove(teamId: string): Promise<void> {
     await this.api.deleteTeam(this.requireLease(), teamId);
-    await this.teamSync.forgetTeamLocally(teamId);
+    this.sync.removeTeam(teamId);
   }
 
   async transferOwnership(teamId: string, userId: string): Promise<void> {
@@ -215,7 +217,7 @@ export class TeamService {
 
   async leave(teamId: string): Promise<void> {
     await this.api.leaveTeam(this.requireLease(), teamId);
-    await this.teamSync.forgetTeamLocally(teamId);
+    this.sync.removeTeam(teamId);
   }
 
   /**
@@ -232,7 +234,7 @@ export class TeamService {
     if (!Number.isInteger(hours) || hours < 1 || hours > MAX_TEAM_INVITE_HOURS) {
       throw new Error(t("teams.inviteHoursRange"));
     }
-    const wrapped = this.storage.getTeamState(teamId)?.info.wrappedTeamDek;
+    const wrapped = this.vaults.getTeam(teamId)?.team.wrappedTeamDek;
     if (!wrapped) {
       throw new Error(t("teams.needsRejoin"));
     }
@@ -266,7 +268,7 @@ export class TeamService {
   }
 
   private alreadyJoined(teamId: string, lease: ManagementLease): boolean {
-    return this.teamSync.listStatuses()[teamId]?.state !== "needs-rejoin" && this.teamDekOf(teamId, lease) !== null;
+    return this.sync.teamStatuses()[teamId]?.state !== "needs-rejoin" && this.teamDekOf(teamId, lease) !== null;
   }
 
   /** 참여 카드에 보일 것. 상자는 받지 않는다 — 상자는 참여할 때만 온다. */
@@ -307,8 +309,55 @@ export class TeamService {
     }
   }
 
+  /** 링크로 들어간다. 링크를 먼저 기억해 두므로, 도중에 앱이 꺼져도 다음에 켤 때 마저 들어간다. */
   async join(link: string): Promise<TeamListItem> {
-    return this.require(await this.teamSync.joinWithLink(link));
+    const lease = this.requireLease();
+    const { teamId } = await this.getInviteInfo(link);
+    await this.options.secretStore.save(pendingJoinAccount(teamId), link);
+    await this.completeJoin(lease, teamId, link, Boolean(this.vaults.getTeam(teamId)?.team.wrappedTeamDek));
+    await this.sync.bootstrap();
+    return this.require(teamId);
+  }
+
+  /** 기억해 둔 링크로 마저 들어간다(동기화가 열쇠 없는 팀을 만났을 때). 팀 열쇠를 돌려주고, 들어갈 링크가 없으면 null. */
+  async finishJoin(teamId: string): Promise<string | null> {
+    const link = await this.options.secretStore.load(pendingJoinAccount(teamId));
+    if (!link) {
+      return null;
+    }
+    try {
+      return await this.completeJoin(this.requireLease(), teamId, link, false);
+    } catch (error) {
+      if (isDeadLink(error)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /** 팀이 이 기기에서 없어졌다. */
+  async forgetJoin(teamId: string): Promise<void> {
+    await this.options.secretStore.remove(pendingJoinAccount(teamId));
+  }
+
+  /** 링크의 상자에서 팀 열쇠를 꺼내 내 개인 열쇠로 감싸 올린다. 끝났거나 더 못 쓰는 링크면 지운다. */
+  private async completeJoin(lease: ManagementLease, teamId: string, link: string, recover: boolean): Promise<string> {
+    try {
+      const { code, secret } = parseTeamInviteLink(link);
+      const joined = await this.api.joinTeam(lease, code, deriveTeamInviteJoinToken(secret), recover);
+      if (joined.teamId !== teamId) {
+        throw new Error(t("teams.inviteOtherTeam"));
+      }
+      const { teamDek } = openTeamInviteBox({ secret, teamId, box: joined.inviteBox });
+      await this.api.putTeamKey(lease, teamId, wrapTeamDek(teamDek, lease.personalDek, teamId));
+      await this.forgetJoin(teamId);
+      return Buffer.from(teamDek).toString("base64");
+    } catch (error) {
+      if (isDeadLink(error)) {
+        await this.forgetJoin(teamId);
+      }
+      throw error;
+    }
   }
 
   private requireLease(): ManagementLease {
@@ -328,7 +377,7 @@ export class TeamService {
 
   /** 이 기기의 팀 키. 사본이 없거나(다시 참여해야 함) 풀리지 않으면 null 이다. */
   private teamDekOf(teamId: string, lease: ManagementLease): Uint8Array | null {
-    const wrapped = this.storage.getTeamState(teamId)?.info.wrappedTeamDek;
+    const wrapped = this.vaults.getTeam(teamId)?.team.wrappedTeamDek;
     if (!wrapped) {
       return null;
     }
@@ -348,9 +397,9 @@ export class TeamService {
   }
 
   private patchInfo(teamId: string, patch: { name?: string; role?: TeamRole }): void {
-    const info = this.storage.getTeamState(teamId)?.info;
-    if (info && this.storage.upsertTeamInfo(teamId, { ...info, ...patch, updatedAt: new Date().toISOString() })) {
-      this.teamSync.notifyChanged();
+    const team = this.vaults.getTeam(teamId)?.team;
+    if (team && this.vaults.putTeam({ ...team, ...patch })) {
+      this.sync.noteTeamsChanged();
     }
   }
 }

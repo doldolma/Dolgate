@@ -1,14 +1,35 @@
 import { t } from '../src/i18n';
-import { assertSsmManagedInstance } from '../src/lib/aws-ssm-direct';
+import { assertSsmManagedInstance, startSsmShellSession } from '../src/lib/aws-ssm-direct';
 
 const mockSsmSend = jest.fn();
+const mockKmsSend = jest.fn();
+/** 보낸 요청마다 붙은 헤더. 이름은 명령의 이름이다. */
+const mockHeaders: Record<string, Record<string, string>> = {};
 
-jest.mock('@aws-sdk/client-ssm', () => ({
-  SSMClient: class {
-    send(...args: unknown[]) {
-      return mockSsmSend(...args);
+/** SDK 의 클라이언트처럼, 보내기 전에 붙여 둔 단계를 차례로 거친다. */
+function mockClient(send: () => jest.Mock) {
+  type Step = (next: (args: unknown) => void) => (args: unknown) => void;
+  return class {
+    steps: Step[] = [];
+    middlewareStack = { add: (step: Step) => this.steps.push(step) };
+
+    send(command: { name: string }, ...rest: unknown[]) {
+      const headers: Record<string, string> = {};
+      this.steps.forEach(step => step(() => {})({ request: { headers } }));
+      mockHeaders[command.name] = headers;
+      return send()(command, ...rest);
     }
+  };
+}
+
+jest.mock('@aws-sdk/client-kms', () => ({
+  KMSClient: mockClient(() => mockKmsSend),
+  GenerateDataKeyCommand: class {
+    name = 'GenerateDataKey';
   },
+}));
+jest.mock('@aws-sdk/client-ssm', () => ({
+  SSMClient: mockClient(() => mockSsmSend),
   DescribeInstanceInformationCommand: class {
     input: unknown;
 
@@ -16,8 +37,12 @@ jest.mock('@aws-sdk/client-ssm', () => ({
       this.input = input;
     }
   },
-  GetDocumentCommand: class {},
-  StartSessionCommand: class {},
+  GetDocumentCommand: class {
+    name = 'GetDocument';
+  },
+  StartSessionCommand: class {
+    name = 'StartSession';
+  },
 }));
 
 const target = {
@@ -28,6 +53,7 @@ const target = {
 
 beforeEach(() => {
   mockSsmSend.mockReset();
+  mockKmsSend.mockReset();
 });
 
 describe('SSM 관리 대상 사전 확인', () => {
@@ -76,5 +102,29 @@ describe('SSM 관리 대상 사전 확인', () => {
     await expect(assertSsmManagedInstance(target)).rejects.toThrow(
       'ssm:DescribeInstanceInformation',
     );
+  });
+});
+
+describe('SSM 세션 시작', () => {
+  it('세션 토큰과 암호화 키가 든 답을 기기의 웹 캐시에 남기지 않는다', async () => {
+    mockSsmSend.mockImplementation(async (command: { name: string }) =>
+      command.name === 'GetDocument'
+        ? { Content: JSON.stringify({ inputs: { kmsKeyId: 'key-1' } }) }
+        : { SessionId: 's-1', StreamUrl: 'wss://stream', TokenValue: 'session-token' },
+    );
+    mockKmsSend.mockResolvedValue({
+      CiphertextBlob: Uint8Array.of(1),
+      Plaintext: Uint8Array.of(2),
+    });
+
+    await expect(startSsmShellSession(target)).resolves.toMatchObject({
+      tokenValue: 'session-token',
+      kmsPlainTextKeyBase64: 'Ag==',
+    });
+
+    expect(mockHeaders).toMatchObject({
+      StartSession: { 'cache-control': 'no-store' },
+      GenerateDataKey: { 'cache-control': 'no-store' },
+    });
   });
 });

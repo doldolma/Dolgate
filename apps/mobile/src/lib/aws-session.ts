@@ -1,4 +1,3 @@
-import { Linking } from "react-native";
 import {
   AssumeRoleCommand,
   GetCallerIdentityCommand,
@@ -7,27 +6,14 @@ import {
 import type {
   AwsEc2HostRecord,
   AwsSessionEnvSpec,
-  AwsSsoMobileLoginHandoffRequest,
-  AwsSsoMobileLoginStartRequest,
-  AwsTemporaryCredentialPayload,
   ManagedAwsProfilePayload,
   ManagedAwsRoleProfilePayload,
   ManagedAwsSsoProfilePayload,
   ManagedAwsStaticProfilePayload,
 } from "@dolssh/shared-core";
 import { isAwsKeyRejectedError } from "@dolssh/shared-core";
-import {
-  cancelAwsSsoBrowserLogin,
-  completeAwsSsoLoginHandoff,
-  startAwsSsoBrowserLogin,
-} from "./mobile";
-import { assertAwsRuntimeReady } from "./aws-runtime";
-import {
-  closeAwsSsoBrowser,
-  openAwsSsoBrowser,
-  startAwsSsoLoopback,
-  stopAwsSsoLoopback,
-} from "./aws-sso-bridge";
+import { assertAwsRuntimeReady, keepAnswersOffDisk } from "./aws-runtime";
+import { getAwsSsoRoleCredentials } from "./aws-sso-login";
 import { t } from '../i18n';
 
 type AwsCredentialSet = {
@@ -62,13 +48,14 @@ export class AwsKeyRejectedError extends Error {
 }
 
 export interface AwsSsoBrowserLoginPrompt {
-  loginId: string;
   browserUrl: string;
   hostLabel: string;
   targetProfileName: string;
   sourceProfileName: string;
   chainSummary: string;
   onCancel: () => void;
+  /** 기다리는 화면이 다 떴다. 이때 브라우저를 연다. */
+  onShown: () => void;
 }
 
 /** SSM API 를 부를 때 쓰는 자격증명. 기기 밖으로 나가지 않는다. */
@@ -101,15 +88,11 @@ const AWS_ENV_UNSET_KEYS = [
 ];
 
 const AWS_DEFAULT_REGION = "us-east-1";
-const AWS_SSO_LOGIN_TIMEOUT_MS = 10 * 60 * 1_000;
 const AWS_PROFILE_CHAIN_DEPTH_LIMIT = 5;
-let queuedAwsSsoCallbackPayload: AwsSsoMobileLoginHandoffRequest | null = null;
 
 export async function resolveAwsSessionForHost(input: {
   host: AwsEc2HostRecord;
   profiles: ManagedAwsProfilePayload[];
-  serverUrl: string;
-  authAccessToken: string;
   presentLoginPrompt?: (prompt: AwsSsoBrowserLoginPrompt) => void;
   dismissLoginPrompt?: () => void;
 }): Promise<ResolvedAwsSessionResult> {
@@ -124,8 +107,6 @@ export async function resolveAwsSessionForHost(input: {
     profile,
     profiles: input.profiles,
     host: input.host,
-    serverUrl: input.serverUrl,
-    authAccessToken: input.authAccessToken,
     presentLoginPrompt: input.presentLoginPrompt,
     dismissLoginPrompt: input.dismissLoginPrompt,
     context: {
@@ -185,8 +166,6 @@ async function resolveManagedProfileCredentials(input: {
   profile: ManagedAwsProfilePayload;
   profiles: ManagedAwsProfilePayload[];
   host: AwsEc2HostRecord;
-  serverUrl: string;
-  authAccessToken: string;
   presentLoginPrompt?: (prompt: AwsSsoBrowserLoginPrompt) => void;
   dismissLoginPrompt?: () => void;
   context: AwsProfileResolutionContext;
@@ -212,8 +191,6 @@ async function resolveManagedProfileCredentials(input: {
         return resolveSsoProfileCredentials({
           profile: input.profile,
           host: input.host,
-          serverUrl: input.serverUrl,
-          authAccessToken: input.authAccessToken,
           presentLoginPrompt: input.presentLoginPrompt,
           dismissLoginPrompt: input.dismissLoginPrompt,
           context: {
@@ -227,8 +204,6 @@ async function resolveManagedProfileCredentials(input: {
           profile: input.profile,
           profiles: input.profiles,
           host: input.host,
-          serverUrl: input.serverUrl,
-          authAccessToken: input.authAccessToken,
           presentLoginPrompt: input.presentLoginPrompt,
           dismissLoginPrompt: input.dismissLoginPrompt,
           context: {
@@ -279,8 +254,6 @@ function resolveStaticProfileCredentials(
 async function resolveSsoProfileCredentials(input: {
   profile: ManagedAwsSsoProfilePayload;
   host: AwsEc2HostRecord;
-  serverUrl: string;
-  authAccessToken: string;
   presentLoginPrompt?: (prompt: AwsSsoBrowserLoginPrompt) => void;
   dismissLoginPrompt?: () => void;
   context: AwsProfileResolutionContext;
@@ -296,108 +269,41 @@ async function resolveSsoProfileCredentials(input: {
     throw new Error(t('aws.profileChainFailed'));
   }
 
-  const startPayload: AwsSsoMobileLoginStartRequest = {
-    targetProfileName: input.targetProfileName,
-    sourceProfileName: input.profile.name,
-    sourceProfileFingerprint: buildAwsSsoProfileFingerprint(input.profile),
-    ssoStartUrl: input.profile.ssoStartUrl,
-    ssoRegion: input.profile.ssoRegion,
-    ssoAccountId: input.profile.ssoAccountId,
-    ssoRoleName: input.profile.ssoRoleName,
-    redirectUri: "",
-  };
-
-  const loopback = await startAwsSsoLoopback();
-  startPayload.redirectUri = loopback.redirectUri;
-
-  const startResponse = await startAwsSsoBrowserLogin(
-    input.serverUrl,
-    input.authAccessToken,
-    startPayload,
-  );
-  if (startResponse.status === "ready" && startResponse.credential) {
-    await stopAwsSsoLoopback().catch(() => undefined);
-    return finalizeSsoCredentialResult(
-      input.profile,
-      input.host,
-      startResponse.credential,
-    );
-  }
-
-  const loginId = startResponse.loginId;
-  const browserUrl = startResponse.browserUrl?.trim();
-  if (!loginId || !browserUrl) {
-    throw new Error(
-      startResponse.message?.trim() ||
-        t('aws.ssoBrowserFailed'),
-    );
-  }
-
-  let cancelled = false;
-  const cancelLogin = () => {
-    cancelled = true;
-    void closeAwsSsoBrowser().catch(() => undefined);
-    void stopAwsSsoLoopback().catch(() => undefined);
-    void cancelAwsSsoBrowserLogin(
-      input.serverUrl,
-      input.authAccessToken,
-      loginId,
-    ).catch(() => undefined);
-  };
-
-  input.presentLoginPrompt?.({
-    loginId,
-    browserUrl,
-    hostLabel: input.host.label,
-    targetProfileName: input.targetProfileName,
-    sourceProfileName: input.profile.name,
-    chainSummary: buildProfileChainSummary(
-      input.targetProfileName,
-      input.profile.name,
-      input.host.awsInstanceName?.trim() || input.host.awsInstanceId,
-    ),
-    onCancel: cancelLogin,
-  });
-
   try {
-    const callbackPromise = waitForAwsSsoCallback(AWS_SSO_LOGIN_TIMEOUT_MS);
-    await openAwsSsoBrowser(browserUrl);
-    const callbackPayload = await callbackPromise;
-    if (cancelled) {
-      throw new Error(t('aws.ssoCancelled'));
-    }
-
-    const handoff = await completeAwsSsoLoginHandoff(
-      input.serverUrl,
-      input.authAccessToken,
-      loginId,
-      callbackPayload,
+    const credentials = await getAwsSsoRoleCredentials(
+      {
+        startUrl: input.profile.ssoStartUrl,
+        region: input.profile.ssoRegion,
+        accountId: input.profile.ssoAccountId,
+        roleName: input.profile.ssoRoleName,
+      },
+      {
+        show: ({ browserUrl, cancel, shown }) =>
+          input.presentLoginPrompt?.({
+            browserUrl,
+            hostLabel: input.host.label,
+            targetProfileName: input.targetProfileName,
+            sourceProfileName: input.profile.name,
+            chainSummary: buildProfileChainSummary(
+              input.targetProfileName,
+              input.profile.name,
+              input.host.awsInstanceName?.trim() || input.host.awsInstanceId,
+            ),
+            onCancel: cancel,
+            onShown: shown,
+          }),
+        hide: () => input.dismissLoginPrompt?.(),
+      },
     );
-    if (handoff.status === "ready" && handoff.credential) {
-      return finalizeSsoCredentialResult(
-        input.profile,
-        input.host,
-        handoff.credential,
-      );
-    }
-    if (handoff.status === "cancelled") {
-      throw new Error(handoff.message?.trim() || t('aws.ssoCancelled'));
-    }
-    if (handoff.status === "expired") {
-      throw new Error(
-        handoff.message?.trim() ||
-          t('aws.ssoTimeout'),
-      );
-    }
-    throw new Error(
-      handoff.message?.trim() || t('aws.ssoIncomplete'),
+    const region = resolveAwsRegion(
+      input.host.awsRegion,
+      input.profile.region,
+      input.profile.ssoRegion,
     );
+    await validateIdentity(credentials, region);
+    return { credentials, region };
   } catch (error) {
     throw normalizeAwsError(error, t('aws.ssoIncomplete'));
-  } finally {
-    await closeAwsSsoBrowser().catch(() => undefined);
-    await stopAwsSsoLoopback().catch(() => undefined);
-    input.dismissLoginPrompt?.();
   }
 }
 
@@ -405,8 +311,6 @@ async function resolveRoleProfileCredentials(input: {
   profile: ManagedAwsRoleProfilePayload;
   profiles: ManagedAwsProfilePayload[];
   host: AwsEc2HostRecord;
-  serverUrl: string;
-  authAccessToken: string;
   presentLoginPrompt?: (prompt: AwsSsoBrowserLoginPrompt) => void;
   dismissLoginPrompt?: () => void;
   context: AwsProfileResolutionContext;
@@ -426,8 +330,6 @@ async function resolveRoleProfileCredentials(input: {
     profile: sourceProfile,
     profiles: input.profiles,
     host: input.host,
-    serverUrl: input.serverUrl,
-    authAccessToken: input.authAccessToken,
     presentLoginPrompt: input.presentLoginPrompt,
     dismissLoginPrompt: input.dismissLoginPrompt,
     context: input.context,
@@ -438,10 +340,12 @@ async function resolveRoleProfileCredentials(input: {
     input.profile.region,
     source.region,
   );
-  const stsClient = new STSClient({
-    region,
-    credentials: source.credentials,
-  });
+  const stsClient = keepAnswersOffDisk(
+    new STSClient({
+      region,
+      credentials: source.credentials,
+    }),
+  );
   const response = await sendAwsCommand(
     () =>
       stsClient.send(
@@ -467,40 +371,6 @@ async function resolveRoleProfileCredentials(input: {
   };
   await validateIdentity(credentials, region);
   return { credentials, region };
-}
-
-async function finalizeSsoCredentialResult(
-  profile: ManagedAwsSsoProfilePayload,
-  host: AwsEc2HostRecord,
-  credential: AwsTemporaryCredentialPayload,
-): Promise<{
-  credentials: AwsCredentialSet;
-  region: string;
-}> {
-  if (!credential.accessKeyId || !credential.secretAccessKey) {
-    throw new Error(t('aws.ssoRoleCredentialFailed'));
-  }
-
-  const region = resolveAwsRegion(host.awsRegion, profile.region, profile.ssoRegion);
-  const credentials: AwsCredentialSet = {
-    accessKeyId: credential.accessKeyId,
-    secretAccessKey: credential.secretAccessKey,
-    sessionToken: credential.sessionToken,
-  };
-  await validateIdentity(credentials, region);
-  return { credentials, region };
-}
-
-function buildAwsSsoProfileFingerprint(
-  profile: ManagedAwsSsoProfilePayload,
-): string {
-  return [
-    profile.name.trim(),
-    profile.ssoStartUrl.trim().toLowerCase(),
-    profile.ssoRegion.trim().toLowerCase(),
-    profile.ssoAccountId.trim(),
-    profile.ssoRoleName.trim(),
-  ].join("::");
 }
 
 function buildProfileChainSummary(
@@ -659,108 +529,4 @@ async function sendAwsCommand<T>(
   } catch (error) {
     throw normalizeAwsError(error, fallbackMessage);
   }
-}
-
-async function waitForAwsSsoCallback(
-  timeoutMs: number,
-): Promise<AwsSsoMobileLoginHandoffRequest> {
-  const queuedPayload = consumeQueuedAwsSsoCallbackPayload();
-  if (queuedPayload) {
-    return queuedPayload;
-  }
-
-  try {
-    const initialUrl = await Linking.getInitialURL();
-    const initialPayload = parseAwsSsoCallbackUrl(initialUrl);
-    if (initialPayload) {
-      return initialPayload;
-    }
-  } catch {}
-
-  return await new Promise<AwsSsoMobileLoginHandoffRequest>((resolve, reject) => {
-    let settled = false;
-    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanup = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      subscription.remove();
-      if (timeoutTimer) {
-        clearTimeout(timeoutTimer);
-      }
-    };
-
-    const resolveWithUrl = (url: string | null | undefined) => {
-      const payload = parseAwsSsoCallbackUrl(url);
-      if (!payload) {
-        return false;
-      }
-      cleanup();
-      resolve(payload);
-      return true;
-    };
-
-    const subscription = Linking.addEventListener("url", ({ url }) => {
-      resolveWithUrl(url);
-    });
-
-    timeoutTimer = setTimeout(() => {
-      cleanup();
-      reject(new Error(t('aws.ssoTimeout')));
-    }, Math.max(timeoutMs, 1_000));
-  });
-}
-
-export function recordAwsSsoCallbackUrl(
-  rawUrl: string | null | undefined,
-): boolean {
-  const payload = parseAwsSsoCallbackUrl(rawUrl);
-  if (!payload) {
-    return false;
-  }
-  queuedAwsSsoCallbackPayload = payload;
-  return true;
-}
-
-function consumeQueuedAwsSsoCallbackPayload():
-  | AwsSsoMobileLoginHandoffRequest
-  | null {
-  const payload = queuedAwsSsoCallbackPayload;
-  queuedAwsSsoCallbackPayload = null;
-  return payload;
-}
-
-function parseAwsSsoCallbackUrl(
-  rawUrl: string | null | undefined,
-): AwsSsoMobileLoginHandoffRequest | null {
-  const trimmed = rawUrl?.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return null;
-  }
-
-  if (parsed.protocol !== "dolgate:" || parsed.host !== "aws-sso") {
-    return null;
-  }
-  if (parsed.pathname !== "/callback") {
-    return null;
-  }
-
-  return {
-    code: parsed.searchParams.get("code") ?? undefined,
-    state: parsed.searchParams.get("state") ?? undefined,
-    error: parsed.searchParams.get("error") ?? undefined,
-    errorDescription:
-      parsed.searchParams.get("error_description") ??
-      parsed.searchParams.get("errorDescription") ??
-      undefined,
-  };
 }

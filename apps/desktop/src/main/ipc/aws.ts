@@ -5,7 +5,7 @@ import type {
   AwsSsoProfilePrepareInput,
   AwsProfileUpdateInput,
 } from "@shared";
-import { isAwsEcsHostRecord } from "@shared";
+import { isAwsEcsHostRecord, PERSONAL_VAULT_ID, type VaultScope } from "@shared";
 import { randomUUID } from "node:crypto";
 import { ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
@@ -14,25 +14,14 @@ import { handleSave } from "./handle-save";
 import { resolveListedVault } from "./listed-vault";
 import { runWithIpcSessionOwner } from "./session-owner";
 import { t } from '../i18n';
-import type { AwsProfileVault } from "../aws-service";
-import { PERSONAL_VAULT_ID, type VaultScope } from "../vault-catalog";
 
-/**
- * 관리할 볼트. 없거나 개인이면 undefined — AWS 서비스와 호스트 갱신이 지금까지의 개인 경로를 그대로 탄다. 이 기기에
- * 없는 팀이면 던진다(화면이 막 빠진 팀을 들고 있을 수 있다).
- */
-function resolveProfileVault(
-  ctx: MainIpcContext,
-  vaultId: string | null | undefined,
-): { scope: VaultScope; vault: AwsProfileVault } | undefined {
-  if (!vaultId || vaultId === PERSONAL_VAULT_ID) {
-    return undefined;
-  }
-  const scope = ctx.vaults.getScope(vaultId);
+/** 화면에서 고른 볼트. 고르지 않았으면 개인이다. 이 기기에 없는 팀이면 던진다(화면이 막 빠진 팀을 들고 있을 수 있다). */
+function profileScope(ctx: MainIpcContext, vaultId: string | null | undefined): VaultScope {
+  const scope = ctx.vaults.getScope(vaultId ?? PERSONAL_VAULT_ID);
   if (!scope) {
     throw new Error(t("teams.notOnDevice"));
   }
-  return { scope, vault: { teamId: scope.id, profiles: scope.awsProfiles } };
+  return scope;
 }
 
 export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
@@ -55,48 +44,26 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
   };
 
   // 설정 화면이 볼트를 골라 본다. 팀 프로필은 이름·id 만 — 정적 프로필의 키는 이 기기에만 있다.
-  ipcMain.handle(ipcChannels.aws.listProfiles, async (_event, vaultId?: string | null) => {
-    const vault = resolveListedVault(ctx.vaults, vaultId);
-    if (vault === "personal") {
-      return ctx.awsService.listProfiles();
-    }
-    return (vault?.awsProfiles.listMetadata() ?? []).map(({ id, name }) => ({ id, name }));
-  });
+  ipcMain.handle(
+    ipcChannels.aws.listProfiles,
+    async (_event, vaultId?: string | null) =>
+      resolveListedVault(ctx.vaults, vaultId)?.awsProfiles.listMetadata().map(({ id, name }) => ({ id, name })) ?? [],
+  );
 
   ipcMain.handle(ipcChannels.aws.listExternalProfiles, async () =>
     ctx.awsService.listExternalProfiles(),
   );
 
-  handleSave(
-    ctx,
-    ipcChannels.aws.createProfile,
-    async (_event, input: AwsProfileCreateInput) => {
-      const target = resolveProfileVault(ctx, input.vaultId);
-      await (target
-        ? ctx.awsService.createProfile(input, target.vault)
-        : ctx.awsService.createProfile(input));
-      ctx.queueSync();
-    },
+  handleSave(ipcChannels.aws.createProfile, (_event, input: AwsProfileCreateInput) =>
+    ctx.awsService.createProfile(input, profileScope(ctx, input.vaultId)),
   );
 
-  ipcMain.handle(
-    ipcChannels.aws.prepareSsoProfile,
-    async (_event, input: AwsSsoProfilePrepareInput) => {
-      const target = resolveProfileVault(ctx, input.vaultId);
-      return target
-        ? ctx.awsService.prepareSsoProfile(input, target.vault)
-        : ctx.awsService.prepareSsoProfile(input);
-    },
+  ipcMain.handle(ipcChannels.aws.prepareSsoProfile, async (_event, input: AwsSsoProfilePrepareInput) =>
+    ctx.awsService.prepareSsoProfile(input, profileScope(ctx, input.vaultId)),
   );
 
-  ipcMain.handle(
-    ipcChannels.aws.getProfileDetails,
-    async (_event, profileName: string, vaultId?: string | null) => {
-      const target = resolveProfileVault(ctx, vaultId);
-      return target
-        ? ctx.awsService.getProfileDetails(profileName, target.vault)
-        : ctx.awsService.getProfileDetails(profileName);
-    },
+  ipcMain.handle(ipcChannels.aws.getProfileDetails, async (_event, profileName: string, vaultId?: string | null) =>
+    ctx.awsService.getProfileDetails(profileName, profileScope(ctx, vaultId)),
   );
 
   ipcMain.handle(
@@ -105,111 +72,28 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
       ctx.awsService.getExternalProfileDetails(profileName),
   );
 
-  handleSave(
-    ctx,
-    ipcChannels.aws.importExternalProfiles,
-    async (_event, input: { profileNames: string[] }) => {
-      const result = await ctx.awsService.importExternalProfiles(input);
-      if (result.importedProfileNames.length > 0) {
-        ctx.queueSync();
-      }
-      return result;
-    },
+  handleSave(ipcChannels.aws.importExternalProfiles, (_event, input: { profileNames: string[] }) =>
+    ctx.awsService.importExternalProfiles(input),
   );
 
-  handleSave(
-    ctx,
-    ipcChannels.aws.updateProfile,
-    async (_event, input: AwsProfileUpdateInput) => {
-      // 팀 정적 프로필이면 키는 내 칸으로 간다(팀 저장소가 나눈다).
-      const target = resolveProfileVault(ctx, input.vaultId);
-      await (target
-        ? ctx.awsService.updateProfile(input, target.vault)
-        : ctx.awsService.updateProfile(input));
-      ctx.queueSync();
-    },
+  handleSave(ipcChannels.aws.updateProfile, (_event, input: AwsProfileUpdateInput) =>
+    ctx.awsService.updateProfile(input, profileScope(ctx, input.vaultId)),
   );
 
-  handleSave(
-    ctx,
-    ipcChannels.aws.updateProfileRegion,
-    async (_event, input: AwsProfileRegionUpdateInput) => {
-      const target = resolveProfileVault(ctx, input.vaultId);
-      await (target
-        ? ctx.awsService.updateProfileRegion(input, target.vault)
-        : ctx.awsService.updateProfileRegion(input));
-      ctx.queueSync();
-    },
+  handleSave(ipcChannels.aws.updateProfileRegion, (_event, input: AwsProfileRegionUpdateInput) =>
+    ctx.awsService.updateProfileRegion(input, profileScope(ctx, input.vaultId)),
   );
 
-  handleSave(
-    ctx,
-    ipcChannels.aws.renameProfile,
-    async (_event, input: AwsProfileRenameInput) => {
-      const target = resolveProfileVault(ctx, input.vaultId);
-      if (target) {
-        // 팀 프로필의 이름이 바뀌면 그 팀 호스트가 보이는 프로필 이름도 따라간다.
-        await ctx.awsService.renameProfile(input, target.vault);
-        const renamed = target.scope.awsProfiles.getMetadataByName(input.nextProfileName.trim());
-        if (renamed) {
-          target.scope.hosts.updateAwsProfileCache(renamed.id, renamed.name);
-        }
-        ctx.queueSync();
-        return;
-      }
-      await ctx.awsService.renameProfile(input);
-      const details = await ctx.awsService.getProfileDetails(input.nextProfileName);
-      if (details.id) {
-        ctx.hosts.updateAwsProfileCache(details.id, input.nextProfileName);
-      }
-      ctx.queueSync();
-    },
+  handleSave(ipcChannels.aws.renameProfile, (_event, input: AwsProfileRenameInput) =>
+    ctx.awsService.renameProfile(input, profileScope(ctx, input.vaultId)),
   );
 
-  handleSave(
-    ctx,
-    ipcChannels.aws.deleteProfile,
-    async (_event, profileName: string, vaultId?: string | null) => {
-      const target = resolveProfileVault(ctx, vaultId);
-      if (target) {
-        const id = target.scope.awsProfiles.getMetadataByName(profileName.trim())?.id ?? null;
-        // 지움 기록을 먼저 남긴다. 지운 뒤(펼친 파일을 쓰는 동안) 팀 동기화가 한 바퀴 돌면, 기록 없이 빠진 레코드를
-        // 서버 사본으로 되살린다 — 실제 앱 시험에서 잠깐 되살아났다. 못 지우면 기록도 거둔다.
-        if (id) {
-          target.scope.syncOutbox.upsertDeletion("awsProfiles", id);
-        }
-        try {
-          await ctx.awsService.deleteProfile(profileName, target.vault);
-        } catch (error) {
-          if (id) {
-            target.scope.syncOutbox.clear("awsProfiles", id);
-          }
-          throw error;
-        }
-        if (id) {
-          target.scope.hosts.clearAwsProfileRefs(id);
-        }
-        ctx.queueSync();
-        return;
-      }
-      const details = await ctx.awsService.getProfileDetails(profileName);
-      await ctx.awsService.deleteProfile(profileName);
-      if (details.id) {
-        ctx.hosts.clearAwsProfileRefs(details.id);
-        ctx.syncOutbox.upsertDeletion("awsProfiles", details.id);
-      }
-      ctx.queueSync();
-    },
+  handleSave(ipcChannels.aws.deleteProfile, (_event, profileName: string, vaultId?: string | null) =>
+    ctx.awsService.deleteProfile(profileName, profileScope(ctx, vaultId)),
   );
 
-  ipcMain.handle(
-    ipcChannels.aws.getProfileStatus,
-    async (_event, profileName: string, vaultId?: string | null) => {
-      const target = resolveProfileVault(ctx, vaultId);
-      return target
-        ? ctx.awsService.getProfileStatus(profileName, target.vault)
-        : ctx.awsService.getProfileStatus(profileName);
-    },
+  ipcMain.handle(ipcChannels.aws.getProfileStatus, async (_event, profileName: string, vaultId?: string | null) =>
+    ctx.awsService.getProfileStatus(profileName, profileScope(ctx, vaultId)),
   );
 
   ipcMain.handle(
@@ -220,14 +104,9 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
       ),
   );
 
-  ipcMain.handle(ipcChannels.aws.login, async (_event, profileName: string, vaultId?: string | null) => {
-    const target = resolveProfileVault(ctx, vaultId);
-    if (target) {
-      await ctx.awsService.login(profileName, target.vault);
-      return;
-    }
-    await ctx.awsService.login(profileName);
-  });
+  ipcMain.handle(ipcChannels.aws.login, async (_event, profileName: string, vaultId?: string | null) =>
+    ctx.awsService.login(profileName, profileScope(ctx, vaultId)),
+  );
 
   ipcMain.handle(ipcChannels.aws.loginById, async (_event, profileId: string) => {
     await ctx.awsService.login(
@@ -236,25 +115,15 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
   });
 
   // 가져오기 창의 찾기(지역·EC2·ECS·SSH 검사·Windows 비밀번호). vaultId 는 창에서 고른 볼트다 — 팀이면 그 팀의
-  // 프로필로 찾는다. 없거나 개인이면 지금까지와 같다.
-  ipcMain.handle(
-    ipcChannels.aws.listRegions,
-    async (_event, profileName: string, vaultId?: string | null) => {
-      const target = resolveProfileVault(ctx, vaultId);
-      return target
-        ? ctx.awsService.listRegions(profileName, target.vault)
-        : ctx.awsService.listRegions(profileName);
-    },
+  // 프로필로 찾는다.
+  ipcMain.handle(ipcChannels.aws.listRegions, async (_event, profileName: string, vaultId?: string | null) =>
+    ctx.awsService.listRegions(profileName, profileScope(ctx, vaultId)),
   );
 
   ipcMain.handle(
     ipcChannels.aws.listEc2Instances,
-    async (_event, profileName: string, region: string, vaultId?: string | null) => {
-      const target = resolveProfileVault(ctx, vaultId);
-      return target
-        ? ctx.awsService.listEc2Instances(profileName, region, target.vault)
-        : ctx.awsService.listEc2Instances(profileName, region);
-    },
+    async (_event, profileName: string, region: string, vaultId?: string | null) =>
+      ctx.awsService.listEc2Instances(profileName, region, profileScope(ctx, vaultId)),
   );
 
   // 개인키가 렌더러에서 메인으로 한 번 건너온다. 복호화는 메인이 하고 결과 비밀번호만 돌려준다 —
@@ -263,30 +132,23 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
     ipcChannels.aws.getWindowsPassword,
     async (
       _event,
-      input: {
+      {
+        vaultId,
+        ...request
+      }: {
         profileName: string;
         region: string;
         instanceId: string;
         privateKeyPem: string;
         vaultId?: string | null;
       },
-    ) => {
-      const { vaultId, ...request } = input;
-      const target = resolveProfileVault(ctx, vaultId);
-      return target
-        ? ctx.awsService.getWindowsPassword(request, target.vault)
-        : ctx.awsService.getWindowsPassword(request);
-    },
+    ) => ctx.awsService.getWindowsPassword(request, profileScope(ctx, vaultId)),
   );
 
   ipcMain.handle(
     ipcChannels.aws.listEcsClusters,
-    async (_event, profileName: string, region: string, vaultId?: string | null) => {
-      const target = resolveProfileVault(ctx, vaultId);
-      return target
-        ? ctx.awsService.listEcsClusters(profileName, region, target.vault)
-        : ctx.awsService.listEcsClusters(profileName, region);
-    },
+    async (_event, profileName: string, region: string, vaultId?: string | null) =>
+      ctx.awsService.listEcsClusters(profileName, region, profileScope(ctx, vaultId)),
   );
 
   ipcMain.handle(
@@ -586,10 +448,7 @@ export function registerAwsIpcHandlers(ctx: MainIpcContext): void {
       },
     ) => {
       const { vaultId, ...inspection } = input;
-      const target = resolveProfileVault(ctx, vaultId);
-      return target
-        ? ctx.awsService.inspectHostSshMetadata(inspection, target.vault)
-        : ctx.awsService.inspectHostSshMetadata(inspection);
+      return ctx.awsService.inspectHostSshMetadata(inspection, profileScope(ctx, vaultId));
     },
   );
 

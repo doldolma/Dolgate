@@ -16,6 +16,7 @@ import {
   resolveCredentialRetryKind,
   isRdpHostRecord,
   isVncHostRecord,
+  PERSONAL_VAULT_ID,
   type AwsSftpDiagnosticReasonCode,
   type ConnectionFailureCode,
   type HostRecord,
@@ -40,7 +41,6 @@ import {
   quotePosix,
   runTypedCommand,
 } from "./terminal-command";
-import { PERSONAL_VAULT_ID } from "../vault-root";
 import { getAwsSftpDiagnosticMessage } from "../../common/aws-diagnostics";
 import {
   hash,
@@ -807,7 +807,7 @@ export class DesktopBackend implements Backend {
       });
   }
   private accessOf(hostId: string) {
-    return mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(hostId).access;
+    return mcpHostAccessOf(this.ctx.vaults).host(hostId).access;
   }
   target(name: string, a: Args, caller?: Caller): Target | undefined {
     if (isDesktopTool(name)) {
@@ -955,7 +955,7 @@ export class DesktopBackend implements Backend {
       (this.ctx.teams?.list() ?? []).map((team) => [team.id, team.name]),
     );
     // 막은 호스트는 에이전트에게 없는 것처럼 뺀다. 매번 확인 호스트는 연결할 때 사용자에게 묻는다고 알린다.
-    const access = mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list());
+    const access = mcpHostAccessOf(this.ctx.vaults);
     // 읽을 메모가 있는 그룹 — 그 안의 호스트에도 메모가 있다고 알린다(get_host 가 함께 돌려준다).
     const noted = new Set<string>();
     for (const scope of this.ctx.vaults.listScopes())
@@ -1257,7 +1257,7 @@ export class DesktopBackend implements Backend {
     };
     // 매번 확인 호스트 — 연결하기 전에 사람에게 묻는다. 이 연결을 기다리는 작업 모두가 같은 물음을 기다린다.
     const confirmed =
-      mcpHostAccessOf(this.ctx.vaults, this.ctx.mcpHostRules?.list()).host(h.id).access === "ask"
+      mcpHostAccessOf(this.ctx.vaults).host(h.id).access === "ask"
         ? this.confirm(link, j)
         : null;
     if (this.shellless.has(key)) {

@@ -2,6 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import type { GroupRecord, GroupRemoveMode, HostRecord } from './models';
 import { removeHostsFrom } from './host-removal';
+import { compareText } from './text-compare';
 import {
   collectGroupPaths,
   getGroupLabel,
@@ -51,7 +52,7 @@ export interface GroupPathMutation {
   removedGroupIds: string[];
 }
 
-export interface GroupRemoval {
+interface GroupRemoval {
   groups: GroupRecord[];
   hosts: HostRecord[];
   removedGroupIds: string[];
@@ -135,7 +136,7 @@ export function materializeImplicitHostGroups(
     if (known.has(path) || !isGroupWithinPath(path, withinPath)) continue;
     const anchor = hosts
       .filter((host) => isGroupWithinPath(normalizeGroupPath(host.groupName), path))
-      .sort((left, right) => left.id.localeCompare(right.id))[0];
+      .sort((left, right) => compareText(left.id, right.id))[0];
     if (!anchor) continue;
     additions.push({
       id: `implicit-${bytesToHex(sha256(utf8ToBytes(JSON.stringify([anchor.id, path]))))}`,
@@ -153,7 +154,7 @@ export function materializeImplicitHostGroups(
  * 그룹 경로를 통째로 옮긴다. 이름 변경과 이동이 모두 이것이다 — 둘 다 "이 경로 아래를
  * 저 경로 아래로" 이고, 다른 것은 새 경로를 어떻게 구하느냐뿐이다.
  */
-export function mutateGroupPathIn(
+function mutateGroupPathIn(
   groups: GroupRecord[],
   hosts: HostRecord[],
   targetPath: string,

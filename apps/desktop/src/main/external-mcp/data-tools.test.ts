@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { hostRecordToDraft, type HostRecord } from "@shared";
+import { hostRecordToDraft, VaultReadOnlyError } from "@shared";
 import type { MainIpcContext } from "../ipc/context";
+import { ecsHost, seed, sshHost as savedSshHost, vaultsWith } from "../vaults.test-support";
 import { DataTools, forwardDraft } from "./data-tools";
 import { Fault, type Args, type Job } from "./operations";
 
@@ -13,8 +14,6 @@ const actions = vi.hoisted(() => ({
 }));
 vi.mock("../ipc/port-forwards-dns", () => ({ portForwardActions: () => actions }));
 
-const host = { id: "h1", kind: "ssh", label: "web" };
-const cluster = { id: "c1", kind: "aws-ecs", label: "cluster" };
 const rule = {
   id: "r1",
   label: "db",
@@ -35,21 +34,13 @@ function setup(options: { window?: boolean } = {}) {
   const emitWorkspaceChanged = vi.fn();
   const startPortForward = vi.fn(() => options.window !== false);
   const ctx = {
-    vaults: {
-      getPortForward: (id: string) => (id === rule.id ? rule : null),
-      getHost: (id: string) => [host, cluster].find((entry) => entry.id === id) ?? null,
-      scopeOfPortForward: () => ({ id: "personal" }),
-      scopeOfHost: () => ({ id: "personal" }),
-      getScope: (id: string) => (id === "personal" ? { id } : null),
-      listScopes: () => [{ id: "personal" }],
-    },
+    vaults: vaultsWith({ hosts: [savedSshHost("h1", { label: "web" }), ecsHost("c1", { label: "cluster" })], portForwards: [rule] }),
     listPortForwardSnapshot: () => ({ rules: [rule], runtimes }),
     coreManager: {
       listPortForwardRuntimes: () => runtimes,
       endpointPrompt: (id: string) => prompts.get(id),
     },
     emitWorkspaceChanged,
-    pullFirst: async () => undefined,
   } as unknown as MainIpcContext;
   const tools = new DataTools(ctx, { startPortForward }, () => "owner");
   const job = (args: Partial<Args>) =>
@@ -164,33 +155,6 @@ describe("포트포워딩 도구", () => {
     });
   });
 
-  // 화면의 저장(handleSave)과 같다 — 못 받은 채로 저장하면 다른 기기가 고친 것을 옛 내용으로 덮는다.
-  it("저장하는 작업은 못 받은 것을 먼저 받고, 그사이 그만두면 저장하지 않는다. 켜고 끄기는 기다리지 않는다", async () => {
-    const { tools, job } = setup();
-    const ctx = (tools as unknown as { ctx: { pullFirst: () => Promise<void> } }).ctx;
-    let received: () => void = () => undefined;
-    const pullFirst = vi.fn(() => new Promise<void>((resolve) => (received = resolve)));
-    ctx.pullFirst = pullFirst;
-
-    const deleting = tools.run(job({ action: "delete", ruleId: "r1" }));
-    await Promise.resolve();
-    expect(actions.remove).not.toHaveBeenCalled();
-    received();
-    await deleting;
-    expect(actions.remove).toHaveBeenCalledWith("r1");
-
-    actions.remove.mockClear();
-    const cancelled = job({ action: "delete", ruleId: "r1" });
-    const running = tools.run(cancelled).catch((error: unknown) => error);
-    cancelled.controller.abort();
-    received();
-    expect(await running).toMatchObject({ message: "cancelled" });
-    expect(actions.remove).not.toHaveBeenCalled();
-
-    await tools.run(job({ action: "stop", ruleId: "r1" }));
-    expect(pullFirst).toHaveBeenCalledTimes(2);
-  });
-
   it("그만두면 켜던 포워딩도 끄고 취소로 끝낸다", async () => {
     const { tools, job } = setup();
     actions.start.mockReturnValue(new Promise(() => undefined));
@@ -213,9 +177,7 @@ describe("포트포워딩 도구", () => {
       expect.objectContaining({ message: "not_found" }),
     );
     // 고칠 수 없는 팀 볼트의 거절은 권한 문제로 알린다.
-    actions.remove.mockRejectedValueOnce(
-      Object.assign(new Error("읽기 전용"), { name: "TeamVaultReadOnlyError" }),
-    );
+    actions.remove.mockRejectedValueOnce(new VaultReadOnlyError());
     await expect(tools.run(job({ action: "delete", ruleId: "r1" }))).rejects.toMatchObject({
       message: "permission_denied",
     });
@@ -342,7 +304,7 @@ const saving = vi.hoisted(() => ({
   moveGroup: vi.fn(),
   renameGroup: vi.fn(),
   removeGroup: vi.fn(),
-  groupVault: vi.fn(),
+  scopeOf: vi.fn(),
 }));
 vi.mock("../ipc/hosts-groups", () => ({ hostGroupActions: () => saving }));
 const credentialRemoval = vi.hoisted(() => vi.fn());
@@ -383,66 +345,27 @@ describe("호스트·그룹 도구", () => {
   };
   // db 는 web 과 같은 비밀번호(secret:1)를 쓴다.
   const dbHost = { ...sshHost, id: "h3", label: "db", groupName: null, hostname: "db.internal" };
-  const credential = (secretRef: string, label: string, extra: Record<string, unknown>) => ({
-    secretRef,
-    label,
-    hasPassword: false,
-    hasPassphrase: false,
-    hasManagedPrivateKey: false,
-    hasCertificate: false,
-    linkedHostCount: 0,
-    updatedAt: "t",
-    ...extra,
-  });
   function hosts(options: { groups?: string[] } = {}) {
-    const records: Record<string, unknown>[] = [sshHost, rdpHost, dbHost];
-    const metadata: Record<string, Record<string, unknown>> = {
-      "secret:1": credential("secret:1", "web password", { hasPassword: true, linkedHostCount: 2 }),
-      "secret:2": credential("secret:2", "win admin", {
-        kind: "rdp",
-        hasPassword: true,
-        username: "Administrator",
-        domain: "CORP",
-        linkedHostCount: 1,
-      }),
-      "secret:3": credential("secret:3", "deploy key", { kind: "ssh", hasManagedPrivateKey: true, hasPassphrase: true }),
-      "secret:4": credential("secret:4", "vnc pass", { kind: "vnc", hasPassword: true }),
-    };
-    const scope = {
-      id: "personal",
-      groups: { list: () => [] },
-      secretMetadata: {
-        getBySecretRef: (ref: string) => metadata[ref] ?? null,
-        list: () => Object.values(metadata),
-      },
-      tailnets: { list: () => [{ id: "tailnet-1" }] },
-      snippets: { getById: (id: string) => (id === "s1" ? { id } : null) },
-      awsProfiles: { getMetadataById: (id: string) => (id === "p1" ? { id } : null) },
-    };
-    const emitWorkspaceChanged = vi.fn();
-    const ctx = {
-      vaults: {
-        getHost: (id: string) => records.find((h) => h.id === id) ?? null,
-        listHosts: () => [...records],
-        scopeOfHost: () => scope,
-        getScope: (id: string) => (id === "personal" ? scope : null),
-        listScopes: () => [scope],
-        canEditVault: () => true,
-      },
-      teams: { list: () => [] },
-      emitWorkspaceChanged,
-      pullFirst: async () => undefined,
-    } as unknown as MainIpcContext;
-    // 화면의 삭제 함수처럼 저장소에서 뺀다(지우기 전에 본 호스트로 자격증명을 가르는지 보려고).
-    saving.removeHosts.mockImplementation((ids: string[]) =>
-      ids.map((id) => {
-        const host = records.splice(records.findIndex((h) => h.id === id), 1)[0];
-        return { host, vaultId: "personal" };
-      }),
-    );
-    saving.groupVault.mockReturnValue({
-      groups: { list: () => (options.groups ?? []).map((path) => ({ path })) },
+    const vaults = vaultsWith({
+      hosts: [sshHost, rdpHost, dbHost],
+      groups: (options.groups ?? []).map((path) => ({ id: `g:${path}`, name: path.split("/").at(-1), path })),
+      secrets: [
+        { secretRef: "secret:1", label: "web password", password: "p" },
+        { secretRef: "secret:2", label: "win admin", kind: "rdp", password: "p", username: "Administrator", domain: "CORP" },
+        { secretRef: "secret:3", label: "deploy key", kind: "ssh", privateKeyPem: "KEY", passphrase: "p" },
+        { secretRef: "secret:4", label: "vnc pass", kind: "vnc", password: "p" },
+      ],
+      tailnets: [{ id: "tailnet-1", label: "Work" }],
+      snippets: [{ id: "s1", label: "deploy", command: "make" }],
+      awsProfiles: [{ id: "p1", name: "prod", kind: "static", accessKeyId: "A", secretAccessKey: "S" }],
     });
+    const { hosts: records } = vaults.personal;
+    const add = (record: object) => seed(vaults.personal, { hosts: [record] });
+    const emitWorkspaceChanged = vi.fn();
+    const ctx = { vaults, teams: { list: () => [] }, emitWorkspaceChanged } as unknown as MainIpcContext;
+    // 화면의 삭제 함수처럼 볼트에서 뺀다(지우기 전에 본 호스트로 자격증명을 가르는지 보려고).
+    saving.removeHosts.mockImplementation((ids: string[]) => vaults.removeHosts(ids));
+    saving.scopeOf.mockImplementation((id: string) => vaults.getScope(id));
     const tools = new DataTools(ctx, {}, () => "owner");
     const job = (name: string, args: Partial<Args>) =>
       ({
@@ -455,7 +378,7 @@ describe("호스트·그룹 도구", () => {
         caller: { program: "p", account: "a", owner: "o", valid: () => true },
         ...tools.target(name, { requestId: "r", ...args } as Args),
       }) as Job;
-    return { tools, job, records, emitWorkspaceChanged };
+    return { vaults, tools, job, records, add, emitWorkspaceChanged };
   }
   afterEach(() => {
     for (const fn of Object.values(saving)) fn.mockReset();
@@ -618,21 +541,21 @@ describe("호스트·그룹 도구", () => {
     { kind: "aws-ecs", awsProfileName: "", awsRegion: "r", awsEcsClusterArn: "arn", awsEcsClusterName: "c" },
     { kind: "warpgate-ssh", warpgateBaseUrl: "https://w", warpgateSshHost: "w", warpgateSshPort: 2222, warpgateTargetId: "t", warpgateTargetName: "db", warpgateUsername: "me" },
   ])("$kind: get_host 가 보여 준 것을 이름만 바꿔 되돌려 보내면 나머지 칸은 그대로 저장된다", async (fields) => {
-    const { tools, job, records } = hosts();
+    const { vaults, tools, job, add } = hosts();
     const record = { id: "x1", label: "old", groupName: "prod", tags: ["t"], terminalThemeId: null, favorite: true, createdAt: "x", updatedAt: "x", ...fields };
-    records.push(record);
+    add(record);
     saving.updateHost.mockImplementation(async (id, draft) => ({ ...record, ...draft, id }));
     const { host: shown } = tools.read("get_host", { hostId: "x1" } as Args, "s") as { host: Record<string, unknown> };
     const j = job("save_host", { hostId: "x1", host: { ...JSON.parse(JSON.stringify(shown)), label: "new" } });
     await tools.run(j);
-    expect(saving.updateHost.mock.lastCall![1]).toEqual({ ...hostRecordToDraft(record as unknown as HostRecord), label: "new" });
+    expect(saving.updateHost.mock.lastCall![1]).toEqual({ ...hostRecordToDraft(vaults.getHost("x1")!), label: "new" });
     expect(j.changes).toEqual(expect.arrayContaining([{ field: "label", before: "old", after: "new" }]));
     expect(j.changes).toHaveLength(1);
   });
 
   it("점프 호스트를 비우면 옛 한 홉 칸도 비운다(남으면 저장소가 그 홉을 되살린다)", async () => {
-    const { tools, job, records } = hosts();
-    records.push({ ...sshHost, id: "h4", jumpHostId: "h3", jumpHostIds: ["h3"] });
+    const { tools, job, add } = hosts();
+    add({ ...sshHost, id: "h4", jumpHostId: "h3", jumpHostIds: ["h3"] });
     saving.updateHost.mockImplementation(async (id, draft) => ({ ...sshHost, ...draft, id }));
     const saved = async (given: Record<string, unknown>) => {
       await tools.run(job("save_host", { hostId: "h4", host: given }));
@@ -646,8 +569,8 @@ describe("호스트·그룹 도구", () => {
   });
 
   it("없는 것을 가리키거나 함께 쓸 수 없는 칸은 저장 전에 알린다", async () => {
-    const { tools, job, records } = hosts();
-    records.push({ ...sshHost, id: "h4", jumpHostId: "deleted", jumpHostIds: ["deleted"], tailnetId: "gone" });
+    const { tools, job, add } = hosts();
+    add({ ...sshHost, id: "h4", jumpHostId: "deleted", jumpHostIds: ["deleted"], tailnetId: "gone" });
     const refused = (given: Record<string, unknown>, hostId?: string) =>
       tools.run(job("save_host", { hostId, host: given })).then(
         () => undefined,
@@ -740,7 +663,7 @@ describe("호스트·그룹 도구", () => {
       passphrase: false,
       certificate: false,
       linkedHosts: 1,
-      updatedAt: "t",
+      updatedAt: expect.any(String),
     });
     // kind 가 없는 옛 항목은 SSH 용이다.
     expect(listed.items[2]).toMatchObject({ credentialId: "secret:1", kind: "ssh", linkedHosts: 2 });
@@ -799,7 +722,6 @@ describe("호스트·그룹 도구", () => {
 
   it("delete_host 는 화면과 같은 함수로 지우고, 이제 아무도 안 쓰는 저장된 자격증명만 함께 지운다", async () => {
     const { tools, job, emitWorkspaceChanged } = hosts();
-    credentialRemoval.mockResolvedValue(undefined);
     const result = await tools.run(job("delete_host", { hostIds: ["h1", "r1", "h1"] }));
     expect(saving.removeHosts).toHaveBeenCalledWith(["h1", "r1"]);
     // web 의 비밀번호는 db 가 아직 쓴다 — RDP 것만 지운다.
@@ -824,19 +746,21 @@ describe("호스트·그룹 도구", () => {
     );
     // 요청을 받은 뒤 사라졌어도 지우기 전에 다시 본다.
     const later = job("delete_host", { hostIds: ["h3", "h1"] });
-    records.splice(records.findIndex((h) => h.id === "h3"), 1);
+    records.remove("h3");
     await expect(tools.run(later)).rejects.toMatchObject({ message: "host_unavailable" });
     expect(saving.removeHosts).not.toHaveBeenCalled();
 
     saving.removeHosts.mockImplementationOnce(() => {
-      throw Object.assign(new Error("read only"), { name: "TeamVaultReadOnlyError" });
+      throw new VaultReadOnlyError();
     });
     await expect(tools.run(job("delete_host", { hostIds: ["h1"] }))).rejects.toMatchObject({
       message: "permission_denied",
     });
     expect(credentialRemoval).not.toHaveBeenCalled();
 
-    credentialRemoval.mockRejectedValueOnce(new Error("keychain locked"));
+    credentialRemoval.mockImplementationOnce(() => {
+      throw new Error("keychain locked");
+    });
     expect(await tools.run(job("delete_host", { hostIds: ["h1"] }))).toMatchObject({
       deleted: [{ hostId: "h1" }],
       credentials: { failed: true, message: "keychain locked" },
@@ -845,8 +769,7 @@ describe("호스트·그룹 도구", () => {
 
   it("delete_group 은 기본으로 안의 것을 위로 올리고, delete-subtree 면 그 호스트들이 쓰던 자격증명도 정리한다", async () => {
     const { tools, job, records } = hosts();
-    credentialRemoval.mockResolvedValue(undefined);
-    saving.removeGroup.mockReturnValueOnce({ removedGroupIds: ["g"], removedHostIds: [], removedWorkspaceIds: [] });
+    saving.removeGroup.mockReturnValueOnce({ removed: { groupIds: ["g"], hostIds: [], workspaceIds: [] } });
     expect(await tools.run(job("delete_group", { path: "prod/web" }))).toEqual({
       vaultId: "personal",
       path: "prod/web",
@@ -860,8 +783,8 @@ describe("호스트·그룹 도구", () => {
     expect(credentialRemoval).not.toHaveBeenCalled();
 
     saving.removeGroup.mockImplementationOnce(() => {
-      records.splice(records.findIndex((h) => h.id === "r1"), 1);
-      return { removedGroupIds: ["g"], removedHostIds: ["r1"], removedWorkspaceIds: ["w"] };
+      records.remove("r1");
+      return { removed: { groupIds: ["g"], hostIds: ["r1"], workspaceIds: ["w"] } };
     });
     expect(await tools.run(job("delete_group", { path: "win", mode: "delete-subtree" }))).toMatchObject({
       mode: "delete-subtree",
@@ -880,8 +803,7 @@ describe("호스트·그룹 도구", () => {
   });
 
   it("호스트·그룹을 지우면 무엇을 지웠는지(함께 지운 자격증명까지) 남긴다", async () => {
-    const { tools, job, records } = hosts();
-    credentialRemoval.mockResolvedValue(undefined);
+    const { tools, job, records, add } = hosts();
     const removed = job("delete_host", { hostIds: ["h1", "r1"] });
     await tools.run(removed);
     expect(removed.change).toBe("delete");
@@ -890,15 +812,15 @@ describe("호스트·그룹 도구", () => {
       { field: "credentials", before: "win admin" },
     ]);
 
-    saving.removeGroup.mockReturnValueOnce({ removedGroupIds: ["g"], removedHostIds: [], removedWorkspaceIds: [] });
+    saving.removeGroup.mockReturnValueOnce({ removed: { groupIds: ["g"], hostIds: [], workspaceIds: [] } });
     const group = job("delete_group", { path: "prod/web" });
     await tools.run(group);
     expect(group.changes).toEqual([{ field: "path", before: "prod/web" }]);
 
-    records.push({ ...dbHost, id: "h4", label: "cache", secretRef: "secret:9" });
+    add({ ...dbHost, id: "h4", label: "cache", secretRef: "secret:9" });
     saving.removeGroup.mockImplementationOnce(() => {
-      records.splice(records.findIndex((h) => h.id === "h4"), 1);
-      return { removedGroupIds: ["g"], removedHostIds: ["h4"], removedWorkspaceIds: [] };
+      records.remove("h4");
+      return { removed: { groupIds: ["g"], hostIds: ["h4"], workspaceIds: [] } };
     });
     const subtree = job("delete_group", { path: "cache", mode: "delete-subtree" });
     await tools.run(subtree);
@@ -993,21 +915,8 @@ describe("스니펫 도구", () => {
     updatedAt: "2026-12-01T00:00:00.000Z",
   };
   function snippets() {
-    const records = [deploy];
-    const scope = {
-      id: "personal",
-      snippets: { getById: (id: string) => records.find((r) => r.id === id) ?? null },
-    };
     const emitWorkspaceChanged = vi.fn();
-    const ctx = {
-      vaults: {
-        listSnippets: () => records,
-        scopeOfSnippet: () => scope,
-        getScope: (id: string) => (id === "personal" ? scope : null),
-      },
-      emitWorkspaceChanged,
-      pullFirst: async () => undefined,
-    } as unknown as MainIpcContext;
+    const ctx = { vaults: vaultsWith({ snippets: [deploy] }), emitWorkspaceChanged } as unknown as MainIpcContext;
     const tools = new DataTools(ctx, {}, () => "owner");
     const job = (args: Partial<Args>) =>
       ({

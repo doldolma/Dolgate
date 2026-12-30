@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipcChannels } from "../../common/ipc-channels";
 import { CredentialsNeededError } from "./connect-credentials";
 import { registerContainersIpcHandlers } from "./containers";
-import { withVaults } from "../vault-catalog.test-support";
+import { sshHost, vaultsWith } from "../vaults.test-support";
 
 const electronSpies = vi.hoisted(() => ({
   ipcMainHandle: vi.fn(),
@@ -31,6 +31,9 @@ function createAwsHost() {
     awsSshPort: 22,
     awsSshMetadataStatus: "ready" as const,
     awsSshMetadataError: null,
+    awsSsmServerProxyEnabled: false,
+    startupCommand: null,
+    notes: null,
     groupName: "Servers",
     tags: [],
     terminalThemeId: null,
@@ -59,7 +62,6 @@ describe("registerContainersIpcHandlers", () => {
       electronSpies.ipcMainHandle.mockImplementation((channel, handler) => {
         handlers.set(channel, handler);
       });
-      const hosts = [bastion, target];
       const coreManager = {
         registerContainerSubscriber: vi.fn(),
         assertContainerSubscriber: vi.fn(),
@@ -70,8 +72,8 @@ describe("registerContainersIpcHandlers", () => {
         containersList: vi.fn(async () => ({ runtime: "docker", containers: [] })),
         runWithSessionOwner: vi.fn((_owner: number, action: () => Promise<unknown>) => action()),
       };
-      registerContainersIpcHandlers(withVaults({
-        hosts: { getById: vi.fn((id: string) => hosts.find((host) => host.id === id) ?? null), list: vi.fn(() => hosts) },
+      registerContainersIpcHandlers({
+        vaults: vaultsWith({ hosts: [bastion, target] }),
         assertSftpCompatibleHost: vi.fn(),
         buildContainersEndpointId: vi.fn((id: string) => `containers:${id}`),
         // 저장된 비밀번호는 없다. 이번에 넣은 값이 있으면 그것을 쓴다.
@@ -84,7 +86,7 @@ describe("registerContainersIpcHandlers", () => {
         })),
         ensureContainersEndpoint,
         coreManager,
-      }) as any);
+      } as any);
       const list = handlers.get(ipcChannels.containers.list);
       const openShell = handlers.get(ipcChannels.containers.openShell);
       if (!list || !openShell) {
@@ -155,20 +157,14 @@ describe("registerContainersIpcHandlers", () => {
       lifecycleId: "lifecycle-1",
     });
 
-    registerContainersIpcHandlers(withVaults({
-      hosts: {
-        getById: vi.fn().mockReturnValue({
-          id: "host-1",
-          label: "Prod",
-          kind: "ssh",
-        }),
-      },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith({ hosts: [sshHost("host-1", { label: "Prod" })] }),
       buildContainersEndpointId: vi.fn(() => "containers:host-1"),
       coreManager: {
         registerContainerSubscriber,
         beginContainerLifecycle,
       },
-    }) as any);
+    } as any);
 
     await handlers
       .get(ipcChannels.containers.beginLifecycle)?.(
@@ -198,10 +194,8 @@ describe("registerContainersIpcHandlers", () => {
       .mockResolvedValue(undefined);
     const finalizeContainerLifecycleForScope = vi.fn();
 
-    registerContainersIpcHandlers(withVaults({
-      hosts: {
-        getById: vi.fn().mockReturnValue({ id: "host-1", kind: "ssh" }),
-      },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith({ hosts: [sshHost("host-1")] }),
       buildContainersEndpointId: vi.fn(() => "containers:host-1"),
       coreManager: {
         releaseContainerSubscriber,
@@ -209,7 +203,7 @@ describe("registerContainersIpcHandlers", () => {
         finalizeContainerLifecycleForScope,
       },
       stopAwsContainersTunnelForEndpoint,
-    }) as any);
+    } as any);
 
     const release = handlers.get(ipcChannels.containers.release);
     await release?.({ sender: { id: 91 } }, "host-1", "lifecycle-1");
@@ -255,10 +249,8 @@ describe("registerContainersIpcHandlers", () => {
       (_ownerWebContentsId: number, action: () => Promise<unknown>) => action(),
     );
 
-    registerContainersIpcHandlers(withVaults({
-      hosts: {
-        getById: vi.fn().mockReturnValue(host),
-      },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith({ hosts: [host] }),
       assertSftpCompatibleHost: vi.fn(),
       buildContainersEndpointId: vi.fn(
         (hostId: string) => `containers:${hostId}`,
@@ -291,7 +283,7 @@ describe("registerContainersIpcHandlers", () => {
         assertContainerSubscriber: vi.fn(),
       },
       trackAwsContainerShellTunnelRuntime,
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.containers.openShell);
     expect(handler).toBeTypeOf("function");
@@ -348,10 +340,8 @@ describe("registerContainersIpcHandlers", () => {
     const resolveAwsSftpPreflight = vi.fn().mockResolvedValue(host);
     const connect = vi.fn().mockResolvedValue({ sessionId: "session-1" });
 
-    registerContainersIpcHandlers(withVaults({
-      hosts: {
-        getById: vi.fn().mockReturnValue(host),
-      },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith({ hosts: [host] }),
       assertSftpCompatibleHost: vi.fn(),
       ensureContainersEndpoint,
       buildContainerShellCommand: vi
@@ -383,7 +373,7 @@ describe("registerContainersIpcHandlers", () => {
         connect,
       },
       trackAwsContainerShellTunnelRuntime: vi.fn(),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.containers.openShell);
     expect(handler).toBeTypeOf("function");
@@ -418,10 +408,8 @@ describe("registerContainersIpcHandlers", () => {
       .mockRejectedValueOnce(new Error("ssh handshake failed: EOF"))
       .mockResolvedValueOnce({ sessionId: "session-1" });
 
-    registerContainersIpcHandlers(withVaults({
-      hosts: {
-        getById: vi.fn().mockReturnValue(host),
-      },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith({ hosts: [host] }),
       assertSftpCompatibleHost: vi.fn(),
       ensureContainersEndpoint: vi.fn().mockResolvedValue({
         endpointId: "containers:aws-host-1",
@@ -456,7 +444,7 @@ describe("registerContainersIpcHandlers", () => {
         connect,
       },
       trackAwsContainerShellTunnelRuntime: vi.fn(),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.containers.openShell);
     const shellPromise = handler?.({}, "aws-host-1", "container-1");
@@ -476,14 +464,14 @@ describe("registerContainersIpcHandlers", () => {
       .fn()
       .mockReturnValue({ lifecycleId: "lifecycle-1" });
 
-    registerContainersIpcHandlers(withVaults({
-      hosts: { getById: vi.fn(() => host) },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith({ hosts: [host] }),
       coreManager: { beginContainerLifecycle },
       buildContainersEndpointId: vi.fn(() => "containers:host-1"),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.containers.beginLifecycle);
-    await expect(handler?.({}, "host-1")).resolves.toEqual({
+    await expect(handler?.({}, "aws-host-1")).resolves.toEqual({
       lifecycleId: "lifecycle-1",
     });
     expect(beginContainerLifecycle).toHaveBeenCalledWith({
@@ -504,10 +492,8 @@ describe("registerContainersIpcHandlers", () => {
     const containersDisconnect = vi.fn().mockResolvedValue(undefined);
     const stopAwsContainersTunnelForEndpoint = vi.fn().mockResolvedValue(undefined);
 
-    registerContainersIpcHandlers(withVaults({
-      hosts: {
-        getById: vi.fn(() => ({ id: "aws-host-1", kind: "ssh" })),
-      },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith({ hosts: [sshHost("aws-host-1")] }),
       coreManager: {
         containersDisconnect,
         finalizeContainerLifecycleForScope: vi.fn(),
@@ -516,7 +502,7 @@ describe("registerContainersIpcHandlers", () => {
         .fn()
         .mockImplementation((hostId: string) => `containers:${hostId}`),
       stopAwsContainersTunnelForEndpoint,
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.containers.release);
     expect(handler).toBeTypeOf("function");
@@ -558,8 +544,8 @@ describe("registerContainersIpcHandlers", () => {
     });
     const resolveTrustedHostKeys = vi.fn().mockReturnValue(["AAAATEST"]);
 
-    registerContainersIpcHandlers(withVaults({
-      hosts: { getById: vi.fn().mockReturnValue(host) },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith({ hosts: [host] }),
       assertSftpCompatibleHost: vi.fn(),
       buildContainersEndpointId: vi.fn(
         (hostId: string) => `containers:${hostId}`,
@@ -593,7 +579,7 @@ describe("registerContainersIpcHandlers", () => {
         assertContainerSubscriber: vi.fn(),
       },
       pendingSessionSecrets: new Map(),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.containers.openShell);
     expect(handler).toBeTypeOf("function");
@@ -618,8 +604,8 @@ describe("registerContainersIpcHandlers", () => {
     // dial 경로와 신뢰 범위가 같은 호스트 레코드에서 나와야 한다. 한쪽만 tailnet 을 타면
     // 공개망에서 받은 키가 tailnet 범위에 저장되고, 그 뒤로는 진짜 tailnet 연결이 그것을
     // 신뢰한다.
-    expect(resolveTailnetRoute).toHaveBeenCalledWith(host);
-    expect(resolveTrustedHostKeys).toHaveBeenCalledWith(host);
+    expect(resolveTailnetRoute).toHaveBeenCalledWith(expect.objectContaining(host));
+    expect(resolveTrustedHostKeys).toHaveBeenCalledWith(expect.objectContaining(host));
   });
 });
 
@@ -632,15 +618,15 @@ describe("임시 컨테이너 터널 정지", () => {
     });
     const stopPortForward = vi.fn().mockResolvedValue(undefined);
     const releaseContainerTunnelOwner = vi.fn();
-    registerContainersIpcHandlers(withVaults({
-      hosts: { getById: vi.fn() },
+    registerContainersIpcHandlers({
+      vaults: vaultsWith(),
       buildContainersEndpointId: vi.fn(() => "containers:host-1"),
       coreManager: {
         getContainerTunnelOwner: vi.fn(() => owner),
         releaseContainerTunnelOwner,
         stopPortForward,
       },
-    }) as any);
+    } as any);
     return {
       stop: handlers.get(ipcChannels.containers.stopTunnel),
       stopPortForward,

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { HostSecretInput, SshHostRecord } from "@shared";
-import { withVaults } from "../../vault-catalog.test-support";
+import type { HostSecretInput, SshHostRecord, VaultSet } from "@shared";
+import { vaultsWith } from "../../vaults.test-support";
 import { createSshKeyCoordinator } from "./ssh-key-coordinator";
 import { createSshKeyPair } from "../../ssh-key-material";
 
@@ -32,14 +32,14 @@ function createHost(
 }
 
 function createCoordinator(options: {
-  hostsById?: Record<string, SshHostRecord | undefined>;
+  hostsById?: Record<string, SshHostRecord>;
   secretsByRef?: Record<string, HostSecretInput>;
   installAuthorizedKey?: ReturnType<typeof vi.fn>;
+  /** 팀 볼트의 호스트인가. */
+  inTeam?: boolean;
 } = {}) {
-  const hostsById = options.hostsById ?? {
-    "host-1": createHost("host-1"),
-    "host-2": createHost("host-2"),
-  };
+  const hosts = Object.values(options.hostsById ?? { "host-1": createHost("host-1"), "host-2": createHost("host-2") });
+  const vaults: VaultSet = options.inTeam ? vaultsWith({}, { "team-1": { hosts } }) : vaultsWith({ hosts });
   const secretsByRef = options.secretsByRef ?? {
     "host-1-secret": { password: "current-password" },
     "host-2-secret": { password: "current-password" },
@@ -51,10 +51,7 @@ function createCoordinator(options: {
     },
   };
   const deps = {
-    hosts: {
-      getById: vi.fn((id: string) => hostsById[id] ?? null),
-      updateSshAuthSecret: vi.fn(),
-    },
+    vaults,
     persistSecret: vi.fn().mockResolvedValue("generated-ref"),
     loadSecrets: vi.fn(async (secretRef?: string | null) =>
       secretRef ? (secretsByRef[secretRef] ?? {}) : {},
@@ -84,18 +81,22 @@ function createCoordinator(options: {
     installAuthorizedKey:
       options.installAuthorizedKey ??
       vi.fn().mockResolvedValue({ status: "installed" }),
-    queueSync: vi.fn(),
-    pullFirst: vi.fn(async () => undefined),
   } as any;
 
   return {
     deps,
-    coordinator: createSshKeyCoordinator(withVaults(deps)),
+    vaults,
+    /** 볼트에 있는 그 호스트의 로그인. */
+    login: (id: string) => {
+      const { authType, secretRef } = vaults.getHost(id) as SshHostRecord;
+      return [authType, secretRef];
+    },
+    coordinator: createSshKeyCoordinator(deps),
   };
 }
 
 describe("ssh key coordinator", () => {
-  it("generates an Ed25519 key, stores SSH metadata, and queues sync", async () => {
+  it("generates an Ed25519 key and stores SSH metadata", async () => {
     const { deps, coordinator } = createCoordinator();
 
     const result = await coordinator.generateSshKey({
@@ -131,7 +132,6 @@ describe("ssh key coordinator", () => {
         generatedByApp: true,
       }),
     );
-    expect(deps.queueSync).toHaveBeenCalledOnce();
   });
 
   it("encrypts generated private keys without storing unsaved passphrases", async () => {
@@ -199,7 +199,7 @@ describe("ssh key coordinator", () => {
   });
 
   it("switches a host to the key only after installAndUse verification succeeds", async () => {
-    const { deps, coordinator } = createCoordinator();
+    const { deps, login, coordinator } = createCoordinator();
 
     await expect(
       coordinator.installSshPublicKey({
@@ -233,23 +233,13 @@ describe("ssh key coordinator", () => {
       }),
       "keyinstall:host-1",
     );
-    expect(deps.hosts.updateSshAuthSecret).toHaveBeenCalledWith(
-      "host-1",
-      "privateKey",
-      "key-ref",
-    );
+    expect(login("host-1")).toEqual(["privateKey", "key-ref"]);
   });
 
   it("keeps the key as my own credentials on a team host instead of switching the team's login", async () => {
-    const { deps } = createCoordinator();
-    const setMyHostCredentials = vi.fn();
-    deps.vaults = {
-      ...deps.vaults,
-      scopeOfHost: (hostId: string) => (hostId === "host-1" ? { id: "team-1" } : deps.vaults.personal),
-      getMyHostCredentials: vi.fn(() => ({ username: "alice", authType: "password", password: "old-pw" })),
-      setMyHostCredentials,
-    };
-    const coordinator = createSshKeyCoordinator(deps);
+    const { deps, vaults, login, coordinator } = createCoordinator({ inTeam: true });
+    const { mine } = vaults.getScope("team-1")!;
+    mine!.setCredentials("host-1", { username: "alice", authType: "password", password: "old-pw" });
 
     const useResult = await coordinator.installSshPublicKey({
       secretRef: "key-ref",
@@ -261,12 +251,11 @@ describe("ssh key coordinator", () => {
     // 바꾼다(전에 쓰던 내 비밀번호는 버린다).
     expect(useResult.results).toEqual([expect.objectContaining({ hostId: "host-1", status: "installed" })]);
     expect(deps.installAuthorizedKey).toHaveBeenCalledTimes(2);
-    expect(deps.hosts.updateSshAuthSecret).not.toHaveBeenCalled();
-    expect(setMyHostCredentials).toHaveBeenCalledWith("host-1", {
+    expect(login("host-1")).toEqual(["password", "host-1-secret"]);
+    expect(mine!.credentials("host-1")).toEqual({
       username: "alice",
       authType: "privateKey",
       privateKeyPem: "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----",
-      passphrase: undefined,
     });
   });
 
@@ -275,7 +264,7 @@ describe("ssh key coordinator", () => {
       .fn()
       .mockResolvedValueOnce({ status: "installed" })
       .mockRejectedValueOnce(new Error("Permission denied (publickey)."));
-    const { deps, coordinator } = createCoordinator({ installAuthorizedKey });
+    const { vaults, login, coordinator } = createCoordinator({ installAuthorizedKey });
 
     await expect(
       coordinator.installSshPublicKey({
@@ -293,8 +282,8 @@ describe("ssh key coordinator", () => {
       ],
     });
 
-    expect(deps.hosts.updateSshAuthSecret).not.toHaveBeenCalled();
-    expect(deps.queueSync).not.toHaveBeenCalled();
+    expect(login("host-1")).toEqual(["password", "host-1-secret"]);
+    expect(vaults.hasPending()).toBe(false);
   });
 
   it("continues installing to later hosts when one host fails", async () => {
@@ -328,7 +317,6 @@ describe("ssh key coordinator", () => {
       ],
     });
     expect(deps.installAuthorizedKey).toHaveBeenCalledTimes(2);
-    expect(deps.queueSync).toHaveBeenCalledOnce();
   });
 
   it("installs an ECDSA public key instead of rejecting the key type", async () => {
@@ -452,7 +440,7 @@ describe("ssh key coordinator", () => {
       algorithm: "ed25519",
       comment: "passphrase-key",
     });
-    const { deps, coordinator } = createCoordinator({
+    const { deps, login, coordinator } = createCoordinator({
       secretsByRef: {
         "host-1-secret": { password: "current-password" },
         "key-ref": {
@@ -486,10 +474,6 @@ describe("ssh key coordinator", () => {
       }),
       "keyinstall:host-1",
     );
-    expect(deps.hosts.updateSshAuthSecret).toHaveBeenCalledWith(
-      "host-1",
-      "privateKey",
-      "key-ref",
-    );
+    expect(login("host-1")).toEqual(["privateKey", "key-ref"]);
   });
 });

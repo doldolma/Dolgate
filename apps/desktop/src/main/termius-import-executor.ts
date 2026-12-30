@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { getGroupLabel, getParentGroupPath, normalizeGroupPath } from '@shared';
 import type { TermiusImportResult, TermiusImportSelectionInput, TermiusImportWarning } from '@shared';
-import type { ActivityLogRepository } from './database';
+import type { ActivityLogRepository } from './activity-log-repository';
 import type { ImportedSecret, ImportTarget } from './ipc/import-target';
 import {
   buildTermiusEntityKey,
@@ -20,7 +20,6 @@ export interface TermiusImportExecutorContext {
   /** 그룹·비밀값·호스트를 쓰는 볼트(개인 또는 팀). */
   target: ImportTarget;
   activityLogs: ActivityLogRepository;
-  queueSync: () => void;
 }
 
 export async function importTermiusSelection(
@@ -150,7 +149,6 @@ export async function importTermiusSelection(
       skippedHostCount,
       termiusDataDir: snapshot.bundle.meta?.termiusDataDir ?? null,
     });
-    context.queueSync();
   }
 
   return {

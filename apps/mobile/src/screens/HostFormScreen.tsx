@@ -38,7 +38,7 @@ import {
   Segmented,
   type HostFormKind,
 } from "../components/HostFormFields";
-import { resolveCreatableHostFormKinds } from "../lib/host-form-kinds";
+import { useVaults, vaults } from "../store/vaults";
 import { GroupNamePromptModal } from "../components/GroupNamePromptModal";
 import { ListPickerModal } from "../components/ListPickerModal";
 import { RemoteDesktopHostFormScreen } from "./RemoteDesktopHostFormScreen";
@@ -242,6 +242,12 @@ function AwsEc2HostForm({ host }: { host: AwsEc2HostRecord }): React.JSX.Element
   );
 }
 
+/** 폼이 고르게 하는 것 — 모두 개인 볼트의 것이다. 폰은 팀 호스트를 고치지 않는다. */
+const listPersonal = () => {
+  const { hosts, groups, snippets, tailnets } = vaults.personal;
+  return { hosts: hosts.list(), groups: groups.list(), snippets: snippets.list(), tailnets: tailnets.list() };
+};
+
 export function HostFormScreen(): React.JSX.Element {
   const { t: translate } = useTranslation();
   const palette = useMobilePalette();
@@ -250,20 +256,15 @@ export function HostFormScreen(): React.JSX.Element {
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
   const route = useRoute<RouteProp<RootStackParamList, "HostForm">>();
   const hostId = route.params?.hostId;
-  const hosts = useMobileAppStore((state) => state.hosts);
+  const { hosts, groups, snippets, tailnets } = useVaults(listPersonal);
   const saveHost = useMobileAppStore((state) => state.saveHost);
   const createGroup = useMobileAppStore((state) => state.createGroup);
-  const dataFloorServerSupport = useMobileAppStore(
-    (state) => state.syncStatus.dataFloorServerSupport,
-  );
 
-  const existing = useMemo(() => {
-    if (!hostId) {
-      return null;
-    }
+  // 폼을 열었을 때의 호스트. 열어 둔 사이 다른 기기가 고쳐도 바뀌지 않는다 — 저장할 때 이것과 다른 칸만 고친 것으로 본다.
+  const [existing] = useState(() => {
     const found = hosts.find((host) => host.id === hostId);
     return found && isSshHostRecord(found) ? found : null;
-  }, [hostId, hosts]);
+  });
 
   // RDP·VNC 는 필드가 겹치지 않아 화면을 따로 쓴다. 종류는 고칠 때는 레코드가, 만들 때는
   // 라우트 파라미터가 정한다.
@@ -280,15 +281,6 @@ export function HostFormScreen(): React.JSX.Element {
     route.params?.kind ?? "ssh",
   );
   const creatingRemoteDesktop = !hostId && createKind !== "ssh";
-  // RDP·VNC 는 서버가 계정 데이터 수준을 판정할 때만 만들 수 있다 — 못 막는 서버에서 만들면
-  // 같은 계정의 옛 기기가 그 레코드를 받고 조용히 망가진다.
-  const creatableKinds = useMemo(
-    () =>
-      resolveCreatableHostFormKinds({
-        serverSupportsDataFloor: dataFloorServerSupport === "supported",
-      }),
-    [dataFloorServerSupport],
-  );
 
   // **EC2 호스트는 이 폼이 편집하지 않는다.** 인스턴스 정보는 AWS 가 정하고 동기화로 들어온다.
   // 다만 접속 경로를 정하는 서버 프록시는 기기에서 바꿀 수 있어야 해서 그 한 가지만 갈라 준다.
@@ -330,9 +322,6 @@ export function HostFormScreen(): React.JSX.Element {
     useState<CredentialMode>(initialCredentialMode);
   const [saving, setSaving] = useState(false);
 
-  const snippets = useMobileAppStore((state) => state.snippets);
-  const tailnets = useMobileAppStore((state) => state.tailnets);
-  const groups = useMobileAppStore((state) => state.groups);
   const initialStartup = existing?.startupCommand ?? null;
   const initialStartupMode: StartupMode =
     initialStartup?.type === "command"
@@ -593,7 +582,7 @@ export function HostFormScreen(): React.JSX.Element {
           command: startupCommand,
           snippetId: startupSnippetId,
         }),
-      });
+      }, existing ?? undefined);
       savedRef.current = true;
       navigation.goBack();
     } catch (error) {
@@ -631,7 +620,6 @@ export function HostFormScreen(): React.JSX.Element {
     return (
       <RemoteDesktopHostFormScreen
         createKind={hostId ? null : createKind}
-        creatableKinds={creatableKinds}
         onCreateKindChange={setCreateKind}
       />
     );
@@ -653,10 +641,8 @@ export function HostFormScreen(): React.JSX.Element {
         {!hostId ? (
           <HostKindField
             kind={createKind}
-            kinds={creatableKinds}
             onChange={setCreateKind}
             label={translate("hostForm.kindSection")}
-            disabledHint={translate("hostForm.kindUnsupported")}
           />
         ) : null}
 

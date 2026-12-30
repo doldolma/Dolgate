@@ -5,7 +5,7 @@ import type { MainIpcContext } from "./context";
 import { handleSave } from "./handle-save";
 
 /** 볼트 이력 보기와 복원 — 개인·팀 볼트가 같다. */
-export function registerVaultHistoryIpcHandlers(ctx: Pick<MainIpcContext, "vaultHistory" | "pullFirst">): void {
+export function registerVaultHistoryIpcHandlers(ctx: Pick<MainIpcContext, "vaultHistory">): void {
   const service = () => {
     if (!ctx.vaultHistory) {
       throw new Error("Vault history is not available");
@@ -23,7 +23,6 @@ export function registerVaultHistoryIpcHandlers(ctx: Pick<MainIpcContext, "vault
   });
 
   handleSave(
-    ctx,
     ipcChannels.vaultHistory.restore,
     async (_event, vaultId: string, change: VaultChangeRef, options?: { overwrite?: unknown }) => {
       if (typeof change?.set !== "string") {

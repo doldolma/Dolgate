@@ -5,9 +5,11 @@ import {
   normalizeJumpHostIds,
   normalizeNotes,
   normalizeSavedWorkspaceRecord,
+  PERSONAL_VAULT_ID,
   portableNotes,
-  projectSecretMetadata,
-  type AwsProfileMetadataRecord,
+  showDnsOverride,
+  showHost,
+  showPortForward,
   type DnsOverrideRecord,
   type GroupRecord,
   type HostRecord,
@@ -18,11 +20,11 @@ import {
   type ManagedAwsProfilePayload,
   type ManagedSecretPayload,
   type PortForwardRuleRecord,
-  type SecretMetadataRecord,
   type SavedWorkspaceRecord,
   type SnippetRecord,
   type TailnetPayload,
-  type SyncKind,
+  type VaultKindName,
+  type VaultScope,
 } from "@shared";
 import { randomUUID } from "node:crypto";
 import type {
@@ -39,27 +41,14 @@ import {
   type DolgateHostBundleV1,
 } from "./host-transfer-format";
 import { buildOpenSshConfig, type OpenSshExportBuild } from "./openssh-export";
-import {
-  isCredentialRef,
-  getDesktopStateStorage,
-  normalizeDnsOverrideRecord,
-  normalizeHostRecord,
-  normalizePortForwardRule,
-  type DesktopStateFile,
-  type DesktopVaultContents,
-  type StoredEncryptedValue,
-} from "./state-storage";
-import {
-  decodeSecretFromStorage,
-  encodeSecretForStorage,
-} from "./secret-store";
+import { isCredentialRef } from "./state-storage";
 import { t } from "./i18n";
-import { PERSONAL_VAULT_ID } from "./vault-root";
+import { listVault, type VaultListing } from "./vault-listing";
 
 const SNAPSHOT_TTL_MS = 10 * 60 * 1000;
 
 /**
- * 내보내기가 팀 것을 다루는 길 — 볼트 찾기는 카탈로그로(팀 볼트 상태는 저장 계층만 만진다), 묶기는 vault-copy 의
+ * 내보내기가 팀 것을 다루는 길 — 묶기는 vault-copy 의
  * planVaultExport 로(개인 사본처럼 새 id 와 내 칸을 얹는다). 만들어 받는 것은 vault-copy 가 이 파일을 부르기
  * 때문이다(서로 부르지 않게) — vault-copy 의 createTeamExportSource.
  */
@@ -81,12 +70,10 @@ interface ImportPlan {
   hosts: HostRecord[];
   workspaces: SavedWorkspaceRecord[];
   secrets: ManagedSecretPayload[];
-  secretMetadata: SecretMetadataRecord[];
   knownHosts: KnownHostRecord[];
   portForwards: PortForwardRuleRecord[];
   dnsOverrides: DnsOverrideRecord[];
   awsProfiles: ManagedAwsProfilePayload[];
-  awsProfileMetadata: AwsProfileMetadataRecord[];
   snippets: SnippetRecord[];
   tailnets: TailnetPayload[];
   skippedCount: number;
@@ -166,7 +153,7 @@ function parseHost(value: unknown): HostRecord {
   ) {
     throw new Error(t("transfer.error.invalidHost"));
   }
-  const host = normalizeHostRecord(value);
+  const host = showHost(value);
   if (!host || !host.id.trim() || !host.label.trim()) {
     throw new Error(t("transfer.error.invalidHost"));
   }
@@ -458,7 +445,7 @@ export function parseDolgateBundle(value: unknown): ParsedDolgateBundle {
     ) {
       throw new Error(t("transfer.error.invalidPortForwardKind"));
     }
-    const normalized = normalizePortForwardRule(record);
+    const normalized = showPortForward(record);
     if (!normalized) {
       throw new Error(t("transfer.error.invalidPortForward"));
     }
@@ -480,7 +467,7 @@ export function parseDolgateBundle(value: unknown): ParsedDolgateBundle {
       if (!isObject(record) || (record.type !== "linked" && record.type !== "static")) {
         throw new Error(t("transfer.error.invalidDnsKind"));
       }
-      const normalized = normalizeDnsOverrideRecord(record);
+      const normalized = showDnsOverride(record);
       if (!normalized) {
         throw new Error(t("transfer.error.invalidDnsOverride"));
       }
@@ -637,21 +624,6 @@ function assertBundleReferences(bundle: DolgateHostBundleV1): void {
   }
 }
 
-function decodeJsonRecord<T>(record: StoredEncryptedValue | undefined, label: string): T {
-  if (!record) {
-    throw new Error(t("transfer.error.secureValueMissing", { label }));
-  }
-  const raw = decodeSecretFromStorage(record);
-  if (!raw) {
-    throw new Error(t("transfer.error.secureValueUnreadable", { label }));
-  }
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    throw new Error(t("transfer.error.secureValueCorrupt", { label }));
-  }
-}
-
 function normalizeExportSelection(
   selection: HostExportAssetSelection | string[],
 ): HostExportAssetSelection {
@@ -682,7 +654,7 @@ function getSavedWorkspaceHostIds(workspace: SavedWorkspaceRecord): string[] {
  * 복사는 RDP 의 SSM 대상 프로필도 함께 모은다(내보내기 결과는 그대로 둔다).
  */
 export function buildDolgateHostBundle(
-  state: DesktopVaultContents,
+  vault: VaultListing,
   requestedSelection: HostExportAssetSelection | string[],
   options: { includeRdpAwsSsmProfiles?: boolean } = {},
 ): DolgateHostBundleV1 {
@@ -692,9 +664,9 @@ export function buildDolgateHostBundle(
   if (rootHostIds.length === 0 && rootWorkspaceIds.length === 0) {
     throw new Error(t("transfer.error.selectAssetRequired"));
   }
-  const hostsById = new Map(state.data.hosts.map((record) => [record.id, record]));
+  const hostsById = new Map(vault.hosts.map((record) => [record.id, record]));
   const workspacesById = new Map(
-    state.data.savedWorkspaces.map((record) => [record.id, record]),
+    vault.workspaces.map((record) => [record.id, record]),
   );
   const selectedWorkspaces = rootWorkspaceIds.map((workspaceId) => {
     const workspace = workspacesById.get(workspaceId);
@@ -742,10 +714,8 @@ export function buildDolgateHostBundle(
       }
     }
   }
-  const selectedHosts = state.data.hosts.filter((record) => includedHostIds.has(record.id));
-  const profileMetadataById = new Map(
-    state.data.awsProfiles.map((record) => [record.id, record]),
-  );
+  const selectedHosts = vault.hosts.filter((record) => includedHostIds.has(record.id));
+  const profilesById = new Map(vault.awsProfiles.map((record) => [record.id, record]));
 
   const secretRefs = new Set<string>();
   const profileIds = new Set<string>();
@@ -756,7 +726,7 @@ export function buildDolgateHostBundle(
       secretRefs.add(host.secretRef);
     }
     if (host.kind === "aws-ec2" || host.kind === "aws-ecs") {
-      if (host.awsProfileId && profileMetadataById.has(host.awsProfileId)) {
+      if (host.awsProfileId && profilesById.has(host.awsProfileId)) {
         profileIds.add(host.awsProfileId);
         availableProfileIdsByHostId.set(host.id, host.awsProfileId);
       }
@@ -765,7 +735,7 @@ export function buildDolgateHostBundle(
       options.includeRdpAwsSsmProfiles &&
       host.kind === "rdp" &&
       host.awsSsm?.profileId &&
-      profileMetadataById.has(host.awsSsm.profileId)
+      profilesById.has(host.awsSsm.profileId)
     ) {
       profileIds.add(host.awsSsm.profileId);
     }
@@ -790,18 +760,11 @@ export function buildDolgateHostBundle(
     if (visiting.has(profileId)) {
       throw new Error(t("transfer.error.awsRoleCycle"));
     }
-    const metadata = profileMetadataById.get(profileId);
-    const storedProfile = state.secure.managedAwsProfilesById[profileId];
-    if (!metadata || !storedProfile) {
+    const payload = profilesById.get(profileId);
+    if (!payload) {
       unavailableProfileIds.add(profileId);
       return false;
     }
-    const payload = parseAwsProfile(
-      decodeJsonRecord<ManagedAwsProfilePayload>(
-        storedProfile,
-        metadata.name,
-      ),
-    );
     visiting.add(profileId);
     if (payload.kind === "role" && !collectProfile(payload.sourceProfileId, visiting)) {
       visiting.delete(profileId);
@@ -809,7 +772,7 @@ export function buildDolgateHostBundle(
       return false;
     }
     visiting.delete(profileId);
-    awsProfiles.push({ ...payload, id: metadata.id, name: metadata.name });
+    awsProfiles.push(payload);
     loadedProfileIds.add(profileId);
     return true;
   };
@@ -835,18 +798,13 @@ export function buildDolgateHostBundle(
   });
 
   const secrets = [...secretRefs].map((secretRef) => {
-    const payload = parseSecret(
-      decodeJsonRecord<ManagedSecretPayload>(
-        state.secure.managedSecretsByRef[secretRef],
-        secretRef,
-      ),
-    );
-    if (payload.secretRef !== secretRef) {
-      throw new Error(t("transfer.error.secretIdMismatch"));
+    const secret = vault.secrets.find((record) => record.secretRef === secretRef);
+    if (!secret) {
+      throw new Error(t("transfer.error.secureValueMissing", { label: secretRef }));
     }
-    return payload;
+    return secret;
   });
-  const snippetsById = new Map(state.data.snippets.map((record) => [record.id, record]));
+  const snippetsById = new Map(vault.snippets.map((record) => [record.id, record]));
   const snippets = [...snippetIds].map((id) => {
     const snippet = snippetsById.get(id);
     if (!snippet) {
@@ -870,12 +828,12 @@ export function buildDolgateHostBundle(
       path = getParentGroupPath(path);
     }
   }
-  const groups = state.data.groups.filter((record) => groupPaths.has(record.path));
-  const portForwards = state.data.portForwards.filter((record) =>
+  const groups = vault.groups.filter((record) => groupPaths.has(record.path));
+  const portForwards = vault.portForwards.filter((record) =>
     includedHostIds.has(record.hostId),
   );
   const portForwardIds = new Set(portForwards.map((record) => record.id));
-  const dnsOverrides = state.data.dnsOverrides.filter(
+  const dnsOverrides = vault.dnsOverrides.filter(
     (record) => record.type === "linked" && portForwardIds.has(record.portForwardRuleId),
   );
 
@@ -890,23 +848,16 @@ export function buildDolgateHostBundle(
       tailnetIds.add(host.tailnetId.trim());
     }
   }
-  const tailnetsById = new Map(state.data.tailnets.map((record) => [record.id, record]));
+  const tailnetsById = new Map(vault.tailnets.map((record) => [record.id, record]));
   const tailnets: TailnetPayload[] = [];
   for (const id of tailnetIds) {
     const record = tailnetsById.get(id);
     // 이미 지워진 tailnet 을 가리키는 호스트가 있을 수 있다. tailnetId 를 비우지는 않는다 —
     // 비우면 그 호스트는 tailnet 밖 일반 네트워크로 조용히 붙는다. 그대로 두면 받는 쪽에서
     // 연결이 분명하게 실패하고, 사용자가 tailnet 을 다시 등록하면 살아난다.
-    if (!record) {
-      continue;
+    if (record) {
+      tailnets.push(record);
     }
-    const stored = state.secure.tailnetAuthKeysById[record.id];
-    const authKey = stored ? decodeSecretFromStorage(stored) : null;
-    tailnets.push({
-      ...record,
-      hasAuthKey: Boolean(authKey),
-      ...(authKey ? { authKey } : {}),
-    });
   }
 
   // known_hosts are intentionally NOT exported: they are machine-local TOFU trust
@@ -935,14 +886,9 @@ export function buildDolgateHostBundle(
   };
 }
 
-/** 가져온 자격증명의 목록용 메타데이터. 시각은 번들에 적힌 값을 쓴다(페이로드의 값이 아니다). */
-function buildSecretMetadata(secret: ManagedSecretPayload, updatedAt: string): SecretMetadataRecord {
-  return projectSecretMetadata(secret, { linkedHostCount: 0, updatedAt });
-}
-
 export function buildHostTransferImportPlan(
   bundle: DolgateHostBundleV1,
-  state: DesktopStateFile,
+  vault: VaultListing,
 ): ImportPlan {
   const now = new Date().toISOString();
   const warnings: string[] = [];
@@ -977,8 +923,8 @@ export function buildHostTransferImportPlan(
       return true;
     });
 
-  const existingGroupIds = new Set(state.data.groups.map((record) => record.id));
-  const existingGroupPaths = new Set(state.data.groups.map((record) => record.path));
+  const existingGroupIds = new Set(vault.groups.map((record) => record.id));
+  const existingGroupPaths = new Set(vault.groups.map((record) => record.path));
   const groups = takeNew(bundle.groups, existingGroupIds, (record) => record.id, "groups")
     .filter((record) => {
       if (existingGroupPaths.has(record.path)) {
@@ -990,9 +936,9 @@ export function buildHostTransferImportPlan(
     })
     .map((record) => ({ ...record, updatedAt: now }));
 
-  const existingProfileIds = new Set(state.data.awsProfiles.map((record) => record.id));
-  const usedProfileNames = new Set(state.data.awsProfiles.map((record) => record.name));
-  const profileNameById = new Map(state.data.awsProfiles.map((record) => [record.id, record.name]));
+  const existingProfileIds = new Set(vault.awsProfiles.map((record) => record.id));
+  const usedProfileNames = new Set(vault.awsProfiles.map((record) => record.name));
+  const profileNameById = new Map(vault.awsProfiles.map((record) => [record.id, record.name]));
   const awsProfiles = takeNew(
     bundle.awsProfiles,
     existingProfileIds,
@@ -1014,29 +960,21 @@ export function buildHostTransferImportPlan(
     profileNameById.set(record.id, name);
     return { ...record, name, updatedAt: now } as ManagedAwsProfilePayload;
   });
-  const awsProfileMetadata = awsProfiles.map((record) => ({
-    id: record.id,
-    name: record.name,
-    kind: record.kind,
-    updatedAt: now,
-  }));
-
   const secrets = takeNew(
     bundle.secrets,
-    new Set(state.data.secretMetadata.map((record) => record.secretRef)),
+    new Set(vault.secrets.map((record) => record.secretRef)),
     (record) => record.secretRef,
     "secrets",
   ).map((record) => ({ ...record, updatedAt: now }));
-  const secretMetadata = secrets.map((record) => buildSecretMetadata(record, now));
   const snippets = takeNew(
     bundle.snippets,
-    new Set(state.data.snippets.map((record) => record.id)),
+    new Set(vault.snippets.map((record) => record.id)),
     (record) => record.id,
     "snippets",
   ).map((record) => ({ ...record, updatedAt: now }));
   const hosts = takeNew(
     bundle.hosts,
-    new Set(state.data.hosts.map((record) => record.id)),
+    new Set(vault.hosts.map((record) => record.id)),
     (record) => record.id,
     "hosts",
   ).map((record) => {
@@ -1055,13 +993,13 @@ export function buildHostTransferImportPlan(
   });
   const workspaces = takeNew(
     bundle.workspaces ?? [],
-    new Set(state.data.savedWorkspaces.map((record) => record.id)),
+    new Set(vault.workspaces.map((record) => record.id)),
     (record) => record.id,
     "workspaces",
   ).map((record) => ({ ...record, updatedAt: now }));
   const portForwards = takeNew(
     bundle.portForwards,
-    new Set(state.data.portForwards.map((record) => record.id)),
+    new Set(vault.portForwards.map((record) => record.id)),
     (record) => record.id,
     "portForwards",
   ).map((record) => ({ ...record, updatedAt: now }));
@@ -1072,11 +1010,11 @@ export function buildHostTransferImportPlan(
   const knownHosts: KnownHostRecord[] = [];
 
   const dnsHostnames = new Set(
-    state.data.dnsOverrides.map((record) => record.hostname.toLocaleLowerCase()),
+    vault.dnsOverrides.map((record) => record.hostname.toLocaleLowerCase()),
   );
   const dnsOverrides = takeNew(
     bundle.dnsOverrides,
-    new Set(state.data.dnsOverrides.map((record) => record.id)),
+    new Set(vault.dnsOverrides.map((record) => record.id)),
     (record) => record.id,
     "dnsOverrides",
   )
@@ -1096,30 +1034,30 @@ export function buildHostTransferImportPlan(
   // auth key 등), 가져오기가 그것을 덮어쓰면 되던 연결이 끊긴다.
   const tailnets = takeNew(
     bundle.tailnets,
-    new Set(state.data.tailnets.map((record) => record.id)),
+    new Set(vault.tailnets.map((record) => record.id)),
     (record) => record.id,
     "tailnets",
   ).map((record) => ({ ...record, updatedAt: now }));
 
   const availableHostIds = new Set([
-    ...state.data.hosts.map((record) => record.id),
+    ...vault.hosts.map((record) => record.id),
     ...hosts.map((record) => record.id),
   ]);
   const availableTailnetIds = new Set([
-    ...state.data.tailnets.map((record) => record.id),
+    ...vault.tailnets.map((record) => record.id),
     ...tailnets.map((record) => record.id),
   ]);
   const availableSecretIds = new Set([
-    ...state.data.secretMetadata.map((record) => record.secretRef),
+    ...vault.secrets.map((record) => record.secretRef),
     ...secrets.map((record) => record.secretRef),
   ]);
   const availableProfileIds = new Set([...existingProfileIds, ...awsProfiles.map((record) => record.id)]);
   const availableSnippetIds = new Set([
-    ...state.data.snippets.map((record) => record.id),
+    ...vault.snippets.map((record) => record.id),
     ...snippets.map((record) => record.id),
   ]);
   const availablePortIds = new Set([
-    ...state.data.portForwards.map((record) => record.id),
+    ...vault.portForwards.map((record) => record.id),
     ...portForwards.map((record) => record.id),
   ]);
   for (const host of hosts) {
@@ -1177,12 +1115,10 @@ export function buildHostTransferImportPlan(
     hosts,
     workspaces,
     secrets,
-    secretMetadata,
     knownHosts,
     portForwards,
     dnsOverrides,
     awsProfiles,
-    awsProfileMetadata,
     snippets,
     tailnets,
     skippedCount,
@@ -1228,36 +1164,14 @@ function toImportResult(plan: ImportPlan): DolgateImportResult {
   };
 }
 
-function clearImportedTombstones(state: DesktopStateFile, plan: ImportPlan): void {
-  const restored = new Set<string>();
-  const add = (kind: SyncKind, ids: string[]) => {
-    for (const id of ids) {
-      restored.add(`${kind}\u0000${id}`);
-    }
-  };
-  add("groups", plan.groups.map((record) => record.id));
-  add("hosts", plan.hosts.map((record) => record.id));
-  add("workspaces", plan.workspaces.map((record) => record.id));
-  add("secrets", plan.secrets.map((record) => record.secretRef));
-  add("knownHosts", plan.knownHosts.map((record) => record.id));
-  add("portForwards", plan.portForwards.map((record) => record.id));
-  add("dnsOverrides", plan.dnsOverrides.map((record) => record.id));
-  add("tailnets", plan.tailnets.map((record) => record.id));
-  add("awsProfiles", plan.awsProfiles.map((record) => record.id));
-  add("snippets", plan.snippets.map((record) => record.id));
-  state.data.syncOutbox = state.data.syncOutbox.filter(
-    (record) => !restored.has(`${record.kind}\u0000${record.recordId}`),
-  );
-}
-
 function getOpenSshRequestedHostIds(
-  state: DesktopStateFile,
+  vault: VaultListing,
   requestedSelection: HostExportAssetSelection | string[],
 ): string[] {
   const selection = normalizeExportSelection(requestedSelection);
   const hostIds = new Set(selection.hostIds);
   const workspacesById = new Map(
-    state.data.savedWorkspaces.map((record) => [record.id, record]),
+    vault.workspaces.map((record) => [record.id, record]),
   );
   for (const workspaceId of selection.workspaceIds) {
     const workspace = workspacesById.get(workspaceId);
@@ -1265,7 +1179,7 @@ function getOpenSshRequestedHostIds(
       throw new Error(t("transfer.error.selectedWorkspaceMissing"));
     }
     for (const hostId of getSavedWorkspaceHostIds(workspace)) {
-      if (state.data.hosts.some((host) => host.id === hostId)) {
+      if (vault.hosts.some((host) => host.id === hostId)) {
         hostIds.add(hostId);
       }
     }
@@ -1352,19 +1266,18 @@ function openSshRootHostIds(bundle: DolgateHostBundleV1): string[] {
 }
 
 export class HostTransferService {
-  private readonly storage = getDesktopStateStorage();
   private readonly importSnapshots = new Map<string, ImportSnapshot>();
 
-  /** teams 가 없으면 모두 개인 볼트에서 찾는다(팀 것은 예전처럼 "찾을 수 없음"). */
-  constructor(private readonly deps: { teams?: TeamExportSource } = {}) {}
+  /** teams 가 없으면 모두 개인 볼트에서 찾는다(팀 것은 "찾을 수 없음"). */
+  constructor(private readonly deps: { personal: VaultScope; teams?: TeamExportSource }) {}
 
   /**
    * 내보낼 것을 볼트마다 — 개인 것은 개인 볼트에서 예전 그대로, 팀 것은 개인 사본처럼(새 id·내 칸) 묶은 것을 함께 준다.
    * 팀 묶음은 한 번만 만든다(미리보기가 Dolgate 파일과 OpenSSH 를 함께 센다).
    */
   private exportParts(requestedSelection: HostExportAssetSelection | string[]) {
-    const state = this.storage.getState();
-    const teams = this.deps.teams;
+    const { personal, teams } = this.deps;
+    const vault = listVault(personal);
     const parts = splitExportSelectionByVault(requestedSelection, teams).map(({ vaultId, selection }) => ({
       vaultId,
       selection,
@@ -1373,14 +1286,14 @@ export class HostTransferService {
     return {
       bundle: () =>
         mergeHostBundles(
-          parts.map((part) => part.teamBundle ?? buildDolgateHostBundle(state, part.selection)),
+          parts.map((part) => part.teamBundle ?? buildDolgateHostBundle(vault, part.selection)),
         ),
       // 개인 것은 예전 그대로 개인 호스트 전체에서 찾는다(지워진 점프를 가리켜도 경고로 넘어간다).
       openssh: () =>
         buildOpenSshConfig(
-          parts.flatMap((part) => part.teamBundle?.hosts ?? state.data.hosts),
+          parts.flatMap((part) => part.teamBundle?.hosts ?? vault.hosts),
           parts.flatMap((part) =>
-            part.teamBundle ? openSshRootHostIds(part.teamBundle) : getOpenSshRequestedHostIds(state, part.selection),
+            part.teamBundle ? openSshRootHostIds(part.teamBundle) : getOpenSshRequestedHostIds(vault, part.selection),
           ),
         ),
     };
@@ -1431,7 +1344,7 @@ export class HostTransferService {
       await decryptDolgateHostBundle(file, password),
     );
     const snapshotId = randomUUID();
-    const plan = buildHostTransferImportPlan(bundle, this.storage.getState());
+    const plan = buildHostTransferImportPlan(bundle, listVault(this.deps.personal));
     // 파싱 단계 경고(모르는 종류 건너뜀 등)를 계획 경고보다 앞에 보여 준다.
     plan.warnings.unshift(...warnings);
     this.importSnapshots.set(snapshotId, {
@@ -1448,49 +1361,20 @@ export class HostTransferService {
       throw new Error(t("transfer.error.importStateExpired"));
     }
     try {
-      const plan = buildHostTransferImportPlan(snapshot.bundle, this.storage.getState());
-      const encodedSecrets = new Map(
-        plan.secrets.map((record) => [
-          record.secretRef,
-          encodeSecretForStorage(JSON.stringify(record)),
-        ]),
-      );
-      const encodedProfiles = new Map(
-        plan.awsProfiles.map((record) => [
-          record.id,
-          encodeSecretForStorage(JSON.stringify(record)),
-        ]),
-      );
-      // 레코드에서 키를 떼어 낸다 — 레코드는 평문 저장소, 키는 암호화 저장소로 간다.
-      const encodedTailnetKeys = new Map(
-        plan.tailnets
-          .filter((record) => Boolean(record.authKey))
-          .map((record) => [record.id, encodeSecretForStorage(record.authKey as string)]),
-      );
-      this.storage.updateState((state) => {
-        state.data.groups.push(...plan.groups);
-        state.data.hosts.push(...plan.hosts);
-        state.data.savedWorkspaces.push(...plan.workspaces);
-        state.data.secretMetadata.push(...plan.secretMetadata);
-        state.data.knownHosts.push(...plan.knownHosts);
-        state.data.portForwards.push(...plan.portForwards);
-        state.data.dnsOverrides.push(...plan.dnsOverrides);
-        state.data.awsProfiles.push(...plan.awsProfileMetadata);
-        state.data.snippets.push(...plan.snippets);
-        for (const [secretRef, record] of encodedSecrets) {
-          state.secure.managedSecretsByRef[secretRef] = record;
-        }
-        for (const [profileId, record] of encodedProfiles) {
-          state.secure.managedAwsProfilesById[profileId] = record;
-        }
-        for (const payload of plan.tailnets) {
-          const { authKey: _authKey, ...record } = payload;
-          state.data.tailnets.push(record);
-        }
-        for (const [tailnetId, record] of encodedTailnetKeys) {
-          state.secure.tailnetAuthKeysById[tailnetId] = record;
-        }
-        clearImportedTombstones(state, plan);
+      const plan = buildHostTransferImportPlan(snapshot.bundle, listVault(this.deps.personal));
+      const { vault } = this.deps.personal;
+      vault.batch(() => {
+        const add = (kind: VaultKindName, records: ReadonlyArray<{ id: string }>) =>
+          records.forEach((record) => vault.put(kind, record.id, record));
+        add("groups", plan.groups);
+        add("hosts", plan.hosts);
+        add("workspaces", plan.workspaces);
+        plan.secrets.forEach((secret) => vault.put("secrets", secret.secretRef, secret));
+        add("portForwards", plan.portForwards);
+        add("dnsOverrides", plan.dnsOverrides);
+        add("awsProfiles", plan.awsProfiles);
+        add("snippets", plan.snippets);
+        add("tailnets", plan.tailnets);
       });
       return toImportResult(plan);
     } finally {

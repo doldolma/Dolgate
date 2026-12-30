@@ -5,23 +5,24 @@ import {
   canEditTeamVault,
   canManageTeam,
   canRemoveTeamMember,
-  createSyncLoop,
   createTeamDek,
   hashTeamInviteJoinToken,
-  PERSONAL_VAULT,
   wrapTeamDek,
   type HostRecord,
-  type SyncCursor,
   type TeamAssignableRole,
   type TeamInviteRole,
   type TeamRole,
 } from "@shared";
-import type { AuthSyncContext } from "./auth-service";
-import type { TeamVaultSyncPorts } from "./sync-service";
-import type { TeamSyncService, TeamSyncServiceOptions } from "./team-sync-service";
+import { SecretStore } from "./secret-store";
+import { createDesktopServerInfoReader } from "./server-info";
+import { getDesktopStateStorage, resetDesktopStateStorageForTests } from "./state-storage";
+import { SyncService } from "./sync-service";
+import { TeamService } from "./team-service";
+import { createDesktopVaults } from "./vaults";
+import { createTestLogs } from "./vaults.test-support";
 
 /*
- * 시험용: 팀 API 를 흉내 내는 가짜 서버와, 그것에 붙인 팀 동기화·팀 관리 묶음.
+ * 시험용: 팀 API 를 흉내 내는 가짜 서버와, 그것에 붙인 앱의 볼트·동기화·팀 관리.
  *
  * 서버는 services/sync-api 의 팀 경로와 같은 모양으로 답한다 — 레코드는 나중에 쓴 쪽이 이기고, ETag 는
  * 리비전이며, 멤버가 아니면 404 다. 역할 규칙(읽기 전용 올리기 거절, 관리자 이상의 초대·빼기·역할 바꾸기·이전
@@ -204,8 +205,9 @@ export class FakeTeamServer {
    */
   failWhen: ((method: string, path: string) => boolean) | null = null;
   readonly unreachable: Array<{ method: string; path: string }> = [];
-  /** 내 개인 동기화의 리비전 — 감시가 본다. 다른 기기가 개인 볼트를 고친 것은 bumpPersonal. */
-  personalRevision = 1;
+  /** 내 개인 동기화의 리비전 — 감시가 본다. */
+  private personalRevision = 1;
+  private readonly personal = new Map<string, Rows>();
   /** 서버에서 기다리는 감시(GET /sync/watch) — 바뀌면 wakeWatchers 가 답한다. */
   private readonly held: Array<{
     path: string;
@@ -313,10 +315,14 @@ export class FakeTeamServer {
     return response;
   }
 
-  /** 다른 기기가 내 개인 볼트를 고친 것처럼 개인 리비전을 올리고 기다리는 감시를 깨운다. */
-  bumpPersonal(): void {
-    this.personalRevision += 1;
-    this.wakeWatchers();
+  /** 이 사용자의 개인 볼트에 있는 것. */
+  personalRows(): Rows {
+    let rows = this.personal.get(this.userId);
+    if (!rows) {
+      rows = new Map();
+      this.personal.set(this.userId, rows);
+    }
+    return rows;
   }
 
   /** 기다리는 감시마다 지금 값을 다시 본다 — 다르면 답한다(실제 서버의 깨움). 서버를 직접 고친 시험이 부른다. */
@@ -433,12 +439,15 @@ export class FakeTeamServer {
       return this.watch(url, headers.get("if-none-match"), init?.signal);
     }
     if (url.pathname === "/sync" && method === "GET") {
-      // 개인 볼트는 이 시험 도구에서 비어 있다 — 리비전만 따라간다.
       const etag = `"${this.personalRevision}"`;
       if ((headers.get("if-none-match") ?? "").replace(/^W\//, "") === etag) {
         return new Response(null, { status: 304, headers: { etag } });
       }
-      return json({ revision: this.personalRevision, full: !url.searchParams.get("since"), records: {} }, 200, { etag });
+      return json({ revision: this.personalRevision, full: true, records: snapshot(this.personalRows()) }, 200, { etag });
+    }
+    if (url.pathname === "/sync" && method === "POST") {
+      this.personalRevision += upsert(this.personalRows(), body) > 0 ? 1 : 0;
+      return json({ revision: this.personalRevision }, 202);
     }
     if (url.pathname === "/teams") {
       return method === "POST" ? this.createTeam(headers, body) : this.listTeams();
@@ -782,152 +791,14 @@ export class FakeTeamServer {
   }
 }
 
-/** 시험용 루프 간격 — 다시 하기를 짧게. */
-const TEST_LOOP_TIMING = { retryMs: [5, 10, 20], watchTimeoutMs: 60_000, quickAnswerMs: 0, noWatchPollMs: 1_000 };
+/** 앞 시험이 켜 둔 동기화 — 새로 세울 때 멈춘다. fetch 흉내가 전역이라, 살아 있으면 다음 시험의 서버에 묻는다. */
+let running: SyncService | null = null;
 
-/** 루프에 붙일 팀 동기화 — TeamSyncService 의 포트와 루프 연결. */
-type LoopTeamSync = TeamVaultSyncPorts & Pick<TeamSyncService, "setLoop" | "refreshTeams" | "noteLoopStopped">;
-
-/** 루프가 요청에 쓰는 인증 — 계정·볼트가 바뀌었는지(시험이 context 를 고침)도 본다. */
-interface LoopAuth {
-  captureSyncContext(): AuthSyncContext;
-  isSyncContextCurrent(context: AuthSyncContext): boolean;
-  getAccessToken(): string;
-  getClientIdentificationHeaders(): Record<string, string>;
-}
-
-/**
- * 팀 동기화에 동기화 루프를 붙인다 — 앱에서는 개인 동기화(SyncService)가 맡는 일. 개인 볼트는 비워 두고(커서만 적는다) 팀
- * 볼트만 맞춘다. 요청은 전역 fetch 로 serverUrl 에 보낸다(가짜 서버든 실제 서버든). 띄운 루프는 다음 도구를 만들 때 멈춘다.
- */
-export function attachTeamSyncLoop(
-  service: LoopTeamSync,
-  auth: LoopAuth,
-  serverUrl: string,
-  timing: Partial<typeof TEST_LOOP_TIMING> = TEST_LOOP_TIMING,
-  /** 이 기기에서 팀을 쓰는가 — 앱의 SyncService 처럼 개발자 모드 설정을 넘긴다. 없으면 쓴다. */
-  teamsEnabled?: () => boolean,
-) {
-  let personalCursor: SyncCursor | null = null;
-  let loopContext = auth.captureSyncContext();
-  const loop = createSyncLoop({
-    serverKey: serverUrl,
-    timing,
-    teamsEnabled,
-    send: async (request) => {
-      const response = await fetch(new URL(request.path, serverUrl), {
-        method: request.method,
-        headers: {
-          ...auth.getClientIdentificationHeaders(),
-          Authorization: `Bearer ${auth.getAccessToken()}`,
-          ...(request.body === undefined ? {} : { "Content-Type": "application/json" }),
-          ...request.headers,
-        },
-        body: request.body === undefined ? undefined : JSON.stringify(request.body),
-        signal: request.signal,
-      });
-      const text = response.status === 304 ? "" : await response.text();
-      let body: unknown = null;
-      try {
-        body = text ? JSON.parse(text) : null;
-      } catch {
-        body = null;
-      }
-      return { status: response.status, etag: response.headers.get("etag"), body };
-    },
-    personalEpoch: () => loopContext.vaultEpoch,
-    cursor: async (target) => (target.kind === "personal" ? personalCursor : service.cursor(target)),
-    outbox: async (target) => (target.kind === "personal" ? [] : service.outbox(target)),
-    build: async (target, kind, id) => (target.kind === "personal" ? null : service.build(target, kind, id)),
-    markSent: async (target, sent) => {
-      if (target.kind !== "personal") {
-        await service.markSent(target, sent);
-      }
-    },
-    applyRemote: async (target, answer, writable) => {
-      if (target.kind === "personal") {
-        personalCursor = answer.cursor;
-        return false;
-      }
-      return service.applyRemote(target, answer, writable);
-    },
-    applyTeams: (teams) => service.applyTeams(teams, loopContext),
-    pushHeaders: (target) => (target.kind === "personal" ? {} : service.pushHeaders(target)),
-    onChanged: (target) => {
-      if (target.kind !== "personal") {
-        service.noteChanged(target);
-      }
-    },
-    onStopped: (stop) => {
-      if (stop.reason === "outdated" && stop.vault.kind !== "personal") {
-        service.noteStopped(stop.vault, stop);
-      }
-    },
-    onError: (error, target) => {
-      if (target && target.kind !== "personal") {
-        service.noteError(target, error);
-      }
-    },
-  });
-  liveLoops.add(loop);
-  /** 계정·볼트가 바뀌었으면(시험이 context 를 고침) 루프를 새로 연다 — 앱의 SyncService 가 하는 일. */
-  const ensureLoop = () => {
-    if (!auth.isSyncContextCurrent(loopContext)) {
-      loop.stop();
-      service.noteLoopStopped();
-      loopContext = auth.captureSyncContext();
-      personalCursor = null;
-    }
-    loop.start();
-  };
-  service.setLoop({
-    refreshTeams: async () => {
-      ensureLoop();
-      loop.wake("reconnect");
-      await loop.settled();
-    },
-    pushDirty: async () => {
-      ensureLoop();
-      loop.wake("localEdit", PERSONAL_VAULT);
-      for (const target of service.openVaults()) {
-        loop.wake("localEdit", target);
-      }
-      await loop.settled();
-    },
-  });
-  return {
-    loop,
-    /** 진행 중인 맞추기가 끝나기를 기다린다. */
-    settle: () => loop.settled(),
-    /** 팀 목록과 모든 볼트를 한 번 맞춘다(감시가 알려 받는 것과 같다). */
-    tickLoops: () => service.refreshTeams(),
-    /** 지금 열린 팀 수. */
-    activeLoops: () => service.openVaults().length / 2,
-  };
-}
-
-/** 실제 상태 파일(dataDir)·가짜 서버 위에 팀 동기화와 팀 관리를 세운다. 감시 루프는 시험이 돌린다. */
-/** 앞 시험이 띄운 루프 — 새 도구를 만들 때 멈춘다. fetch 흉내가 전역이라, 살아 있으면 다음 시험의 서버에 요청한다. */
-const liveLoops = new Set<{ stop(): void }>();
-
-export async function createTeamHarness(dataDir: string, teamSyncOptions: Partial<TeamSyncServiceOptions> = {}) {
-  for (const live of liveLoops) {
-    live.stop();
-  }
-  liveLoops.clear();
+/** 임시 폴더(dataDir)의 실제 파일과 가짜 서버 위에 앱이 main 에서 잇는 그대로 세운다. */
+export async function createTeamHarness(dataDir: string) {
+  running?.pause();
   process.env.DOLSSH_USER_DATA_DIR = dataDir;
-  vi.resetModules();
-  const stateStorage = await import("./state-storage");
-  stateStorage.resetDesktopStateStorageForTests();
-  const database = await import("./database");
-  const vaultRoot = await import("./vault-root");
-  const vaultCatalog = await import("./vault-catalog");
-  const teamVaultScope = await import("./team-vault-scope");
-  const { TeamSyncService, pendingTeamJoinAccount } = await import("./team-sync-service");
-  const { TeamService } = await import("./team-service");
-  const { SecretStore } = await import("./secret-store");
-  const { isDeveloperModeOn } = await import("./developer-mode");
-
+  resetDesktopStateStorageForTests();
   const server = new FakeTeamServer();
   vi.stubGlobal(
     "fetch",
@@ -944,6 +815,7 @@ export async function createTeamHarness(dataDir: string, teamSyncOptions: Partia
   const auth = {
     getState: () => ({ status: "authenticated" }),
     getVaultStatus: () => vault.status,
+    isVaultReadyForSync: () => vault.status === "unlocked",
     captureSyncContext: () => ({ ...context }),
     isSyncContextCurrent: (candidate: typeof context) =>
       candidate.userId === context.userId &&
@@ -951,70 +823,36 @@ export async function createTeamHarness(dataDir: string, teamSyncOptions: Partia
       candidate.vaultKeyBase64 === context.vaultKeyBase64 &&
       candidate.vaultEpoch === context.vaultEpoch,
     refreshSession: vi.fn(async () => ({ status: "authenticated" })),
+    forceUnauthenticated: vi.fn(async () => undefined),
+    handleVaultDekRejected: vi.fn(async () => undefined),
+    noteServerVaultSupport: vi.fn(),
+    noteServerWebauthnSupport: vi.fn(),
     getAccessToken: () => context.accessToken,
     getClientIdentificationHeaders: () => ({ "X-Dolgate-Client": "desktop" }),
   };
-  const onChanged = vi.fn();
-  /** 팀을 잊을 때마다 — 받은 그 팀 호스트의 id 와, 그때 팀 볼트가 아직 있었는지(지우기 직전이어야 한다). */
-  const forgotten: Array<{ teamId: string; hostIds: string[]; stillStored: boolean }> = [];
+  const { vaults, open: openVaults } = createDesktopVaults();
+  openVaults();
   const secretStore = new SecretStore();
-  const service = new TeamSyncService({
-    auth,
-    secretStore,
-    onChanged,
-    onTeamForgotten: (teamId, hostIds) => {
-      forgotten.push({
-        teamId,
-        hostIds: [...hostIds].sort(),
-        stillStored: stateStorage.getDesktopStateStorage().getTeamState(teamId) !== null,
-      });
+  const serverInfo = createDesktopServerInfoReader();
+  const onChanged = vi.fn();
+  /** 팀을 지울 때마다 — 받은 그 팀 호스트의 id 와, 그때 팀이 아직 있었는지(지우기 직전이어야 한다). */
+  const forgotten: Array<{ teamId: string; hostIds: string[]; stillStored: boolean }> = [];
+  const sync: SyncService = new SyncService({
+    auth: auth as never,
+    vaults,
+    logs: createTestLogs(vaults),
+    serverInfo,
+    finishJoin: (teamId) => teams.finishJoin(teamId),
+    onTeamRemoved: (teamId, hostIds) => {
+      forgotten.push({ teamId, hostIds: [...hostIds].sort(), stillStored: vaults.getTeam(teamId) !== null });
+      void teams.forgetJoin(teamId);
     },
-    ...teamSyncOptions,
+    onTeamsChanged: onChanged,
+    onIdle: () => undefined,
   });
-  // 앱의 SyncService 처럼 루프에 개발자 모드를 넘긴다(시험의 Electron 흉내는 개발 빌드라 기본은 켜짐).
-  const { loop, settle, tickLoops, activeLoops } = attachTeamSyncLoop(service, auth, SERVER, TEST_LOOP_TIMING, isDeveloperModeOn);
-  const teams = new TeamService({ auth, teamSync: service });
-  /** main 이 만드는 것과 같은 카탈로그 — 개인 저장소들과 상태 파일의 팀들. */
-  const catalog = () =>
-    vaultCatalog.createVaultCatalog(
-      vaultCatalog.pickVaultRepositories(
-        {
-          hosts: new database.HostRepository(),
-          groups: new database.GroupRepository(),
-          tailnets: new database.TailnetRepository(),
-          portForwards: new database.PortForwardRepository(),
-          dnsOverrides: new database.DnsOverrideRepository(),
-          snippets: new database.SnippetRepository(),
-          savedWorkspaces: new database.SavedWorkspaceRepository(),
-          knownHosts: new database.KnownHostRepository(),
-          secretMetadata: new database.SecretMetadataRepository(),
-          awsProfiles: new database.AwsProfileRepository(),
-          syncOutbox: new database.SyncOutboxRepository(),
-        },
-        secretStore,
-      ),
-      teamVaultScope.createStoredTeamVaults(),
-    );
-  return {
-    storage: stateStorage.getDesktopStateStorage(),
-    database,
-    vaultRoot,
-    service,
-    teams,
-    server,
-    auth,
-    context,
-    vault,
-    loop,
-    tickLoops,
-    activeLoops,
-    settle,
-    onChanged,
-    forgotten,
-    secretStore,
-    pendingTeamJoinAccount,
-    catalog,
-  };
+  const teams: TeamService = new TeamService({ auth, vaults, sync, secretStore, serverInfo });
+  running = sync;
+  return { storage: getDesktopStateStorage(), vaults, sync, teams, server, serverInfo, auth, context, vault, secretStore, onChanged, forgotten };
 }
 
 /** 팀 하나(TEAM_ID)를 서버에 두고 처음 받기까지 마친 상태. */
@@ -1026,8 +864,8 @@ export async function createSyncedTeam(dataDir: string, hosts: HostRecord[] = [h
   for (const record of hosts) {
     harness.server.putRecord(TEAM_ID, "hosts", record.id, record, teamKey);
   }
-  await harness.service.refreshTeams();
+  await harness.sync.bootstrap();
   harness.server.requests.length = 0;
   harness.onChanged.mockClear();
-  return { ...harness, teamDek, teamKey };
+  return { ...harness, team: harness.vaults.getScope(TEAM_ID)!, teamDek, teamKey };
 }

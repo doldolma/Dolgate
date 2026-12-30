@@ -1,17 +1,15 @@
 import {
   agentsMayEditNotes,
   changedFields,
-  isKnownHostKind,
   listChangeSets,
-  projectSecretMetadata,
+  recordedContent,
   recordLabel,
-  stripAwsProfileKeys,
   type ChangedKind,
   type ChangedRecord,
+  type ChangeLog,
   type ChangeSet,
   type HostRecord,
-  type ManagedAwsProfilePayload,
-  type ManagedSecretPayload,
+  type JsonObject,
   type NotesRecord,
   type RecordChange,
   type SavedWorkspaceNode,
@@ -25,18 +23,16 @@ import {
   type VaultRestoreOutcome,
   type VaultRestoreOverwrite,
   type VaultRestoreSkipped,
+  type Vault,
+  type VaultScope,
+  type VaultSet,
 } from "@shared";
 import { t } from "./i18n";
-import { CHANGE_LOG_SEAL, decodeSecretFromStorage } from "./secret-store";
-import { changeDeviceId, getDesktopStateStorage, type DesktopVaultContents } from "./state-storage";
-import type { VaultCatalog, VaultScope } from "./vault-catalog";
-import { asOneRestore, currentSave, writeChange } from "./vault-history";
+import { asOneRestore } from "./vault-history";
 import { listHostReferences, type VaultReferenceKind } from "./vault-references";
-import { vaultRootOf } from "./vault-root";
-import { vaultRecord } from "./vault-write-times";
 
 /*
- * 볼트 이력을 보고 복원한다. 개인·팀 볼트가 같다. 이력은 볼트 안에 있으므로(vault-history.ts) 서버에 묻지 않는다.
+ * 볼트 이력을 보고 복원한다. 개인·팀 볼트가 같다. 이력은 볼트 안에 있으므로 서버에 묻지 않는다.
  *
  * - 복원: 고친 것은 그때 바뀐 필드만 이전 값으로 되돌리고, 지운 것은 지우기 직전의 내용으로 되살린다. 그것도 누가 언제
  *   복원했는지 이력에 남고 보통 올리기로 간다.
@@ -48,7 +44,7 @@ import { vaultRecord } from "./vault-write-times";
 /** 목록 한 번에 주는 묶음 수. */
 const SETS_PER_PAGE = 30;
 
-type Fields = Record<string, unknown>;
+type Fields = JsonObject;
 
 /** 볼트에 다시 쓸 레코드 하나 — 되돌리거나 되살린 내용 전부. */
 interface Target {
@@ -58,14 +54,12 @@ interface Target {
 }
 
 export interface VaultHistoryServiceOptions {
-  vaults: Pick<VaultCatalog, "getScope" | "assertCanEditVault">;
-  /** 복원을 마친 뒤 — 기록을 남기고, 올리고, 창에 알린다. */
+  vaults: VaultSet;
+  /** 복원을 마친 뒤 — 기록을 남기고 창에 알린다. */
   onRestored(vaultId: string, outcome: Extract<VaultRestoreOutcome, { status: "restored" }>): void;
 }
 
 export class VaultHistoryService {
-  private readonly storage = getDesktopStateStorage();
-
   constructor(private readonly options: VaultHistoryServiceOptions) {}
 
   /** 볼트에서 바뀐 것을 한 번에 저장한 묶음으로, 새것부터. */
@@ -85,14 +79,15 @@ export class VaultHistoryService {
     return history.setsOf(kind, recordId).map((set) => history.view(set, { withNotes: true }));
   }
 
-  async restore(
+  restore(
     vaultId: string,
     { set, record }: VaultChangeRef,
     options: { overwrite?: boolean } = {},
-  ): Promise<VaultRestoreOutcome> {
-    this.options.vaults.assertCanEditVault(vaultId);
+  ): VaultRestoreOutcome {
+    const { vaults } = this.options;
     const scope = this.scopeOf(vaultId);
-    const history = this.open(vaultId);
+    vaults.assertWritable([scope]);
+    const history = new OpenHistory(scope.vault);
     const change = (record ? history.setsOf(record.kind, record.id) : history.sets).find((entry) => entry.set === set);
     if (!change) {
       throw new Error(t("vaultHistory.gone"));
@@ -117,25 +112,25 @@ export class VaultHistoryService {
       return { status: "needs-confirm", overwrites };
     }
 
-    // 다른 볼트가 쓰는 id 와 이 빌드가 모르는 호스트 종류는 담지 않는다(받을 때와 같다).
-    const outside = this.storage.collectRecordIdsOutsideVault(vaultId);
+    // 다른 볼트가 쓰는 id 는 담지 않는다. 그 사이 그쪽으로 옮겨 간 것이다.
     const allowed = (targets: readonly Target[]) =>
-      targets.filter((target) => {
-        const reason = outside[target.kind].has(target.id)
-          ? "other-vault"
-          : target.kind === "hosts" && !isKnownHostKind((target.value as unknown as HostRecord).kind)
-            ? "unreadable"
-            : null;
-        if (reason) {
-          skipped.push({ ...history.describe(target.kind, target.id), reason });
+      targets.filter(({ kind, id }) => {
+        const elsewhere = vaults.listScopes().some((other) => other !== scope && other.vault.get(kind, id) !== null);
+        if (elsewhere) {
+          skipped.push({ ...history.describe(kind, id), reason: "other-vault" });
         }
-        return !reason;
+        return !elsewhere;
       });
     const restored = allowed(wanted);
     const dependencies = allowed(history.dependenciesOf(wanted));
-    if (restored.length + dependencies.length > 0) {
-      await asOneRestore(() => this.write(vaultId, scope, history, [...dependencies, ...restored]));
-    }
+    asOneRestore(() =>
+      scope.vault.batch(() => {
+        for (const { kind, id, value } of [...dependencies, ...restored]) {
+          // 이력에 적지 않는 칸(비밀 열쇠 등)은 지금 것을 그대로 둔다.
+          scope.vault.put(kind, id, { ...scope.vault.get(kind, id), ...value });
+        }
+      }),
+    );
     const describe = (targets: readonly Target[]) => targets.map(({ kind, id }) => history.describe(kind, id));
     const outcome = {
       status: "restored" as const,
@@ -149,50 +144,8 @@ export class VaultHistoryService {
     return outcome;
   }
 
-  private async write(vaultId: string, scope: VaultScope, history: OpenHistory, wanted: readonly Target[]): Promise<void> {
-    const targets = wanted.map((target) => ({
-      ...target,
-      time: this.storage.restoreTime(vaultId, target.kind, target.id),
-      gone: !history.has(target.kind, target.id),
-    }));
-    for (const target of targets) {
-      if (target.kind === "secrets") {
-        const secret = { ...target.value, updatedAt: target.time } as unknown as ManagedSecretPayload;
-        await scope.secrets.save(target.id, JSON.stringify(secret));
-        const { linkedHostCount: _count, updatedAt: _time, kind, username, domain, ...metadata } = projectSecretMetadata(secret, {
-          linkedHostCount: 0,
-          updatedAt: secret.updatedAt,
-        });
-        scope.secretMetadata.upsert({
-          ...metadata,
-          kind: kind ?? undefined,
-          username: username ?? undefined,
-          domain: domain ?? undefined,
-        });
-      } else if (target.kind === "awsProfiles") {
-        const profile = { ...target.value, updatedAt: target.time } as unknown as ManagedAwsProfilePayload;
-        const here = scope.awsProfiles.getPayloadById(target.id);
-        // 키는 이력에 없다 — 이 기기에 있으면 그대로 둔다.
-        scope.awsProfiles.upsert(
-          profile.kind === "static" && here?.kind === "static"
-            ? { ...profile, accessKeyId: here.accessKeyId, secretAccessKey: here.secretAccessKey }
-            : profile,
-        );
-      }
-    }
-    this.storage.restoreVaultRecords(vaultId, targets);
-    // 고친 것은 저장하며 이력에 남는다. 지웠던 것은 되살아나기만 해서 바뀐 필드가 없으므로 여기서 적는다.
-    const revived = targets.filter(({ gone }) => gone);
-    this.storage.updateState((state) => {
-      for (const { kind, id, time } of revived) {
-        writeChange(vaultRootOf(vaultId).data(state), changeDeviceId(state), kind, id, { ...currentSave(vaultId), time }, CHANGE_LOG_SEAL);
-      }
-    });
-  }
-
   private open(vaultId: string): OpenHistory {
-    this.scopeOf(vaultId);
-    return new OpenHistory(this.storage.readVaultContents(vaultId));
+    return new OpenHistory(this.scopeOf(vaultId).vault);
   }
 
   private scopeOf(vaultId: string): VaultScope {
@@ -224,8 +177,8 @@ class OpenHistory {
   /** 레코드마다의 변경, 새것부터. */
   private readonly changes = new Map<string, RecordChange[]>();
 
-  constructor(private readonly vault: DesktopVaultContents) {
-    const logs = vault.data.changes.map((log) => ({ ...log, changes: CHANGE_LOG_SEAL.open(log) }));
+  constructor(private readonly vault: Vault) {
+    const logs = vault.list("changes") as unknown as ChangeLog[];
     this.sets = listChangeSets(logs);
     for (const { kind, recordId, changes } of logs) {
       const key = keyOf(kind, recordId);
@@ -333,16 +286,8 @@ class OpenHistory {
   }
 
   private current(kind: ChangedKind, id: string): Fields | null {
-    const { data, secure } = this.vault;
-    if (kind !== "secrets" && kind !== "awsProfiles") {
-      return vaultRecord(data, kind, id) as Fields | null;
-    }
-    const sealed = (kind === "secrets" ? secure.managedSecretsByRef : secure.managedAwsProfilesById)[id];
-    const raw = sealed ? decodeSecretFromStorage(sealed) : null;
-    const content = raw ? (JSON.parse(raw) as Fields) : null;
-    return content && kind === "awsProfiles"
-      ? (stripAwsProfileKeys(content as unknown as ManagedAwsProfilePayload) as unknown as Fields)
-      : content;
+    const record = this.vault.get(kind, id);
+    return record && recordedContent(kind, record);
   }
 
   private deletedContent(kind: ChangedKind, id: string): Fields | null {

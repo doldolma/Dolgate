@@ -27,6 +27,7 @@ export default mergeConfig(baseConfig, {
     setupFiles: ['./vitest.main.setup.ts'],
     // src/common 은 메인·렌더러 공용 코드다. 렌더러 프로젝트 root 가 src/renderer 라
     // 여기서 함께 돌리지 않으면 어느 프로젝트에도 안 잡혀 조용히 실행되지 않는다.
-    include: ['src/main/**/*.test.ts', 'src/common/**/*.test.ts']
+    // 공용 코드(shared-core)의 테스트는 그 옆에 있고, 돌리는 곳은 여기다 — 패키지에 따로 테스트 실행기가 없다.
+    include: ['src/main/**/*.test.ts', 'src/common/**/*.test.ts', '../../packages/shared-core/src/**/*.test.ts']
   }
 });

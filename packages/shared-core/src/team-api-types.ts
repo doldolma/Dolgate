@@ -1,5 +1,5 @@
-import type { SyncRecord } from "./api";
 import { normalizeTeamRole, type TeamRole } from "./team-roles";
+import { isUuid } from "./vault-core/ids";
 
 /*
  * 팀 동기화 API 의 응답 모양(services/sync-api 의 http/teams.go). 데스크톱과 모바일이 같은 것으로 읽는다.
@@ -12,7 +12,6 @@ export interface TeamSummary {
   role: TeamRole;
   /** 내 개인 DEK 로 감싼 팀 키. 링크로 들어와 아직 올리지 않았으면 null. */
   wrappedTeamDek: string | null;
-  dataFloor: number;
   memberCount: number;
   createdAt: string;
 }
@@ -23,7 +22,6 @@ export interface RawTeamSummary {
   name: string;
   role: string;
   wrappedTeamDek?: string | null;
-  dataFloor?: number;
   memberCount?: number;
   createdAt?: string;
 }
@@ -34,8 +32,7 @@ export function parseTeamList(body: unknown): TeamSummary[] {
   if (!Array.isArray(rows)) throw new Error("Invalid team list");
   const ids = new Set<string>();
   return rows.map((row: RawTeamSummary) => {
-    if (!row || typeof row.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(row.id) ||
-        ids.has(row.id) || typeof row.name !== "string" ||
+    if (!row || !isUuid(row.id) || ids.has(row.id) || typeof row.name !== "string" ||
         !row.name.trim() || typeof row.role !== "string" || !row.role.trim() ||
         (row.wrappedTeamDek != null && typeof row.wrappedTeamDek !== "string")) {
       throw new Error("Invalid team summary");
@@ -52,14 +49,11 @@ export function toTeamSummary(raw: RawTeamSummary): TeamSummary {
     role: normalizeTeamRole(raw.role),
     // 사본을 아직 안 올린 멤버는 빈 문자열로 온다.
     wrappedTeamDek: raw.wrappedTeamDek ? raw.wrappedTeamDek : null,
-    dataFloor: typeof raw.dataFloor === "number" ? raw.dataFloor : 0,
     memberCount: typeof raw.memberCount === "number" ? raw.memberCount : 0,
     createdAt: raw.createdAt ?? "",
   };
 }
 
-/** 종류 → 레코드. 개인 /sync 와 같은 모양이다. */
-export type TeamSyncPayload = Record<string, SyncRecord[]>;
 
 /** 팀 감시(GET /teams/:id/sync/watch)가 주는 리비전 — 레코드·팀 정보(이름·역할·키)·내 개인 칸. */
 export interface TeamWatchRevisions {

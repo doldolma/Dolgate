@@ -27,7 +27,6 @@ function renderDrawer(options?: {
   host?: HostRecord | null;
   keychainEntries?: SecretMetadataRecord[];
   /** RDP 는 서버가 계정 데이터 수준을 저장할 수 있을 때만 만들 수 있다. 기본은 지원하는 서버. */
-  serverSupportsDataFloor?: boolean;
   handleRef?: { current: HostDrawerHandle | null };
 }) {
   const onClose = options?.onClose ?? vi.fn();
@@ -45,7 +44,6 @@ function renderDrawer(options?: {
         mode={options?.mode ?? 'edit'}
         host={options?.host ?? (options?.mode === 'create' ? null : editHost)}
         keychainEntries={options?.keychainEntries ?? []}
-        serverSupportsDataFloor={options?.serverSupportsDataFloor ?? true}
         groupOptions={[
           { value: null, label: 'Ungrouped' },
           { value: 'Servers', label: 'Servers' }
@@ -255,44 +253,9 @@ describe('HostDrawer close behavior', () => {
   });
 });
 
-// 서버가 계정 데이터 수준을 저장할 수 없으면 RDP 는 만들 수 없다 — 만들어도 서버가 옛 기기를
-// 막아 주지 못해, 같은 계정의 옛 기기가 그 레코드를 받아 조용히 망가진다.
-describe('HostDrawer host kinds by server capability', () => {
-  // 숨기지 않고 비활성으로 둔다. 칸이 사라지면 사용자는 그 기능이 없는 줄 알거나, 다른 기기에서는
-  // 보이는데 여기서는 안 보이는 이유를 알 수 없다.
-  it('서버가 지원하지 않으면 RDP·VNC 탭이 비활성으로 남는다', () => {
-    renderDrawer({ mode: 'create', serverSupportsDataFloor: false });
-
-    expect(screen.getByRole('button', { name: 'SSH' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Serial' })).toBeEnabled();
-
-    const rdp = screen.getByRole('button', { name: 'RDP' });
-    const vnc = screen.getByRole('button', { name: 'VNC' });
-    expect(rdp).toBeDisabled();
-    expect(vnc).toBeDisabled();
-  });
-
-  // `title` 은 비활성 컨트롤에서 뜨지 않는다 — 브라우저가 마우스 이벤트를 주지 않기 때문이다.
-  // 그래서 감싼 Tooltip 이 실제로 뜨는지를 봐야 한다(전에는 커서를 올려도 아무것도 안 나왔다).
-  it('비활성 탭에 커서를 올리면 서버 업데이트가 필요하다고 알린다', () => {
-    renderDrawer({ mode: 'create', serverSupportsDataFloor: false });
-    const rdp = screen.getByRole('button', { name: 'RDP' });
-
-    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
-
-    // 툴팁을 띄우는 것은 버튼이 아니라 그것을 감싼 요소다.
-    fireEvent.mouseEnter(rdp.parentElement as HTMLElement);
-
-    const tooltip = screen.getByRole('tooltip');
-    expect(tooltip).toHaveTextContent('업데이트');
-    expect(tooltip).toHaveTextContent('RDP');
-
-    fireEvent.mouseLeave(rdp.parentElement as HTMLElement);
-    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
-  });
-
-  it('서버가 지원하면 네 탭 모두 고를 수 있다', () => {
-    renderDrawer({ mode: 'create', serverSupportsDataFloor: true });
+describe('HostDrawer 종류', () => {
+  it('네 종류 모두 고를 수 있다', () => {
+    renderDrawer({ mode: 'create' });
 
     for (const label of ['SSH', 'Serial', 'RDP', 'VNC']) {
       expect(screen.getByRole('button', { name: label })).toBeEnabled();

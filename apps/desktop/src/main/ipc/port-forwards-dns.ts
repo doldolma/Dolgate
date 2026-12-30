@@ -5,10 +5,13 @@ import {
   isLinkedDnsOverrideRecord,
   isSshHostRecord,
   isStaticDnsOverrideRecord,
+  PERSONAL_VAULT_ID,
   type ConnectAttemptSecrets,
   type DnsOverrideDraft,
   type PortForwardDraft,
+  type PortForwardRuleRecord,
   type PortForwardRuntimeRecord,
+  type VaultScope,
 } from "@shared";
 import type { CredentialsNeededResult } from "../../shared/ipc";
 import { ipcMain } from "electron";
@@ -37,10 +40,9 @@ import {
 } from "./connect-credentials";
 import { t } from "../i18n";
 import { logMessage } from "../activity-log-message";
-import { PERSONAL_VAULT_ID, type VaultScope } from "../vault-catalog";
 
 /**
- * 포트포워딩 규칙의 저장·삭제·시작·중지. 화면(IPC)과 MCP 가 같은 함수를 쓴다 — 같은 검사·같은 감사 기록·같은 동기화.
+ * 포트포워딩 규칙의 저장·삭제·시작·중지. 화면(IPC)과 MCP 가 같은 함수를 쓴다 — 같은 검사·같은 감사 기록.
  */
 export function portForwardActions(ctx: MainIpcContext) {
   const resolveHostProfileName = (host: {
@@ -51,117 +53,61 @@ export function portForwardActions(ctx: MainIpcContext) {
       host.awsProfileId,
       host.awsProfileName,
     );
-  const create = async (draft: PortForwardDraft) => {
-    const host = ctx.vaults.getHost(draft.hostId);
-    if (draft.transport === "aws-ssm") {
+  /** 그 방식으로 열 수 있는 호스트인가. */
+  const assertHostFor = ({ transport, hostId }: PortForwardDraft) => {
+    const host = ctx.vaults.getHost(hostId);
+    if (transport === "aws-ssm") {
       ctx.assertAwsEc2Host(host);
-    } else if (draft.transport === "ecs-task") {
+    } else if (transport === "ecs-task") {
       ctx.assertAwsEcsHost(host);
-    } else if (draft.transport === "container") {
+    } else if (transport === "container") {
       ctx.assertSftpCompatibleHost(host);
     } else {
       ctx.assertSshHost(host);
     }
+  };
+  const logFields = (rule: PortForwardRuleRecord) => ({
+    ruleId: rule.id,
+    label: rule.label,
+    hostId: rule.hostId,
+    transport: rule.transport,
+    mode: rule.transport === "ssh" ? rule.mode : rule.transport === "aws-ssm" ? rule.targetKind : rule.transport,
+  });
+  const create = async (draft: PortForwardDraft) => {
+    assertHostFor(draft);
     // 규칙은 호스트와 같은 볼트에 둔다.
     const record = ctx.vaults.scopeOfHost(draft.hostId).portForwards.create(draft);
-    ctx.activityLogs.append("info", "audit", logMessage("pfIpc.ruleCreated"), {
-      ruleId: record.id,
-      label: record.label,
-      hostId: record.hostId,
-      transport: record.transport,
-      mode:
-        record.transport === "ssh"
-          ? record.mode
-          : record.transport === "aws-ssm"
-            ? record.targetKind
-            : record.transport === "ecs-task"
-              ? "ecs-task"
-              : "container",
-    });
-    ctx.queueSync();
+    ctx.activityLogs.append("info", "audit", logMessage("pfIpc.ruleCreated"), logFields(record));
     return record;
   };
-  const update = async (id: string, draft: PortForwardDraft) => {
-    const host = ctx.vaults.getHost(draft.hostId);
-    if (draft.transport === "aws-ssm") {
-      ctx.assertAwsEc2Host(host);
-    } else if (draft.transport === "ecs-task") {
-      ctx.assertAwsEcsHost(host);
-    } else if (draft.transport === "container") {
-      ctx.assertSftpCompatibleHost(host);
-    } else {
-      ctx.assertSshHost(host);
-    }
-    const scope = ctx.vaults.scopeOfPortForward(id);
+  const update = async (id: string, draft: PortForwardDraft, opened?: PortForwardDraft) => {
+    assertHostFor(draft);
+    const scope = ctx.vaults.scopeOf("portForwards", id);
     if (ctx.vaults.scopeOfHost(draft.hostId).id !== scope.id) {
       throw new Error(t("pfIpc.hostInOtherVault"));
     }
-    const record = scope.portForwards.update(id, draft);
-    ctx.activityLogs.append("info", "audit", logMessage("pfIpc.ruleUpdated"), {
-      ruleId: record.id,
-      label: record.label,
-      hostId: record.hostId,
-      transport: record.transport,
-      mode:
-        record.transport === "ssh"
-          ? record.mode
-          : record.transport === "aws-ssm"
-            ? record.targetKind
-            : record.transport === "ecs-task"
-              ? "ecs-task"
-              : "container",
-    });
-    ctx.queueSync();
+    const record = scope.portForwards.update(id, draft, opened);
+    ctx.activityLogs.append("info", "audit", logMessage("pfIpc.ruleUpdated"), logFields(record));
     return record;
   };
   const remove = async (id: string) => {
-    // 규칙과 거기 딸린 Linked DNS 는 같은 볼트에 있다 — 그 볼트에서 지우고 그 볼트의 삭제 기록에 올린다.
-    const scope = ctx.vaults.scopeOfPortForward(id);
-    // 고칠 수 없는 팀 볼트면 아무것도 하기 전에 거절한다 — 그대로 가면 포워딩을 멈추고 삭제 기록을 올린 뒤에야
-    // 저장에서 거절당한다(규칙은 남는데 포워딩은 꺼지고, 남이 고칠 삭제가 동기화로 나간다).
-    ctx.vaults.assertCanEditVault(scope.id);
+    const scope = ctx.vaults.scopeOf("portForwards", id);
+    // 고칠 수 없는 팀 볼트면 포워딩을 멈추기 전에 거절한다 — 규칙은 남는데 포워딩만 꺼지지 않게.
+    ctx.vaults.assertWritable([scope]);
     const current = scope.portForwards.getById(id);
-    if (current) {
-      await ctx.stopPortForwardWithDnsOverrideCleanup(id).catch(() => undefined);
+    if (!current) {
+      return;
     }
-    const linkedOverrides = scope.dnsOverrides
-      .list()
-      .filter(
-        (override) =>
-          isLinkedDnsOverrideRecord(override) &&
-          override.portForwardRuleId === id,
-      );
-    for (const override of linkedOverrides) {
-      scope.dnsOverrides.remove(override.id);
-      scope.syncOutbox.upsertDeletion("dnsOverrides", override.id);
-    }
-    scope.syncOutbox.upsertDeletion("portForwards", id);
+    await ctx.stopPortForwardWithDnsOverrideCleanup(id).catch(() => undefined);
     scope.portForwards.remove(id);
-    if (current) {
-      ctx.activityLogs.append("warn", "audit", logMessage("pfIpc.ruleDeleted"), {
-        vaultId: scope.id,
-        ruleId: current.id,
-        label: current.label,
-        hostId: current.hostId,
-        transport: current.transport,
-        mode:
-          current.transport === "ssh"
-            ? current.mode
-            : current.transport === "aws-ssm"
-              ? current.targetKind
-              : current.transport === "ecs-task"
-                ? "ecs-task"
-                : "container",
-      });
-    }
-    ctx.queueSync();
+    ctx.activityLogs.append("warn", "audit", logMessage("pfIpc.ruleDeleted"), { vaultId: scope.id, ...logFields(current) });
   };
   const start = async (
     ruleId: string,
     attempt?: ConnectAttemptSecrets,
   ): Promise<PortForwardRuntimeRecord | CredentialsNeededResult> => {
     // 팀 볼트의 규칙도 켠다 — 규칙 id 는 볼트를 넘어 겹치지 않는다.
-    const rule = ctx.vaults.getPortForward(ruleId);
+    const rule = ctx.vaults.scopeOf("portForwards", ruleId).portForwards.getById(ruleId);
     if (!rule) {
       throw new Error("Port forward rule not found");
     }
@@ -562,7 +508,6 @@ export function registerPortForwardAndDnsIpcHandlers(
 ): void {
   const actions = portForwardActions(ctx);
   // 볼트는 레코드가 정한다 — 규칙은 호스트의 볼트, Linked DNS 는 규칙의 볼트, Static DNS 는 화면이 고른 볼트.
-  // 팀이 없으면 모두 개인 저장소다(지금과 같은 호출).
   const requireScope = (vaultId: string): VaultScope => {
     const scope = ctx.vaults.getScope(vaultId);
     if (!scope) {
@@ -572,19 +517,29 @@ export function registerPortForwardAndDnsIpcHandlers(
   };
   /** 그 규칙이 이 볼트에 없고 다른 볼트에 있으면 던진다 — 팀 DNS 가 개인 규칙을(또는 그 반대를) 가리키지 않게. */
   const assertRuleInScope = (scope: VaultScope, ruleId: string) => {
-    if (!scope.portForwards.getById(ruleId) && ctx.vaults.getPortForward(ruleId)) {
+    if (!scope.portForwards.getById(ruleId) && ctx.vaults.scopeOf("portForwards", ruleId).portForwards.getById(ruleId)) {
       throw new Error(t("pfIpc.ruleInOtherVault"));
     }
   };
   const scopeForNewDnsOverride = (draft: DnsOverrideDraft, vaultId?: string): VaultScope => {
     if (isLinkedDnsOverrideDraft(draft)) {
-      const scope = ctx.vaults.scopeOfPortForward(draft.portForwardRuleId);
+      const scope = ctx.vaults.scopeOf("portForwards", draft.portForwardRuleId);
       if (vaultId !== undefined && vaultId !== scope.id) {
         throw new Error(t("pfIpc.ruleInOtherVault"));
       }
       return scope;
     }
     return requireScope(vaultId ?? PERSONAL_VAULT_ID);
+  };
+
+  /** 고친 것을 hosts 파일에 적는다. 적지 못하면 고치기 전(before)으로 되돌린다. */
+  const applyToHostsFile = async ({ vault }: VaultScope, id: string, before: object | null) => {
+    try {
+      await ctx.rewriteActiveDnsOverrides();
+    } catch (error) {
+      vault.put("dnsOverrides", id, before);
+      throw error;
+    }
   };
 
   const buildUserFacingDnsOverrideErrorMessage = (
@@ -613,17 +568,11 @@ export function registerPortForwardAndDnsIpcHandlers(
   );
 
   handleSave(
-    ctx,
     ipcChannels.dnsOverrides.create,
     async (_event, draft: DnsOverrideDraft, vaultId?: string) => {
       const scope = scopeForNewDnsOverride(draft, vaultId);
-      const record = scope.dnsOverrides.create(draft, scope.portForwards);
-      try {
-        await ctx.rewriteActiveDnsOverrides();
-      } catch (error) {
-        scope.dnsOverrides.remove(record.id);
-        throw error;
-      }
+      const record = scope.dnsOverrides.create(draft);
+      await applyToHostsFile(scope, record.id, null);
       ctx.activityLogs.append("info", "audit", logMessage("pfIpc.dnsCreated"), {
         dnsOverrideId: record.id,
         type: record.type,
@@ -632,7 +581,6 @@ export function registerPortForwardAndDnsIpcHandlers(
           ? { portForwardRuleId: record.portForwardRuleId }
           : { address: record.address }),
       });
-      ctx.queueSync();
       const resolved = ctx
         .listResolvedDnsOverrides()
         .find((entry) => entry.id === record.id);
@@ -644,21 +592,15 @@ export function registerPortForwardAndDnsIpcHandlers(
   );
 
   handleSave(
-    ctx,
     ipcChannels.dnsOverrides.update,
-    async (_event, id: string, draft: DnsOverrideDraft) => {
-      const scope = ctx.vaults.scopeOfDnsOverride(id);
+    async (_event, id: string, draft: DnsOverrideDraft, opened?: DnsOverrideDraft) => {
+      const scope = ctx.vaults.scopeOf("dnsOverrides", id);
       if (isLinkedDnsOverrideDraft(draft)) {
         assertRuleInScope(scope, draft.portForwardRuleId);
       }
-      const previous = scope.dnsOverrides.list();
-      const record = scope.dnsOverrides.update(id, draft, scope.portForwards);
-      try {
-        await ctx.rewriteActiveDnsOverrides();
-      } catch (error) {
-        scope.dnsOverrides.replaceAll(previous);
-        throw error;
-      }
+      const before = scope.vault.get("dnsOverrides", id);
+      const record = scope.dnsOverrides.update(id, draft, opened);
+      await applyToHostsFile(scope, id, before);
       ctx.activityLogs.append("info", "audit", logMessage("pfIpc.dnsUpdated"), {
         dnsOverrideId: record.id,
         type: record.type,
@@ -667,7 +609,6 @@ export function registerPortForwardAndDnsIpcHandlers(
           ? { portForwardRuleId: record.portForwardRuleId }
           : { address: record.address }),
       });
-      ctx.queueSync();
       const resolved = ctx
         .listResolvedDnsOverrides()
         .find((entry) => entry.id === record.id);
@@ -681,7 +622,7 @@ export function registerPortForwardAndDnsIpcHandlers(
   ipcMain.handle(
     ipcChannels.dnsOverrides.setStaticActive,
     async (_event, id: string, active: boolean) => {
-      const record = ctx.vaults.getDnsOverride(id);
+      const record = ctx.vaults.scopeOf("dnsOverrides", id).dnsOverrides.getById(id);
       if (!record || !isStaticDnsOverrideRecord(record)) {
         throw new Error("Static DNS override not found");
       }
@@ -743,20 +684,13 @@ export function registerPortForwardAndDnsIpcHandlers(
   );
 
   handleSave(
-    ctx,
     ipcChannels.dnsOverrides.remove,
     async (_event, id: string) => {
-      const scope = ctx.vaults.scopeOfDnsOverride(id);
-      const previous = scope.dnsOverrides.list();
+      const scope = ctx.vaults.scopeOf("dnsOverrides", id);
       const current = scope.dnsOverrides.getById(id);
+      const before = scope.vault.get("dnsOverrides", id);
       scope.dnsOverrides.remove(id);
-      try {
-        await ctx.rewriteActiveDnsOverrides();
-      } catch (error) {
-        scope.dnsOverrides.replaceAll(previous);
-        throw error;
-      }
-      scope.syncOutbox.upsertDeletion("dnsOverrides", id);
+      await applyToHostsFile(scope, id, before);
       if (current) {
         ctx.hostsOverrideManager.removeStaticOverrideState(current.id);
         ctx.activityLogs.append("warn", "audit", logMessage("pfIpc.dnsDeleted"), {
@@ -769,24 +703,20 @@ export function registerPortForwardAndDnsIpcHandlers(
             : { address: current.address }),
         });
       }
-      ctx.queueSync();
     },
   );
 
   handleSave(
-    ctx,
     ipcChannels.portForwards.create,
     (_event, draft: PortForwardDraft) => actions.create(draft),
   );
 
   handleSave(
-    ctx,
     ipcChannels.portForwards.update,
-    (_event, id: string, draft: PortForwardDraft) => actions.update(id, draft),
+    (_event, id: string, draft: PortForwardDraft, opened?: PortForwardDraft) => actions.update(id, draft, opened),
   );
 
   handleSave(
-    ctx,
     ipcChannels.portForwards.remove,
     (_event, id: string) => actions.remove(id),
   );

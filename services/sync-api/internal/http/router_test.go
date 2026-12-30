@@ -1242,6 +1242,76 @@ func postJSONFrom(router *gin.Engine, path string, body string, forwardedFor str
 	return recorder
 }
 
+// 토큰이 든 응답을 기기의 웹 캐시가 저장하면 로그아웃한 뒤에도 남는다.
+func TestAuthResponsesForbidCaching(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router, observedStore, authService := createObservedTestRouterWithConfig(t, httpserver.RouterConfig{
+		LocalAuthEnabled:   true,
+		LocalSignupEnabled: true,
+	})
+	post := func(path string, body string, wantStatus int) []byte {
+		t.Helper()
+		recorder := postJSONFrom(router, path, body, "")
+		if recorder.Code != wantStatus {
+			t.Fatalf("POST %s = %d, want %d: %s", path, recorder.Code, wantStatus, recorder.Body.String())
+		}
+		if cacheControl := recorder.Header().Get("Cache-Control"); cacheControl != "no-store" {
+			t.Errorf("POST %s Cache-Control = %q, want no-store", path, cacheControl)
+		}
+		return recorder.Body.Bytes()
+	}
+
+	var session struct {
+		Tokens struct {
+			RefreshToken string `json:"refreshToken"`
+		} `json:"tokens"`
+	}
+	credentials := `{"email":"cache@example.com","password":"supersecure"}`
+	if err := json.Unmarshal(post("/auth/signup", credentials, http.StatusCreated), &session); err != nil {
+		t.Fatalf("decode signup response: %v", err)
+	}
+	post("/auth/login", credentials, http.StatusOK)
+
+	user, err := observedStore.GetUserByEmail(context.Background(), "cache@example.com")
+	if err != nil {
+		t.Fatalf("GetUserByEmail() error = %v", err)
+	}
+	exchangeCode, err := authService.IssueExchangeCode(context.Background(), user)
+	if err != nil {
+		t.Fatalf("IssueExchangeCode() error = %v", err)
+	}
+	post("/auth/exchange", `{"code":"`+exchangeCode+`"}`, http.StatusOK)
+	post("/auth/refresh", `{"refreshToken":"`+session.Tokens.RefreshToken+`"}`, http.StatusOK)
+}
+
+// 이미 나간 폰 앱은 AWS 임시 키를 서버에서 받는다. 그 응답도 기기에 남으면 안 된다.
+func TestAwsSsoKeyResponsesForbidCaching(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := createTestRouter(t)
+	accessToken := signupAccessToken(t, router, "aws-sso-cache@example.com")
+
+	responses := map[string]*httptest.ResponseRecorder{
+		"start": postAwsSsoMobileStart(t, router, accessToken),
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		request := httptest.NewRequest(method, "/api/aws-sso/mobile/handoff/login-1", strings.NewReader("{}"))
+		request.Header.Set("Authorization", "Bearer "+accessToken)
+		request.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		responses[method+" handoff"] = recorder
+	}
+
+	for name, recorder := range responses {
+		if recorder.Code == http.StatusNotFound || recorder.Code == http.StatusUnauthorized {
+			t.Fatalf("%s did not reach the AWS SSO handler: %d", name, recorder.Code)
+		}
+		if cacheControl := recorder.Header().Get("Cache-Control"); cacheControl != "no-store" {
+			t.Errorf("%s Cache-Control = %q, want no-store", name, cacheControl)
+		}
+	}
+}
+
 func TestWrongPasswordsLockOnlyThatAccount(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := createTestRouterWithConfig(t, httpserver.RouterConfig{

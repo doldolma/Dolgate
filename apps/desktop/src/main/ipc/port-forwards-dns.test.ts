@@ -3,7 +3,8 @@ import { ipcChannels } from '../../common/ipc-channels';
 import { HostsOverrideError } from '../hosts-override-manager';
 import { CredentialsNeededError } from './connect-credentials';
 import { registerPortForwardAndDnsIpcHandlers } from './port-forwards-dns';
-import { withVaults } from '../vault-catalog.test-support';
+import type { VaultScope } from '@shared';
+import { addTeam, seed, sshHost, vaultsWith } from '../vaults.test-support';
 
 const electronSpies = vi.hoisted(() => ({
   ipcMainHandle: vi.fn(),
@@ -38,7 +39,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
     const setStaticOverrideActive = vi.fn();
     const appendActivityLog = vi.fn();
 
-    registerPortForwardAndDnsIpcHandlers(withVaults({
+    registerPortForwardAndDnsIpcHandlers({
       listPortForwardSnapshot: vi.fn(() => ({ rules: [], runtimes: [] })),
       listResolvedDnsOverrides: vi.fn(() => []),
       rewriteActiveDnsOverrides: vi.fn(async () => {
@@ -48,9 +49,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
           'helper rpc failed',
         );
       }),
-      dnsOverrides: {
-        getById: vi.fn(() => record),
-      },
+      vaults: vaultsWith({ dnsOverrides: [record] }),
       hostsOverrideManager: {
         getActiveStaticOverrideIds: vi.fn(() => new Set<string>()),
         setStaticOverrideActive,
@@ -58,9 +57,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
       activityLogs: {
         append: appendActivityLog,
       },
-      queueSync: vi.fn(),
-      pullFirst: vi.fn(async () => undefined),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.dnsOverrides.setStaticActive);
     expect(handler).toBeTypeOf('function');
@@ -104,7 +101,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
       updatedAt: '2025-01-01T00:00:00.000Z',
     } as const;
 
-    registerPortForwardAndDnsIpcHandlers(withVaults({
+    registerPortForwardAndDnsIpcHandlers({
       listPortForwardSnapshot: vi.fn(() => ({ rules: [], runtimes: [] })),
       listResolvedDnsOverrides: vi.fn(() => []),
       rewriteActiveDnsOverrides: vi.fn(async () => {
@@ -114,9 +111,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
           'connect: permission denied',
         );
       }),
-      dnsOverrides: {
-        getById: vi.fn(() => record),
-      },
+      vaults: vaultsWith({ dnsOverrides: [record] }),
       hostsOverrideManager: {
         getActiveStaticOverrideIds: vi.fn(() => new Set<string>()),
         setStaticOverrideActive: vi.fn(),
@@ -124,9 +119,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
       activityLogs: {
         append: vi.fn(),
       },
-      queueSync: vi.fn(),
-      pullFirst: vi.fn(async () => undefined),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.dnsOverrides.setStaticActive);
     expect(handler).toBeTypeOf('function');
@@ -160,6 +153,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
     };
     const rule = {
       id: 'rule-1',
+      label: 'app',
       hostId: 'aws-1',
       transport: 'aws-ssm',
       targetKind: 'instance-port',
@@ -172,9 +166,8 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
       .mockResolvedValue({ ruleId: 'rule-1', status: 'running' });
     const startSsmPortForward = vi.fn();
 
-    registerPortForwardAndDnsIpcHandlers(withVaults({
-      portForwards: { getById: vi.fn(() => rule) },
-      hosts: { getById: vi.fn(() => awsHost) },
+    registerPortForwardAndDnsIpcHandlers({
+      vaults: vaultsWith({ hosts: [awsHost], portForwards: [rule] }),
       assertAwsEc2Host: vi.fn(),
       awsService: {
         requireManagedProfileName: vi.fn((_id, name) => name),
@@ -205,7 +198,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
         startSsmPortForward,
       },
       rewriteActiveDnsOverrides: vi.fn().mockResolvedValue(undefined),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.portForwards.start);
     expect(handler).toBeTypeOf('function');
@@ -236,7 +229,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
   describe('asks for a missing password like the SSH terminal', () => {
     const bastion = { id: 'bastion', kind: 'ssh', label: 'Bastion', hostname: '127.0.0.1', port: 22251, username: 'tester', authType: 'password' };
     const target = { id: 'target', kind: 'ssh', label: 'Target', hostname: 'tpol-target', port: 22, username: 'tester', authType: 'password', jumpHostIds: ['bastion'] };
-    const rule = { id: 'rule-1', hostId: 'target', transport: 'ssh', mode: 'local', bindAddress: '127.0.0.1', bindPort: 18411, targetHost: '127.0.0.1', targetPort: 22 };
+    const rule = { id: 'rule-1', label: 'app', hostId: 'target', transport: 'ssh', mode: 'local', bindAddress: '127.0.0.1', bindPort: 18411, targetHost: '127.0.0.1', targetPort: 22 };
 
     /** stored 에 든 호스트는 저장된 비밀번호가 있다. 이번에 넣은 값이 있으면 그것이 먼저다. */
     function setup(
@@ -252,13 +245,10 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
         handlers.set(channel, handler);
       });
       const stored = options.stored ?? {};
-      const hosts = [bastion, target];
       const startPortForward = options.startPortForward ?? vi.fn().mockResolvedValue({ ruleId: 'rule-1', status: 'running' });
       const persistHostSpecificSecret = vi.fn(async () => 'ref');
-      const theRule = options.rule ?? rule;
-      registerPortForwardAndDnsIpcHandlers(withVaults({
-        portForwards: { getById: vi.fn(() => theRule), list: vi.fn(() => [theRule]) },
-        hosts: { getById: vi.fn((id: string) => hosts.find((host) => host.id === id) ?? null), list: vi.fn(() => hosts) },
+      registerPortForwardAndDnsIpcHandlers({
+        vaults: vaultsWith({ hosts: [bastion, target], portForwards: [options.rule ?? rule] }),
         assertSshHost: vi.fn(),
         assertSftpCompatibleHost: vi.fn(),
         startContainerTunnelRuntime: options.startContainerTunnelRuntime ?? vi.fn(),
@@ -279,7 +269,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
         persistHostSpecificSecret,
         coreManager: { startPortForward, setPortForwardRuntime: vi.fn(), listPortForwardRuntimes: vi.fn(() => []) },
         rewriteActiveDnsOverrides: vi.fn().mockResolvedValue(undefined),
-      }) as any);
+      } as any);
       const start = handlers.get(ipcChannels.portForwards.start);
       if (!start) {
         throw new Error('expected port forward start handler to be registered');
@@ -330,7 +320,7 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
 
     // 컨테이너 포워딩은 그 호스트의 컨테이너 연결을 지난다 — 묻는 것도, 넣은 값을 넘기는 것도 같다.
     it('asks before a container port forward and turns its rejection into a question', async () => {
-      const containerRule = { id: 'rule-c', hostId: 'target', transport: 'container', containerId: 'c1', networkName: 'bridge', targetPort: 80, bindPort: 18080 };
+      const containerRule = { id: 'rule-c', label: 'web', hostId: 'target', transport: 'container', containerId: 'c1', containerName: 'web', networkName: 'bridge', targetPort: 80, bindAddress: '127.0.0.1', bindPort: 18080 };
       const startContainerTunnelRuntime = vi.fn();
       const { start } = setup({ rule: containerRule, stored: { target: 'app-pw' }, startContainerTunnelRuntime });
       await expect(start({}, 'rule-c')).resolves.toEqual({ credentialsNeeded: { hostId: 'bastion', reason: 'missing' } });
@@ -344,194 +334,143 @@ describe('registerPortForwardAndDnsIpcHandlers', () => {
     });
   });
 
-  // 4-6: 볼트는 레코드가 정한다 — 규칙은 호스트의 볼트, Linked DNS 는 규칙의 볼트, Static DNS 는 화면이 고른 볼트.
+  // 볼트는 레코드가 정한다 — 규칙은 호스트의 볼트, Linked DNS 는 규칙의 볼트, Static DNS 는 화면이 고른 볼트.
   describe('writes go to the vault the record belongs to', () => {
-    const at = '2025-01-01T00:00:00.000Z';
-    // 메모리에 두는 저장소 가짜 — 핸들러가 부르는 것만.
-    function memoryVault(seed: { hosts?: string[]; rules?: Array<Record<string, unknown>>; dns?: Array<Record<string, unknown>> }) {
-      const rules = [...(seed.rules ?? [])];
-      let dns = [...(seed.dns ?? [])];
-      const hosts = (seed.hosts ?? []).map((id) => ({ id, kind: 'ssh', label: id, hostname: `${id}.test`, port: 22, username: 'u' }));
-      return {
-        hosts: { getById: vi.fn((id: string) => hosts.find((host) => host.id === id) ?? null), list: vi.fn(() => hosts) },
-        portForwards: {
-          list: vi.fn(() => rules),
-          getById: vi.fn((id: string) => rules.find((rule) => rule.id === id) ?? null),
-          create: vi.fn((draft: Record<string, unknown>) => {
-            const record = { ...draft, id: `new-rule-${rules.length}`, createdAt: at, updatedAt: at };
-            rules.push(record);
-            return record;
-          }),
-          update: vi.fn((id: string, draft: Record<string, unknown>) => ({ ...draft, id, createdAt: at, updatedAt: at })),
-          remove: vi.fn(),
-        },
-        dnsOverrides: {
-          list: vi.fn(() => dns),
-          getById: vi.fn((id: string) => dns.find((record) => record.id === id) ?? null),
-          create: vi.fn((draft: Record<string, unknown>) => {
-            const record = { ...draft, id: `new-dns-${dns.length}`, createdAt: at, updatedAt: at };
-            dns.push(record);
-            return record;
-          }),
-          update: vi.fn((id: string, draft: Record<string, unknown>) => ({ ...draft, id, createdAt: at, updatedAt: at })),
-          remove: vi.fn((id: string) => {
-            dns = dns.filter((record) => record.id !== id);
-          }),
-          replaceAll: vi.fn(),
-        },
-        syncOutbox: { upsertDeletion: vi.fn() },
-      };
-    }
-    const teamPrefs = {
-      read: () => ({ hosts: new Map(), workspaces: new Map(), terminalThemeByHostId: {} }),
-      readHostCredentials: () => null,
-    };
-    const sshRule = (id: string, hostId: string) => ({
-      id, hostId, transport: 'ssh', label: id, mode: 'local', bindAddress: '127.0.0.1', bindPort: 9000, targetHost: 'localhost', targetPort: 80, createdAt: at, updatedAt: at,
+    const draftFor = (hostId: string, more: object = {}) => ({
+      label: 'app', hostId, transport: 'ssh', mode: 'local', bindAddress: '127.0.0.1', bindPort: 9100, targetHost: 'localhost', targetPort: 3000, ...more,
     });
+    const sshRule = (id: string, hostId: string) => ({ id, ...draftFor(hostId, { label: id }) });
 
     function setup() {
       const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
       electronSpies.ipcMainHandle.mockImplementation((channel, handler) => {
         handlers.set(channel, handler);
       });
-      const personal = memoryVault({
-        hosts: ['p-host'],
-        rules: [sshRule('p-rule', 'p-host')],
-        dns: [{ id: 'p-static', type: 'static', hostname: 'grafana.lab.test', address: '10.0.0.20', createdAt: at, updatedAt: at }],
+      const vaults = vaultsWith({
+        hosts: [sshHost('p-host')],
+        portForwards: [sshRule('p-rule', 'p-host')],
+        dnsOverrides: [{ id: 'p-static', type: 'static', hostname: 'grafana.lab.test', address: '10.0.0.20' }],
       });
-      const team = {
-        ...memoryVault({
-          hosts: ['t-host', 't-host-2'],
-          rules: [sshRule('t-rule', 't-host')],
-          dns: [
-            { id: 't-linked', type: 'linked', hostname: 'acme.internal', portForwardRuleId: 't-rule', createdAt: at, updatedAt: at },
-            { id: 't-static', type: 'static', hostname: 'grafana.lab.test', address: '10.20.0.50', createdAt: at, updatedAt: at },
-          ],
-        }),
-        memberPrefs: teamPrefs,
-      };
-      const ctx = withVaults(
-        {
-          ...personal,
-          assertSshHost: vi.fn(),
-          stopPortForwardWithDnsOverrideCleanup: vi.fn().mockResolvedValue(undefined),
-          rewriteActiveDnsOverrides: vi.fn().mockResolvedValue(undefined),
-          // 만든 것을 돌려줄 때 찾는 목록 — 두 볼트의 것을 그대로.
-          listResolvedDnsOverrides: vi.fn(() =>
-            [...personal.dnsOverrides.list(), ...team.dnsOverrides.list()].map((record) => ({ ...record, status: 'inactive' })),
-          ),
-          hostsOverrideManager: {
-            getActiveStaticOverrideIds: vi.fn(() => new Set<string>()),
-            setStaticOverrideActive: vi.fn(),
-            removeStaticOverrideState: vi.fn(),
-          },
-          activityLogs: { append: vi.fn() },
-          queueSync: vi.fn(),
-          pullFirst: vi.fn(async () => undefined),
+      const team = addTeam(vaults, 'team-1');
+      seed(team, {
+        hosts: [sshHost('t-host'), sshHost('t-host-2')],
+        portForwards: [sshRule('t-rule', 't-host')],
+        dnsOverrides: [
+          { id: 't-linked', type: 'linked', hostname: 'acme.internal', portForwardRuleId: 't-rule' },
+          { id: 't-static', type: 'static', hostname: 'grafana.lab.test', address: '10.20.0.50' },
+        ],
+      });
+      const ctx = {
+        vaults,
+        assertSshHost: vi.fn(),
+        stopPortForwardWithDnsOverrideCleanup: vi.fn().mockResolvedValue(undefined),
+        rewriteActiveDnsOverrides: vi.fn().mockResolvedValue(undefined),
+        listResolvedDnsOverrides: vi.fn(() =>
+          vaults.listAll(({ dnsOverrides }) => dnsOverrides.list()).map((record) => ({ ...record, status: 'inactive' })),
+        ),
+        hostsOverrideManager: {
+          getActiveStaticOverrideIds: vi.fn(() => new Set<string>()),
+          setStaticOverrideActive: vi.fn(),
+          removeStaticOverrideState: vi.fn(),
         },
-        { 'team-1': team },
-      );
+        activityLogs: { append: vi.fn() },
+      };
       registerPortForwardAndDnsIpcHandlers(ctx as any);
       const call = (channel: string, ...args: unknown[]) => handlers.get(channel)!({}, ...args);
-      return { personal, team, ctx, call };
+      return { vaults, personal: vaults.personal, team, ctx, call };
     }
+    const idsOf = (list: Array<{ id: string }>) => list.map(({ id }) => id).sort();
+    const names = ({ dnsOverrides }: VaultScope) => dnsOverrides.list().map(({ hostname }) => hostname);
 
     it('creates a rule in the vault of its host', async () => {
       const { personal, team, call } = setup();
-      const draft = { label: 'app', hostId: 't-host', transport: 'ssh', mode: 'local', bindAddress: '127.0.0.1', bindPort: 9100, targetHost: 'localhost', targetPort: 3000 };
-
-      await call(ipcChannels.portForwards.create, draft);
-      expect(team.portForwards.create).toHaveBeenCalledWith(draft);
-      expect(personal.portForwards.create).not.toHaveBeenCalled();
-
-      await call(ipcChannels.portForwards.create, { ...draft, hostId: 'p-host' });
-      expect(personal.portForwards.create).toHaveBeenCalledWith({ ...draft, hostId: 'p-host' });
+      await call(ipcChannels.portForwards.create, draftFor('t-host'));
+      expect([personal.portForwards.list().length, team.portForwards.list().length]).toEqual([1, 2]);
+      await call(ipcChannels.portForwards.create, draftFor('p-host'));
+      expect([personal.portForwards.list().length, team.portForwards.list().length]).toEqual([2, 2]);
     });
 
     it('refuses to move a rule onto a host in another vault', async () => {
-      const { personal, team, call } = setup();
-      const draft = { label: 't', transport: 'ssh', mode: 'local', bindAddress: '127.0.0.1', bindPort: 9000, targetHost: 'localhost', targetPort: 80 };
-
-      await expect(call(ipcChannels.portForwards.update, 't-rule', { ...draft, hostId: 'p-host' })).rejects.toThrow(
+      const { team, call } = setup();
+      await expect(call(ipcChannels.portForwards.update, 't-rule', draftFor('p-host'))).rejects.toThrow(
         '이 규칙을 다른 볼트의 호스트로 바꿀 수 없습니다',
       );
-      expect(team.portForwards.update).not.toHaveBeenCalled();
-      expect(personal.portForwards.update).not.toHaveBeenCalled();
-
-      await call(ipcChannels.portForwards.update, 't-rule', { ...draft, hostId: 't-host-2' });
-      expect(team.portForwards.update).toHaveBeenCalledWith('t-rule', { ...draft, hostId: 't-host-2' });
+      expect(team.portForwards.getById('t-rule')).toMatchObject({ hostId: 't-host' });
+      await call(ipcChannels.portForwards.update, 't-rule', draftFor('t-host-2'));
+      expect(team.portForwards.getById('t-rule')).toMatchObject({ hostId: 't-host-2' });
     });
 
-    it("removes a team rule and its linked DNS override from the team vault", async () => {
-      const { personal, team, call } = setup();
+    it('keeps what another device changed while the editor was open', async () => {
+      const { team, call } = setup();
+      const opened = draftFor('t-host', { label: 't-rule' });
+      team.portForwards.update('t-rule', { ...opened, bindPort: 9999 } as never);
+      await call(ipcChannels.portForwards.update, 't-rule', { ...opened, label: 'new name' }, opened);
+      expect(team.portForwards.getById('t-rule')).toMatchObject({ label: 'new name', bindPort: 9999 });
+    });
 
+    it('removes a team rule and its linked DNS override from the team vault', async () => {
+      const { personal, team, ctx, call } = setup();
       await call(ipcChannels.portForwards.remove, 't-rule');
-
-      expect(team.dnsOverrides.remove).toHaveBeenCalledWith('t-linked');
-      expect(team.syncOutbox.upsertDeletion).toHaveBeenCalledWith('dnsOverrides', 't-linked');
-      expect(team.syncOutbox.upsertDeletion).toHaveBeenCalledWith('portForwards', 't-rule');
-      expect(team.portForwards.remove).toHaveBeenCalledWith('t-rule');
-      expect(personal.portForwards.remove).not.toHaveBeenCalled();
-      expect(personal.syncOutbox.upsertDeletion).not.toHaveBeenCalled();
+      expect(ctx.stopPortForwardWithDnsOverrideCleanup).toHaveBeenCalledWith('t-rule');
+      expect(team.portForwards.list()).toEqual([]);
+      expect(idsOf(team.dnsOverrides.list())).toEqual(['t-static']);
+      expect(idsOf(personal.portForwards.list())).toEqual(['p-rule']);
     });
 
-    // 보기 권한뿐인 팀 볼트의 규칙은 지우기 전에 거절한다. 예전에는 포워딩을 끄고 삭제 기록을 올린 뒤에야 저장에서 거절당해,
-    // 규칙은 남는데 포워딩은 꺼지고 남의 볼트를 지우는 기록이 동기화로 나갈 수 있었다.
-    it("refuses to remove a rule from a team vault the user cannot edit, before touching anything", async () => {
-      const { team, ctx, call } = setup();
-      vi.spyOn(ctx.vaults, 'canEditVault').mockImplementation((vaultId: string) => vaultId !== 'team-1');
-
-      await expect(call(ipcChannels.portForwards.remove, 't-rule')).rejects.toThrow();
-
+    // 보기 권한뿐인 팀 볼트의 규칙은 지우기 전에 거절한다 — 규칙은 남는데 포워딩만 꺼지지 않게.
+    it('refuses to remove a rule from a team vault the user cannot edit, before touching anything', async () => {
+      const { vaults, team, ctx, call } = setup();
+      vaults.putTeam({ id: 'team-1', name: '팀', role: 'viewer', wrappedTeamDek: null });
+      await expect(call(ipcChannels.portForwards.remove, 't-rule')).rejects.toThrow('읽기 전용 팀입니다.');
       expect(ctx.stopPortForwardWithDnsOverrideCleanup).not.toHaveBeenCalled();
-      expect(team.dnsOverrides.remove).not.toHaveBeenCalled();
-      expect(team.syncOutbox.upsertDeletion).not.toHaveBeenCalled();
-      expect(team.portForwards.remove).not.toHaveBeenCalled();
+      expect(idsOf(team.portForwards.list())).toEqual(['t-rule']);
+      expect(idsOf(team.dnsOverrides.list())).toEqual(['t-linked', 't-static']);
     });
 
     it("puts a static override in the vault the screen picked and a linked one in its rule's vault", async () => {
       const { personal, team, call } = setup();
-      const staticDraft = { type: 'static', hostname: 'grafana.lab.test', address: '10.20.0.60' };
-
+      const staticDraft = { type: 'static', hostname: 'web.lab.test', address: '10.20.0.60' };
       await call(ipcChannels.dnsOverrides.create, staticDraft, 'team-1');
-      expect(team.dnsOverrides.create).toHaveBeenCalledWith(staticDraft, team.portForwards);
-
+      expect([names(personal), names(team)]).toEqual([['grafana.lab.test'], ['acme.internal', 'grafana.lab.test', 'web.lab.test']]);
       await call(ipcChannels.dnsOverrides.create, staticDraft);
-      expect(personal.dnsOverrides.create).toHaveBeenCalledWith(staticDraft, personal.portForwards);
+      expect(names(personal)).toEqual(['grafana.lab.test', 'web.lab.test']);
 
       const linkedDraft = { type: 'linked', hostname: 'api.internal', portForwardRuleId: 't-rule' };
       await call(ipcChannels.dnsOverrides.create, linkedDraft);
-      expect(team.dnsOverrides.create).toHaveBeenLastCalledWith(linkedDraft, team.portForwards);
+      expect(names(team)).toContain('api.internal');
       // 화면이 고른 볼트와 규칙의 볼트가 다르면 거절한다.
-      await expect(call(ipcChannels.dnsOverrides.create, linkedDraft, 'personal')).rejects.toThrow(
+      await expect(call(ipcChannels.dnsOverrides.create, { ...linkedDraft, hostname: 'b.internal' }, 'personal')).rejects.toThrow(
         '다른 볼트의 포트 포워딩 규칙에는 이을 수 없습니다',
       );
-      await expect(call(ipcChannels.dnsOverrides.create, staticDraft, 'team-gone')).rejects.toThrow();
+      await expect(call(ipcChannels.dnsOverrides.create, staticDraft, 'team-gone')).rejects.toThrow('이 기기에 없는 팀입니다.');
     });
 
     it("keeps a team override on the team's rules, and toggles and removes it in the team vault", async () => {
       const { personal, team, ctx, call } = setup();
-
       await expect(
         call(ipcChannels.dnsOverrides.update, 't-linked', { type: 'linked', hostname: 'acme.internal', portForwardRuleId: 'p-rule' }),
       ).rejects.toThrow('다른 볼트의 포트 포워딩 규칙에는 이을 수 없습니다');
-      expect(team.dnsOverrides.update).not.toHaveBeenCalled();
+      expect(team.dnsOverrides.getById('t-linked')).toMatchObject({ portForwardRuleId: 't-rule' });
 
       await call(ipcChannels.dnsOverrides.update, 't-static', { type: 'static', hostname: 'grafana.lab.test', address: '10.20.0.70' });
-      expect(team.dnsOverrides.update).toHaveBeenCalledWith(
-        't-static',
-        { type: 'static', hostname: 'grafana.lab.test', address: '10.20.0.70' },
-        team.portForwards,
-      );
-
+      expect(team.dnsOverrides.getById('t-static')).toMatchObject({ address: '10.20.0.70' });
       await call(ipcChannels.dnsOverrides.setStaticActive, 't-static', true);
       expect(ctx.hostsOverrideManager.setStaticOverrideActive).toHaveBeenCalledWith('t-static', true);
-
       await call(ipcChannels.dnsOverrides.remove, 't-static');
-      expect(team.dnsOverrides.remove).toHaveBeenCalledWith('t-static');
-      expect(team.syncOutbox.upsertDeletion).toHaveBeenCalledWith('dnsOverrides', 't-static');
-      expect(personal.dnsOverrides.remove).not.toHaveBeenCalled();
+      expect(idsOf(team.dnsOverrides.list())).toEqual(['t-linked']);
+      expect(idsOf(personal.dnsOverrides.list())).toEqual(['p-static']);
+    });
+
+    it('takes a DNS change back when the hosts file cannot be written', async () => {
+      const { personal, ctx, call } = setup();
+      const failed = () => ctx.rewriteActiveDnsOverrides.mockRejectedValueOnce(new Error('helper'));
+      failed();
+      await expect(call(ipcChannels.dnsOverrides.create, { type: 'static', hostname: 'new.test', address: '10.0.0.1' })).rejects.toThrow();
+      failed();
+      await expect(call(ipcChannels.dnsOverrides.update, 'p-static', { type: 'static', hostname: 'x.test', address: '10.0.0.1' })).rejects.toThrow();
+      failed();
+      await expect(call(ipcChannels.dnsOverrides.remove, 'p-static')).rejects.toThrow();
+      expect(personal.dnsOverrides.list()).toEqual([expect.objectContaining({ id: 'p-static', hostname: 'grafana.lab.test', address: '10.0.0.20' })]);
     });
   });
 });

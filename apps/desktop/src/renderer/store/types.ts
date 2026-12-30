@@ -1023,12 +1023,16 @@ interface AppStateParts {
     targetIndex: number,
     vaultId?: string,
   ) => Promise<void>;
-  /** 새로 만들 때(hostId 없음) vaultId 의 볼트에 만든다. 없으면 개인. */
+  /**
+   * 새로 만들 때(hostId 없음) vaultId 의 볼트에 만든다. 없으면 개인. 고칠 때는 폼을 열었을 때의 입력(opened)도 준다 — 그 사이 다른
+   * 기기가 고친 칸이 남는다(아래 저장들도 같다).
+   */
   saveHost: (
     hostId: string | null,
     draft: HostDraft,
     secrets?: HostSecretInput,
     vaultId?: string,
+    opened?: HostDraft,
   ) => Promise<HostRecord>;
   duplicateHosts: (hostIds: string[]) => Promise<void>;
   moveHostToGroup: (hostId: string, groupPath: string | null) => Promise<void>;
@@ -1327,12 +1331,14 @@ interface AppStateParts {
   savePortForward: (
     ruleId: string | null,
     draft: PortForwardDraft,
+    opened?: PortForwardDraft,
   ) => Promise<void>;
   /** 새 Static 덮어쓰기는 vaultId 볼트에(없으면 개인). Linked 는 규칙의 볼트다. */
   saveDnsOverride: (
     overrideId: string | null,
     draft: DnsOverrideDraft,
     vaultId?: string,
+    opened?: DnsOverrideDraft,
   ) => Promise<void>;
   setStaticDnsOverrideActive: (
     overrideId: string,
@@ -1344,6 +1350,7 @@ interface AppStateParts {
     snippetId: string | null,
     draft: SnippetDraft,
     vaultId?: string,
+    opened?: SnippetDraft,
   ) => Promise<SnippetRecord>;
   removeSnippet: (snippetId: string) => Promise<void>;
   removePortForward: (ruleId: string) => Promise<void>;

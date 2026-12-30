@@ -9,18 +9,18 @@ async function runVaultTransition(
 ): Promise<void> {
   // 시작 전에 기존 sync lease를 끊고, 완료 후 새 DEK/epoch가 확정된 상태에서 다시
   // 끊는다. 전환 중 들어온 로컬 변경 push도 옛 볼트 세대로 커밋되지 않는다.
-  ctx.syncService.resetVaultRecoveryState();
+  ctx.syncService.pause();
   try {
     await operation();
   } catch (error) {
     // 전환 실패 시 기존 볼트로 동기화를 재개한다. reset이 성공해 setup-required가 된
     // 경우에는 bootstrap 자체가 볼트 게이트에서 안전하게 pause된다.
-    void ctx.syncService.bootstrap().catch(() => undefined);
+    void ctx.syncService.bootstrap();
     throw error;
   }
-  ctx.syncService.resetVaultRecoveryState();
+  ctx.syncService.pause();
   if (options.bootstrapAfterSuccess) {
-    void ctx.syncService.bootstrap().catch(() => undefined);
+    void ctx.syncService.bootstrap();
   }
 }
 
@@ -71,9 +71,7 @@ export function registerAuthIpcHandlers(ctx: MainIpcContext): void {
     },
   );
   // E2EE 볼트 — 설정/잠금해제가 끝나면 곧바로 동기화를 시작한다(볼트 게이트로 멈춰 있던 sync).
-  // 볼트 이벤트는 DEK 시대의 경계이므로 sync 의 복구 상태(ETag·디코드 가드)를 함께 리셋한다:
-  // 이전 시대의 ETag 로 304 를 받아 새 스냅샷을 놓치거나, 이전 시대의 디코드 실패 이력이
-  // 새 시대의 첫 실패를 '데이터 손상'으로 오판하지 않게 한다.
+  // 볼트 열쇠가 바뀌므로 앞뒤로 멈춘다 — 옛 열쇠로 하던 동기화가 새 볼트에 닿지 않게 한다.
   ipcMain.handle(
     ipcChannels.auth.setupVault,
     async (_event, passphrase: string) => {

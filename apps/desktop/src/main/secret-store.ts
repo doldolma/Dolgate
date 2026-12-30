@@ -1,16 +1,7 @@
 import { safeStorage } from "electron";
-import { editedFields, type ManagedSecretPayload, type RecordChange } from "@shared";
-import {
-  changeDeviceId,
-  getDesktopStateStorage,
-  type StoredEncryptedValue,
-} from "./state-storage";
+import { getDesktopStateStorage, type StoredEncryptedValue } from "./state-storage";
 import { t } from './i18n';
-import { currentSave, writeChange, type ChangeLogSeal } from "./vault-history";
-import { PERSONAL_VAULT_ROOT, type VaultRoot } from "./vault-root";
-import { stampSecretAfterCurrent } from "./vault-write-times";
 
-const REFRESH_TOKEN_ACCOUNT = "auth:refresh-token";
 const insecureSecretStorageOverrideEnv =
   "DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS";
 
@@ -32,7 +23,6 @@ function allowInsecureSecretStorageForTests(): boolean {
 // Chromium 이 조용히 basic_text(사실상 평문) 백엔드로 폴백하는데, 이때도
 // isEncryptionAvailable 은 true 라서 기존 키링-암호화 시크릿의 복호화가 전부 실패해
 // 호스트/로그인이 빈 상태로 뜬다. 그래서 Linux 는 선택된 백엔드까지 확인한다.
-// (mac/win 은 isEncryptionAvailable 판정으로 충분)
 export function isSecureStorageUsable(): boolean {
   if (allowInsecureSecretStorageForTests()) {
     return true;
@@ -46,10 +36,15 @@ export function isSecureStorageUsable(): boolean {
         return false;
       }
     } catch {
-      // 백엔드 조회가 불가능한 환경이면 isEncryptionAvailable 판정만 쓴다.
+      // 백엔드 조회가 불가능한 환경이면 아래의 판정만 쓴다.
     }
   }
-  return true;
+  // 실제로 잠갔다 풀어 본다. macOS 는 이때 키체인 접근을 묻고, 허용하지 않으면 실패한다.
+  try {
+    return safeStorage.decryptString(safeStorage.encryptString("dolgate")) === "dolgate";
+  } catch {
+    return false;
+  }
 }
 
 function encodeSecret(secret: string): StoredEncryptedValue {
@@ -91,44 +86,7 @@ export function decodeSecretFromStorage(record: StoredEncryptedValue): string | 
   }
 }
 
-/** 비밀번호의 이력에는 이전 비밀번호가 들어 있다 — 이 기기에서도 잠가 둔다. */
-export const CHANGE_LOG_SEAL: ChangeLogSeal = {
-  open: (log) =>
-    log.sealed ? (JSON.parse(decodeSecretFromStorage(log.sealed) ?? "[]") as RecordChange[]) : log.changes,
-  close: (log) =>
-    log.kind === "secrets" ? { ...log, changes: [], sealed: encodeSecret(JSON.stringify(log.changes)) } : log,
-};
-
-/** 저장된 값이 동기화하는 자격 증명이면 그 내용. 토큰·초대 링크 같은 다른 값이면 null. */
-function readCredential(secretRef: string, value: string | null): ManagedSecretPayload | null {
-  try {
-    const payload = JSON.parse(value ?? "null") as ManagedSecretPayload | null;
-    return payload?.secretRef === secretRef ? payload : null;
-  } catch {
-    return null;
-  }
-}
-
-/** 비밀번호를 고친 것을 이력에 적는다. 새로 만든 것, 바뀐 것이 없는 저장, 비밀번호가 아닌 값(토큰 등)은 적지 않는다. */
-export function recordSecretChange(root: VaultRoot, secretRef: string, before: string | null, after: string): void {
-  const previous = before === after ? null : readCredential(secretRef, before);
-  const next = previous && readCredential(secretRef, after);
-  const fields = next && editedFields("secrets", previous, next);
-  if (!fields) {
-    return;
-  }
-  getDesktopStateStorage().updateState((state) => {
-    writeChange(
-      root.data(state),
-      changeDeviceId(state),
-      "secrets",
-      secretRef,
-      { ...currentSave(root.vaultId), time: next.updatedAt, fields },
-      CHANGE_LOG_SEAL,
-    );
-  });
-}
-
+/** 앱 자체의 비밀값(토큰·AI 키·초대 링크). 볼트의 자격 증명은 여기 없다 — 볼트에 있다. */
 export class SecretStore {
   private readonly storage = getDesktopStateStorage();
 
@@ -137,13 +95,7 @@ export class SecretStore {
   }
 
   async save(account: string, secret: string): Promise<string> {
-    // 동기화하는 자격 증명(JSON)이면 안의 시각을 있던 것보다 뒤로 — 다른 기기 시계가 빨라도 지지 않게(vault-write-times.ts).
-    // 받은 자격 증명을 담는 길(동기화 적용)은 여기를 거치지 않는다. 토큰처럼 JSON 이 아닌 값은 그대로다.
-    const current = this.storage.readSecureValue(account);
-    const before = current ? decodeSecretFromStorage(current) : null;
-    const stamped = stampSecretAfterCurrent(secret, before);
-    this.storage.writeSecureValue(account, encodeSecret(stamped));
-    recordSecretChange(PERSONAL_VAULT_ROOT, account, before, stamped);
+    this.storage.writeSecureValue(account, encodeSecret(secret));
     return account;
   }
 
@@ -157,8 +109,5 @@ export class SecretStore {
 
   async remove(account: string): Promise<void> {
     this.storage.deleteSecureValue(account);
-    if (account === REFRESH_TOKEN_ACCOUNT) {
-      return;
-    }
   }
 }

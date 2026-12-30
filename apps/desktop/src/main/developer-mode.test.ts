@@ -2,8 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
+import { PERSONAL_VAULT_ID } from "@shared";
+import { DesktopConfigService } from "./app-config";
+import { SettingsRepository } from "./settings-repository";
+import { resetDesktopStateStorageForTests } from "./state-storage";
 import { createSyncedTeam, host, TEAM_ID } from "./team-sync.test-support";
+import { createTestVaults } from "./vaults.test-support";
 
 // 개발자 모드 — 켜진 기기에서만 팀이 보인다. 꺼지면 팀을 모르는 옛 서버를 대할 때와 같고, 기기의 팀 데이터는 지우지 않는다.
 
@@ -56,68 +60,48 @@ describe("개발자 모드", () => {
     process.env.DOLSSH_USER_DATA_DIR = tempDir;
     // 배포판 흉내에서도 설정 파일 자리를 읽을 수 있게(없는 파일이면 기본값).
     process.env.DOLSSH_DESKTOP_CONFIG_PATH = path.join(tempDir, "desktop.json");
-    vi.resetModules();
-    const stateStorage = await import("./state-storage");
-    stateStorage.resetDesktopStateStorageForTests();
-    const { SettingsRepository } = await import("./database");
-    const settings = new SettingsRepository();
+    const openSettings = () => {
+      resetDesktopStateStorageForTests();
+      return new SettingsRepository(new DesktopConfigService(), createTestVaults().personal.settings);
+    };
     electron.isPackaged = true;
+    const settings = openSettings();
     expect(settings.get().developerMode).toBe(false);
     expect(settings.update({ developerMode: true }).developerMode).toBe(true);
-    stateStorage.resetDesktopStateStorageForTests();
-    expect(new SettingsRepository().get().developerMode).toBe(true);
-    expect(stateStorage.getDesktopStateStorage().getState().settings.developerMode).toBe(true);
+    expect(openSettings().get().developerMode).toBe(true);
   });
 
   it("꺼진 기기는 팀을 묻지 않고 어디에도 보이지 않으며, 팀 데이터는 그대로 두었다가 켜면 그 사이 바뀐 것까지 돌아온다", async () => {
-    const harness = await createSyncedTeam(tempDir);
-    const scope = await import("./team-vault-scope");
-    expect(harness.teams.list().map((team) => team.id)).toEqual([TEAM_ID]);
-    expect(harness.catalog().getHost("team-a")).toMatchObject({ id: "team-a" });
+    const { sync, storage, teams, vaults, server, teamKey, forgotten } = await createSyncedTeam(tempDir);
+    const setDeveloperMode = (on: boolean) => {
+      storage.updateState((draft) => {
+        draft.settings.developerMode = on;
+      });
+      teams.applyDeveloperMode();
+    };
+    expect(teams.list().map((team) => team.id)).toEqual([TEAM_ID]);
+    expect(vaults.getHost("team-a")).toMatchObject({ id: "team-a" });
 
-    harness.storage.updateState((draft) => {
-      draft.settings.developerMode = false;
-    });
-    harness.teams.applyDeveloperMode(false);
-    await harness.settle();
-
-    expect(harness.teams.list()).toEqual([]);
-    await expect(harness.teams.getAvailability()).resolves.toEqual({ available: false, reason: "developer-mode-off" });
-    expect(harness.catalog().getHost("team-a")).toBeNull();
-    expect(harness.catalog().listHosts().map((item) => item.id)).not.toContain("team-a");
-    expect(scope.listVisibleTeamIds()).toEqual([]);
-    expect(scope.listStoredTeamAwsProfiles()).toEqual([]);
-    expect(scope.listStoredTeamDnsOverrideVaults()).toEqual([]);
-    expect(harness.activeLoops()).toBe(0);
+    setDeveloperMode(false);
+    await sync.bootstrap();
+    expect(teams.list()).toEqual([]);
+    await expect(teams.getAvailability()).resolves.toEqual({ available: false, reason: "developer-mode-off" });
+    expect(vaults.listHosts()).toEqual([]);
+    expect(vaults.listScopes().map(({ id }) => id)).toEqual([PERSONAL_VAULT_ID]);
     // 기기의 팀 데이터는 지우지 않는다.
-    expect(harness.storage.listTeamIds()).toEqual([TEAM_ID]);
-    expect(harness.forgotten).toEqual([]);
+    expect(vaults.getTeam(TEAM_ID)!.vault.list("hosts")).toHaveLength(2);
+    expect(forgotten).toEqual([]);
 
-    harness.server.requests.length = 0;
-    harness.server.putRecord(TEAM_ID, "hosts", "team-c", host("team-c"), harness.teamKey);
-    await harness.tickLoops();
-    expect(harness.server.requests.filter((request) => request.path.startsWith("/teams"))).toEqual([]);
-    expect(
-      harness.server.requests.filter((request) => request.path === "/sync/watch" && (request.search ?? "").includes("teams=")),
-    ).toEqual([]);
+    server.requests.length = 0;
+    server.putRecord(TEAM_ID, "hosts", "team-c", host("team-c"), teamKey);
+    await sync.bootstrap();
+    expect(server.requests.filter((request) => request.path.startsWith("/teams"))).toEqual([]);
+    expect(server.requests.filter((request) => (request.search ?? "").includes("teams="))).toEqual([]);
 
-    harness.storage.updateState((draft) => {
-      draft.settings.developerMode = true;
-    });
-    harness.teams.applyDeveloperMode(true);
+    setDeveloperMode(true);
     // 다시 켜지 않아도, 감시를 기다리지 않고 바로 팀을 다시 읽는다(가짜 서버는 바뀐 것이 없으면 감시를 오래 붙든다).
-    await waitFor(() => harness.catalog().getHost("team-c") !== null, "team-c comes back once developer mode is on");
-    expect(harness.teams.list().map((team) => team.id)).toEqual([TEAM_ID]);
-    expect(harness.catalog().getHost("team-a")).toMatchObject({ id: "team-a" });
+    await vi.waitFor(() => expect(vaults.getHost("team-c")).not.toBeNull());
+    expect(teams.list().map((team) => team.id)).toEqual([TEAM_ID]);
+    expect(vaults.getHost("team-a")).toMatchObject({ id: "team-a" });
   });
 });
-
-async function waitFor(predicate: () => boolean, what: string, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) {
-      throw new Error(`timed out waiting: ${what}`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}

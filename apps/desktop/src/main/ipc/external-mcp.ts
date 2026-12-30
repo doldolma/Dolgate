@@ -39,7 +39,6 @@ import {
   CONFIRM_MS,
   type ConnectConfirmAnswer,
 } from "../external-mcp/host-access";
-import { hostsInVault, onMcpHostRulesChanged } from "../mcp-host-rules";
 import { ensureExtension, writeFileAtomically } from "./save-file";
 
 /**
@@ -309,9 +308,11 @@ export function registerExternalMcp(
   }
   externalMcp.listeners.add(refresh);
   // 호스트 권한이 바뀌면(이 기기·다른 기기) 막힌 원격 화면에서 에이전트를 떼고, 화면이 다시 읽는다.
-  onMcpHostRulesChanged(() => {
-    backend.accessChanged();
-    refresh();
+  mcpContext.vaults.onChange(({ records }) => {
+    if (records.some(({ kind }) => kind === "mcpHostRules")) {
+      backend.accessChanged();
+      refresh();
+    }
   });
   const trusted = (event: IpcMainInvokeEvent | IpcMainEvent) =>
     event.senderFrame === event.sender.mainFrame &&
@@ -338,10 +339,9 @@ export function registerExternalMcp(
   );
   // MCP 화면: 호스트 권한 규칙.
   ipcMain.handle(ipcChannels.settings.mcpHostRules, (event) =>
-    trusted(event) ? (mcpContext.mcpHostRules?.list() ?? []) : [],
+    trusted(event) ? mcpContext.vaults.personal.settings.mcpHostRules : [],
   );
   handleSave(
-    mcpContext,
     ipcChannels.settings.mcpSetHostRule,
     (event, input: McpHostRuleInput) => {
       if (!trusted(event)) return [];
@@ -351,42 +351,33 @@ export function registerExternalMcp(
           : isMcpHostAccess(input?.access)
             ? input.access
             : undefined;
-      const rules = mcpContext.mcpHostRules;
-      if (!rules || access === undefined) return rules?.list() ?? [];
+      const { settings } = mcpContext.vaults.personal;
+      if (access === undefined) return settings.mcpHostRules;
       if (input.target === "host" && typeof input.hostId === "string") {
         if (mcpContext.vaults.getHost(input.hostId))
-          rules.set("host", input.hostId, access);
+          settings.setMcpHostRule("host", input.hostId, access);
       } else if (
         input.target === "group" &&
         typeof input.vaultId === "string" &&
         typeof input.path === "string"
       ) {
         const groupId = groupRuleId(input.vaultId, input.path);
-        if (groupId) rules.set("group", groupId, access);
+        if (groupId) settings.setMcpHostRule("group", groupId, access);
       }
-      mcpContext.queueSync();
-      return rules.list();
+      return settings.mcpHostRules;
     },
   );
   /**
-   * 그룹 규칙을 묶을 그룹 id. 기록 없이 호스트 경로로만 있는 그룹이면 고칠 수 있는 볼트에서는 기록으로 만들어 둔다 — 그래야
-   * id 가 굳는다(동기화도 올리기 전에 같은 것을 한다). 고칠 수 없는 팀 볼트면 기기마다 같게 정해지는 id 를 그대로 쓴다.
+   * 그룹 규칙을 묶을 그룹 id. 기록 없이 호스트 경로로만 있는 그룹이면 기록을 만들어 id 를 굳힌다. 고칠 수 없는 팀 볼트면 기기마다 같게
+   * 정해지는 id 를 그대로 쓴다.
    */
   function groupRuleId(vaultId: string, rawPath: string) {
     const scope = mcpContext.vaults.getScope(vaultId);
     const path = normalizeGroupPath(rawPath);
     if (!scope || !path) return null;
-    const records = scope.groups.list();
-    const existing = records.find((group) => group.path === path);
-    if (existing) return existing.id;
-    const materialized = materializeImplicitHostGroups(
-      records,
-      hostsInVault(mcpContext.vaults, vaultId),
-    );
-    const implicit = materialized.find((group) => group.path === path);
-    if (!implicit) return null;
-    if (mcpContext.vaults.canEditVault(vaultId)) scope.groups.replaceAll(materialized);
-    return implicit.id;
+    if (scope.vault.writable) return scope.groups.materialize(path)?.id ?? null;
+    const groups = materializeImplicitHostGroups(scope.groups.list(), scope.hosts.list(), path);
+    return groups.find((group) => group.path === path)?.id ?? null;
   }
 
   // 메인 창: 막 뜬 창이 아직 받지 못한 연결 부탁을 가져간다.

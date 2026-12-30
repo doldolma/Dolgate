@@ -1,5 +1,6 @@
 import type { GroupRecord, HostRecord } from './models';
 import { compareGroupSiblings } from './group-ordering';
+import { compareText } from './text-compare';
 
 export interface GroupCardView {
   path: string;
@@ -187,7 +188,7 @@ export function buildGroupOptions(
 
   return [
     { value: null, label: 'Ungrouped' },
-    ...[...paths].sort((a, b) => a.localeCompare(b)).map((path) => ({
+    ...[...paths].sort(compareText).map((path) => ({
       value: path,
       label: path
     }))

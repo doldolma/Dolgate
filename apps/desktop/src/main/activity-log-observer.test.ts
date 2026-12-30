@@ -7,6 +7,8 @@ import {
   createActivityLogObserver,
   createActivityLogsChangedNotifier,
 } from "./activity-log-observer";
+import { ActivityLogRepository } from "./activity-log-repository";
+import { getDesktopStateStorage, resetDesktopStateStorageForTests } from "./state-storage";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -15,7 +17,6 @@ afterEach(() => {
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true });
   }
-  vi.resetModules();
 });
 
 describe("createActivityLogsChangedNotifier", () => {
@@ -60,14 +61,11 @@ describe("createActivityLogObserver", () => {
     expect(notifyChanged).toHaveBeenCalledTimes(1);
   });
 
-  it("is called for every line the log writes — new lines and lifecycle updates", async () => {
+  it("is called for every line the log writes — new lines and lifecycle updates", () => {
     const tempDir = mkdtempSync(path.join(os.tmpdir(), "dolgate-log-observer-"));
     process.env.DOLSSH_USER_DATA_DIR = tempDir;
-    vi.resetModules();
-    const stateStorage = await import("./state-storage");
-    stateStorage.resetDesktopStateStorageForTests();
-    stateStorage.getDesktopStateStorage().activateActivityLogScope({ userId: "user-1", serverUrl: "https://ssh.example.test" });
-    const { ActivityLogRepository } = await import("./database");
+    resetDesktopStateStorageForTests();
+    getDesktopStateStorage().activateActivityLogScope({ userId: "user-1", serverUrl: "https://ssh.example.test" });
     const repository = new ActivityLogRepository();
     const notifyChanged = vi.fn();
     const mirror = vi.fn();

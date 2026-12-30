@@ -12,10 +12,6 @@ export function listTeamAwsProfiles(teamId: string) {
   return desktopApi.aws.listProfiles(teamId);
 }
 
-export function getSyncStatus() {
-  return desktopApi.sync.status();
-}
-
 export function previewHostExport(
   selection: Parameters<DesktopApi['hostTransfer']['previewExport']>[0],
 ) {

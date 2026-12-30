@@ -4,8 +4,8 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { base64ToBytes, bytesToBase64 } from "./base64";
 import type { ActivityLogRecord, PersonalHistoryDevice } from "./models";
-import { utf8ByteLength } from "./sync-push-batches";
 import { TEAM_DEK_BYTE_LENGTH, TeamCryptoError } from "./team-crypto";
+import { utf8ByteLength } from "./vault-core/push-batches";
 
 // 팀 기록·녹화의 암호. 서버는 크기와 순서만 보고 내용은 모른다.
 //
@@ -121,7 +121,7 @@ function deriveEventKey(teamDek: Uint8Array, teamId: string): Uint8Array {
 
 /**
  * 잠근 기록 한 줄(sealTeamEventBody 의 결과)의 글자 수 — 잠그지 않고 센다. 잠근 것은 iv·본문·태그를 base64 로 바꾼
- * 것이라 본문 길이로 정해진다. 올리기 묶음의 크기를 가늠할 때 쓴다(team-event-batches.ts).
+ * 것이라 본문 길이로 정해진다. 올리기 묶음의 크기를 가늠할 때 쓴다.
  */
 export function sealedTeamEventLength(body: { v: number }): number {
   return 4 * Math.ceil((IV_BYTE_LENGTH + utf8ByteLength(JSON.stringify(body)) + TAG_BYTE_LENGTH) / 3);

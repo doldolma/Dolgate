@@ -1,7 +1,7 @@
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import type { ChangeLog } from "@shared";
+import { setChangeAuthor } from "../vault-history";
+import { addTeam, seed, sshHost, vaultsWith } from "../vaults.test-support";
 
 const { handlers } = vi.hoisted(() => ({ handlers: new Map<string, (...args: unknown[]) => unknown>() }));
 vi.mock("electron", () => ({
@@ -10,50 +10,43 @@ vi.mock("electron", () => ({
 
 import { handleSave } from "./handle-save";
 
-const ipcDir = path.dirname(fileURLToPath(import.meta.url));
+const call = (...args: unknown[]) => handlers.get("save")!({ sender: "window" }, ...args);
 
-/** ipcMain.handle(…) 호출 하나하나의 글(괄호가 닫히는 데까지). */
-function directRegistrations(source: string): string[] {
-  return [...source.matchAll(/ipcMain\.handle\(/g)].map((match) => {
-    let open = 0;
-    let end = match.index + match[0].length - 1;
-    do {
-      open += source[end] === "(" ? 1 : source[end] === ")" ? -1 : 0;
-      end += 1;
-    } while (open > 0 && end < source.length);
-    return source.slice(match.index, end);
-  });
-}
-
-// 기록은 통째로 올린다. 못 받은 것이 있는 채로 저장하면 다른 기기가 고친 것을 옛 내용으로 덮는다(2026-12-24).
 describe("handleSave", () => {
-  it("못 받은 것을 받은 뒤에 저장하고, 결과를 돌려준다", async () => {
-    let received: () => void = () => undefined;
+  it("받은 인자로 저장하고 결과를 돌려준다", async () => {
     const save = vi.fn((_event: unknown, id: string, favorite: boolean) => ({ id, favorite }));
-    handleSave({ pullFirst: () => new Promise((resolve) => (received = resolve)) }, "hosts:set-favorite", save);
-
-    const saving = handlers.get("hosts:set-favorite")!({ sender: "window" }, "h1", true);
-    await Promise.resolve();
-    expect(save).not.toHaveBeenCalled();
-    received();
-
-    await expect(saving).resolves.toEqual({ id: "h1", favorite: true });
+    handleSave("save", save);
+    await expect(call("h1", true)).resolves.toEqual({ id: "h1", favorite: true });
     expect(save).toHaveBeenCalledWith({ sender: "window" }, "h1", true);
   });
 
-  // 새 창구를 만들며 빠뜨리면 그 저장만 옛 내용을 올린다.
-  it("동기화를 부르는 창구는 모두 handleSave 로 등록한다", () => {
-    const offenders: string[] = [];
-    for (const entry of fs.readdirSync(ipcDir)) {
-      if (!entry.endsWith(".ts") || entry.endsWith(".test.ts") || entry === "handle-save.ts") {
-        continue;
-      }
-      for (const call of directRegistrations(fs.readFileSync(path.join(ipcDir, entry), "utf8"))) {
-        if (/\bqueueSync\(\)/.test(call)) {
-          offenders.push(`${entry}: ${/ipcChannels\.[\w.]+/.exec(call)?.[0]}`);
-        }
-      }
-    }
-    expect(offenders).toEqual([]);
+  // 호스트와 그 비밀번호처럼 여러 번 쓰는 저장도 이력에는 한 번의 저장으로 보인다.
+  it("한 번 부른 것은 이력에 한 묶음이고, 누가 했는지 남는다", async () => {
+    setChangeAuthor(() => ({ email: "me@example.test" }));
+    const { personal } = vaultsWith({ hosts: [sshHost("a"), sshHost("b")] });
+    handleSave("save", async (_event, username: string) => {
+      personal.hosts.setLoginUsername("a", username);
+      await Promise.resolve();
+      personal.hosts.setLoginUsername("b", username);
+    });
+    await call("bob");
+    personal.hosts.setLoginUsername("a", "carol");
+    const lines = personal.vault.list("changes") as unknown as ChangeLog[];
+    const [a, b] = ["a", "b"].map((id) => lines.find(({ recordId }) => recordId === id)!.changes);
+    expect(b).toHaveLength(1);
+    expect(a.map(({ set }) => set === b[0].set)).toEqual([false, true]);
+    expect(b[0].by).toMatchObject({ email: "me@example.test" });
+    setChangeAuthor(() => undefined);
+  });
+
+  it("고칠 수 없는 팀이면 알아들을 글로 알리고, 다른 오류는 그대로 낸다", async () => {
+    const vaults = vaultsWith();
+    const team = addTeam(vaults, "team-1");
+    seed(team, { hosts: [sshHost("t")] });
+    vaults.putTeam({ id: "team-1", name: "팀", role: "viewer", wrappedTeamDek: null });
+    handleSave("save", () => team.hosts.remove("t"));
+    await expect(call()).rejects.toThrow("읽기 전용 팀입니다. 이 팀의 것은 고칠 수 없습니다.");
+    handleSave("save", () => Promise.reject(new Error("그대로")));
+    await expect(call()).rejects.toThrow("그대로");
   });
 });

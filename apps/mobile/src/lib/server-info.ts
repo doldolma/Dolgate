@@ -23,24 +23,8 @@ export function createMobileServerInfoReader(): ServerInfoReader {
   });
 }
 
-/** 앱의 서버 정보 읽기 — 동기화를 시작할 때 새로 읽고(startSyncForSession), 동기화 루프·팀 기록·AWS 세션이 그 값을 함께 쓴다. */
+/** 앱의 서버 정보 읽기 — 동기화를 시작할 때 새로 읽고(startSyncForSession), 동기화와 AWS 세션이 그 값을 함께 쓴다. */
 export const serverInfoReader = createMobileServerInfoReader();
-
-/**
- * 읽은 서버 정보. 못 읽었거나 /api/info 가 없는 옛 서버면 null 이다 — 예전 `fetchServerInfo(...).catch(() => null)` 과
- * 같은 값을 준다.
- */
-export async function readServerInfoOrNull(
-  serverUrl: string,
-  reader: ServerInfoReader = serverInfoReader,
-): Promise<ServerInfoResponse | null> {
-  try {
-    const read = await reader.read(serverUrl);
-    return read.kind === 'info' ? (read.info as ServerInfoResponse) : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * 읽은 서버 정보. /api/info 가 없는 옛 서버면 ApiError(404)를, 못 읽으면 그 실패를 던진다 — 예전 `fetchServerInfo` 와

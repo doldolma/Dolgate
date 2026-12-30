@@ -395,7 +395,8 @@ export interface HostFormProps {
   createKind?: 'ssh' | 'serial' | 'rdp' | 'vnc';
   desktopPlatform?: 'darwin' | 'win32' | 'linux' | 'unknown';
   hideTitle?: boolean;
-  onSubmit: (draft: HostDraft, secrets?: HostSecretInput) => Promise<void>;
+  /** opened 는 고치기 전의 값이다(만들 때는 없다). 폼을 열어 둔 사이 다른 기기가 고친 칸을 남기는 데 쓴다. */
+  onSubmit: (draft: HostDraft, secrets?: HostSecretInput, opened?: HostDraft) => Promise<void>;
   onConnect?: (hostId: string) => Promise<void>;
   onEditExistingSecret?: (secretRef: string) => void;
   /** TAILNET 옆 Manage. 설정의 네트워크 섹션으로 보낸다. */
@@ -692,6 +693,8 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
   const saveTimerRef = useRef<number | null>(null);
   const lastHydratedHostIdRef = useRef<string | null>(null);
   const lastHydratedHostKeyRef = useRef<string | null>(null);
+  /** 폼에 채운 그대로의 입력 — 여기서 달라진 칸이 고친 칸이다. */
+  const openedDraftRef = useRef<HostDraft | undefined>(undefined);
   // 만드는 중에 볼트만 바뀌었는지 가리려고 직전 볼트·종류를 둔다. 고칠 때는 null 이다.
   const creatingRef = useRef<{ vaultId: string | null; kind: string } | null>(null);
   const isTagInputComposingRef = useRef(false);
@@ -1165,17 +1168,17 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     }
 
     const nextTagTokens = dedupeTags(host.tags ?? []);
-    const nextSubmissionKey = serializeHostFormSubmission(
-      buildHostFormSubmission({
-        draft: nextDraft,
-        tags: nextTagTokens,
-        credentialMode: nextCredentialMode,
-        selectedSecretRef: nextSelectedSecretRef,
-        password: nextPassword,
-        passphrase: nextPassphrase
-      })
-    );
+    const nextSubmission = buildHostFormSubmission({
+      draft: nextDraft,
+      tags: nextTagTokens,
+      credentialMode: nextCredentialMode,
+      selectedSecretRef: nextSelectedSecretRef,
+      password: nextPassword,
+      passphrase: nextPassphrase,
+      env: nextEnvVars
+    });
 
+    openedDraftRef.current = nextSubmission.draft;
     setDraft(nextDraft);
     setPassword(nextPassword);
     setPassphrase(nextPassphrase);
@@ -1192,7 +1195,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     setTagInput('');
     setSaveStatus('idle');
     setSaveInFlight(false);
-    setLastSavedSubmissionKey(nextSubmissionKey);
+    setLastSavedSubmissionKey(serializeHostFormSubmission(nextSubmission));
     lastHydratedHostIdRef.current = host.id;
     lastHydratedHostKeyRef.current = nextHydrationKey;
   }, [createKind, defaultGroupPath, host, isEditDirty, saveInFlight, vaultId]);
@@ -1522,7 +1525,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
       setSaveInFlight(true);
       setSaveStatus('saving');
       try {
-        await onSubmit(submission.draft, submission.secrets);
+        await onSubmit(submission.draft, submission.secrets, openedDraftRef.current);
         setLastSavedSubmissionKey(submissionKey);
         setSaveStatus('saved');
         return true;

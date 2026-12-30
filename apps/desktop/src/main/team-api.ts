@@ -1,5 +1,4 @@
 import {
-  isServerInfoMissing,
   isVaultEpochRejectionCode,
   normalizeTeamInviteRole,
   normalizeTeamRole,
@@ -8,7 +7,6 @@ import {
   VAULT_EPOCH_HEADER,
   parseTeamList,
   type RawTeamSummary,
-  type ServerInfoResponse,
   type TeamSummary,
   type TeamAssignableRole,
   type TeamInvite,
@@ -19,22 +17,23 @@ import {
   type TeamRole,
 } from "@shared";
 import { AUTH_INVALID_ERROR_MESSAGE } from "./auth-error-message";
+import type { AuthSyncContext } from "./auth-service";
 import { t } from "./i18n";
 import {
   isLikelyAuthError,
   SyncAuthenticationError,
   SyncVaultDekMismatchError,
   toApiErrorMessage,
-} from "./sync-service";
+} from "./api-errors";
 
 /*
  * 팀 볼트 API(services/sync-api/internal/http/teams.go)를 부른다. 팀 경로만 다룬다.
  *
  * 토큰이 만료돼 거절되면 한 번 갱신해 다시 보내고, 볼트 세대 거절(409)은 개인 동기화와 같은 오류로
- * 올린다 — 규칙은 개인 동기화(sync-service.ts)의 것을 그대로 쓴다. 다른 실패는 서버가 준 code 를
+ * 올린다 — 오류를 읽는 규칙은 api-errors.ts 에 있다. 다른 실패는 서버가 준 code 를
  * 담아 TeamApiError 로 던진다. 팀 동기화는 그 code 로 "팀에서 빠짐"(team_not_found) 같은 것을 가른다.
  *
- * 기록·녹화 메서드는 팀 ID 자리에 PERSONAL_HISTORY_OWNER 를 받으면 개인 기록(/me/history)을 부른다 — 서버의 경로·본문·
+ * 녹화 메서드는 팀 ID 자리에 PERSONAL_HISTORY_OWNER 를 받으면 개인 녹화(/me/history)를 부른다 — 서버의 경로·본문·
  * 오류 코드가 팀 것과 같다. 개인 것은 개인 볼트 DEK 로 잠그므로 쓰기에 볼트 세대 헤더를 싣는다.
  */
 
@@ -48,10 +47,50 @@ export interface TeamRequestLease {
   isActive(): boolean;
 }
 
+/** 볼트 하나의 열쇠와 요청 권한 — 녹화를 올리고 볼 때 쓴다. 개인 볼트면 개인 열쇠다. */
+export interface TeamAccess {
+  lease: TeamRequestLease;
+  teamKeyBase64: string;
+}
+
+/** 서버가 볼트마다 남겨 두는 녹화의 한도. */
+export interface ReplayLimits {
+  replayMaxCount: number;
+  replayMaxBytes: number;
+  replayMaxBytesPerRecording: number;
+  segmentMaxBytes: number;
+}
+
 export interface TeamApiAuth {
   refreshSession(): Promise<{ status: string }>;
   getAccessToken(): string;
   getClientIdentificationHeaders(): Record<string, string>;
+}
+
+export interface TeamSyncAuth extends TeamApiAuth {
+  getState(): { status: string };
+  getVaultStatus(): string;
+  captureSyncContext(): AuthSyncContext;
+  isSyncContextCurrent(context: AuthSyncContext): boolean;
+}
+
+/**
+ * 팀을 쓸 수 있는 계정·볼트면 그 동기화 컨텍스트, 아니면 null. 팀은 E2EE(v2) 볼트가 열려 있어야
+ * 한다 — 팀 키를 감쌀 개인 DEK 를 서버가 몰라야 하고, 그 DEK 의 세대를 서버에 알려야 한다.
+ */
+export function captureTeamContext(auth: TeamSyncAuth): AuthSyncContext | null {
+  if (process.env.DOLSSH_E2E_DISABLE_SYNC === "1") {
+    return null;
+  }
+  if (auth.getState().status !== "authenticated" || auth.getVaultStatus() !== "unlocked") {
+    return null;
+  }
+  try {
+    const context = auth.captureSyncContext();
+    return context.vaultEpoch === null ? null : context;
+  } catch {
+    return null;
+  }
 }
 
 export class TeamApiError extends Error {
@@ -99,19 +138,7 @@ export interface TeamJoinResult {
 }
 
 // 팀 목록·레코드·감시의 응답 모양은 모바일도 같은 것으로 읽으므로 shared-core 에 있다(team-api-types.ts).
-export type { TeamSummary, TeamSyncPayload } from "@shared";
-
-/** 팀 기록 한 줄(서버 모양). payload 는 앱 기록이면 팀 키로 잠근 것, 서버 기록(멤버 변화)이면 평문 JSON 이다. */
-export interface RawTeamEvent {
-  seq: number;
-  id: string;
-  source: "app" | "server";
-  authorUserId: string;
-  authorEmail: string;
-  createdAt: string;
-  receivedAt: string;
-  payload: string;
-}
+export type { TeamSummary } from "@shared";
 
 export interface RawTeamReplay {
   recordingId: string;
@@ -146,23 +173,6 @@ export interface TeamReplayFrame {
 
 export class TeamApi {
   constructor(private readonly auth: TeamApiAuth) {}
-
-  /**
-   * 서버 정보. 로그인 없이 읽는 공개 경로라 토큰을 싣지 않는다. /api/info 가 아예 없는 옛 서버(404·405·501)면 null 이다.
-   * 그 밖의 실패(5xx·앞단 오류)는 던진다 — 옛 서버로 보면 잠깐 못 읽은 동안 팀 기록을 버린다.
-   */
-  async getServerInfo(lease: TeamRequestLease): Promise<Partial<ServerInfoResponse> | null> {
-    const response = await fetch(new URL("/api/info", lease.serverUrl), { signal: lease.signal });
-    assertActive(lease);
-    if (!response.ok) {
-      await response.body?.cancel();
-      if (isServerInfoMissing(response.status)) {
-        return null;
-      }
-      throw toError(response.status, { message: t("sync.fetchFailed"), code: null });
-    }
-    return (await response.json()) as Partial<ServerInfoResponse>;
-  }
 
   async listTeams(lease: TeamRequestLease): Promise<TeamSummary[]> {
     const body = await this.json<{ teams?: RawTeamSummary[] }>(lease, "GET", "/teams");
@@ -247,35 +257,6 @@ export class TeamApi {
     return { ...body, rejoined: body.rejoined === true, role: body.role ? normalizeTeamRole(body.role) : null };
   }
 
-  /** 앱 활동 기록을 올린다(여러 줄 한 번에). 이미 받은 기록 ID 는 서버가 건너뛴다 — 받은 줄 수를 돌려준다. */
-  async appendTeamEvents(
-    lease: TeamRequestLease,
-    teamId: string,
-    events: Array<{ id: string; createdAt: string; payload: string }>,
-  ): Promise<number> {
-    const body = await this.json<{ accepted?: number }>(lease, "POST", `${teamPath(teamId)}/events`, {
-      body: { events },
-      vaultEpoch: isPersonal(teamId),
-      fallback: t("sync.uploadFailed"),
-    });
-    return typeof body.accepted === "number" ? body.accepted : 0;
-  }
-
-  /** 팀 기록. after 를 주면 그 뒤를 오래된 것부터, 아니면 before 앞을 최신부터 준다. */
-  async listTeamEvents(
-    lease: TeamRequestLease,
-    teamId: string,
-    query: { before?: number; after?: number; limit?: number },
-  ): Promise<RawTeamEvent[]> {
-    const params = new URLSearchParams();
-    if (query.before) params.set("before", String(query.before));
-    if (query.after) params.set("after", String(query.after));
-    if (query.limit) params.set("limit", String(query.limit));
-    const suffix = params.size > 0 ? `?${params.toString()}` : "";
-    const body = await this.json<{ events?: RawTeamEvent[] }>(lease, "GET", `${teamPath(teamId)}/events${suffix}`);
-    return body.events ?? [];
-  }
-
   /** 녹화를 시작한다. 같은 녹화를 다시 시작하면 서버의 지금 상태를 그대로 준다. */
   async startTeamReplay(
     lease: TeamRequestLease,
@@ -335,21 +316,6 @@ export class TeamApi {
       vaultEpoch: isPersonal(teamId),
       fallback: t("sync.uploadFailed"),
     });
-  }
-
-  /** 녹화 목록. ids 를 주면 그 녹화들의 상태만(지워진 것까지) 준다. */
-  async listTeamReplays(
-    lease: TeamRequestLease,
-    teamId: string,
-    query: { ids?: string[]; before?: string; limit?: number },
-  ): Promise<RawTeamReplay[]> {
-    const params = new URLSearchParams();
-    if (query.ids && query.ids.length > 0) params.set("ids", query.ids.join(","));
-    if (query.before) params.set("before", query.before);
-    if (query.limit) params.set("limit", String(query.limit));
-    const suffix = params.size > 0 ? `?${params.toString()}` : "";
-    const body = await this.json<{ replays?: RawTeamReplay[] }>(lease, "GET", `${teamPath(teamId)}/replays${suffix}`);
-    return body.replays ?? [];
   }
 
   async getTeamReplay(lease: TeamRequestLease, teamId: string, recordingId: string): Promise<RawTeamReplayDetail> {

@@ -1,6 +1,5 @@
-import type { DnsOverrideResolvedRecord, PortForwardRuntimeRecord } from "@shared";
+import type { DnsOverrideResolvedRecord, PortForwardRuleRecord, PortForwardRuntimeRecord, VaultSet } from "@shared";
 import type { CoreManager } from "../../core-manager";
-import type { PortForwardRepository } from "../../database";
 import {
   collectActiveDnsOverrideEntriesAcrossVaults,
   type DnsOverrideVault,
@@ -8,11 +7,10 @@ import {
   listStaticDnsOverrideIds,
   resolveDnsOverrideRecordsAcrossVaults,
 } from "../../hosts-override-manager";
-import type { VaultCatalog } from "../../vault-catalog";
 
 export interface DnsPortForwardCoordinator {
   listPortForwardSnapshot: () => {
-    rules: ReturnType<PortForwardRepository["list"]>;
+    rules: PortForwardRuleRecord[];
     runtimes: ReturnType<CoreManager["listPortForwardRuntimes"]>;
   };
   listResolvedDnsOverrides: () => DnsOverrideResolvedRecord[];
@@ -23,7 +21,7 @@ export interface DnsPortForwardCoordinator {
 }
 
 export function createDnsPortForwardCoordinator(deps: {
-  vaults: Pick<VaultCatalog, "listScopes" | "listPortForwards">;
+  vaults: VaultSet;
   coreManager: CoreManager;
   hostsOverrideManager: HostsOverrideManager;
 }): DnsPortForwardCoordinator {
@@ -37,7 +35,7 @@ export function createDnsPortForwardCoordinator(deps: {
     }));
 
   const listPortForwardSnapshot = () => ({
-    rules: vaults.listPortForwards(),
+    rules: vaults.listAll(({ portForwards }) => portForwards.list()),
     runtimes: coreManager.listPortForwardRuntimes(),
   });
 

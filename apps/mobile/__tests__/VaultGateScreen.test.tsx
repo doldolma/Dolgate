@@ -8,21 +8,6 @@ import { useMobileAppStore } from '../src/store/useMobileAppStore';
 
 // 동기화 암호를 초기화하면 서버가 그 사람을 모든 팀에서 빼고 혼자인 팀은 지운다 — 첫 확인 창이 그것을 알린다(2026-11-02 리뷰).
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock('react-native-keychain', () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
-
 const RESET_BODY =
   '동기화 암호 없이는 서버에 저장된 데이터를 복구할 수 없습니다. 초기화하면 서버의 호스트·자격 증명이 모두 삭제되고 새로 시작합니다.';
 

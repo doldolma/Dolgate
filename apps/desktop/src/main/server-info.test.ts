@@ -5,7 +5,6 @@ import {
   type ServerInfoRead,
 } from "@shared";
 import { fetchDesktopServerInfo } from "./server-info";
-import { TeamApi, TeamApiError } from "./team-api";
 
 const SERVER = "https://sync.example.com";
 const INFO: ServerInfoRead = { kind: "info", info: { serverVersion: "1" } };
@@ -161,16 +160,5 @@ describe("reading server info on the desktop", () => {
     // 앞단이 200 에 HTML 을 실었다.
     answer(() => new Response("<html>maintenance</html>", { status: 200 }));
     await expect(fetchDesktopServerInfo(SERVER)).rejects.toThrow();
-  });
-
-  it("the team API calls a missing /api/info null and throws for a failure behind the proxy", async () => {
-    const api = new TeamApi({} as never);
-    const lease = { serverUrl: SERVER, accessToken: "", vaultEpoch: null, signal: new AbortController().signal, isActive: () => true };
-
-    answer(() => new Response("not found", { status: 404 }));
-    await expect(api.getServerInfo(lease)).resolves.toBeNull();
-
-    answer(() => new Response("<html>502 Bad Gateway</html>", { status: 502 }));
-    await expect(api.getServerInfo(lease)).rejects.toBeInstanceOf(TeamApiError);
   });
 });

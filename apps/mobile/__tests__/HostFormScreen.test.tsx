@@ -12,6 +12,8 @@ import { HostFormScreen } from "../src/screens/HostFormScreen";
 import { GroupNamePromptModal } from "../src/components/GroupNamePromptModal";
 import { ListPickerModal } from "../src/components/ListPickerModal";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
+import { vaults } from "../src/store/vaults";
+import { setAppState } from "../test-support/app-vaults";
 
 const mockGoBack = jest.fn();
 const mockDispatch = jest.fn();
@@ -39,21 +41,6 @@ jest.mock("@react-navigation/native", () => ({
   }),
   useRoute: () => ({ params: mockRouteParams }),
 }));
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
-
 function createExistingHost(): SshHostRecord {
   return {
     id: "host-1",
@@ -104,8 +91,11 @@ afterEach(() => {
   });
 });
 
+const { saveHost } = useMobileAppStore.getState();
+
 function resetStore(hosts: HostRecord[] = []): void {
-  useMobileAppStore.setState({
+  setAppState({
+    saveHost,
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -117,7 +107,6 @@ function resetStore(hosts: HostRecord[] = []): void {
     groups: [],
     hosts,
     knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     activeSessionTabId: null,
     secretsByRef: {},
@@ -285,6 +274,7 @@ describe("HostFormScreen", () => {
 
     expect(saveHostMock).toHaveBeenCalledWith(
       expect.objectContaining({ groupName: "work/aws" }),
+      undefined,
     );
   });
 
@@ -347,7 +337,7 @@ describe("HostFormScreen", () => {
       tailnetId: null,
       // 새 호스트는 startup command 를 고르지 않았으므로 명시적 해제다.
       startupCommand: null,
-    });
+    }, undefined);
     expect(mockGoBack).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -407,6 +397,7 @@ describe("HostFormScreen", () => {
           certificateText: "ssh-ed25519-cert-v01@openssh.com AAAA",
         },
       }),
+      undefined,
     );
 
     await act(async () => {
@@ -454,6 +445,7 @@ describe("HostFormScreen", () => {
         credentialMode: undefined,
         credentials: null,
       }),
+      expect.objectContaining({ id: "host-1" }),
     );
 
     await act(async () => {
@@ -613,10 +605,49 @@ describe("HostFormScreen", () => {
         authType: "privateKey",
         credentialMode: "preserve",
       }),
+      expect.objectContaining({ id: "host-1" }),
     );
 
     await act(async () => {
       tree!.unmount();
+    });
+  });
+
+  it("keeps what another device changed while the form was open", async () => {
+    await act(async () => {
+      resetStore([createExistingHost()]);
+    });
+    mockRouteParams = { hostId: "host-1" };
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderForm();
+    });
+    await act(async () => {
+      findInput(tree!.root, "이름").props.onChangeText("Renamed here");
+    });
+
+    // 폼을 열어 둔 사이 다른 기기가 포트를 바꾸고, 이 앱이 모르는 칸도 넣었다.
+    await act(async () => {
+      setAppState({
+        hosts: [
+          {
+            ...createExistingHost(),
+            port: 2222,
+            fromNewerApp: { color: "red" },
+            updatedAt: "2026-07-02T00:00:00.000Z",
+          } as HostRecord,
+        ],
+      });
+    });
+    expect(findInput(tree!.root, "이름").props.value).toBe("Renamed here");
+    await act(async () => {
+      findSaveButton(tree!.root, "변경 사항 저장").props.onPress();
+    });
+
+    expect(vaults.personal.vault.get("hosts", "host-1")).toMatchObject({
+      label: "Renamed here",
+      port: 2222,
+      fromNewerApp: { color: "red" },
     });
   });
 
@@ -648,6 +679,7 @@ describe("HostFormScreen", () => {
     });
     expect(saveHostMock).toHaveBeenCalledWith(
       expect.objectContaining({ credentialMode: "remove" }),
+      expect.objectContaining({ id: "host-1" }),
     );
   });
 
@@ -690,6 +722,7 @@ describe("HostFormScreen", () => {
         authType: "privateKey",
         credentialMode: "preserve",
       }),
+      expect.objectContaining({ id: "host-1" }),
     );
   });
   it("shows the existing startup command and can switch it to a snippet", async () => {
@@ -699,7 +732,7 @@ describe("HostFormScreen", () => {
     };
     mockRouteParams = { hostId: existing.id };
     resetStore([existing]);
-    useMobileAppStore.setState({
+    setAppState({
       snippets: [
         {
           id: "snippet-1",
@@ -747,6 +780,7 @@ describe("HostFormScreen", () => {
       expect.objectContaining({
         startupCommand: { type: "snippet", snippetId: "snippet-1" },
       }),
+      expect.objectContaining({ id: "host-1" }),
     );
 
     await act(async () => {
@@ -783,6 +817,7 @@ describe("HostFormScreen", () => {
 
     expect(saveHostMock).toHaveBeenCalledWith(
       expect.objectContaining({ startupCommand: null }),
+      expect.objectContaining({ id: "host-1" }),
     );
 
     await act(async () => {
@@ -797,7 +832,7 @@ describe("HostFormScreen", () => {
     };
     mockRouteParams = { hostId: existing.id };
     resetStore([existing]);
-    useMobileAppStore.setState({ snippets: [] });
+    setAppState({ snippets: [] });
 
     let tree: renderer.ReactTestRenderer | null = null;
     await act(async () => {
@@ -870,6 +905,7 @@ describe("HostFormScreen", () => {
         tags: ["운영"],
         env: [{ key: "LANG", value: "ko_KR.UTF-8" }],
       }),
+      undefined,
     );
 
     await act(async () => {
@@ -1027,6 +1063,7 @@ describe("HostFormScreen", () => {
         env: [{ key: "TZ", value: "Asia/Seoul" }],
         useMosh: true,
       }),
+      expect.objectContaining({ id: "host-keep" }),
     );
 
     await act(async () => {
@@ -1171,6 +1208,7 @@ it("점프 호스트를 목록에서 고르고 순서대로 저장한다", async
 
     expect(saveHostMock).toHaveBeenCalledWith(
       expect.objectContaining({ jumpHostIds: ["jump-2", "jump-1"] }),
+      undefined,
     );
 
     await act(async () => {
@@ -1208,6 +1246,7 @@ it("점프 호스트를 목록에서 고르고 순서대로 저장한다", async
 
     expect(saveHostMock).toHaveBeenCalledWith(
       expect.objectContaining({ groupName: "work/aws" }),
+      undefined,
     );
 
     await act(async () => {
@@ -1271,6 +1310,7 @@ it("점프 호스트를 목록에서 고르고 순서대로 저장한다", async
     });
     expect(saveHostMock).toHaveBeenCalledWith(
       expect.objectContaining({ groupName: "work/seoul" }),
+      undefined,
     );
 
     await act(async () => {

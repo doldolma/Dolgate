@@ -1,4 +1,4 @@
-import type { AuthType, HostRecord, KnownHostRecord, ManagedAwsProfilePayload } from "./models";
+import type { AuthType, HostRecord, KnownHostRecord } from "./models";
 import { isHostAuthType } from "./host-draft";
 
 /*
@@ -161,14 +161,6 @@ export function stripHostMemberPrefs(host: HostRecord): HostRecord {
     return { ...host, favorite: null, terminalThemeId: null, agentForwarding: null };
   }
   return { ...host, favorite: null, terminalThemeId: null };
-}
-
-/**
- * 정적 AWS 프로필의 키를 뺀다. 키는 사람의 인증 정보라(IAM 키로 한 일은 그 키 주인으로 남는다) 팀에 올리지 않고,
- * 넣은 기기에만 있다 — 올릴 때 빼고, 받을 때도 옛 앱이 섞어 올린 것을 담지 않는다.
- */
-export function stripAwsProfileKeys(payload: ManagedAwsProfilePayload): ManagedAwsProfilePayload {
-  return payload.kind === "static" ? { ...payload, accessKeyId: "", secretAccessKey: "" } : payload;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -26,10 +26,10 @@ import {
   MIN_SESSION_REPLAY_RETENTION_COUNT,
   PERSONAL_HISTORY_OWNER,
 } from "@shared";
-import type { PersonalReplayCandidate } from "./personal-history-service";
+import type { FinishedRecording } from "./replay-backfill";
 import type { SessionReplayView } from "../shared/ipc";
 import type { ReplaySnapshot } from "../common/replay/replay-command-scan";
-import type { SettingsRepository } from "./database";
+import type { SettingsRepository } from "./settings-repository";
 import type { CoreManager } from "./core-manager";
 import {
   concatReplaySegments,
@@ -202,7 +202,7 @@ export class SessionReplayService {
     this.teamOfHost = resolver;
   }
 
-  /** 개인 호스트·로컬 터미널 녹화를 개인 기록으로도 올리는가(personal-history-service). */
+  /** 개인 호스트·로컬 터미널 녹화를 개인 볼트로도 올리는가. */
   setPersonalUploads(accepts: () => boolean): void {
     this.personalUploads = accepts;
   }
@@ -223,13 +223,13 @@ export class SessionReplayService {
    * 이 기기의 끝난 녹화(팀 녹화는 teamId 를 단다), 최신부터 — 개인 기록의 예전 녹화 올리기가 고른다. 녹화 중이거나 재생 창이
    * 연 것도 든다(올리기는 파일을 읽기만 한다).
    */
-  listFinishedRecordings(): PersonalReplayCandidate[] {
+  listFinishedRecordings(): FinishedRecording[] {
     const scope = this.activeScope;
     if (!scope || !existsSync(scope.replayDirectoryPath)) {
       return [];
     }
     const directory = scope.replayDirectoryPath;
-    const candidates: PersonalReplayCandidate[] = [];
+    const candidates: FinishedRecording[] = [];
     for (const meta of this.listRecordingMeta(directory) as LocalRecordingMeta[]) {
       if (this.isRecordingActive(meta.recordingId)) {
         continue;

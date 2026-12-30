@@ -17,7 +17,7 @@ import { FontSelectField } from '../../../ui';
 import { ChevronDown, ChevronRight, Minus, Plus, Type } from '../../../ui/icons';
 
 /**
- * 값의 범위와 기본값. main/database.ts 의 clamp 와 같아야 한다 — 여기서 넘겨도 저장 쪽이
+ * 값의 범위와 기본값. main/settings-repository.ts 의 clamp 와 같아야 한다 — 여기서 넘겨도 저장 쪽이
  * 잘라내므로, 어긋나면 화면의 숫자와 실제 값이 달라진다.
  */
 const RANGES = {

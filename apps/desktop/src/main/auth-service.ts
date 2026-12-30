@@ -26,7 +26,7 @@ import {
 import { fromByteArray, toByteArray } from "base64-js";
 import { ipcChannels } from "../common/ipc-channels";
 import type { DesktopConfigService } from "./app-config";
-import type { SettingsRepository } from "./database";
+import type { SettingsRepository } from "./settings-repository";
 import {
   normalizeServerUrl,
   type OfflineSessionCache,
@@ -557,10 +557,6 @@ export class AuthService {
   // 서버 URL과 함께 보관해 서버가 바뀌면 이전 판정을 그대로 쓰지 않는다.
   private serverWebauthnSupported: boolean | null = null;
   private serverWebauthnSupportServerUrl: string | null = null;
-  // 서버가 계정 데이터 수준(sync_data_floor)을 저장·판정할 수 있는지 — sync-service 가 알려준다.
-  // 못 하는 서버에서는 옛 클라이언트를 막아 줄 장치가 없어서, 그 보호가 필요한 기능을 열지 않는다.
-  private serverDataFloorSupported: boolean | null = null;
-  private serverDataFloorSupportServerUrl: string | null = null;
   private refreshTimer: NodeJS.Timeout | null = null;
   // 다른 기기의 초기화를 알아채 "설정"(setup-required)에 선 뒤, 그 기기가 새 암호를 정했는지 다시 묻는 타이머.
   // 동기화는 볼트가 없으면 멈춰 있어 알림을 받지 못하므로, 정해지면 곧 잠금 해제로 가도록 잠깐 따로 묻는다.
@@ -3052,44 +3048,6 @@ export class AuthService {
     this.patchState({});
   }
 
-  noteServerDataFloorSupport(supported: boolean): void {
-    const serverUrl = normalizeServerUrl(this.getServerUrl());
-    if (
-      this.serverDataFloorSupported === supported &&
-      this.serverDataFloorSupportServerUrl === serverUrl
-    ) {
-      return;
-    }
-    this.serverDataFloorSupported = supported;
-    this.serverDataFloorSupportServerUrl = serverUrl;
-    // 다음 실행에서도 안다. 오프라인으로 켜면 /api/info 를 못 받는데, 그때 판정이 비면 화면이
-    // RDP 호스트 추가를 닫아 어제 있던 기능이 사라진 것처럼 보인다(webauthn 과 다르다 — 그쪽은
-    // 서버 왕복이 있어야 쓸 수 있는 기능이라 숨기는 것이 맞다).
-    this.stateStorage.updateSyncDataFloorServerSupport(supported, serverUrl);
-    this.patchState({});
-  }
-
-  /**
-   * 저장해 둔 dataFloor 판정을 인메모리로 한 번 끌어올린다.
-   *
-   * 서버 URL 이 같을 때만 쓴다 — 다른 서버로 갈아탔으면 그 서버의 답을 새로 받아야 한다. 이번
-   * 실행에서 이미 /api/info 로 판정했으면(값이 null 이 아니면) 그것이 최신이라 건드리지 않는다.
-   */
-  private hydrateStoredDataFloorSupport(): void {
-    if (this.serverDataFloorSupported !== null) {
-      return;
-    }
-    const stored = this.stateStorage.getSyncDataFloorServerSupport();
-    if (stored.support === "unknown" || !stored.serverUrl) {
-      return;
-    }
-    if (stored.serverUrl !== normalizeServerUrl(this.getServerUrl())) {
-      return;
-    }
-    this.serverDataFloorSupported = stored.support === "supported";
-    this.serverDataFloorSupportServerUrl = stored.serverUrl;
-  }
-
   resetServerWebauthnSupport(): void {
     if (
       this.serverWebauthnSupported === null &&
@@ -3188,8 +3146,6 @@ export class AuthService {
     const previousStatus = this.state.status;
     // 패치 적용 후의 status 를 미리 계산한다(capabilities 게이트가 최신 status 를 봐야 하므로).
     const nextStatus = patch.status ?? this.state.status;
-    // 이번 실행에서 아직 /api/info 를 못 받았으면 기억해 둔 판정을 쓴다(오프라인 시작).
-    this.hydrateStoredDataFloorSupport();
     this.state = {
       ...this.state,
       ...patch,
@@ -3219,19 +3175,6 @@ export class AuthService {
           nextStatus === "authenticated" &&
           this.serverWebauthnSupported === true &&
           this.serverWebauthnSupportServerUrl ===
-            normalizeServerUrl(this.getServerUrl()),
-        // **오프라인 리스도 통과시킨다.** webauthn 과 다르다 — 이 값은 "RDP 호스트를 만들 수
-        // 있는가" 를 정하는데, 오프라인에서 만든 호스트도 로컬에 저장되고 연결이 돌아올 때 수준
-        // 헤더와 함께 push 되므로 보호는 그대로 성립한다. 여기서 닫으면 오프라인이 된 사용자에게
-        // 호스트 종류 하나가 이유 없이 사라진다.
-        //
-        // 서버가 바뀌면 /api/info 재조회 전까지는 false 다(URL 대조). 판정 자체는 기억해 두므로
-        // 오프라인으로 켠 경우에도 같은 서버라면 남아 있다.
-        dataFloor:
-          (nextStatus === "authenticated" ||
-            nextStatus === "offline-authenticated") &&
-          this.serverDataFloorSupported === true &&
-          this.serverDataFloorSupportServerUrl ===
             normalizeServerUrl(this.getServerUrl()),
       },
     };

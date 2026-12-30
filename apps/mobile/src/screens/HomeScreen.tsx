@@ -13,6 +13,7 @@ import {
 import {
   buildVisibleGroups,
   collectGroupPaths,
+  compareText,
   getGroupLabel,
   getHostSearchText,
   getHostSubtitle,
@@ -39,7 +40,6 @@ import { HostActionSheet } from "../components/HostActionSheet";
 import { closeOpenSwipeableRow, SwipeableRow } from "../components/SwipeableRow";
 import { IosEdgeSwipeBack } from "../components/IosEdgeSwipeBack";
 import { formatRelativeTime } from "../lib/mobile";
-import { compareText } from "../lib/text-compare";
 import type {
   MainTabParamList,
   RootStackParamList,
@@ -51,7 +51,8 @@ import {
   listVaults,
   teamNamesByHostId,
   type VaultView,
-} from "../store/vault-catalog";
+} from "../store/vault-lookup";
+import { useVaults } from "../store/vaults";
 import { useMobilePalette, type MobilePalette } from "../theme";
 import { hostSubtitleLabels } from '../i18n/shared-messages';
 import { useTranslation } from "react-i18next";
@@ -386,10 +387,11 @@ export function HomeScreen(): React.JSX.Element {
   const [currentGroupPath, setCurrentGroupPath] = useState<string | null>(null);
   const [groupHistory, setGroupHistory] = useState<Array<string | null>>([]);
   const auth = useMobileAppStore((state) => state.auth);
-  const vaults = useMobileAppStore((state) => listVaults(state));
+  const teamSyncStatuses = useMobileAppStore((state) => state.teamSyncStatuses);
+  const vaults = useVaults(() => listVaults(teamSyncStatuses), [teamSyncStatuses]);
   // 볼트를 가리지 않는 목록(검색·즐겨찾기)은 모든 볼트의 호스트를 본다. 볼트 안의 목록은 그 볼트 것만.
-  const hosts = useMobileAppStore((state) => listHosts(state));
-  const teamNameByHostId = useMobileAppStore((state) => teamNamesByHostId(state));
+  const hosts = useVaults(listHosts);
+  const teamNameByHostId = useVaults(teamNamesByHostId);
   const sessions = useMobileAppStore((state) => state.sessions);
   const syncStatus = useMobileAppStore((state) => state.syncStatus);
   const connectToHost = useMobileAppStore((state) => state.connectToHost);

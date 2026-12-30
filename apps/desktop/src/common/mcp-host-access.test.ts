@@ -4,7 +4,6 @@ import {
   materializeImplicitHostGroups,
   mcpHostRuleId,
   normalizeMcpHostRuleRecord,
-  normalizeMcpHostRules,
   type GroupRecord,
   type HostRecord,
   type McpHostAccess,
@@ -135,7 +134,7 @@ describe("MCP host access", () => {
     expect(access.groupRecord("personal", "lab")?.id).toBe(implicit.id);
   });
 
-  it("normalizes rules: drops malformed ones and keeps the newest per target", () => {
+  it("drops malformed rules", () => {
     const good = rule("host", "h1", "block", "2026-02-01T00:00:00.000Z");
     expect(normalizeMcpHostRuleRecord(good)).toEqual(good);
     expect(normalizeMcpHostRuleRecord({ ...good, access: "maybe" })).toBeNull();
@@ -143,9 +142,5 @@ describe("MCP host access", () => {
     expect(normalizeMcpHostRuleRecord({ ...good, target: "vault" })).toBeNull();
     expect(normalizeMcpHostRuleRecord({ ...good, updatedAt: "soon" })).toBeNull();
     expect(normalizeMcpHostRuleRecord(null)).toBeNull();
-    const older = rule("host", "h1", "allow", "2026-01-15T00:00:00.000Z");
-    expect(normalizeMcpHostRules([older, good, { junk: true }])).toEqual([good]);
-    expect(normalizeMcpHostRules([good, older])).toEqual([good]);
-    expect(normalizeMcpHostRules("nope")).toEqual([]);
   });
 });

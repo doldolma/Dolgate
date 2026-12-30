@@ -24,7 +24,7 @@ interface SnippetsPanelProps {
   /** 팀이 있으면 볼트별로 묶는다. 없거나 팀이 없으면 지금 그대로다. */
   vaultIndex?: VaultIndex | null;
   /** 새 스니펫은 vaultId 볼트에(없으면 개인). */
-  onSave: (id: string | null, draft: SnippetDraft, vaultId?: string) => Promise<SnippetRecord>;
+  onSave: (id: string | null, draft: SnippetDraft, vaultId?: string, opened?: SnippetDraft) => Promise<SnippetRecord>;
   onRemove: (id: string) => Promise<void>;
   /** 활성 터미널에 삽입. 활성 세션이 없으면 전달하지 않는다(버튼 숨김). */
   onInsert?: (snippet: SnippetRecord) => void;
@@ -194,10 +194,13 @@ export function SnippetsPanel({
       <SnippetEditDialog
         open={editing !== null}
         snippet={editing?.snippet ?? null}
-        onSave={(id, draft) =>
+        onSave={(id, draft) => {
           // 새로 만들 때만 볼트를 넘긴다 — 고치기는 메인이 그 스니펫의 볼트를 찾는다.
-          id === null && editing?.vaultId !== undefined ? onSave(id, draft, editing.vaultId) : onSave(id, draft)
-        }
+          if (editing?.snippet) {
+            return onSave(id, draft, undefined, editing.snippet);
+          }
+          return editing?.vaultId === undefined ? onSave(null, draft) : onSave(null, draft, editing.vaultId);
+        }}
         onRemove={onRemove}
         hostUsageCount={
           editing?.snippet ? countHostsUsingSnippet(hosts, editing.snippet.id) : 0

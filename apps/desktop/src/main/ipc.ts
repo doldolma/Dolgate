@@ -1,45 +1,10 @@
-import { McpHostRuleStore } from "./mcp-host-rules";
-import { getDesktopStateStorage } from "./state-storage";
-import type { AuthService } from "./auth-service";
-import type { AwsSsmTunnelService } from "./aws-ssm-tunnel-service";
-import type { AwsService } from "./aws-service";
-import type { CoreManager } from "./core-manager";
 import type { RdpManager } from "./rdp-manager";
 import type { VncManager } from "./vnc-manager";
-import type {
-  ActivityLogRepository,
-  AwsProfileRepository,
-  DnsOverrideRepository,
-  GroupRepository,
-  HostRepository,
-  KnownHostRepository,
-  PortForwardRepository,
-  SecretMetadataRepository,
-  SettingsRepository,
-  TailnetRepository,
-  SnippetRepository,
-  SavedWorkspaceRepository,
-  SyncOutboxRepository,
-} from "./database";
-import type { HostsOverrideManager } from "./hosts-override-manager";
-import type { OpenSshImportService } from "./openssh-import-service";
-import type { SecretStore } from "./secret-store";
-import type { SessionReplayService } from "./session-replay-service";
-import type { SessionShareService } from "./session-share-service";
-import type { SyncService } from "./sync-service";
-import { TeamService } from "./team-service";
-import type { TeamSyncService } from "./team-sync-service";
-import { resolveLogTeamId, type TeamHistoryService } from "./team-history-service";
+import { PERSONAL_VAULT_ID } from "@shared";
 import { logMessage } from "./activity-log-message";
 import { setChangeAuthor } from "./vault-history";
 import { VaultHistoryService } from "./vault-history-service";
-import { PERSONAL_VAULT_ID } from "./vault-root";
-import { createStoredTeamVaults } from "./team-vault-scope";
-import type { TermiusImportService } from "./termius-import-service";
-import type { UpdateService } from "./update-service";
-import type { WarpgateService } from "./warpgate-service";
-import type { XshellImportService } from "./xshell-import-service";
-import { createMainIpcContext } from "./ipc-context-factory";
+import { createMainIpcContext, type RegisterIpcDependencies } from "./ipc-context-factory";
 import { registerAiIpcHandlers } from "./ipc/ai";
 import { registerAuthIpcHandlers } from "./ipc/auth";
 import { registerAwsIpcHandlers } from "./ipc/aws";
@@ -52,7 +17,6 @@ import { registerTailnetIpcHandlers } from "./ipc/tailnet";
 import { registerPortForwardAndDnsIpcHandlers } from "./ipc/port-forwards-dns";
 import { registerSessionShareIpcHandlers } from "./ipc/session-shares";
 import { registerPersonalHistoryIpcHandlers } from "./ipc/personal-history";
-import type { PersonalHistoryService } from "./personal-history-service";
 import { registerSnippetsIpcHandlers } from "./ipc/snippets";
 import { registerSavedWorkspacesIpcHandlers } from "./ipc/saved-workspaces";
 import { registerSerialIpcHandlers } from "./ipc/serial";
@@ -70,75 +34,15 @@ import {
   type DesktopWindowIpcRuntime,
 } from "./ipc/window-updater-settings-files";
 
-export function registerIpcHandlers(
-  hosts: HostRepository,
-  groups: GroupRepository,
-  settings: SettingsRepository,
-  portForwards: PortForwardRepository,
-  dnsOverrides: DnsOverrideRepository,
-  snippets: SnippetRepository,
-  savedWorkspaces: SavedWorkspaceRepository,
-  knownHosts: KnownHostRepository,
-  activityLogs: ActivityLogRepository,
-  secretMetadata: SecretMetadataRepository,
-  syncOutbox: SyncOutboxRepository,
-  secretStore: SecretStore,
-  awsService: AwsService,
-  awsSsmTunnelService: AwsSsmTunnelService,
-  warpgateService: WarpgateService,
-  coreManager: CoreManager,
-  hostsOverrideManager: HostsOverrideManager,
-  updater: UpdateService,
-  authService: AuthService,
-  syncService: SyncService,
-  termiusImportService: TermiusImportService,
-  opensshImportService: OpenSshImportService,
-  xshellImportService: XshellImportService,
-  sessionShareService: SessionShareService,
-  sessionReplayService: SessionReplayService,
-  tailnets: TailnetRepository,
-  rdpManager: RdpManager,
-  vncManager: VncManager,
-  awsProfiles: AwsProfileRepository,
-  teamSync: TeamSyncService,
-  windowRuntime?: DesktopWindowIpcRuntime,
-  teamHistory?: TeamHistoryService,
-  // 새 인자는 끝에 붙인다.
-  personalHistory?: PersonalHistoryService,
-) {
-  const baseCtx = createMainIpcContext({
-    hosts,
-    groups,
-    settings,
-    tailnets,
-    portForwards,
-    dnsOverrides,
-    snippets,
-    savedWorkspaces,
-    knownHosts,
-    activityLogs,
-    secretMetadata,
-    syncOutbox,
-    awsProfiles,
-    teamVaults: createStoredTeamVaults(),
-    teamSync,
-    teams: new TeamService({ auth: authService, teamSync, serverUrl: () => authService.getServerUrl() }),
-    secretStore,
-    awsService,
-    awsSsmTunnelService,
-    warpgateService,
-    coreManager,
-    hostsOverrideManager,
-    updater,
-    authService,
-    syncService,
-    termiusImportService,
-    opensshImportService,
-    xshellImportService,
-    sessionShareService,
-    sessionReplayService,
-    personalHistory,
-  });
+export interface IpcDependencies extends RegisterIpcDependencies {
+  rdpManager: RdpManager;
+  vncManager: VncManager;
+  windowRuntime?: DesktopWindowIpcRuntime;
+}
+
+export function registerIpcHandlers({ rdpManager, vncManager, windowRuntime, ...deps }: IpcDependencies) {
+  const { authService, sessionReplayService, coreManager } = deps;
+  const baseCtx = createMainIpcContext(deps);
   // 볼트 이력에 적을 사람 — 지금 로그인한 계정이다(계정 없이 쓰는 중이면 비워 둔다).
   setChangeAuthor(() => {
     const user = authService.getState().session?.user;
@@ -158,21 +62,10 @@ export function registerIpcHandlers(
           skipped: outcome.skipped.length,
         },
       );
-      baseCtx.queueSync();
       baseCtx.emitWorkspaceChanged?.();
     },
   });
-  // 팀 기록은 기록의 볼트를 여기서 만든 카탈로그로 찾는다.
-  const ctx = {
-    ...baseCtx,
-    teamHistory,
-    vaultHistory,
-    // MCP 호스트 권한 — 개인 설정(개인 볼트로 동기화).
-    mcpHostRules: new McpHostRuleStore(getDesktopStateStorage(), syncOutbox),
-  };
-  teamHistory?.setTeamResolver((metadata) => resolveLogTeamId(ctx.vaults, metadata));
-  // 개인 기록 동기화는 팀 볼트 줄을 올리지 않는다 — 같은 카탈로그로 가른다.
-  personalHistory?.setTeamResolver((metadata) => resolveLogTeamId(ctx.vaults, metadata));
+  const ctx = { ...baseCtx, vaultHistory };
   // 팀 호스트 세션의 녹화는 그 팀으로도 간다(team-replay-uploads).
   sessionReplayService.setTeamOfHost((hostId) => {
     const vaultId = ctx.vaults.scopeOfHost(hostId).id;

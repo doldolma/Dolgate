@@ -35,23 +35,14 @@ import {
   resolveAwsSessionForHost,
 } from '../src/lib/aws-session';
 import { startSsmPortForwardSession } from '../src/lib/aws-ssm-direct';
-import { teamAwsKeyToEnter } from '../src/store/vault-catalog';
-
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-
-jest.mock('react-native-keychain', () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
+import { teamAwsKeyToEnter } from '../src/store/vault-lookup';
+import { vaults } from '../src/store/vaults';
+import {
+  putTeamVault,
+  setAppState,
+  type TeamVaultLists,
+} from '../test-support/app-vaults';
+import { leaveTeam } from '../test-support/store-sync';
 
 jest.mock('../src/lib/aws-session', () => ({
   ...jest.requireActual('../src/lib/aws-session'),
@@ -63,19 +54,9 @@ jest.mock('../src/lib/aws-ssm-direct', () => ({
   startSsmPortForwardSession: jest.fn(),
 }));
 
-// 진짜 팀 받기를 쓰되, 스토어가 넘긴 deps 를 잡아 둔다 — 팀에서 빠짐을 일으키는 입구다.
-jest.mock('../src/store/team-sync', () => {
-  const actual = jest.requireActual('../src/store/team-sync');
-  const captured: { deps: unknown } = { deps: null };
-  return {
-    ...actual,
-    createTeamSync: (deps: unknown) => {
-      captured.deps = deps;
-      return actual.createTeamSync(deps);
-    },
-    mockCaptured: captured,
-  };
-});
+jest.mock('../src/store/vault-sync', () =>
+  require('../test-support/store-sync').capturingVaultSync(),
+);
 
 const engineNative = NativeModules.GoSshEngineModule as Record<
   string,
@@ -218,7 +199,7 @@ function deferred<T>(): {
 }
 
 function resetStore(overrides: Record<string, unknown> = {}): void {
-  useMobileAppStore.setState({
+  setAppState({
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -231,7 +212,6 @@ function resetStore(overrides: Record<string, unknown> = {}): void {
     awsProfiles: [],
     tailnets: [],
     knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     sftpSessions: [],
     sftpTransfers: [],
@@ -272,52 +252,12 @@ function joinTeam(
   hosts: Array<VncHostRecord | SshHostRecord>,
   secretsByRef: Record<string, LoadedManagedSecretPayload>,
 ): void {
-  useMobileAppStore.setState({
-    teamVaults: [
-      {
-        id: 'team-1',
-        name: 'Acme',
-        role: 'member',
-        wrappedTeamDek: 'wrapped',
-        state: 'ready',
-        errorMessage: null,
-        hosts,
-        groups: [],
-        knownHosts: [],
-        awsProfiles: [],
-        tailnets: [],
-        snippets: [],
-        hostPrefs: [],
-      },
-    ],
-    teamSecrets: { 'team-1': { secretsByRef, hostCredentials: {} } },
-  });
+  putTeamVault({ id: 'team-1', name: 'Acme', hosts, secretsByRef });
 }
 
-/** team-1 에서 빠진다 — 팀 받기의 forgetTeam 과 같은 순서다(그 팀 호스트의 연결을 닫게 하고 → 팀을 지운다). */
 async function removeFromTeam(): Promise<void> {
-  const { mockCaptured } = jest.requireMock('../src/store/team-sync') as {
-    mockCaptured: {
-      deps: {
-        onTeamForgotten?: (teamId: string, hostIds: ReadonlySet<string>) => void;
-      } | null;
-    };
-  };
   await act(async () => {
-    const state = useMobileAppStore.getState();
-    const vault = state.teamVaults.find(item => item.id === 'team-1');
-    if (!vault || !mockCaptured.deps) {
-      throw new Error('team-1 or team sync is missing');
-    }
-    mockCaptured.deps.onTeamForgotten?.(
-      'team-1',
-      new Set(vault.hosts.map(host => host.id)),
-    );
-    const { 'team-1': _gone, ...teamSecrets } = state.teamSecrets;
-    useMobileAppStore.setState({
-      teamVaults: state.teamVaults.filter(item => item.id !== 'team-1'),
-      teamSecrets,
-    });
+    leaveTeam('team-1');
     await flushAsyncWork(24);
   });
 }
@@ -573,7 +513,7 @@ describe('mobile remote desktop connection paths', () => {
       await flushAsyncWork();
     });
 
-    useMobileAppStore.setState({ hosts: [] });
+    setAppState({ hosts: [] });
     nativeConnectMock.mockClear();
     await act(async () => {
       await useMobileAppStore.getState().reconnectRemoteDesktopSession(rdId);
@@ -1014,7 +954,7 @@ describe('mobile remote desktop connection paths', () => {
     });
     expect(nativeTrustMock).toHaveBeenCalledWith(sessionId, true);
     expect(
-      (useMobileAppStore.getState().hosts[0] as RdpHostRecord)
+      (vaults.personal.hosts.list()[0] as RdpHostRecord)
         .certificateFingerprint,
     ).toBe('AA-BB');
 
@@ -1063,39 +1003,23 @@ describe('mobile remote desktop connection paths', () => {
       await useMobileAppStore.getState().acceptRdpCertificatePrompt();
     });
 
-    const pinned = useMobileAppStore.getState().hosts[0] as RdpHostRecord;
+    const pinned = vaults.personal.hosts.list()[0] as RdpHostRecord;
     expect(pinned.certificateFingerprint).toBe('AA-BB');
     expect(Date.parse(pinned.updatedAt)).toBeGreaterThan(Date.parse(future));
   });
-  it('connects a team RDP host with my credentials and keeps the trusted certificate in my private slot', async () => {
+
+  // 팀 호스트의 인증서를 믿으면, 팀을 고칠 수 있는 사람은 팀에 적고 못 고치는 사람은 내 칸에 적는다. 화면과 접속에는 내 것이 먼저다.
+  it.each([
+    ['member', { team: 'CC-DD', mine: null }],
+    ['viewer', { team: null, mine: 'CC-DD' }],
+  ] as const)('connects a team RDP host with my credentials and keeps the certificate a %s trusted', async (role, kept) => {
     const host = createRdpHost({ certificateFingerprint: null });
-    resetStore({ hosts: [], secretsByRef: {} });
-    useMobileAppStore.setState({
-      syncOutbox: [],
-      teamVaults: [
-        {
-          id: 'team-1',
-          name: 'Acme',
-          role: 'member',
-          wrappedTeamDek: 'wrapped',
-          state: 'ready',
-          errorMessage: null,
-          hosts: [host],
-          groups: [],
-          knownHosts: [],
-          awsProfiles: [],
-          tailnets: [],
-          snippets: [],
-          hostPrefs: [],
-        },
-      ],
-      teamSecrets: {
-        'team-1': {
-          secretsByRef: {},
-          hostCredentials: {
-            [host.id]: { username: 'me', domain: 'HOME', password: 'my-pw' },
-          },
-        },
+    putTeamVault({
+      id: 'team-1',
+      role,
+      hosts: [host],
+      hostCredentials: {
+        [host.id]: { username: 'me', domain: 'HOME', password: 'my-pw' },
       },
     });
 
@@ -1127,18 +1051,12 @@ describe('mobile remote desktop connection paths', () => {
       await useMobileAppStore.getState().acceptRdpCertificatePrompt();
     });
 
-    const state = useMobileAppStore.getState();
-    expect(state.teamVaults[0].hostPrefs).toEqual([
-      expect.objectContaining({
-        id: host.id,
-        rdpCertificateFingerprint: 'CC-DD',
-      }),
-    ]);
-    expect((state.teamVaults[0].hosts[0] as RdpHostRecord).certificateFingerprint).toBeNull();
-    expect(state.hosts).toEqual([]);
-    expect(state.syncOutbox).toEqual([]);
+    const { vault, mine } = vaults.getTeam('team-1')!;
+    expect(vault.get('hosts', host.id)?.certificateFingerprint).toBe(kept.team);
+    expect(mine.get('hostPrefs', host.id)?.rdpCertificateFingerprint ?? null).toBe(kept.mine);
+    expect(vaults.personal.vault.pending()).toEqual([]);
 
-    // 같은 인증서면 내 개인 칸의 지문으로 바로 믿는다.
+    // 같은 인증서면 묻지 않고 믿는다.
     nativeTrustMock.mockClear();
     await act(async () => {
       emitSessionEvent({
@@ -1162,43 +1080,23 @@ describe('mobile remote desktop connection paths', () => {
         instanceId: 'i-rdp',
       },
     });
-    const team = (
-      awsKeys?: Record<string, { accessKeyId: string; secretAccessKey: string }>,
-    ) => ({
-      teamVaults: [
+    const team = (awsKeys?: TeamVaultLists['awsKeys']): TeamVaultLists => ({
+      id: 'team-1',
+      name: 'Acme',
+      hosts: [host],
+      awsProfiles: [
         {
-          id: 'team-1',
-          name: 'Acme',
-          role: 'member' as const,
-          wrappedTeamDek: 'wrapped',
-          state: 'ready' as const,
-          errorMessage: null,
-          hosts: [host],
-          groups: [],
-          knownHosts: [],
-          awsProfiles: [
-            {
-              id: 'team-aws',
-              name: 'acme-static',
-              kind: 'static' as const,
-              region: 'ap-northeast-2',
-              accessKeyId: '',
-              secretAccessKey: '',
-              updatedAt: '2026-10-27T00:00:00.000Z',
-            },
-          ],
-          tailnets: [],
-          snippets: [],
-          hostPrefs: [],
+          id: 'team-aws',
+          name: 'acme-static',
+          kind: 'static',
+          region: 'ap-northeast-2',
+          accessKeyId: '',
+          secretAccessKey: '',
+          updatedAt: '2026-10-27T00:00:00.000Z',
         },
       ],
-      teamSecrets: {
-        'team-1': {
-          secretsByRef: {},
-          hostCredentials: { [host.id]: { username: 'me', password: 'my-pw' } },
-          ...(awsKeys ? { awsKeys } : {}),
-        },
-      },
+      hostCredentials: { [host.id]: { username: 'me', password: 'my-pw' } },
+      awsKeys,
     });
     return { host, team };
   }
@@ -1217,7 +1115,7 @@ describe('mobile remote desktop connection paths', () => {
       hosts: [],
       secretsByRef: {},
     });
-    useMobileAppStore.setState({ syncOutbox: [], ...team() });
+    putTeamVault(team());
 
     let sessionId: string | null = null;
     await act(async () => {
@@ -1237,7 +1135,7 @@ describe('mobile remote desktop connection paths', () => {
     );
 
     // 키를 넣은 뒤(스토어가 이 기기 키체인에 둔 것) 다시 붙으면 그 키를 얹은 프로필로 SSM 을 탄다.
-    useMobileAppStore.setState(
+    putTeamVault(
       team({
         'team-aws': { accessKeyId: 'AKIAMINE', secretAccessKey: 'mine-secret' },
       }),
@@ -1276,7 +1174,7 @@ describe('mobile remote desktop connection paths', () => {
       hosts: [],
       secretsByRef: {},
     });
-    useMobileAppStore.setState({ syncOutbox: [], ...team({ 'team-aws': oldKey }) });
+    putTeamVault(team({ 'team-aws': oldKey }));
     resolveAwsSessionMock.mockRejectedValueOnce(
       new AwsKeyRejectedError(
         'team-aws',
@@ -1302,10 +1200,11 @@ describe('mobile remote desktop connection paths', () => {
       state.connectionViews[requireSessionId(sessionId)]?.failureMessage,
     ).toBe(rejected);
     expect(state.teamAwsKeyRejections).toEqual({ 'team-aws': true });
-    expect(teamAwsKeyToEnter(state, host.id)).toEqual(
-      expect.objectContaining({ teamId: 'team-1', profileId: 'team-aws' }),
-    );
-    expect(state.teamSecrets['team-1'].awsKeys).toEqual({ 'team-aws': oldKey });
+    expect(teamAwsKeyToEnter(state.teamAwsKeyRejections, host.id)).toMatchObject({
+      teamName: 'Acme',
+      profile: { id: 'team-aws', ...oldKey },
+      hasKey: true,
+    });
     expect(startSsmPortForwardSessionMock).not.toHaveBeenCalled();
 
     // 다시 붙을 때는 AWS 에 다시 묻고, 받아들여지면 표시를 지운다.
@@ -1376,7 +1275,7 @@ describe('mobile remote desktop connection paths', () => {
     });
     expect(nativeTrustMock).toHaveBeenCalledWith(sessionId, false);
     expect(
-      (useMobileAppStore.getState().hosts[0] as RdpHostRecord)
+      (vaults.personal.hosts.list()[0] as RdpHostRecord)
         .certificateFingerprint,
     ).toBe('AA:BB');
   });
@@ -1918,7 +1817,7 @@ describe('mobile remote desktop connection paths', () => {
     });
 
     expect(
-      (useMobileAppStore.getState().hosts[0] as RdpHostRecord)
+      (vaults.personal.hosts.list()[0] as RdpHostRecord)
         .certificateFingerprint,
     ).toBeUndefined();
     expect(getRemoteDesktopHandle(requireSessionId(sessionId))).toBeUndefined();

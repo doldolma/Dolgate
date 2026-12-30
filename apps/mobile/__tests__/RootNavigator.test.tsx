@@ -11,26 +11,12 @@ import {
   RootNavigator,
 } from "../src/navigation/RootNavigator";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
+import { setAppState } from "../test-support/app-vaults";
 
 jest.mock("react-native-vector-icons/Ionicons", () => "Ionicons");
 jest.mock("../src/screens/SessionScreen", () => ({
   SessionScreen: () => null,
 }));
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
-
 function collectText(node: renderer.ReactTestRendererJSON | renderer.ReactTestRendererJSON[] | null): string[] {
   if (!node) {
     return [];
@@ -52,7 +38,7 @@ function resetStore(
   authState: AuthState,
   vault?: ReturnType<typeof useMobileAppStore.getState>["vault"],
 ): void {
-  useMobileAppStore.setState({
+  setAppState({
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -64,7 +50,6 @@ function resetStore(
     groups: [],
     hosts: [],
     knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     activeSessionTabId: null,
     secretsByRef: {},

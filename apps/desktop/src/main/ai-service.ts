@@ -1,4 +1,4 @@
-import type { SettingsRepository } from "./database";
+import type { SettingsRepository } from "./settings-repository";
 import type { SecretStore } from "./secret-store";
 import type {
   AiApiKeyStatus,

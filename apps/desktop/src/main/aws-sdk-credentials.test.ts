@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetDesktopStateStorageForTests } from "./state-storage";
+import { createTestVaults } from "./vaults.test-support";
 
 const fromIniMock = vi.hoisted(() => vi.fn());
 
@@ -113,7 +114,7 @@ describe("AwsService managed SDK credential provider", () => {
     process.env.AWS_REGION = "us-east-1";
     process.env.AWS_DEFAULT_REGION = "us-east-1";
 
-    const service = new AwsService(managedRoot.awsRootDir, externalRoot.awsRootDir) as unknown as {
+    const service = new AwsService(createTestVaults(), managedRoot.awsRootDir, externalRoot.awsRootDir) as unknown as {
       getAwsSdkCredentialsProvider: (
         profileName: string,
         region: string,
@@ -181,7 +182,7 @@ describe("AwsService managed SDK credential provider", () => {
       });
     });
 
-    const service = new AwsService(managedRoot.awsRootDir, externalRoot.awsRootDir) as unknown as {
+    const service = new AwsService(createTestVaults(), managedRoot.awsRootDir, externalRoot.awsRootDir) as unknown as {
       getAwsSdkCredentialsProvider: (
         profileName: string,
         region: string,

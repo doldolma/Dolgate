@@ -60,8 +60,9 @@ describe("createAppStore vault items", () => {
     await store.getState().saveSnippet(null, draft);
     expect(vi.mocked(api.snippets.create).mock.calls[1]).toEqual([draft]);
 
-    await store.getState().saveSnippet("snip-1", draft, TEAM);
-    expect(vi.mocked(api.snippets.update).mock.calls[0]).toEqual(["snip-1", draft]);
+    const opened = { ...draft, label: "Before" };
+    await store.getState().saveSnippet("snip-1", draft, TEAM, opened);
+    expect(vi.mocked(api.snippets.update).mock.calls[0]).toEqual(["snip-1", draft, opened]);
   });
 
   it("creates a static DNS override in the given vault", async () => {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SettingsRepository } from './database';
+import type { SettingsRepository } from './settings-repository';
 
 const updaterMocks = vi.hoisted(() => {
   const listeners = new Map<string, (payload?: unknown) => void>();

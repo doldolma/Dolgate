@@ -33,6 +33,20 @@ vi.mock("electron", () => ({
 import { registerTeamsIpcHandlers } from "./teams";
 import { clearRuntimeSecretCache, createSecretCoordinator } from "./coordinators/secret-coordinator";
 import { getTeamInviteInbox } from "../team-invite-inbox";
+import { sshHost, vaultsWith } from "../vaults.test-support";
+import type { SshHostRecord } from "@shared";
+import type { MainIpcContext } from "./context";
+
+/** 팀 호스트(team-host) 하나가 있는 볼트들로 핸들러를 건다. */
+function withTeamHost() {
+  const vaults = vaultsWith({}, { "team-1": { hosts: [sshHost("team-host", { label: "Shared", username: "deploy" })] } });
+  const append = vi.fn();
+  const ctx = { teams: {}, vaults, activityLogs: { append } } as unknown as MainIpcContext;
+  registerTeamsIpcHandlers(ctx);
+  const mine = vaults.getScope("team-1")!.mine!;
+  const call = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)?.({}, ...args);
+  return { ctx, vaults, mine, append, call };
+}
 
 describe("teams IPC", () => {
   it("hands every channel to the team service with its arguments", async () => {
@@ -91,30 +105,31 @@ describe("teams IPC", () => {
     await expect(take({})).resolves.toBeNull();
   });
 
-  it("builds the vault index from the team list and the catalog's layout", async () => {
+  it("builds the vault index from the team list and the vaults", async () => {
     const acme = { id: "team-1", name: "Acme", role: "owner", syncState: "ready", syncError: null };
     const beta = { id: "team-2", name: "Beta", role: "member", syncState: "idle", syncError: null };
-    const prod = { id: "g-1", name: "Prod", path: "Prod" };
-    const teams = { list: vi.fn(() => [acme, beta]) };
-    const vaults = {
-      describeTeamVaults: vi.fn(() => ({
-        groupsByTeamId: { "team-1": [prod] },
-        teamIdByHostId: { "host-t": "team-1" },
-        teamIdByWorkspaceId: { "ws-t": "team-1" },
-        teamIdByPortForwardId: { "pf-t": "team-2" },
-        teamIdByDnsOverrideId: { "dns-t": "team-2" },
-        teamIdBySnippetId: { "snip-t": "team-1" },
-        myUsernameByHostId: { "host-t": "bob" },
-      })),
-    };
-    registerTeamsIpcHandlers({ teams, vaults } as never);
+    const vaults = vaultsWith(
+      { hosts: [sshHost("mine"), sshHost("both")] },
+      {
+        "team-1": {
+          groups: [{ id: "g-1", name: "Prod", path: "Prod" }],
+          hosts: [sshHost("host-t"), sshHost("both")],
+          workspaces: [{ id: "ws-t" }],
+          snippets: [{ id: "snip-t" }],
+        },
+        "team-2": { portForwards: [{ id: "pf-t" }], dnsOverrides: [{ id: "dns-t" }] },
+      },
+    );
+    vaults.getScope("team-1")!.mine!.setCredentials("host-t", { username: "bob" });
+    registerTeamsIpcHandlers({ teams: { list: () => [acme, beta] }, vaults } as never);
 
     await expect(electronMocks.handlers.get(ipcChannels.teams.getVaultIndex)?.({})).resolves.toEqual({
       // 그룹이 없는 팀도 빈 목록으로 온다 — 화면은 팀마다 그룹 목록이 있다고 믿는다.
       teams: [
-        { ...acme, groups: [prod] },
+        { ...acme, groups: [expect.objectContaining({ id: "g-1", path: "Prod" })] },
         { ...beta, groups: [] },
       ],
+      // 개인 볼트에도 있는 id 는 개인 것이다 — 목록과 같다.
       teamIdByHostId: { "host-t": "team-1" },
       teamIdByWorkspaceId: { "ws-t": "team-1" },
       teamIdByPortForwardId: { "pf-t": "team-2" },
@@ -124,11 +139,10 @@ describe("teams IPC", () => {
     });
   });
 
-  it("hands vault copies to the copy service and logs and syncs after one", async () => {
+  it("hands vault copies to the copy service and logs after one", async () => {
     const vaults = { name: "catalog" };
     const append = vi.fn();
-    const queueSync = vi.fn();
-    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append }, queueSync, pullFirst: async () => undefined } as never);
+    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append } } as never);
     const request = {
       sourceVaultId: "personal",
       targetVaultId: "t1",
@@ -152,21 +166,10 @@ describe("teams IPC", () => {
       { message: "2개 호스트를 다른 볼트로 복사했습니다.", messageKey: "teams.copied", messageParams: { hosts: 2 } },
       { sourceVaultId: "personal", targetVaultId: "t1", hosts: 2 },
     );
-    expect(queueSync).toHaveBeenCalledTimes(1);
   });
 
   it("keeps my credentials for a team host and never hands their secrets to the screen", async () => {
-    let stored: Record<string, string> | null = null;
-    const vaults = {
-      getMyHostCredentials: vi.fn(() => stored),
-      setMyHostCredentials: vi.fn((_hostId: string, credentials: Record<string, string> | null) => {
-        stored = credentials;
-      }),
-    };
-    const append = vi.fn();
-    const queueSync = vi.fn();
-    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append }, queueSync, pullFirst: async () => undefined } as never);
-    const call = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)?.({}, ...args);
+    const { mine, append, call } = withTeamHost();
 
     await expect(call(ipcChannels.teams.getMyCredentials, "team-host")).resolves.toBeNull();
     const summary = await call(ipcChannels.teams.setMyCredentials, "team-host", {
@@ -175,7 +178,7 @@ describe("teams IPC", () => {
       privateKeyPem: "PEM",
       passphrase: "pp",
     });
-    expect(vaults.setMyHostCredentials).toHaveBeenCalledWith("team-host", expect.objectContaining({ privateKeyPem: "PEM" }));
+    expect(mine.credentials("team-host")).toMatchObject({ privateKeyPem: "PEM" });
     expect(summary).toEqual({
       username: "alice",
       authType: "privateKey",
@@ -189,42 +192,18 @@ describe("teams IPC", () => {
     expect(append).toHaveBeenLastCalledWith("info", "audit", expect.objectContaining({ messageKey: "teams.myCredentialsSaved" }), { hostId: "team-host" });
 
     await call(ipcChannels.teams.clearMyCredentials, "team-host");
-    expect(vaults.setMyHostCredentials).toHaveBeenLastCalledWith("team-host", null);
+    expect(mine.credentials("team-host")).toBeNull();
     expect(append).toHaveBeenLastCalledWith("info", "audit", expect.objectContaining({ messageKey: "teams.myCredentialsCleared" }), { hostId: "team-host" });
-    expect(queueSync).toHaveBeenCalledTimes(2);
   });
 
   // 내 자격 증명을 지우거나 바꾼 뒤에도 이 실행 동안 붙은 값(재연결용 캐시)으로 붙으면 지운 것이 아니다 — 4-9 에서 C 가
   // 지운 뒤 SFTP 를 열자 베스천을 묻지 않았다. 바꾸거나 지우면 그 호스트의 캐시도 버린다.
   describe("the value remembered for reconnecting", () => {
-    const teamHost = {
-      id: "team-host",
-      kind: "ssh",
-      label: "Shared",
-      hostname: "shared.example.com",
-      port: 22,
-      username: "deploy",
-      authType: "password",
-      secretRef: null,
-    } as never;
-
     function setup() {
       clearRuntimeSecretCache();
-      let stored: Record<string, string> | null = null;
-      const vaults = {
-        loadSecret: vi.fn(async () => null),
-        scopeOfHost: vi.fn(() => ({ id: "team-1" })),
-        getHost: vi.fn(() => teamHost),
-        getMyHostCredentials: vi.fn(() => stored),
-        setMyHostCredentials: vi.fn((_hostId: string, credentials: Record<string, string> | null) => {
-          stored = credentials;
-        }),
-        setHostLoginUsername: vi.fn(),
-      };
-      const secrets = createSecretCoordinator({ vaults, queueSync: vi.fn(), pullFirst: async () => undefined, activityLogs: { append: vi.fn() } } as never);
-      registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append: vi.fn() }, queueSync: vi.fn(), pullFirst: async () => undefined } as never);
-      const call = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)?.({}, ...args);
-      const passwordToConnectWith = async () => (await secrets.resolveSshAuth(teamHost)).secrets.password;
+      const { ctx, vaults, call } = withTeamHost();
+      const secrets = createSecretCoordinator(ctx);
+      const passwordToConnectWith = async () => (await secrets.resolveSshAuth(vaults.getHost("team-host") as SshHostRecord)).secrets.password;
       return { secrets, call, passwordToConnectWith };
     }
 
@@ -253,19 +232,13 @@ describe("teams IPC", () => {
   });
 
   it("keeps the secrets you leave blank when saving my credentials, and drops them when the auth type changes", async () => {
-    let stored: Record<string, string> | null = { username: "alice", authType: "password", password: "pw" };
-    const vaults = {
-      getMyHostCredentials: vi.fn(() => stored),
-      setMyHostCredentials: vi.fn((_hostId: string, credentials: Record<string, string> | null) => {
-        stored = credentials;
-      }),
-    };
-    registerTeamsIpcHandlers({ teams: {}, vaults, activityLogs: { append: vi.fn() }, queueSync: vi.fn(), pullFirst: async () => undefined } as never);
-    const call = (channel: string, ...args: unknown[]) => electronMocks.handlers.get(channel)?.({}, ...args);
+    const { mine, call } = withTeamHost();
+    const stored = () => mine.credentials("team-host");
+    mine.setCredentials("team-host", { username: "alice", authType: "password", password: "pw" });
 
     // 이름만 고쳐도 비밀번호는 남는다 — 화면은 비밀값을 모른다.
     let summary = await call(ipcChannels.teams.setMyCredentials, "team-host", { username: " bob ", authType: "password" });
-    expect(stored).toEqual({ username: "bob", authType: "password", password: "pw" });
+    expect(stored()).toEqual({ username: "bob", authType: "password", password: "pw" });
     expect(summary).toMatchObject({ username: "bob", hasPassword: true });
 
     // 방식을 바꾸면 옛 비밀번호는 버리고 새 키만.
@@ -274,17 +247,17 @@ describe("teams IPC", () => {
       authType: "privateKey",
       privateKeyPem: "PEM",
     });
-    expect(stored).toEqual({ username: "bob", authType: "privateKey", privateKeyPem: "PEM" });
+    expect(stored()).toEqual({ username: "bob", authType: "privateKey", privateKeyPem: "PEM" });
     expect(summary).toMatchObject({ hasPassword: false, hasPrivateKey: true });
 
     // 이름을 비우면 팀 것으로 돌아간다(이름 칸이 없어진다). 남는 것이 없으면 지운 것과 같다.
     await call(ipcChannels.teams.setMyCredentials, "team-host", { authType: "privateKey" });
-    expect(stored).toEqual({ authType: "privateKey", privateKeyPem: "PEM" });
-    stored = { password: "pw" };
+    expect(stored()).toEqual({ authType: "privateKey", privateKeyPem: "PEM" });
+    mine.setCredentials("team-host", { password: "pw" });
     await call(ipcChannels.teams.setMyCredentials, "team-host", { authType: "agent" });
-    expect(stored).toEqual({ authType: "agent" });
-    stored = { password: "pw" };
+    expect(stored()).toEqual({ authType: "agent" });
+    mine.setCredentials("team-host", { password: "pw" });
     await call(ipcChannels.teams.setMyCredentials, "team-host", { authType: "agent", username: "" });
-    expect(vaults.setMyHostCredentials).toHaveBeenLastCalledWith("team-host", { authType: "agent" });
+    expect(stored()).toEqual({ authType: "agent" });
   });
 });

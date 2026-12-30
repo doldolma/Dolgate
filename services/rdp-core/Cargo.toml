@@ -58,13 +58,19 @@ ironrdp-rdpdr = "0.7.0"
 # Cisco 바이너리를 불러오는 쪽을 검토해야 한다.
 ironrdp-egfx = { version = "0.3", features = ["openh264-bundled"] }
 
+[dev-dependencies]
+# 테스트가 실제 H.264 화면을 만들 때 쓴다. 위의 bundled 가 이미 빌드하는 것과 같은 크레이트다.
+openh264 = "0.9"
+
 [patch.crates-io]
 ironrdp-connector = { path = "vendor/ironrdp-connector" }
-# 상류 ClearCodec 파서가 SHORT_VBAR_CACHE_MISS 의 두 필드를 반대 자리에서 읽어, 실제 Windows
-# 스트림이 첫 V-Bar 부터 깨진다(vendor/ironrdp-pdu/src/codecs/clearcodec/bands.rs).
+# ClearCodec 파서가 0.9.0 에서는 실제 Windows 스트림을 잘못 읽는다 — SHORT_VBAR_CACHE_MISS 의 두 필드
+# 자리(bands.rs)와 한 색짜리 RLEX 조각(rlex.rs). 둘 다 상류 0.12.0 에서 고쳐졌다
+# (vendor/ironrdp-pdu/src/codecs/clearcodec/).
 ironrdp-pdu = { path = "vendor/ironrdp-pdu" }
-# 상류 ClearCodec 디코더가 RLEX 스위트에 픽셀을 하나씩 더 쓴다 — 세그먼트마다 화면이 밀린다
-# (vendor/ironrdp-graphics/src/clearcodec/mod.rs).
+# EGFX 해독기 둘(Progressive, ClearCodec)을 상류 0.12.0 의 파일로 바꿔 쓴다. 0.9.0 것은 Windows 화면을
+# 풀지 못해 붙자마자 끊기거나 글자를 깨뜨린다(vendor/ironrdp-graphics/src/lib.rs). 0.9.0 에 없는
+# NSCodec 디코더도 들어 있다.
 ironrdp-graphics = { path = "vendor/ironrdp-graphics" }
 # 상류가 H.264 페이로드를 AVCC 로 가정하고 변환한다. MS-RDPEGFX 는 Annex B 로 보내므로 그대로
 # 두어야 한다 — 변환하면 디코더가 그림을 하나도 내지 못한다(vendor/ironrdp-egfx/src/decode.rs).

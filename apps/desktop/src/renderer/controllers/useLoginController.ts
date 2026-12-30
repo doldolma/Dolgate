@@ -3,6 +3,7 @@ import type { AuthState, UpdateState } from '@shared';
 import {
   addPasskey,
   beginBrowserLogin,
+  bootstrapSync,
   cancelBrowserLogin,
   changeAccountPassword,
   checkForUpdates,
@@ -19,7 +20,6 @@ import {
   openExternalUrl,
   reopenBrowserLogin,
   restoreWindow,
-  pushDirtySync,
   retryOnline,
   startLocalOnly,
   toggleFullScreenWindow,
@@ -78,7 +78,7 @@ export function useLoginController({
   /**
    * 로그아웃하기 전에 **먼저 밀어 본다.**
    *
-   * 로그아웃은 이 기기의 로컬 데이터를 지운다(purgeSyncedCache). 아직 서버에 못 올린 변경이
+   * 로그아웃은 이 기기의 볼트를 비운다. 아직 서버에 못 올린 변경이
    * 남아 있으면 그것도 함께 사라지는데, 지금까지는 확인도 없이 그렇게 됐다 — 오프라인에서
    * 고치고 로그아웃하면 조용히 잃었다.
    *
@@ -88,7 +88,7 @@ export function useLoginController({
   const handleLogout = useCallback(async () => {
     let hasUnpushed = false;
     try {
-      const status = await pushDirtySync();
+      const status = await bootstrapSync();
       hasUnpushed = status?.pendingPush === true;
     } catch {
       // 밀지 못했다 = 남아 있다. 여기서 삼키면 잃는 쪽으로 기운다.

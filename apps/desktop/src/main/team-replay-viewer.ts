@@ -3,6 +3,7 @@ import {
   base64ToBytes,
   deriveTeamReplayKey,
   isTeamCryptoError,
+  isUuid,
   openTeamReplayBytes,
   openTeamReplayJson,
   TEAM_HISTORY_FORMAT_VERSION,
@@ -20,8 +21,7 @@ import {
   type ReplaySegmentGroup,
 } from "./replay-segment-groups";
 import { decodeReplaySegment } from "./session-replay-events";
-import { isTeamApiError, type RawTeamReplayDetail, type TeamApi, type TeamReplayExtraKind } from "./team-api";
-import { CANONICAL_UUID, type TeamAccess } from "./team-history-service";
+import { isTeamApiError, type RawTeamReplayDetail, type TeamAccess, type TeamApi, type TeamReplayExtraKind } from "./team-api";
 import type { TeamReplayCache, TeamReplayCacheName } from "./team-replay-cache";
 import type {
   TeamReplayCommandsPiece,
@@ -126,7 +126,7 @@ export class TeamReplayViewer {
 
   /** 녹화를 연다: 메타·묶음 목록·명령 목록. 구간 내용은 readSegment 로 받는다. */
   async load(teamId: string, recordingId: string): Promise<SessionReplayView> {
-    if (!CANONICAL_UUID.test(recordingId)) {
+    if (!isUuid(recordingId)) {
       // 녹화 ID 는 UUID 다 — 다른 값은 서버의 다른 경로가 되어 엉뚱한 응답을 "손상"으로 보였다.
       throw new Error(t("teams.api.replayNotFound"));
     }

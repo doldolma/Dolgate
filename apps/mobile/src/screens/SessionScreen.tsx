@@ -105,7 +105,9 @@ import {
   snippetsForSession,
   teamAwsKeyToEnter,
   teamNamesByHostId,
-} from '../store/vault-catalog';
+  type TeamAwsKeySlot,
+} from '../store/vault-lookup';
+import { useVaults } from '../store/vaults';
 import { buildRecentConnections } from '../lib/recent-connections';
 import type { MobilePalette } from '../theme';
 import { useMobilePalette } from '../theme';
@@ -208,6 +210,17 @@ type ConnectionTab =
       session: MobileRemoteDesktopSessionRecord;
     };
 
+/** 이 호스트가 폰에 없는가. */
+function useHostGone(hostId: string | undefined): boolean {
+  return useVaults(() => hostId !== undefined && findHost(hostId) === null, [hostId]);
+}
+
+/** 이 호스트로 붙으려면 이 폰에 (다시) 넣어야 하는 팀 AWS 키. */
+function useTeamAwsKeyToEnter(hostId: string | undefined): TeamAwsKeySlot | null {
+  const rejections = useMobileAppStore(state => state.teamAwsKeyRejections);
+  return useVaults(() => (hostId === undefined ? null : teamAwsKeyToEnter(rejections, hostId)), [rejections, hostId]);
+}
+
 export function SessionScreen(): React.JSX.Element {
   const { t: translate } = useTranslation();
   const palette = useMobilePalette();
@@ -282,8 +295,8 @@ export function SessionScreen(): React.JSX.Element {
     status: null,
   });
   const sessions = useMobileAppStore(state => state.sessions);
-  const hosts = useMobileAppStore(state => listHosts(state));
-  const teamNameByHostId = useMobileAppStore(state => teamNamesByHostId(state));
+  const hosts = useVaults(listHosts);
+  const teamNameByHostId = useVaults(teamNamesByHostId);
   const terminalAutocompleteEnabled = useMobileAppStore(
     state => state.settings.terminalAutocompleteEnabled !== false,
   );
@@ -502,42 +515,23 @@ export function SessionScreen(): React.JSX.Element {
       ? (liveRdSessions.find(session => session.id === activeTab.id) ?? null)
       : null;
   // 팀에서 빠지는 등으로 그 호스트가 이 기기에서 없어졌으면 '재연결'을 내지 않는다 — 눌러도 붙을 곳이 없다.
-  const activeSessionHostGone = useMobileAppStore(
-    state => activeSession !== null && findHost(state, activeSession.hostId) === undefined,
-  );
-  const activeSftpHostGone = useMobileAppStore(
-    state => activeSftpSession !== null && findHost(state, activeSftpSession.hostId) === undefined,
-  );
-  const activeRdHostGone = useMobileAppStore(
-    state => activeRdSession !== null && findHost(state, activeRdSession.hostId) === undefined,
-  );
+  const activeSessionHostGone = useHostGone(activeSession?.hostId);
+  const activeSftpHostGone = useHostGone(activeSftpSession?.hostId);
+  const activeRdHostGone = useHostGone(activeRdSession?.hostId);
   // 실패 화면의 '키 넣기' — 이 기기에 키가 없거나 AWS 가 이 기기의 키를 거절한 팀 정적 AWS 프로필로 붙다 실패했을
   // 때(데스크톱 M3 와 같다). 넣으면 그 세션을 다시 붙인다.
-  const activeSessionNeedsAwsKey = useMobileAppStore(
-    state =>
-      activeSession?.status === 'error' &&
-      teamAwsKeyToEnter(state, activeSession.hostId) !== null,
-  );
-  const activeRdNeedsAwsKey = useMobileAppStore(
-    state =>
-      activeRdSession?.status === 'error' &&
-      teamAwsKeyToEnter(state, activeRdSession.hostId) !== null,
-  );
+  const activeSessionNeedsAwsKey =
+    useTeamAwsKeyToEnter(activeSession?.status === 'error' ? activeSession.hostId : undefined) !== null;
+  const activeRdNeedsAwsKey =
+    useTeamAwsKeyToEnter(activeRdSession?.status === 'error' ? activeRdSession.hostId : undefined) !== null;
   const [awsKeyTarget, setAwsKeyTarget] = useState<{
     kind: 'terminal' | 'rd';
     sessionId: string;
     hostId: string;
   } | null>(null);
-  const awsKeyProfileName = useMobileAppStore(state =>
-    awsKeyTarget
-      ? (teamAwsKeyToEnter(state, awsKeyTarget.hostId)?.profileName ?? null)
-      : null,
-  );
-  const awsKeyTeamName = useMobileAppStore(state =>
-    awsKeyTarget
-      ? (teamAwsKeyToEnter(state, awsKeyTarget.hostId)?.teamName ?? null)
-      : null,
-  );
+  const awsKeySlot = useTeamAwsKeyToEnter(awsKeyTarget?.hostId);
+  const awsKeyProfileName = awsKeySlot?.profile.name ?? null;
+  const awsKeyTeamName = awsKeySlot?.teamName ?? null;
   const remoteDesktopOrientationUnlocked =
     isFocused && activeRdSession !== null;
 
@@ -1352,8 +1346,9 @@ export function SessionScreen(): React.JSX.Element {
 
   // 자동 완성 스니펫 — 이 세션 호스트의 볼트 것이 먼저, 그다음 개인·다른 팀 것(데스크톱과 같은 순서).
   const renderedTerminalHostId = renderedTerminalSession?.hostId ?? null;
-  const snippets = useMobileAppStore(state =>
-    snippetsForSession(state, renderedTerminalHostId),
+  const snippets = useVaults(
+    () => snippetsForSession(renderedTerminalHostId),
+    [renderedTerminalHostId],
   );
   const terminalAutocomplete = useTerminalAutocomplete({
     sessionId: renderedTerminalSessionId,

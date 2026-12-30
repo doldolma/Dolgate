@@ -3,6 +3,7 @@ import {
   resolveHostDrives,
   isRdpCredentialFailure,
   isRdpHostRecord,
+  PERSONAL_VAULT_ID,
   type ConnectAttemptSecrets,
   type RdpCertificatePrompt,
   type RdpHostRecord,
@@ -32,7 +33,6 @@ import type { ScreenControl } from "../external-mcp/desktop/control";
 import type { MainIpcContext } from "./context";
 import { handleSave } from "./handle-save";
 import { hostPresenceGuard } from "./host-presence";
-import { PERSONAL_VAULT_ID } from "../vault-catalog";
 
 // 렌더러는 hostId 만 넘긴다. 호스트 레코드 조회와 비밀번호 해석은 여기서 한다 —
 // 자격증명은 메인 프로세스 밖으로 나가지 않는다(SSH/serial 과 같은 규칙).
@@ -88,20 +88,15 @@ export function registerRdpIpcHandlers(
         },
         ask: runtime.askCertificate,
         persist: async (hostId, fingerprint) => {
-          await ctx.pullFirst();
           const host = ctx.vaults.getHost(hostId);
           if (!host || !isRdpHostRecord(host)) {
             return;
           }
-          ctx.vaults.setHostRdpCertificateFingerprint(hostId, fingerprint);
+          ctx.vaults.scopeOfHost(hostId).hosts.setRdpCertificateFingerprint(hostId, fingerprint);
           ctx.activityLogs.append("info", "audit", "RDP certificate trusted", {
             hostId,
             fingerprint,
           });
-          // 이게 없으면 핀이 로컬에만 남는다. 다음 pull 이 호스트 목록을 서버 사본으로 통째로
-          // 교체하면서(sync-service: state.data.hosts = hosts) 조용히 지워지고, 사용자는
-          // 앱을 켤 때마다 같은 서버를 다시 신뢰하게 된다.
-          ctx.queueSync();
         },
       },
       sessionId,
@@ -113,13 +108,12 @@ export function registerRdpIpcHandlers(
    * 신뢰한 RDP 서버 인증서를 해제한다(설정 › Security).
    *
    * 세션과 무관한 호스트 레코드 수정이지만 신뢰를 **기록하는** 쪽이 여기라 같이 둔다 — 두
-   * 방향이 갈리면 감사 로그와 동기화 처리가 한쪽만 남는다.
+   * 방향이 갈리면 감사 로그가 한쪽만 남는다.
    *
    * 해제한 뒤 다음 접속에서 서버 인증서를 다시 확인한다. 잘못 신뢰했을 때 호스트를 지우고 다시
    * 만드는 것 말고는 되돌릴 방법이 없던 것을 메꾼다.
    */
   handleSave(
-    ctx,
     ipcChannels.rdp.revokeCertificateTrust,
     async (event, hostId: string) => {
       const host = ctx.vaults.getHost(hostId);
@@ -131,14 +125,12 @@ export function registerRdpIpcHandlers(
         // 이미 없다. 감사 로그에 빈 해제를 남기지 않는다.
         return host;
       }
-      const next = ctx.vaults.setHostRdpCertificateFingerprint(hostId, null);
+      const next = ctx.vaults.scopeOfHost(hostId).hosts.setRdpCertificateFingerprint(hostId, null);
       ctx.activityLogs.append("warn", "audit", logMessage('rdpIpc.certificateTrustRevoked'), {
         hostId,
         label: host.label,
         fingerprint: previous,
       });
-      // 핀 기록과 같은 이유로 동기화한다 — 안 하면 다음 pull 이 서버 사본에서 되살린다.
-      ctx.queueSync();
       ctx.emitWorkspaceChanged?.(event?.sender);
       return next;
     },
@@ -216,8 +208,7 @@ export function registerRdpIpcHandlers(
         profileId = ctx.awsService.resolveManagedProfileId(awsSsm.profileName);
         // 내 개인 프로필의 id 를 팀 레코드에 적으면 팀원에게는 없는 프로필을 가리킨다(팀 AWS 프로필은 작업 3).
         if (profileId && ctx.vaults.scopeOfHost(host.id).id === PERSONAL_VAULT_ID) {
-          ctx.hosts.fillRdpAwsSsmProfileId(host.id, profileId);
-          ctx.queueSync();
+          ctx.vaults.personal.hosts.fillRdpAwsSsmProfileId(host.id, profileId);
         }
       }
       const profileName =

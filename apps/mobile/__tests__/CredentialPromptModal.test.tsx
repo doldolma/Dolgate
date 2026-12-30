@@ -5,20 +5,6 @@ import { CredentialPromptModal } from "../src/components/CredentialPromptModal";
 
 jest.mock("react-native-vector-icons/Ionicons", () => "Ionicons");
 // 팔레트가 스토어를 타고 들어와서 저장소·키체인까지 딸려 온다. 이 시험은 창 하나만 본다.
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
 jest.mock("../src/lib/document-picker", () => ({
   documentPickerTypes: { plainText: "public.text", allFiles: "public.item" },
   pickLocalDocument: jest.fn(async () => null),

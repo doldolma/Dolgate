@@ -1,47 +1,26 @@
-import { gcm } from '@noble/ciphers/aes.js';
 import { randomBytes } from '@noble/ciphers/utils.js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Buffer } from 'buffer';
 import * as Keychain from 'react-native-keychain';
 import { Platform } from 'react-native';
 import type {
   AccountPasswordState,
   AuthSession,
   AuthState,
-  AwsSsoMobileLoginHandoffRequest,
-  AwsSsoMobileHandoffResponse,
-  AwsSsoMobileLoginStartRequest,
-  AwsSsoMobileLoginStartResponse,
-  ManagedAwsProfilePayload,
-  HostRecord,
-  KnownHostRecord,
-  LoadedManagedSecretPayload,
-  SecretMetadataRecord,
-  SshHostRecord,
-  SyncPayloadV2,
-  SyncRecord,
+  ManagedSecretPayload,
   SyncStatus,
-  TailnetPayload,
-  TeamHostCredentials,
   ServerInfoResponse,
   VaultKdfDescriptor,
   VaultCacheRecord,
   VaultCacheOwner,
 } from '@dolssh/shared-core';
 import {
-  isSshHostRecord,
-  LEGACY_TOLERATED_HOST_KINDS,
   normalizeServerUrl,
   parseVaultCacheRecord,
-  projectSecretMetadata,
-  SYNC_DATA_FLOOR_LEGACY_INTOLERANT_KINDS,
-  writeTimeAfter,
   type HostSecretInput,
   type MobileSettings,
 } from '@dolssh/shared-core';
-import { fromByteArray, toByteArray } from 'base64-js';
 import { APP_VERSION } from './app-metadata';
-import { compareText } from './text-compare';
+import type { FormerSecrets } from '../store/former-vaults';
 import { getServerUrlValidationMessage } from '../i18n/shared-messages';
 import { getAppLocale, t } from '../i18n';
 
@@ -55,11 +34,6 @@ export const PRIVACY_POLICY_URL =
   'https://github.com/doldolma/dolgate/blob/main/PRIVACY.md';
 
 const AUTH_SESSION_SERVICE = 'dolgate.mobile.auth-session';
-const MANAGED_SECRETS_SERVICE = 'dolgate.mobile.managed-secrets';
-const TEAM_SECRETS_SERVICE = 'dolgate.mobile.team-secrets';
-const MANAGED_AWS_PROFILES_SERVICE = 'dolgate.mobile.managed-aws-profiles';
-const MANAGED_TAILNETS_SERVICE = 'dolgate.mobile.managed-tailnets';
-const AWS_SSO_TOKENS_SERVICE = 'dolgate.mobile.aws-sso-tokens';
 const CLIENT_INSTALLATION_ID_SERVICE = 'dolgate.mobile.client-installation-id';
 // E2EE 볼트(v2)의 잠금해제된 DEK. 동기화 암호 입력 후 캐시해 재입력을 없앤다.
 const VAULT_DEK_SERVICE = 'dolgate.mobile.vault-dek';
@@ -97,25 +71,9 @@ export class ApiError extends Error {
   }
 }
 
-interface SyncEnvelope {
-  v: number;
-  iv: string;
-  tag: string;
-  ciphertext: string;
-}
-
 interface FetchRequestOptions {
   timeoutMs?: number;
   timeoutMessage?: string;
-}
-
-type ManagedSecretsMap = Record<string, LoadedManagedSecretPayload>;
-
-export interface StoredAwsSsoTokenRecord {
-  profileId: string;
-  accessToken: string;
-  expiresAt: string;
-  refreshToken?: string;
 }
 
 export interface MobileServerPublicKeyInfo {
@@ -143,11 +101,9 @@ export function createDefaultSyncStatus(): SyncStatus {
     pendingPush: false,
     lastSuccessfulSyncAt: null,
     errorMessage: null,
-    awsProfilesServerSupport: 'unknown',
     awsSsmServerSupport: 'unknown',
     awsSftpServerSupport: 'unknown',
     vaultE2eeServerSupport: 'unknown',
-    dataFloorServerSupport: 'unknown',
   };
 }
 
@@ -171,112 +127,6 @@ export function buildBrowserLoginUrl(serverUrl: string, state: string): string {
   // (Accept-Language)를 따른다.
   loginUrl.searchParams.set('lang', getAppLocale());
   return loginUrl.toString();
-}
-
-export function buildAwsSsoRedirectUri(serverUrl: string): string {
-  const normalized = normalizeServerUrl(serverUrl);
-  const callbackUrl = new URL('/auth/aws-sso/callback', normalized);
-  return callbackUrl.toString();
-}
-
-export async function startAwsSsoBrowserLogin(
-  serverUrl: string,
-  accessToken: string,
-  payload: AwsSsoMobileLoginStartRequest,
-): Promise<AwsSsoMobileLoginStartResponse> {
-  return fetchJson<AwsSsoMobileLoginStartResponse>(
-    new URL(
-      '/api/aws-sso/mobile/start',
-      normalizeServerUrl(serverUrl),
-    ).toString(),
-    {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    },
-  );
-}
-
-export async function fetchAwsSsoLoginHandoff(
-  serverUrl: string,
-  accessToken: string,
-  loginId: string,
-): Promise<AwsSsoMobileHandoffResponse> {
-  return fetchJson<AwsSsoMobileHandoffResponse>(
-    new URL(
-      `/api/aws-sso/mobile/handoff/${encodeURIComponent(loginId)}`,
-      normalizeServerUrl(serverUrl),
-    ).toString(),
-    {
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-      },
-    },
-  );
-}
-
-export async function completeAwsSsoLoginHandoff(
-  serverUrl: string,
-  accessToken: string,
-  loginId: string,
-  payload: AwsSsoMobileLoginHandoffRequest,
-): Promise<AwsSsoMobileHandoffResponse> {
-  return fetchJson<AwsSsoMobileHandoffResponse>(
-    new URL(
-      `/api/aws-sso/mobile/handoff/${encodeURIComponent(loginId)}`,
-      normalizeServerUrl(serverUrl),
-    ).toString(),
-    {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    },
-  );
-}
-
-export async function cancelAwsSsoBrowserLogin(
-  serverUrl: string,
-  accessToken: string,
-  loginId: string,
-): Promise<void> {
-  await fetchEmpty(
-    new URL(
-      '/api/aws-sso/mobile/cancel',
-      normalizeServerUrl(serverUrl),
-    ).toString(),
-    {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ loginId }),
-    },
-  );
-}
-
-export function buildEmptySyncPayload(): SyncPayloadV2 {
-  return {
-    groups: [],
-    hosts: [],
-    secrets: [],
-    knownHosts: [],
-    portForwards: [],
-    dnsOverrides: [],
-    // 부분 push에서 빈 배열은 "이 kind 에 변경 없음"이다. Tailnet 설정은 데스크톱에서
-    // 관리하고 모바일은 pull해서 사용하므로, 일반 모바일 mutation에는 담지 않는다.
-    tailnets: [],
-    preferences: [],
-    awsProfiles: [],
-    snippets: [],
-    workspaces: [],
-  };
 }
 
 export function createRandomStateToken(): string {
@@ -404,186 +254,60 @@ export async function clearStoredAuthSession(): Promise<void> {
   });
 }
 
-export async function loadStoredSecrets(): Promise<ManagedSecretsMap> {
-  const credentials = await Keychain.getGenericPassword({
-    service: MANAGED_SECRETS_SERVICE,
-  });
-  if (!credentials) {
-    return {};
-  }
-
-  try {
-    return JSON.parse(credentials.password) as ManagedSecretsMap;
-  } catch {
-    return {};
-  }
-}
-
-export async function saveStoredSecrets(
-  secretsByRef: ManagedSecretsMap,
-): Promise<void> {
-  await Keychain.setGenericPassword('dolgate', JSON.stringify(secretsByRef), {
-    service: MANAGED_SECRETS_SERVICE,
-    accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-  });
-}
-
-export async function clearStoredSecrets(): Promise<void> {
-  await Keychain.resetGenericPassword({
-    service: MANAGED_SECRETS_SERVICE,
-  });
-}
-
-/** 팀 정적 AWS 프로필에 이 기기에서 넣은 키. */
-export interface TeamAwsKey {
-  accessKeyId: string;
-  secretAccessKey: string;
-}
-
-/**
- * 팀마다 받은 비밀값과 내 자격 증명, 이 기기에서 넣은 팀 AWS 키(팀 ID → 그 팀 것). 개인 비밀값과 따로 둔다 — 개인
- * 것은 개인 동기화가 통째로 다시 쓰고, 팀 것은 팀에서 빠질 때 그 팀 몫만 지운다.
- */
-export type StoredTeamSecrets = Record<
-  string,
-  {
-    secretsByRef: ManagedSecretsMap;
-    hostCredentials: Record<string, TeamHostCredentials>;
-    /** 프로필 ID → 이 기기의 키. 어디로도 올리지 않는다 — 키는 기기마다 넣는다(데스크톱과 같다). */
-    awsKeys?: Record<string, TeamAwsKey>;
-  }
->;
-
-export async function loadStoredTeamSecrets(): Promise<StoredTeamSecrets> {
-  const credentials = await Keychain.getGenericPassword({
-    service: TEAM_SECRETS_SERVICE,
-  });
-  if (!credentials) {
-    return {};
-  }
-
-  try {
-    return JSON.parse(credentials.password) as StoredTeamSecrets;
-  } catch {
-    return {};
-  }
-}
-
-export async function saveStoredTeamSecrets(
-  teamSecrets: StoredTeamSecrets,
-): Promise<void> {
-  await Keychain.setGenericPassword('dolgate', JSON.stringify(teamSecrets), {
-    service: TEAM_SECRETS_SERVICE,
-    accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-  });
-}
-
-export async function clearStoredTeamSecrets(): Promise<void> {
-  await Keychain.resetGenericPassword({
-    service: TEAM_SECRETS_SERVICE,
-  });
-}
-
-export async function loadStoredAwsProfiles(): Promise<
-  ManagedAwsProfilePayload[]
-> {
-  const credentials = await Keychain.getGenericPassword({
-    service: MANAGED_AWS_PROFILES_SERVICE,
-  });
-  if (!credentials) {
-    return [];
-  }
-
-  try {
-    return JSON.parse(credentials.password) as ManagedAwsProfilePayload[];
-  } catch {
-    return [];
-  }
-}
-
-export async function saveStoredAwsProfiles(
-  profiles: ManagedAwsProfilePayload[],
-): Promise<void> {
-  await Keychain.setGenericPassword('dolgate', JSON.stringify(profiles), {
-    service: MANAGED_AWS_PROFILES_SERVICE,
-    accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-  });
-}
-
-export async function clearStoredAwsProfiles(): Promise<void> {
-  await Keychain.resetGenericPassword({
-    service: MANAGED_AWS_PROFILES_SERVICE,
-  });
-}
-
-export async function loadStoredTailnets(): Promise<TailnetPayload[]> {
-  const credentials = await Keychain.getGenericPassword({
-    service: MANAGED_TAILNETS_SERVICE,
-  });
-  if (!credentials) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(credentials.password) as unknown;
-    return Array.isArray(parsed) ? (parsed as TailnetPayload[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-export async function saveStoredTailnets(
-  tailnets: TailnetPayload[],
-): Promise<void> {
-  await Keychain.setGenericPassword('dolgate', JSON.stringify(tailnets), {
-    service: MANAGED_TAILNETS_SERVICE,
-    accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-  });
-}
-
-export async function clearStoredTailnets(): Promise<void> {
-  await Keychain.resetGenericPassword({
-    service: MANAGED_TAILNETS_SERVICE,
-  });
-}
-
-export async function loadStoredAwsSsoTokens(): Promise<
-  Record<string, StoredAwsSsoTokenRecord>
-> {
-  const credentials = await Keychain.getGenericPassword({
-    service: AWS_SSO_TOKENS_SERVICE,
-  });
-  if (!credentials) {
-    return {};
-  }
-
-  try {
-    return JSON.parse(credentials.password) as Record<
-      string,
-      StoredAwsSsoTokenRecord
-    >;
-  } catch {
-    return {};
-  }
-}
-
-export async function saveStoredAwsSsoTokens(
-  tokensByProfileId: Record<string, StoredAwsSsoTokenRecord>,
-): Promise<void> {
-  await Keychain.setGenericPassword(
-    'dolgate',
-    JSON.stringify(tokensByProfileId),
-    {
-      service: AWS_SSO_TOKENS_SERVICE,
+/** 볼트마다 하나 두는 키체인 칸 — 비밀이 든 기록과 이 폰에만 두는 값(store/vault-storage.ts). */
+export const vaultKeychain = {
+  load: (vaultId: string) => readKeychain(vaultService(vaultId)),
+  async save(vaultId: string, text: string): Promise<void> {
+    const saved = await Keychain.setGenericPassword('dolgate', text, {
+      service: vaultService(vaultId),
       accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-    },
-  );
+    });
+    if (saved === false) {
+      throw new Error('could not write to the keychain');
+    }
+  },
+  async remove(vaultId: string): Promise<void> {
+    await Keychain.resetGenericPassword({ service: vaultService(vaultId) });
+  },
+};
+
+function vaultService(vaultId: string): string {
+  return `dolgate.mobile.vault.${vaultId}`;
 }
 
-export async function clearStoredAwsSsoTokens(): Promise<void> {
-  await Keychain.resetGenericPassword({
-    service: AWS_SSO_TOKENS_SERVICE,
-  });
+async function readKeychain(service: string): Promise<string | null> {
+  const found = await Keychain.getGenericPassword({ service });
+  return found ? found.password : null;
+}
+
+/** 옛 앱(1.10.1 까지)이 볼트의 비밀값을 두던 칸. */
+const FORMER_SERVICES = {
+  secretsByRef: 'dolgate.mobile.managed-secrets',
+  awsProfiles: 'dolgate.mobile.managed-aws-profiles',
+  tailnets: 'dolgate.mobile.managed-tailnets',
+  teams: 'dolgate.mobile.team-secrets',
+} as const;
+
+export async function readFormerKeychain(): Promise<FormerSecrets> {
+  const read = async <T>(service: string, empty: T): Promise<T> => {
+    const text = await readKeychain(service);
+    try {
+      return text ? (JSON.parse(text) as T) : empty;
+    } catch {
+      return empty;
+    }
+  };
+  const [secretsByRef, awsProfiles, tailnets, teams] = await Promise.all([
+    read<FormerSecrets['secretsByRef']>(FORMER_SERVICES.secretsByRef, {}),
+    read<FormerSecrets['awsProfiles']>(FORMER_SERVICES.awsProfiles, []),
+    read<FormerSecrets['tailnets']>(FORMER_SERVICES.tailnets, []),
+    read<FormerSecrets['teams']>(FORMER_SERVICES.teams, {}),
+  ]);
+  return { secretsByRef, awsProfiles, tailnets, teams };
+}
+
+export async function clearFormerKeychain(): Promise<void> {
+  await Promise.all(Object.values(FORMER_SERVICES).map(service => Keychain.resetGenericPassword({ service })));
 }
 
 export async function loadStoredClientInstallationId(): Promise<string | null> {
@@ -1026,161 +750,27 @@ export async function fetchServerInfo(
   );
 }
 
-/** 너무 커서 못 올린 레코드를 알리는 문구 — 첫 레코드의 이름과 크기, 더 있으면 그 수. */
-export function describeOversizedSyncRecords(
-  records: ReadonlyArray<{ label: string; bytes: number }>,
-): string {
-  const [first, ...rest] = records;
-  const size =
-    first.bytes >= 1024 * 1024
-      ? `${(first.bytes / (1024 * 1024)).toFixed(1)}MB`
-      : `${Math.ceil(first.bytes / 1024)}KB`;
-  return rest.length === 0
-    ? t('store.syncRecordTooLarge', { name: first.label, size })
-    : t('store.syncRecordsTooLarge', { name: first.label, size, count: rest.length });
-}
-
-/** 레코드 하나를 푼다(동기화 봉투, AES-GCM). */
-export function openSyncRecord<T>(record: SyncRecord, keyBase64: string): T {
-  return decodeEncryptedPayload<T>(record.encrypted_payload, keyBase64);
-}
-
-/** 레코드들을 푼다 — 지운 표시는 뺀다. */
-export function decodeSyncRecords<T>(
-  records: SyncRecord[],
-  keyBase64: string,
-): T[] {
-  return records
-    .filter(record => !record.deleted_at)
-    .map(record => openSyncRecord<T>(record, keyBase64));
-}
-
-export function resolveMobileSyncDataFloor(
-  hosts: readonly HostRecord[],
-): number {
-  return hosts.some(host => !LEGACY_TOLERATED_HOST_KINDS.has(host.kind))
-    ? SYNC_DATA_FLOOR_LEGACY_INTOLERANT_KINDS
-    : 0;
-}
-
-export function buildKnownHostRecord(
-  info: MobileServerPublicKeyInfo,
-  existing?: KnownHostRecord | null,
-  tailnetId?: string | null,
-): KnownHostRecord {
-  const now = new Date().toISOString();
-  const normalizedTailnetId = tailnetId?.trim();
-  return {
-    id: existing?.id ?? createLocalId('known-host'),
-    ...(normalizedTailnetId ? { tailnetId: normalizedTailnetId } : {}),
-    host: info.host,
-    port: info.port,
-    algorithm: info.algorithm,
-    publicKeyBase64: info.keyBase64,
-    fingerprintSha256: info.fingerprintSha256,
-    createdAt: existing?.createdAt ?? now,
-    lastSeenAt: now,
-    // 다시 믿는 것이면 그 레코드의 앞선 시각보다 뒤로(시계가 빠른 다른 기기가 쓴 레코드에 지지 않게).
-    updatedAt: writeTimeAfter(now, existing?.updatedAt),
-  };
-}
-
-export function deriveSecretMetadata(
-  hosts: HostRecord[],
-  secretsByRef: ManagedSecretsMap,
-): SecretMetadataRecord[] {
-  return Object.values(secretsByRef)
-    .map(record =>
-      projectSecretMetadata(record, {
-        linkedHostCount: hosts.filter(
-          host => isSshHostRecord(host) && host.secretRef === record.secretRef,
-        ).length,
-        updatedAt: record.updatedAt,
-      }),
-    )
-    .sort((left, right) => compareText(left.label, right.label));
-}
-
+/** 요청 창에 넣은 값을 있던 자격 증명에 얹는다. 비운 칸은 있던 값이다. 키를 새로 넣었으면 앞 키에 딸린 것(공개키 등)은 버린다. */
 export function mergePromptedSecrets(
-  previous: LoadedManagedSecretPayload | undefined,
-  host: SshHostRecord,
+  previous: ManagedSecretPayload | null,
+  secretRef: string,
+  hostLabel: string,
   prompt: HostSecretInput,
-): LoadedManagedSecretPayload | null {
-  if (!host.secretRef) {
-    return null;
-  }
-
-  const now = new Date().toISOString();
+): Omit<ManagedSecretPayload, 'updatedAt'> {
+  const newKey = prompt.privateKeyPem && prompt.privateKeyPem !== previous?.privateKeyPem;
   return {
-    secretRef: host.secretRef,
-    label: previous?.label ?? `${host.label} credentials`,
+    ...(newKey ? { kind: previous?.kind } : previous),
+    secretRef,
+    label: previous?.label ?? `${hostLabel} credentials`,
     password: prompt.password ?? previous?.password,
     passphrase: prompt.passphrase ?? previous?.passphrase,
     privateKeyPem: prompt.privateKeyPem ?? previous?.privateKeyPem,
     certificateText: prompt.certificateText ?? previous?.certificateText,
-    updatedAt: writeTimeAfter(now, previous?.updatedAt),
   };
 }
 
 export function sanitizeTerminalSnapshot(input: string): string {
   return input.replace(/\u0000/g, '').replace(/\r/g, '');
-}
-
-/** 레코드 하나를 동기화 봉투(AES-GCM)로 잠근다 — 개인 동기화와 팀 개인 칸 올리기가 같은 모양을 쓴다. */
-export function encodeEncryptedPayload<T>(value: T, keyBase64: string): string {
-  const key = toByteArray(keyBase64);
-  const iv = randomBytes(12);
-  const plaintext = Buffer.from(JSON.stringify(value), 'utf8');
-  const sealed = gcm(key, iv).encrypt(plaintext);
-  const tag = sealed.slice(sealed.length - 16);
-  const ciphertext = sealed.slice(0, sealed.length - 16);
-  const envelope: SyncEnvelope = {
-    v: 1,
-    iv: fromByteArray(iv),
-    tag: fromByteArray(tag),
-    ciphertext: fromByteArray(ciphertext),
-  };
-  return JSON.stringify(envelope);
-}
-
-/**
- * 레코드 복호화 실패에만 붙는 이름.
- *
- * "데이터가 손상됐다"고 말할 근거는 이 오류뿐이다. 디코드 블록의 catch 에는 구조 오류(서버
- * 응답 모양이 바뀌어 배열이 없다든지)도 같이 떨어지는데, 그것까지 손상으로 표시하면 사용자는
- * 복구할 수 없는 문제라고 오해하고 개발자는 암호 쪽을 파게 된다 — 실제로 그렇게 한참 돌아갔다.
- *
- * 클래스 대신 name 을 쓰는 이유는 트랜스파일 타깃에 따라 Error 상속의 instanceof 가 깨지기
- * 때문이다. 이름 비교는 어디서나 같게 동작한다.
- */
-export const SYNC_RECORD_DECRYPT_ERROR_NAME = 'SyncRecordDecryptError';
-
-export function isSyncRecordDecryptError(error: unknown): boolean {
-  return (
-    error instanceof Error && error.name === SYNC_RECORD_DECRYPT_ERROR_NAME
-  );
-}
-
-function decodeEncryptedPayload<T>(payload: string, keyBase64: string): T {
-  try {
-    const envelope = JSON.parse(payload) as SyncEnvelope;
-    const key = toByteArray(keyBase64);
-    const iv = toByteArray(envelope.iv);
-    const tag = toByteArray(envelope.tag);
-    const ciphertext = toByteArray(envelope.ciphertext);
-    const sealed = new Uint8Array(ciphertext.length + tag.length);
-    sealed.set(ciphertext);
-    sealed.set(tag, ciphertext.length);
-    const plaintext = gcm(key, iv).decrypt(sealed);
-    return JSON.parse(Buffer.from(plaintext).toString('utf8')) as T;
-  } catch (error) {
-    // 봉투가 깨졌든 태그 검증이 실패했든 사용자에게는 같은 뜻이다 — 이 레코드는 이 키로 못 연다.
-    const decryptError = new Error(
-      error instanceof Error ? error.message : String(error),
-    );
-    decryptError.name = SYNC_RECORD_DECRYPT_ERROR_NAME;
-    throw decryptError;
-  }
 }
 
 async function fetchJson<T>(

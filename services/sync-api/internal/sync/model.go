@@ -97,6 +97,10 @@ type Record struct {
 	EncryptedPayload string  `json:"encrypted_payload"`
 	UpdatedAt        string  `json:"updated_at"`
 	DeletedAt        *string `json:"deleted_at,omitempty"`
+	// BaseUpdatedAt 은 올릴 때만 온다 — 앱이 보고 고친 판의 updated_at(서버가 준 글자 그대로, 서버에 없던 것이면
+	// 빈 글). 그 사이 다른 기기가 고쳐 지금 판이 다르면 쓰지 않는다: 앱이 받아서 합친 뒤 다시 올린다. 보내지 않는
+	// 옛 앱은 예전처럼 나중에 쓴 것이 이긴다.
+	BaseUpdatedAt *string `json:"base_updated_at,omitempty"`
 }
 
 // Payload 는 kind → 레코드다.

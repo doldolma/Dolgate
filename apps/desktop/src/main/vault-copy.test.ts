@@ -5,43 +5,22 @@ import type {
   HostRecord,
   KnownHostRecord,
   ManagedAwsProfilePayload,
+  ManagedSecretPayload,
   PortForwardRuleRecord,
   SnippetRecord,
-  TailnetRecord,
+  TailnetPayload,
+  TeamHostCredentials,
 } from "@shared";
-import type { DesktopVaultContents } from "./state-storage";
-import type { TeamHostCredentials, TeamMemberPrefs } from "./team-member-prefs";
 import { assertNoOutsideReferences, planVaultCopy, planVaultExport, type VaultCopyOptions } from "./vault-copy";
+import { EMPTY_LISTING, listVault, type VaultListing } from "./vault-listing";
+import { vaultsWith } from "./vaults.test-support";
 
-// 볼트 사이 복사 계획. 비밀값은 OS 암호화 저장소에 들어가는데 시험에는 그것이 없으므로 평문 폴백을 연다.
-process.env.DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS = "true";
+// 볼트 사이 복사 계획.
 
 const at = "2026-10-19T00:00:00.000Z";
 const NOW = "2026-10-20T00:00:00.000Z";
 
-function emptyVault(): DesktopVaultContents {
-  return {
-    data: {
-      groups: [],
-      hosts: [],
-      knownHosts: [],
-      portForwards: [],
-      dnsOverrides: [],
-      secretMetadata: [],
-      awsProfiles: [],
-      snippets: [],
-      savedWorkspaces: [],
-      tailnets: [],
-      syncOutbox: [],
-    },
-    secure: { managedSecretsByRef: {}, managedAwsProfilesById: {}, tailnetAuthKeysById: {} },
-  } as unknown as DesktopVaultContents;
-}
-
-const plain = (value: unknown) => ({
-  encrypted: false,
-  value: Buffer.from(typeof value === "string" ? value : JSON.stringify(value), "utf8").toString("base64"),
-});
+const emptyVault = (): VaultListing => structuredClone(EMPTY_LISTING);
 
 function group(path: string, sortRank: number | null = null): GroupRecord {
   const parts = path.split("/");
@@ -75,23 +54,19 @@ function sshHost(id: string, groupName: string | null, extra: Partial<Extract<Ho
   } as HostRecord;
 }
 
-function addSecret(vault: DesktopVaultContents, secretRef: string, password: string, extra: Record<string, string> = {}): void {
-  vault.secure.managedSecretsByRef[secretRef] = plain({ secretRef, label: secretRef, password, ...extra, updatedAt: at });
+function addSecret(vault: VaultListing, secretRef: string, password: string, extra: Partial<ManagedSecretPayload> = {}): void {
+  vault.secrets.push({ secretRef, label: secretRef, password, ...extra, updatedAt: at });
 }
 
-/** 그 팀에 둔 내 자격 증명(멤버 개인 칸)의 가짜. */
-function myCredentials(values: {
-  hosts?: Record<string, TeamHostCredentials>;
-}): NonNullable<VaultCopyOptions["sourceMyCredentials"]> {
-  return {
-    readHostCredentials: (id) => values.hosts?.[id] ?? null,
-  };
+/** 그 팀에 둔 내 자격 증명(내 칸)의 가짜. */
+function myCredentials(byHostId: Record<string, TeamHostCredentials>): NonNullable<VaultCopyOptions["sourceMyCredentials"]> {
+  return { credentials: (id) => byHostId[id] ?? null };
 }
 
 /** 팀 볼트: 비밀값이 있는 호스트 둘(같은 것을 함께 씀), 비밀값을 빼고 공유된 호스트, RDP, 그것들이 쓰는 것. */
-function teamSource(): DesktopVaultContents {
+function teamSource(): VaultListing {
   const vault = emptyVault();
-  vault.data.hosts.push(
+  vault.hosts.push(
     sshHost("db", "Shared", { secretRef: "secret:team", tailnetId: "tn-team" }),
     sshHost("cache", "Shared", { secretRef: "secret:team" }),
     sshHost("bare", "Shared", { authType: "password" }),
@@ -125,8 +100,8 @@ function teamSource(): DesktopVaultContents {
   );
   addSecret(vault, "secret:team", "team-pw");
   addSecret(vault, "secret:win", "team-rdp", { kind: "rdp", username: "Administrator" });
-  vault.data.hosts.push(sshHost("keyed", "Shared", { authType: "privateKey", secretRef: "secret:team-key" }));
-  vault.secure.managedSecretsByRef["secret:team-key"] = plain({
+  vault.hosts.push(sshHost("keyed", "Shared", { authType: "privateKey", secretRef: "secret:team-key" }));
+  vault.secrets.push({
     secretRef: "secret:team-key",
     label: "team key",
     privateKeyPem: "TEAM-PEM",
@@ -137,16 +112,14 @@ function teamSource(): DesktopVaultContents {
   });
   // 팀에는 키 없이 공유된 정적 프로필과 tailnet — 이 기기에서 넣어 둔 키는 그 팀 볼트에 있다(팀에 올라가지 않는다).
   addProfile(vault, { id: "tp-static", kind: "static", name: "team", region: null, accessKeyId: "AKIAHERE", secretAccessKey: "here-secret", updatedAt: at });
-  vault.data.tailnets.push({ id: "tn-team", label: "team", hasAuthKey: true, createdAt: at, updatedAt: at } as TailnetRecord);
-  vault.secure.tailnetAuthKeysById["tn-team"] = plain("tskey-here");
+  vault.tailnets.push({ id: "tn-team", label: "team", authKey: "tskey-here", createdAt: at, updatedAt: at } as TailnetPayload);
   return vault;
 }
 
 const teamHostIds = ["db", "cache", "bare", "win", "ec2", "keyed"];
 
-function addProfile(vault: DesktopVaultContents, payload: ManagedAwsProfilePayload): void {
-  vault.data.awsProfiles.push({ id: payload.id, name: payload.name, kind: payload.kind, updatedAt: at });
-  vault.secure.managedAwsProfilesById[payload.id] = plain(payload);
+function addProfile(vault: VaultListing, payload: ManagedAwsProfilePayload): void {
+  vault.awsProfiles.push(payload);
 }
 
 function knownHost(id: string, host: string, extra: Partial<KnownHostRecord> = {}): KnownHostRecord {
@@ -185,10 +158,10 @@ function linkedDns(id: string, hostname: string, portForwardRuleId: string): Dns
 }
 
 /** 개인 볼트: Prod 아래 호스트 넷(웹은 Prod/Web), 바깥 Bastions 의 점프 호스트, 그것들이 쓰는 것 전부. */
-function personalSource(): DesktopVaultContents {
+function personalSource(): VaultListing {
   const vault = emptyVault();
-  vault.data.groups.push(group("Prod", 1), group("Prod/Web", 3), group("Prod/Empty"), group("Bastions"));
-  vault.data.hosts.push(
+  vault.groups.push(group("Prod", 1), group("Prod/Web", 3), group("Prod/Empty"), group("Bastions"));
+  vault.hosts.push(
     sshHost("bastion", "Bastions", { secretRef: "secret:shared" }),
     sshHost("web", "Prod/Web", {
       secretRef: "secret:shared",
@@ -235,16 +208,15 @@ function personalSource(): DesktopVaultContents {
   addSecret(vault, "secret:shared", "hunter2");
   addProfile(vault, { id: "p-static", kind: "static", name: "prod", region: null, accessKeyId: "AKIA1", secretAccessKey: "s1", updatedAt: at });
   addProfile(vault, { id: "p-role", kind: "role", name: "ops", region: null, sourceProfileId: "p-static", roleArn: "arn:aws:iam::1:role/Ops", updatedAt: at });
-  vault.data.snippets.push({ id: "sn-1", name: "uptime", command: "uptime", createdAt: at, updatedAt: at } as unknown as SnippetRecord);
-  vault.data.tailnets.push({ id: "tn-1", label: "corp", hasAuthKey: true, loginName: "me@example.com", createdAt: at, updatedAt: at } as TailnetRecord);
-  vault.secure.tailnetAuthKeysById["tn-1"] = plain("tskey-1");
-  vault.data.knownHosts.push(
+  vault.snippets.push({ id: "sn-1", name: "uptime", command: "uptime", createdAt: at, updatedAt: at } as unknown as SnippetRecord);
+  vault.tailnets.push({ id: "tn-1", label: "corp", authKey: "tskey-1", loginName: "me@example.com", createdAt: at, updatedAt: at } as TailnetPayload);
+  vault.knownHosts.push(
     knownHost("kh-web", "web.example.com", { tailnetId: "tn-1" }),
     knownHost("kh-bastion", "bastion.example.com"),
     knownHost("kh-other", "elsewhere.example.com"),
   );
-  vault.data.portForwards.push(localForward("pf-web", "web"), localForward("pf-api", "api"), localForward("pf-elsewhere", "elsewhere"));
-  vault.data.dnsOverrides.push(linkedDns("dns-db", "db.internal", "pf-web"), linkedDns("dns-dup", "dup.internal", "pf-api"));
+  vault.portForwards.push(localForward("pf-web", "web"), localForward("pf-api", "api"), localForward("pf-elsewhere", "elsewhere"));
+  vault.dnsOverrides.push(linkedDns("dns-db", "db.internal", "pf-web"), linkedDns("dns-dup", "dup.internal", "pf-api"));
   return vault;
 }
 
@@ -253,10 +225,10 @@ describe("planVaultCopy", () => {
     const source = personalSource();
     const before = structuredClone(source);
     const target = emptyVault();
-    target.data.groups.push(group("Team"));
+    target.groups.push(group("Team"));
     addProfile(target, { id: "t-prod", kind: "static", name: "prod", region: null, accessKeyId: "AKIAT", secretAccessKey: "t", updatedAt: at });
-    target.data.knownHosts.push(knownHost("t-kh", "bastion.example.com"));
-    target.data.dnsOverrides.push(linkedDns("t-dns", "dup.internal", "t-rule"));
+    target.knownHosts.push(knownHost("t-kh", "bastion.example.com"));
+    target.dnsOverrides.push(linkedDns("t-dns", "dup.internal", "t-rule"));
     let sequence = 0;
 
     const plan = planVaultCopy(source, target, { kind: "groups", groupPaths: ["Prod"] }, {
@@ -294,7 +266,6 @@ describe("planVaultCopy", () => {
       secret.secretRef,
       secret.secretRef,
     ]);
-    expect(plan.secretMetadata.map((record) => record.secretRef)).toEqual([secret.secretRef]);
 
     // 다시 잇기: 점프·tailnet·시작 명령 스니펫·VNC 터널·AWS 프로필.
     const [tailnet] = plan.tailnets;
@@ -360,8 +331,8 @@ describe("planVaultCopy", () => {
       history: [{ time: at, at: 0, was: "before", length: 3, email: "me@example.com" }],
     };
     const source = emptyVault();
-    source.data.groups.push({ ...group("Prod"), notes }, group("Prod/Web"));
-    source.data.hosts.push(sshHost("web", "Prod/Web", { notes }), sshHost("api", "Prod"));
+    source.groups.push({ ...group("Prod"), notes }, group("Prod/Web"));
+    source.hosts.push(sshHost("web", "Prod/Web", { notes }), sshHost("api", "Prod"));
 
     const plan = planVaultCopy(source, emptyVault(), { kind: "groups", groupPaths: ["Prod"] }, {
       targetGroupPath: null,
@@ -379,10 +350,10 @@ describe("planVaultCopy", () => {
 
   it("copies several groups at once, each under its own name, and a group picked with its parent once", () => {
     const source = personalSource();
-    source.data.groups.push(group("Lab"), group("Lab/Web"));
-    source.data.hosts.push(sshHost("lab", "Lab/Web"));
+    source.groups.push(group("Lab"), group("Lab/Web"));
+    source.hosts.push(sshHost("lab", "Lab/Web"));
     const target = emptyVault();
-    target.data.groups.push(group("Team"));
+    target.groups.push(group("Team"));
 
     const plan = planVaultCopy(source, target, { kind: "groups", groupPaths: ["Prod/Web", "Bastions", "Bastions"] }, {
       targetGroupPath: "Team",
@@ -440,7 +411,6 @@ describe("planVaultCopy", () => {
       expect("secretRef" in host ? host.secretRef : null, host.label).toBeNull();
     }
     expect(plan.secrets).toEqual([]);
-    expect(plan.secretMetadata).toEqual([]);
     expect(JSON.stringify([plan.hosts, plan.secrets])).not.toMatch(/hunter2/);
     expect(plan.counts.secrets).toBe(0);
 
@@ -455,18 +425,15 @@ describe("planVaultCopy", () => {
   });
 
   it("copies a team host to my personal vault with my own values on it", () => {
-    const source = emptyVault();
-    source.data.hosts.push(sshHost("team-host", "Shared"));
-    const myValues: TeamMemberPrefs = {
-      hosts: new Map([["team-host", { id: "team-host", favorite: true, agentForwarding: true, rdpCertificateFingerprint: null, knownHosts: [], updatedAt: at }]]),
-      workspaces: new Map(),
-      terminalThemeByHostId: { "team-host": "night-owl" },
-    };
+    const team = vaultsWith({}, { "team-1": { hosts: [sshHost("team-host", "Shared")] } }).getScope("team-1")!;
+    team.hosts.setFavorite("team-host", true);
+    team.hosts.setTerminalTheme("team-host", "night-owl");
+    team.mine!.setHostValues("team-host", { agentForwarding: true });
 
-    const plan = planVaultCopy(source, emptyVault(), { kind: "hosts", hostIds: ["team-host"] }, {
+    const plan = planVaultCopy(listVault(team), emptyVault(), { kind: "hosts", hostIds: ["team-host"] }, {
       targetGroupPath: null,
       targetIsTeam: false,
-      sourceMemberPrefs: myValues,
+      sourceMyCredentials: team.mine,
       now: NOW,
     });
 
@@ -484,12 +451,10 @@ describe("planVaultCopy", () => {
       targetGroupPath: null,
       targetIsTeam: false,
       sourceMyCredentials: myCredentials({
-        hosts: {
-          db: { username: "alice", password: "alice-pw" },
-          bare: { authType: "privateKey", privateKeyPem: "ALICE-PEM" },
-          win: { username: "alice", domain: "CORP" },
-          keyed: { privateKeyPem: "ALICE-PEM" },
-        },
+        db: { username: "alice", password: "alice-pw" },
+        bare: { authType: "privateKey", privateKeyPem: "ALICE-PEM" },
+        win: { username: "alice", domain: "CORP" },
+        keyed: { privateKeyPem: "ALICE-PEM" },
       }),
       now: NOW,
     });
@@ -521,9 +486,7 @@ describe("planVaultCopy", () => {
   });
 
   it("never turns my own credentials into a team secret when copying into another team", () => {
-    const mine = myCredentials({
-      hosts: { db: { username: "alice", password: "alice-pw" } },
-    });
+    const mine = myCredentials({ db: { username: "alice", password: "alice-pw" } });
     const copy = (shareSecrets: boolean) =>
       planVaultCopy(teamSource(), emptyVault(), { kind: "hosts", hostIds: teamHostIds }, {
         targetGroupPath: null,
@@ -564,7 +527,7 @@ describe("planVaultCopy", () => {
   it("brings an RDP host's SSM profile along and relinks it", () => {
     const source = emptyVault();
     addProfile(source, { id: "p-ssm", kind: "static", name: "ssm", region: null, accessKeyId: "AKIA2", secretAccessKey: "s2", updatedAt: at });
-    source.data.hosts.push({
+    source.hosts.push({
       id: "rdp",
       kind: "rdp",
       label: "rdp",
@@ -614,7 +577,7 @@ describe("planVaultCopy", () => {
 
   it("drops a reference whose target is gone instead of pointing back at the source", () => {
     const source = emptyVault();
-    source.data.hosts.push(sshHost("lonely", null, { tailnetId: "tn-deleted" }));
+    source.hosts.push(sshHost("lonely", null, { tailnetId: "tn-deleted" }));
 
     const plan = planVaultCopy(source, emptyVault(), { kind: "hosts", hostIds: ["lonely"] }, { targetGroupPath: "Ops", targetIsTeam: true, now: NOW });
 
@@ -625,7 +588,7 @@ describe("planVaultCopy", () => {
   // 4-6: 워크스페이스를 다른 볼트에 놓으면 그 창의 호스트(와 호스트가 쓰는 것)까지 복사하고 창을 복사본으로 잇는다.
   it("copies workspaces with their panes' hosts and relinks the panes to the copies", () => {
     const source = emptyVault();
-    source.data.hosts.push(
+    source.hosts.push(
       sshHost("bastion", "Ops"),
       sshHost("web", "Prod", { jumpHostIds: ["bastion"], jumpHostId: "bastion" }),
       sshHost("db", "Prod"),
@@ -635,7 +598,7 @@ describe("planVaultCopy", () => {
     const local = (id: string) => ({ id, kind: "leaf" as const, target: { kind: "local" as const, label: "Local" } });
     // 저장된 워크스페이스는 창이 둘 이상이다.
     const shellsRoot = { id: "split-shells", kind: "split" as const, axis: "horizontal" as const, ratio: 0.5, first: local("l-1"), second: local("l-2") };
-    source.data.savedWorkspaces.push(
+    source.workspaces.push(
       {
         version: 1,
         id: "ws-1",
@@ -707,14 +670,14 @@ describe("planVaultCopy", () => {
 describe("planVaultExport", () => {
   it("exports team hosts under new ids and their own group paths, with my credentials and without known hosts", () => {
     const source = teamSource();
-    source.data.groups.push(group("Shared", 2), group("Shared/inner", 5), group("Elsewhere"));
-    source.data.hosts.push(sshHost("nouser", "Shared/inner", { username: "", secretRef: null }));
+    source.groups.push(group("Shared", 2), group("Shared/inner", 5), group("Elsewhere"));
+    source.hosts.push(sshHost("nouser", "Shared/inner", { username: "", secretRef: null }));
     // 내보내기는 known hosts 를 담지 않는다 — 복사라면 따라갔을 것(tailnet 없는 nouser 의 키)도.
-    source.data.knownHosts.push(knownHost("kh-db", "db.example.com"), knownHost("kh-nouser", "nouser.example.com"));
+    source.knownHosts.push(knownHost("kh-db", "db.example.com"), knownHost("kh-nouser", "nouser.example.com"));
     let sequence = 0;
 
     const bundle = planVaultExport(source, { hostIds: ["db", "nouser"], workspaceIds: [] }, {
-      sourceMyCredentials: myCredentials({ hosts: { nouser: { username: "alice", password: "alice-pw" } } }),
+      sourceMyCredentials: myCredentials({ nouser: { username: "alice", password: "alice-pw" } }),
       now: NOW,
       newId: () => `new-${++sequence}`,
     });
@@ -744,10 +707,10 @@ describe("planVaultExport", () => {
 
   it("exports a team workspace and a host it uses, picked together, as one copy each, keeping the workspace's group", () => {
     const source = emptyVault();
-    source.data.groups.push(group("Prod"), group("Ops"));
-    source.data.hosts.push(sshHost("web", "Prod"), sshHost("db", "Prod"));
+    source.groups.push(group("Prod"), group("Ops"));
+    source.hosts.push(sshHost("web", "Prod"), sshHost("db", "Prod"));
     const leaf = (hostId: string) => ({ id: `leaf-${hostId}`, kind: "leaf" as const, target: { kind: "host" as const, hostId, label: hostId } });
-    source.data.savedWorkspaces.push({
+    source.workspaces.push({
       version: 1,
       id: "ws-1",
       name: "Web + DB",

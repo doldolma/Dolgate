@@ -44,6 +44,10 @@ name = "ironrdp_graphics"
 path = "src/lib.rs"
 doctest = false
 
+# PATCH (Dolgate): 0.12.0 파일들이 이 이름을 cfg 로 본다. 켜는 곳은 없다.
+[features]
+__test = []
+
 [dependencies.bit_field]
 version = "0.10"
 
@@ -68,6 +72,11 @@ version = "0.4"
 
 [dependencies.num-traits]
 version = "0.2"
+
+# PATCH (Dolgate): 0.12.0 에서 가져온 dwt·dwt_extrapolate 가 쓴다. 상류는 0.7 을 쓰지만 openh264 가 이미
+# 1.6 을 끌고 오므로 같은 것을 쓴다.
+[dependencies.wide]
+version = "1.6"
 
 [dependencies.yuv]
 version = "0.8"

@@ -1,51 +1,10 @@
-import os from 'node:os';
-import path from 'node:path';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { TermiusImportSelectionInput } from '@shared';
 import type { TermiusExportBundle, TermiusExportHost, TermiusSnapshot } from './termius-import-service';
 import { buildTermiusEntityKey } from './termius-import-service';
 import { importTermiusSelection } from './termius-import-executor';
-import { createPersonalImportTarget } from './ipc/import-target';
-
-type DatabaseModule = typeof import('./database');
-
-async function loadRepositories(): Promise<{
-  tempDir: string;
-  HostRepository: DatabaseModule['HostRepository'];
-  GroupRepository: DatabaseModule['GroupRepository'];
-  ActivityLogRepository: DatabaseModule['ActivityLogRepository'];
-  SecretMetadataRepository: DatabaseModule['SecretMetadataRepository'];
-}> {
-  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'dolgate-termius-import-'));
-  process.env.DOLSSH_USER_DATA_DIR = tempDir;
-  vi.resetModules();
-
-  const stateStorageModule = await import('./state-storage');
-  stateStorageModule.resetDesktopStateStorageForTests();
-  stateStorageModule.getDesktopStateStorage().activateActivityLogScope({
-    userId: 'user-1',
-    serverUrl: 'https://ssh.doldolma.com',
-  });
-  const databaseModule = await import('./database');
-
-  return {
-    tempDir,
-    HostRepository: databaseModule.HostRepository,
-    GroupRepository: databaseModule.GroupRepository,
-    ActivityLogRepository: databaseModule.ActivityLogRepository,
-    SecretMetadataRepository: databaseModule.SecretMetadataRepository,
-  };
-}
-
-afterEach(() => {
-  const tempDir = process.env.DOLSSH_USER_DATA_DIR;
-  delete process.env.DOLSSH_USER_DATA_DIR;
-  if (tempDir) {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
-  vi.resetModules();
-});
+import { personalImportTarget } from './ipc/import-target';
+import { vaultsWith } from './vaults.test-support';
 
 function createSnapshot(hosts: TermiusExportHost[]): TermiusSnapshot {
   const bundle: TermiusExportBundle = {
@@ -69,11 +28,8 @@ function createSnapshot(hosts: TermiusExportHost[]): TermiusSnapshot {
 
 describe('importTermiusSelection', () => {
   it('imports identical SSH hosts even when one already exists locally', async () => {
-    const { HostRepository, GroupRepository, ActivityLogRepository } = await loadRepositories();
-    const hosts = new HostRepository();
-    const groups = new GroupRepository();
-    const activityLogs = new ActivityLogRepository();
-    const queueSync = vi.fn();
+    const vaults = vaultsWith();
+    const { hosts } = vaults.personal;
 
     hosts.create('existing-host', {
       kind: 'ssh',
@@ -111,9 +67,8 @@ describe('importTermiusSelection', () => {
     };
 
     const result = await importTermiusSelection(snapshot, input, {
-      target: createPersonalImportTarget({ groups, hosts, persistSecret: vi.fn().mockResolvedValue(null) }),
-      activityLogs,
-      queueSync,
+      target: personalImportTarget({ vaults, persistImportedSecret: async () => null }),
+      activityLogs: { append: vi.fn() } as never,
     });
 
     const importedHosts = hosts
@@ -130,6 +85,5 @@ describe('importTermiusSelection', () => {
     expect(result.skippedHostCount).toBe(0);
     expect(result.warnings.some((warning) => warning.code === 'duplicate-host')).toBe(false);
     expect(importedHosts).toHaveLength(2);
-    expect(queueSync).toHaveBeenCalledTimes(1);
   });
 });

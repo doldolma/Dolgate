@@ -16,10 +16,11 @@ vi.mock("electron", () => ({
 }));
 
 const { registerImportIpcHandlers } = await import("./imports");
+const { vaultsWith } = await import("../vaults.test-support");
 
 describe("registerImportIpcHandlers import file picker", () => {
   it("다음 선택은 마지막으로 가져온 파일이 있던 폴더에서 열고, 취소는 그 위치를 바꾸지 않는다", async () => {
-    registerImportIpcHandlers({ resolveWindowFromSender: () => null } as never);
+    registerImportIpcHandlers({ vaults: vaultsWith(), resolveWindowFromSender: () => null } as never);
     const pick = handlers.get("host-transfer:pick-import-file")!;
 
     dialogMock.showOpenDialog.mockResolvedValueOnce({

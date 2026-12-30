@@ -1352,6 +1352,7 @@ dependencies = [
  "ironrdp-pdu",
  "num-derive",
  "num-traits",
+ "wide",
  "yuv",
 ]
 
@@ -2216,6 +2217,7 @@ dependencies = [
  "ironrdp-rdpdr-native",
  "ironrdp-rdpsnd",
  "ironrdp-svc",
+ "openh264",
  "serde",
  "serde_json",
  "sha2",

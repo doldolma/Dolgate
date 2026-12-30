@@ -11,8 +11,8 @@ import {
 } from './mobile';
 
 /*
- * 팀 볼트 API(services/sync-api 의 http/teams.go) 가운데 동기화 루프 밖에서 폰이 부르는 것 — 내 팀 목록. 팀 칸·내 칸 받기와
- * 올리기, 감시, 팀 기록 올리기는 동기화 루프(store/mobile-sync.ts)가 같은 요청 길로 한다. 요청 머리와 오류는 개인 동기화
+ * 팀 볼트 API(services/sync-api 의 http/teams.go) 가운데 동기화 루프 밖에서 폰이 부르는 것 — 내 팀 목록. 그 밖의 것은
+ * 동기화(store/vault-sync.ts)가 한다. 요청 머리와 오류는 개인 동기화
  * (lib/mobile.ts)와 같다 — 실패는 ApiError(상태·code)로 던진다.
  */
 

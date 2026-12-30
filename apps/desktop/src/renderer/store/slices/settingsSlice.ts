@@ -163,9 +163,6 @@ export function createSettingsSlice(deps: SliceDeps): SettingsSlice {
     updateSettings: async (input) => {
             const settings = await api.settings.update(input);
             set({ settings });
-            if (input.globalTerminalThemeId) {
-              void api.sync.pushDirty();
-            }
           },
     notifyCommandFinished: (info, context) => {
             const settings = get().settings;

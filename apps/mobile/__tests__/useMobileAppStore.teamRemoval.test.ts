@@ -4,8 +4,7 @@
  * 실제 앱에서 본 것: 호스트 키 창이 떠 있는 동안 팀에서 빠지자 탭은 '오류'로 바뀌었는데 창은 남았고, 그 창에서
  * 신뢰하자 셸이 열렸다 — 팀이 모르는 접속이다. 아직 런타임이 없는 연결에는 팀을 잊을 때의 닫기가 닿지 않았다.
  *
- * 팀 받기(team-sync)는 팀을 잊기 직전 onTeamForgotten 을 부르고 그 팀을 지운다. 여기서는 진짜 팀 받기를 그대로 쓰되
- * 스토어가 넘긴 deps 만 잡아 두었다가 같은 순서(닫게 하고 → 지운다)로 빠짐을 일으킨다. 엔진은 jest.setup.js 의 가짜
+ * 동기화는 팀을 지우기 직전 그 팀 호스트의 연결을 닫게 한다. 여기서는 진짜 동기화로 같은 길을 태워 빠짐을 일으킨다. 엔진은 jest.setup.js 의 가짜
  * 네이티브 모듈이고, 진짜 코어처럼 '거두기'(cancelConnect)가 오면 붙는 중인 connect 가 실패하게 심는다.
  */
 import { DeviceEventEmitter, NativeModules } from "react-native";
@@ -26,39 +25,17 @@ import {
   setReportedTerminalGrid,
 } from "../src/lib/terminal-size";
 import { AwsSftpHostKeyChallengeError } from "../src/lib/aws-sftp";
-import type { TeamSyncDeps } from "../src/store/team-sync";
 import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
 } from "../src/store/useMobileAppStore";
+import { vaults } from "../src/store/vaults";
+import { putTeamVault, setAppState } from "../test-support/app-vaults";
+import { leaveTeam } from "../test-support/store-sync";
 
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
-// 진짜 팀 받기를 쓰되, 스토어가 만들 때 넘긴 deps 를 잡아 둔다(빠짐을 일으키는 입구).
-jest.mock("../src/store/team-sync", () => {
-  const actual = jest.requireActual("../src/store/team-sync");
-  const captured: { deps: unknown } = { deps: null };
-  return {
-    ...actual,
-    createTeamSync: (deps: unknown) => {
-      captured.deps = deps;
-      return actual.createTeamSync(deps);
-    },
-    mockCaptured: captured,
-  };
-});
+jest.mock("../src/store/vault-sync", () =>
+  require("../test-support/store-sync").capturingVaultSync(),
+);
 // AWS 를 부르는 곳은 대역으로 둔다. 값은 시험마다 정한다.
 jest.mock("../src/lib/aws-session", () => ({
   ...jest.requireActual("../src/lib/aws-session"),
@@ -96,16 +73,6 @@ const awsSftp = jest.requireMock("../src/lib/aws-sftp") as {
 const NOTICE = "팀에서 빠져 이 연결을 닫았습니다.";
 const AT = "2026-10-28T00:00:00.000Z";
 const TEST_GRID = { cols: 80, rows: 24 };
-
-function teamSyncDeps(): TeamSyncDeps {
-  const { mockCaptured } = jest.requireMock("../src/store/team-sync") as {
-    mockCaptured: { deps: TeamSyncDeps | null };
-  };
-  if (!mockCaptured.deps) {
-    throw new Error("the store did not create team sync");
-  }
-  return mockCaptured.deps;
-}
 
 function deferred<T>(): {
   promise: Promise<T>;
@@ -153,7 +120,7 @@ function createAuthenticatedState(): AuthState {
 }
 
 function resetStore(): void {
-  useMobileAppStore.setState({
+  setAppState({
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -162,7 +129,6 @@ function resetStore(): void {
     settings: createDefaultMobileSettings(),
     syncStatus: {
       ...createDefaultSyncStatus(),
-      awsProfilesServerSupport: "supported",
       awsSsmServerSupport: "supported",
       awsSftpServerSupport: "supported",
     },
@@ -171,7 +137,6 @@ function resetStore(): void {
     awsProfiles: [],
     tailnets: [],
     knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     sftpSessions: [],
     sftpTransfers: [],
@@ -181,16 +146,11 @@ function resetStore(): void {
     activeConnectionTab: null,
     connectionViews: {},
     secretsByRef: {},
-    teamVaults: [],
-    teamSecrets: {},
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
     pendingCredentialRetry: null,
     pendingInteractiveAuthPrompt: null,
-    syncOutbox: [],
-    changes: [],
-    syncPosition: null,
   });
 }
 
@@ -270,51 +230,17 @@ function joinTeam(options: {
   secretsByRef?: Record<string, LoadedManagedSecretPayload>;
   awsProfiles?: ManagedAwsProfilePayload[];
 }): void {
-  useMobileAppStore.setState({
-    teamVaults: [
-      {
-        id: "team-1",
-        name: "Acme",
-        role: "member",
-        wrappedTeamDek: "wrapped",
-        state: "ready",
-        errorMessage: null,
-        hosts: options.hosts,
-        groups: [],
-        knownHosts: [],
-        awsProfiles: options.awsProfiles ?? [],
-        tailnets: [],
-        snippets: [],
-        hostPrefs: [],
-      },
-    ],
-    teamSecrets: {
-      "team-1": {
-        secretsByRef: options.secretsByRef ?? {},
-        hostCredentials: {},
-        awsKeys: MY_AWS_KEYS,
-      },
-    },
+  putTeamVault({
+    id: "team-1",
+    name: "Acme",
+    ...options,
+    awsKeys: MY_AWS_KEYS,
   });
 }
 
-/** team-1 에서 빠진다 — 팀 받기의 forgetTeam 과 같은 순서다(그 팀 호스트의 연결을 닫게 하고 → 팀을 지운다). */
 async function removeFromTeam(): Promise<void> {
   await act(async () => {
-    const state = useMobileAppStore.getState();
-    const vault = state.teamVaults.find(item => item.id === "team-1");
-    if (!vault) {
-      throw new Error("team-1 is not on this device");
-    }
-    teamSyncDeps().onTeamForgotten?.(
-      "team-1",
-      new Set(vault.hosts.map(host => host.id)),
-    );
-    const { "team-1": _gone, ...teamSecrets } = state.teamSecrets;
-    useMobileAppStore.setState({
-      teamVaults: state.teamVaults.filter(item => item.id !== "team-1"),
-      teamSecrets,
-    });
+    leaveTeam("team-1");
     await flushAsyncWork();
   });
 }
@@ -776,7 +702,7 @@ describe("connections to a team host while leaving the team", () => {
     const askHost = teamSshHost({ id: "p-ask", hostname: "ask.example.com", secretRef: "p-ask" });
     const otpHost = teamSshHost({ id: "p-otp", hostname: "otp.example.com", secretRef: "p-otp" });
     const slowHost = teamSshHost({ id: "p-slow", hostname: "slow.example.com", secretRef: "p-slow" });
-    useMobileAppStore.setState({
+    setAppState({
       hosts: [keyHost, askHost, otpHost, slowHost],
       // p-ask 는 비밀번호가 없어 묻는다.
       secretsByRef: {
@@ -827,7 +753,7 @@ describe("connections to a team host while leaving the team", () => {
 
     // 다른 호스트의 창은 그대로 둔다.
     joinTeam({ hosts: [host], secretsByRef: TEAM_PASSWORD });
-    useMobileAppStore.setState({
+    setAppState({
       hosts: [other],
       pendingCredentialRetry: {
         hostId: other.id,
@@ -846,7 +772,7 @@ describe("connections to a team host while leaving the team", () => {
   // 마지막 안전장치 — 창이 떠 있는 사이 호스트가 볼트에서 사라졌으면(지움·빠짐) 신뢰해도 거부한다.
   it("rejects a key the user trusts after the host left every vault", async () => {
     const host = teamSshHost({ id: "personal-host", secretRef: "personal-secret" });
-    useMobileAppStore.setState({
+    setAppState({
       hosts: [host],
       secretsByRef: {
         "personal-secret": {
@@ -863,7 +789,7 @@ describe("connections to a team host while leaving the team", () => {
     expect(useMobileAppStore.getState().pendingServerKeyPrompt).not.toBeNull();
 
     await act(async () => {
-      useMobileAppStore.setState({ hosts: [] });
+      setAppState({ hosts: [] });
       await useMobileAppStore.getState().acceptServerKeyPrompt();
       await flushAsyncWork();
     });
@@ -872,7 +798,7 @@ describe("connections to a team host while leaving the team", () => {
       "hostkey-1",
       false,
     );
-    expect(useMobileAppStore.getState().knownHosts).toEqual([]);
+    expect(vaults.personal.knownHosts.list()).toEqual([]);
     expect(engineNative.startShell).not.toHaveBeenCalled();
   });
 
@@ -1248,7 +1174,6 @@ describe("connections to a team host while leaving the team", () => {
       useMobileAppStore.setState({
         syncStatus: {
           ...createDefaultSyncStatus(),
-          awsProfilesServerSupport: "supported",
           awsSsmServerSupport: "unknown",
         },
       });
@@ -1376,7 +1301,6 @@ describe("connections to a team host while leaving the team", () => {
     useMobileAppStore.setState({
       syncStatus: {
         ...createDefaultSyncStatus(),
-        awsProfilesServerSupport: "supported",
         awsSsmServerSupport: "supported",
         awsSftpServerSupport: "unknown",
       },

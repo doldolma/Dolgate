@@ -10,7 +10,8 @@ import {
   sealTeamInviteSecret,
   unwrapTeamDek,
 } from "@shared";
-import { createTeamHarness, PERSONAL_KEY, SERVER, sshDraft, T0 } from "./team-sync.test-support";
+import { TeamService } from "./team-service";
+import { createTeamHarness, PERSONAL_KEY, SERVER, sshDraft } from "./team-sync.test-support";
 
 // 팀 관리(만들기·초대 링크·참여·멤버·나가기)를 가짜 서버로 시험한다. 같은 서버의 두 계정은 서버의
 // userId 와 앱의 로그인 컨텍스트를 함께 바꿔 흉내 낸다(로그아웃 → 다른 계정으로 로그인).
@@ -73,15 +74,10 @@ describe("TeamService", () => {
     expect(harness.onChanged).toHaveBeenCalled();
 
     // 팀에 비밀번호가 든 호스트를 둔다(호스트를 만드는 IPC 가 하는 일과 같다).
-    const owner = harness.catalog();
-    const scope = owner.getScope(created.id)!;
-    await scope.secrets.save(
-      "secret:team-pw",
-      JSON.stringify({ secretRef: "secret:team-pw", label: "prod", password: "hunter2", updatedAt: T0 }),
-    );
-    scope.secretMetadata.upsert({ secretRef: "secret:team-pw", label: "prod", hasPassword: true, hasPassphrase: false });
-    owner.createHost(created.id, "team-host", { ...sshDraft("prod"), agentForwarding: true }, "secret:team-pw");
-    await harness.service.pushDirty();
+    const { credentials, hosts } = harness.vaults.getScope(created.id)!;
+    credentials.save({ secretRef: "secret:team-pw", label: "prod", password: "hunter2" });
+    hosts.create("team-host", { ...sshDraft("prod"), agentForwarding: true }, "secret:team-pw");
+    await harness.sync.bootstrap();
 
     const { link, invite } = await harness.teams.createInvite(created.id);
     expect(link.startsWith(`${SERVER}/invite/${invite.code}#v1.`)).toBe(true);
@@ -94,7 +90,7 @@ describe("TeamService", () => {
     expect(opened.teamDek).toEqual(teamDek);
 
     // 로그아웃하고 같은 서버의 다른 계정으로 들어간다.
-    await harness.service.purgeAll();
+    harness.sync.purge();
     signInAs(harness, "user-2", OTHER_PERSONAL_KEY);
 
     const info = await harness.teams.getInviteInfo(link);
@@ -109,12 +105,11 @@ describe("TeamService", () => {
     });
     const joined = await harness.teams.join(link);
     expect(joined).toMatchObject({ id: created.id, name: "Acme", role: "member", syncState: "ready" });
-    await harness.tickLoops();
+    await harness.sync.bootstrap();
 
-    const member = harness.catalog();
     // agent forwarding 은 만든 사람의 값이라 따라오지 않는다.
-    expect(member.getHost("team-host")).toMatchObject({ label: "prod", agentForwarding: null });
-    await expect(member.loadSecret("secret:team-pw")).resolves.toContain("hunter2");
+    expect(harness.vaults.getHost("team-host")).toMatchObject({ label: "prod", agentForwarding: null });
+    expect(harness.vaults.getCredential("secret:team-pw")).toMatchObject({ password: "hunter2" });
     const wrappedForB = harness.server.teams.get(created.id)!.members.get("user-2")!.wrapped;
     expect(unwrapTeamDek(wrappedForB, Buffer.from(OTHER_PERSONAL_KEY, "base64"), created.id)).toEqual(teamDek);
     await expect(harness.teams.getInviteInfo(link)).resolves.toMatchObject({ alreadyJoined: true, memberCount: 2 });
@@ -135,14 +130,14 @@ describe("TeamService", () => {
     const h = await createTeamHarness(tempDir);
     const team = await h.teams.create("Withdrawn");
     const { link } = await h.teams.createInvite(team.id);
-    await h.service.purgeAll();
+    h.sync.purge();
     signInAs(h, "user-2", OTHER_PERSONAL_KEY);
     const send = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
       String(input).endsWith("/join") ? Response.json({ code: "team_invite_invalid" }, { status: 404 }) : send(input, init));
     await expect(h.teams.join(link)).rejects.toMatchObject({ code: "team_invite_invalid" });
     expect(await h.teams.refresh()).toEqual([]);
-    expect(await h.secretStore.load(h.pendingTeamJoinAccount(team.id))).toBeNull();
+    expect(await h.secretStore.load(`team-join:${team.id}`)).toBeNull();
   });
 
   it("keeps a created team on this device even when reading the team list fails right after", async () => {
@@ -154,7 +149,7 @@ describe("TeamService", () => {
     // 서버에는 만들어졌고 이 기기 목록에도 있다. 만들기는 루프의 다시 하기를 기다리지 않고 돌아오고(끊긴 동안 화면이
     // 멈추지 않게), 루프가 스스로 목록을 다시 읽어 키를 풀고 그 팀을 연다.
     expect(created).toMatchObject({ name: "Acme", role: "owner" });
-    await vi.waitFor(() => expect(harness.teams.list()).toEqual([{ ...created, syncState: "ready" }]));
+    await vi.waitFor(() => expect(harness.teams.list()).toEqual([{ ...created, syncState: "ready" }]), 5_000);
   });
 
   it("renames, hands over ownership, and leaves, keeping the local list in step", async () => {
@@ -179,7 +174,7 @@ describe("TeamService", () => {
     await harness.teams.leave(created.id);
     expect(harness.server.teams.get(created.id)!.members.has("user-1")).toBe(false);
     expect(harness.teams.list()).toEqual([]);
-    expect(harness.storage.listTeamIds()).toEqual([]);
+    expect(harness.vaults.listTeams()).toEqual([]);
     expect(harness.onChanged).toHaveBeenCalled();
   });
 
@@ -218,7 +213,7 @@ describe("TeamService", () => {
     expect(await harness.teams.listInvites(created.id)).toEqual([expect.objectContaining({ code: invite.code, link })]);
 
     // 링크로 들어온 다른 계정(다른 개인 키)은 멤버로는 링크 목록을 받지 못한다 — 링크는 관리자 이상의 일이다.
-    await harness.service.purgeAll();
+    harness.sync.purge();
     signInAs(harness, "user-2", OTHER_PERSONAL_KEY);
     await harness.teams.join(link);
     await expect(harness.teams.listInvites(created.id)).rejects.toThrow("팀 관리자만 할 수 있습니다.");
@@ -260,7 +255,7 @@ describe("TeamService", () => {
     expect((await harness.teams.listInvites(created.id)).find((item) => item.code === older.invite.code)?.role).toBe("member");
     await harness.teams.revokeInvite(created.id, older.invite.code);
 
-    await harness.service.purgeAll();
+    harness.sync.purge();
     signInAs(harness, "user-2", OTHER_PERSONAL_KEY);
     // 참여 카드가 역할을 미리 알리고, 들어오면 그 역할이다 — 팀 목록을 다시 읽기 전에도.
     await expect(harness.teams.previewInvite(link)).resolves.toMatchObject({ status: "ok", role: "viewer" });
@@ -269,9 +264,9 @@ describe("TeamService", () => {
     await expect(harness.teams.createInvite(created.id)).rejects.toThrow("팀 관리자만 할 수 있습니다.");
 
     // 소유자가 읽기 전용을 멤버로 올린다.
-    await harness.service.purgeAll();
+    harness.sync.purge();
     signInAs(harness, "user-1", PERSONAL_KEY);
-    await harness.service.refreshTeams();
+    await harness.sync.bootstrap();
     await harness.teams.setMemberRole(created.id, "user-2", "member");
     const [put] = harness.server.requestsTo("PUT", `/teams/${created.id}/members/user-2/role`);
     expect(put.body).toEqual({ role: "member" });
@@ -288,7 +283,7 @@ describe("TeamService", () => {
 
     expect(harness.server.teams.has(created.id)).toBe(false);
     expect(harness.teams.list()).toEqual([]);
-    expect(harness.activeLoops()).toBe(0);
+    expect(harness.vaults.listTeams()).toEqual([]);
   });
 
   it("previews a link for the join card and says why one cannot be opened", async () => {
@@ -301,7 +296,7 @@ describe("TeamService", () => {
     const revoked = await harness.teams.createInvite(created.id);
     await harness.teams.revokeInvite(created.id, revoked.invite.code);
 
-    await harness.service.purgeAll();
+    harness.sync.purge();
     signInAs(harness, "user-2", OTHER_PERSONAL_KEY);
     await expect(harness.teams.previewInvite(link)).resolves.toEqual({
       status: "ok",
@@ -350,14 +345,16 @@ describe("TeamService.listForVaultReset", () => {
   const SHARED_TEAM = "11111111-1111-4111-8111-111111111111";
   const SOLO_TEAM = "22222222-2222-4222-8222-222222222222";
 
-  async function withServerTeams() {
+  async function withServerTeams({ developerMode = true, signedIn = true, serverUrl = (): string => SERVER } = {}) {
     const harness = await createTeamHarness(tempDir);
-    const { TeamService } = await import("./team-service");
     const shared = harness.server.addTeam(SHARED_TEAM, "Acme", "wrapped-acme");
     shared.members.set("user-2", harness.server.newMember("member", "wrapped-2"));
     harness.server.addTeam(SOLO_TEAM, "Solo", "wrapped-solo");
-    const teams = new TeamService({ auth: harness.auth, teamSync: harness.service, serverUrl: () => SERVER });
-    return { harness, teams };
+    harness.storage.updateState((state) => {
+      state.settings.developerMode = developerMode;
+    });
+    const auth = signedIn ? harness.auth : { ...harness.auth, getState: () => ({ status: "unauthenticated" }) };
+    return { harness, teams: new TeamService({ ...harness, auth, serverUrl }) };
   }
 
   it("reads the server's list with the teams I am alone in, even while the vault is locked", async () => {
@@ -371,37 +368,21 @@ describe("TeamService.listForVaultReset", () => {
     expect(harness.server.requestsTo("GET", "/teams")).toHaveLength(1);
   });
 
-  it("falls back to the teams on this device when the server cannot be read", async () => {
-    const { harness, teams } = await withServerTeams();
-    harness.storage.upsertTeamInfo(SHARED_TEAM, {
-      name: "Acme",
-      role: "member",
-      wrappedTeamDek: null,
-      dataFloor: 0,
-      updatedAt: T0,
-    });
-    const { TeamService } = await import("./team-service");
-    const hidden = new TeamService({ auth: harness.auth, teamSync: harness.service, serverUrl: () => SERVER, teamsEnabled: () => false });
-    harness.server.failNextList = true;
-    expect(await hidden.listForVaultReset()).toEqual([{ name: "Acme", soleMember: null }]);
-    harness.server.failNextList = true;
-
-    expect(await teams.listForVaultReset()).toEqual([{ name: "Acme", soleMember: null }]);
+  it("falls back to the teams on this device when the server cannot be read, shown or not", async () => {
+    for (const developerMode of [true, false]) {
+      const { harness, teams } = await withServerTeams({ developerMode });
+      harness.vaults.putTeam({ id: SHARED_TEAM, name: "Acme", role: "member", wrappedTeamDek: null });
+      harness.server.failNextList = true;
+      expect(await teams.listForVaultReset()).toEqual([{ name: "Acme", soleMember: null }]);
+    }
   });
 
   it("uses this device's list without a known server or a session", async () => {
-    const { harness } = await withServerTeams();
-    harness.storage.upsertTeamInfo(SOLO_TEAM, { name: "Solo", role: "owner", wrappedTeamDek: null, dataFloor: 0, updatedAt: T0 });
-
-    // main 이 서버 주소를 넘기지 않은 서비스(시험 기본)는 서버에 묻지 않는다.
-    expect(await harness.teams.listForVaultReset()).toEqual([{ name: "Solo", soleMember: null }]);
-    const { TeamService } = await import("./team-service");
-    const signedOut = new TeamService({
-      auth: { ...harness.auth, getState: () => ({ status: "unauthenticated" }) },
-      teamSync: harness.service,
-      serverUrl: () => SERVER,
-    });
-    expect(await signedOut.listForVaultReset()).toEqual([{ name: "Solo", soleMember: null }]);
-    expect(harness.server.requestsTo("GET", "/teams")).toEqual([]);
+    for (const options of [{ serverUrl: () => "" }, { signedIn: false }]) {
+      const { harness, teams } = await withServerTeams(options);
+      harness.vaults.putTeam({ id: SOLO_TEAM, name: "Solo", role: "owner", wrappedTeamDek: null });
+      expect(await teams.listForVaultReset()).toEqual([{ name: "Solo", soleMember: null }]);
+      expect(harness.server.requestsTo("GET", "/teams")).toEqual([]);
+    }
   });
 });

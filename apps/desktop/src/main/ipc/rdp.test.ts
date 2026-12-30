@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { RdpCertificateInfo } from "@shared";
-import { withVaults } from "../vault-catalog.test-support";
+import type { RdpCertificateInfo, RdpHostRecord } from "@shared";
+import { vaultsWith } from "../vaults.test-support";
 
 const handlers = new Map<string, (...args: unknown[]) => unknown>();
 const listeners = new Map<string, (...args: unknown[]) => unknown>();
@@ -101,6 +101,8 @@ function createHarness(
   hostOverrides: Record<string, unknown> = {},
   /** 이 기기에서 공유해 둔 폴더. 모니터와 같이 기기 로컬 설정에 있다(null 이면 항목 없음). */
   localDrives: Array<{ path: string; readOnly: boolean | null }> | null = null,
+  /** 팀 볼트의 호스트인가. */
+  inTeam = false,
 ) {
   const host = {
     id: "rdp-1",
@@ -133,22 +135,7 @@ function createHarness(
         rdpDrivesByHostId: localDrives ? { "rdp-1": localDrives } : {},
       })),
     },
-    hosts: {
-      getById: vi.fn(() => host),
-      updateRdpCertificateFingerprint: vi.fn((_id: string, next: string | null) => {
-        host.certificateFingerprint = next;
-        return host;
-      }),
-      fillRdpAwsSsmProfileId: vi.fn((_id: string, profileId: string) => {
-        // 레코드 리터럴에 awsSsm 이 없어(테스트마다 override 로 얹는다) 인덱스로 읽는다.
-        const target = host as unknown as Record<string, unknown>;
-        const awsSsm = target.awsSsm as Record<string, unknown> | undefined;
-        if (awsSsm) {
-          target.awsSsm = { ...awsSsm, profileId };
-        }
-        return host;
-      }),
-    },
+    vaults: inTeam ? vaultsWith({}, { "team-1": { hosts: [host] } }) : vaultsWith({ hosts: [host] }),
     awsService: {
       // 프로파일 이름은 설정에서 바뀔 수 있다. 접속 경로는 레코드의 id 로 **현재** 이름을 되찾아야
       // 하므로, 여기서는 이름이 바뀐 상황을 흉내 낸다.
@@ -164,8 +151,6 @@ function createHarness(
       return this.loadSecrets(host.secretRef);
     },
     activityLogs: { append: vi.fn() },
-    queueSync: vi.fn(),
-    pullFirst: vi.fn(async () => undefined),
     persistHostSpecificSecret: vi.fn(async () => null as string | null),
   };
 
@@ -192,7 +177,7 @@ function createHarness(
   const cancelCertificate = vi.fn();
   const control = createControl();
 
-  registerRdpIpcHandlers(withVaults(ctx) as never, rdpManager as never, { askCertificate, cancelCertificate, control });
+  registerRdpIpcHandlers(ctx as never, rdpManager as never, { askCertificate, cancelCertificate, control });
 
   return {
     ctx,
@@ -201,7 +186,12 @@ function createHarness(
     askCertificate,
     cancelCertificate,
     handlers,
-    host,
+    /** 볼트에 있는 지금의 호스트. */
+    saved: () => ctx.vaults.getHost("rdp-1") as RdpHostRecord,
+    /** 올릴 것이 생겼는가. */
+    edited: () => ctx.vaults.hasPending(),
+    /** 붙는 사이 호스트가 없어졌다(지웠거나 팀에서 빠졌다). */
+    leave: () => ctx.vaults.scopeOfHost("rdp-1").hosts.remove("rdp-1"),
     // 인증서 판정은 connect 가 진행되는 도중에 불린다. 그 순서를 그대로 재현한다.
     async connectAndVerify() {
       const connect = handlers.get("rdp:connect")!;
@@ -260,31 +250,13 @@ describe("a certificate prompt whose session ends", () => {
 });
 
 describe("registerRdpIpcHandlers certificate trust", () => {
-  // 팀 호스트의 핀은 그 팀 레코드에 둔다(읽기 전용이면 내 칸에) — 카탈로그가 그 호스트의 볼트로 보낸다.
-  it("pins the certificate through the vault that holds the host", async () => {
-    const harness = createHarness(null);
-    const vaults = (harness.ctx as unknown as {
-      vaults: { setHostRdpCertificateFingerprint: (...args: unknown[]) => unknown };
-    }).vaults;
-    const pin = vi.spyOn(vaults, "setHostRdpCertificateFingerprint");
-
-    await harness.connectAndVerify();
-
-    expect(pin).toHaveBeenCalledWith("rdp-1", "AA:BB:CC");
-  });
-
-  it("queues a sync after pinning so the next pull cannot wipe it", async () => {
-    const harness = createHarness(null);
-
+  // 핀은 그 호스트의 볼트에 둔다 — 올릴 것이 되어 다른 기기(팀이면 팀원)에게도 간다.
+  it.each([false, true])("pins the certificate on the host in the vault that holds it (team: %s)", async (inTeam) => {
+    const harness = createHarness(null, null, {}, null, inTeam);
     await expect(harness.connectAndVerify()).resolves.toBe(true);
-
-    expect(harness.ctx.hosts.updateRdpCertificateFingerprint).toHaveBeenCalledWith(
-      "rdp-1",
-      "AA:BB:CC",
-    );
-    // sync pull 은 호스트 목록을 서버 사본으로 통째로 교체한다. 밀어 올리지 않으면 핀이
-    // 로컬에만 남아 다음 실행에서 조용히 사라진다.
-    expect(harness.ctx.queueSync).toHaveBeenCalled();
+    expect(harness.saved().certificateFingerprint).toBe("AA:BB:CC");
+    expect(harness.edited()).toBe(true);
+    expect(harness.ctx.vaults.scopeOfHost("rdp-1").id).toBe(inTeam ? "team-1" : "personal");
   });
 
   it("accepts a matching pin without prompting or re-syncing", async () => {
@@ -293,7 +265,7 @@ describe("registerRdpIpcHandlers certificate trust", () => {
     await expect(harness.connectAndVerify()).resolves.toBe(true);
 
     expect(harness.askCertificate).not.toHaveBeenCalled();
-    expect(harness.ctx.queueSync).not.toHaveBeenCalled();
+    expect(harness.edited()).toBe(false);
   });
 
   it("does not pin anything when the user refuses", async () => {
@@ -302,27 +274,22 @@ describe("registerRdpIpcHandlers certificate trust", () => {
 
     await expect(harness.connectAndVerify()).resolves.toBe(false);
 
-    expect(harness.ctx.hosts.updateRdpCertificateFingerprint).not.toHaveBeenCalled();
-    expect(harness.ctx.queueSync).not.toHaveBeenCalled();
+    expect(harness.edited()).toBe(false);
   });
 });
 
 // 신뢰를 되돌리는 경로. 이게 없으면 잘못 신뢰한 인증서를 호스트를 지우고 다시 만드는 것 말고는
 // 걷어낼 방법이 없었다(설정 › Security 목록이 SSH 키만 다뤘다).
 describe("registerRdpIpcHandlers certificate trust revocation", () => {
-  it("핀을 지우고 동기화를 큐에 넣는다", async () => {
+  it("핀을 지운다", async () => {
     const harness = createHarness("AA:BB:CC");
     const revoke = harness.handlers.get("rdp:revoke-certificate-trust")!;
 
     const next = await revoke({}, "rdp-1");
 
-    expect(harness.ctx.hosts.updateRdpCertificateFingerprint).toHaveBeenCalledWith(
-      "rdp-1",
-      null,
-    );
+    expect(harness.saved().certificateFingerprint).toBeNull();
     expect((next as { certificateFingerprint: string | null }).certificateFingerprint).toBeNull();
-    // 핀을 적을 때와 같은 이유다 — 밀어 올리지 않으면 다음 pull 이 서버 사본에서 되살린다.
-    expect(harness.ctx.queueSync).toHaveBeenCalled();
+    expect(harness.edited()).toBe(true);
     // 무엇을 신뢰 해제했는지 남는다(지문 포함). 보안 관련 조작이라 감사 로그가 있어야 한다.
     expect(harness.ctx.activityLogs.append).toHaveBeenCalledWith(
       "warn",
@@ -338,10 +305,9 @@ describe("registerRdpIpcHandlers certificate trust revocation", () => {
 
     await revoke({}, "rdp-1");
 
-    expect(harness.ctx.hosts.updateRdpCertificateFingerprint).not.toHaveBeenCalled();
     // 빈 해제로 감사 로그를 늘리지 않는다.
     expect(harness.ctx.activityLogs.append).not.toHaveBeenCalled();
-    expect(harness.ctx.queueSync).not.toHaveBeenCalled();
+    expect(harness.edited()).toBe(false);
   });
 });
 
@@ -872,12 +838,9 @@ describe("registerRdpIpcHandlers monitor layout", () => {
 
     await harness.connectAndVerify();
 
-    expect(harness.ctx.hosts.fillRdpAwsSsmProfileId).toHaveBeenCalledWith(
-      "rdp-1",
-      "profile-1",
-    );
-    // 채워 넣은 값은 동기화돼야 한다 — 다른 기기의 같은 레코드도 이름에서 벗어난다.
-    expect(harness.ctx.queueSync).toHaveBeenCalled();
+    // 채워 넣은 값은 올라간다 — 다른 기기의 같은 레코드도 이름에서 벗어난다.
+    expect(harness.saved().awsSsm).toMatchObject({ profileId: "profile-1", profileName: "gw-prod" });
+    expect(harness.edited()).toBe(true);
     // 그리고 그 id 로 되찾은 현재 이름으로 터널을 연다.
     expect(harness.ctx.coreManager.startSsmTunnel).toHaveBeenCalledWith(
       expect.objectContaining({ profileName: "renamed-admin" }),
@@ -886,19 +849,12 @@ describe("registerRdpIpcHandlers monitor layout", () => {
 
   // 내 개인 프로필의 id 를 팀 레코드에 적으면 팀원에게는 없는 프로필을 가리킨다(팀 AWS 프로필은 작업 3).
   it("팀 호스트에는 내 개인 프로필 id 를 채워 넣지 않는다", async () => {
-    const harness = createHarness("AA:BB:CC", null, {
-      awsSsm: {
-        profileName: "gw-prod",
-        region: "ap-northeast-2",
-        instanceId: "i-legacy",
-      },
-    });
-    const vaults = (harness.ctx as unknown as { vaults: { scopeOfHost: (id: string) => unknown } }).vaults;
-    vi.spyOn(vaults, "scopeOfHost").mockReturnValue({ id: "team-1" });
+    const awsSsm = { profileName: "gw-prod", region: "ap-northeast-2", instanceId: "i-legacy" };
+    const harness = createHarness("AA:BB:CC", null, { awsSsm }, null, true);
 
     await harness.connectAndVerify();
 
-    expect(harness.ctx.hosts.fillRdpAwsSsmProfileId).not.toHaveBeenCalled();
+    expect(harness.edited()).toBe(false);
     // 접속은 그대로 된다 — 지금 찾은 이름으로 연다.
     expect(harness.ctx.coreManager.startSsmTunnel).toHaveBeenCalledWith(
       expect.objectContaining({ profileName: "renamed-admin" }),
@@ -917,7 +873,7 @@ describe("registerRdpIpcHandlers monitor layout", () => {
 
     await harness.connectAndVerify();
 
-    expect(harness.ctx.hosts.fillRdpAwsSsmProfileId).not.toHaveBeenCalled();
+    expect(harness.edited()).toBe(false);
     expect(harness.ctx.coreManager.startSsmTunnel).toHaveBeenCalledWith(
       expect.objectContaining({ profileName: "external-profile" }),
     );
@@ -1091,17 +1047,12 @@ describe("registerRdpIpcHandlers monitor spread", () => {
       settings: {
         get: vi.fn(() => ({ rdpMonitorsByHostId: {}, rdpDrivesByHostId: {} })),
       },
-      hosts: {
-        getById: vi.fn(() => host),
-        updateRdpCertificateFingerprint: vi.fn(),
-      },
+      vaults: vaultsWith({ hosts: [host] }),
       loadSecrets: vi.fn(async (_secretRef?: string | null) => ({ password: "secret" })),
       loadHostSecrets(host: { secretRef?: string | null }) {
         return this.loadSecrets(host.secretRef);
       },
       activityLogs: { append: vi.fn() },
-      queueSync: vi.fn(),
-      pullFirst: vi.fn(async () => undefined),
     };
 
     const rdpManager = {
@@ -1117,7 +1068,7 @@ describe("registerRdpIpcHandlers monitor spread", () => {
     };
 
     monitorWindowsInstances.length = 0;
-    registerRdpIpcHandlers(withVaults(ctx) as never, rdpManager as never, {
+    registerRdpIpcHandlers(ctx as never, rdpManager as never, {
       askCertificate: vi.fn(async () => true),
       cancelCertificate: vi.fn(),
       control: createControl(),
@@ -1274,7 +1225,7 @@ describe("registerRdpIpcHandlers when the host leaves its vault while connecting
 
     const pending = connect();
     await vi.waitFor(() => expect(harness.ctx.loadSecrets).toHaveBeenCalled());
-    harness.ctx.hosts.getById.mockReturnValue(null as never);
+    harness.leave();
     secrets.resolve({ password: "secret" });
 
     await expect(pending).rejects.toThrow("Host not found");
@@ -1296,7 +1247,7 @@ describe("registerRdpIpcHandlers when the host leaves its vault while connecting
 
     const pending = connect();
     await vi.waitFor(() => expect(harness.ctx.coreManager.startSsmTunnel).toHaveBeenCalled());
-    harness.ctx.hosts.getById.mockReturnValue(null as never);
+    harness.leave();
     tunnel.resolve({ bindAddress: "127.0.0.1", bindPort: 61022 });
 
     await expect(pending).rejects.toThrow("Host not found");
@@ -1308,7 +1259,7 @@ describe("registerRdpIpcHandlers when the host leaves its vault while connecting
   it("ends with the reason, not the cut connect's error, when the host left while connecting", async () => {
     const harness = createHarness("AA:BB:CC");
     harness.rdpManager.connect.mockImplementation(async () => {
-      harness.ctx.hosts.getById.mockReturnValue(null as never);
+      harness.leave();
       throw new Error("RDP session closed");
     });
 
@@ -1329,7 +1280,7 @@ describe("registerRdpIpcHandlers when the host leaves its vault while connecting
 
     const pending = connect();
     await vi.waitFor(() => expect(harness.ctx.coreManager.openTailnetForward).toHaveBeenCalled());
-    harness.ctx.hosts.getById.mockReturnValue(null as never);
+    harness.leave();
     forward.resolve("127.0.0.1:52341");
 
     await expect(pending).rejects.toThrow("Host not found");

@@ -2337,7 +2337,6 @@ describe("createAppStore sessions and auth recovery", () => {
     expect(api.settings.update).toHaveBeenCalledWith({
       homeHostViewMode: "list",
     });
-    expect(api.sync.pushDirty).not.toHaveBeenCalled();
     expect(store.getState().settings.homeHostViewMode).toBe("list");
   });
 
@@ -2351,7 +2350,6 @@ describe("createAppStore sessions and auth recovery", () => {
     expect(api.settings.update).toHaveBeenCalledWith({
       globalTerminalThemeId: "system",
     });
-    expect(api.sync.pushDirty).toHaveBeenCalledTimes(1);
     expect(store.getState().settings.globalTerminalThemeId).toBe("system");
   });
 

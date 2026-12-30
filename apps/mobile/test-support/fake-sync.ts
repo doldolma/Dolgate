@@ -2,12 +2,12 @@ import {
   FakeSyncServer,
   fetchViaFakeServer,
   type FakeServerOptions,
-} from '@dolssh/shared-core/src/sync-loop-fake-server.test-support';
+} from '@dolssh/shared-core/src/vault-core/fake-server.test-support';
+import { openRecord, sealRecord } from '@dolssh/shared-core/src/vault-core/record-cipher';
 import type { SyncRecord, TeamRole } from '@dolssh/shared-core';
 import { wrapTeamDek } from '@dolssh/shared-core';
 import { randomBytes } from '@noble/ciphers/utils.js';
 import { fromByteArray, toByteArray } from 'base64-js';
-import { encodeEncryptedPayload, openSyncRecord } from '../src/lib/mobile';
 
 /*
  * 폰 시험의 가짜 동기화 서버 — shared-core 의 FakeSyncServer(services/sync-api 의 동기화 규칙을 메모리에서 따른다)에 앱의 fetch
@@ -144,7 +144,7 @@ export function installFakeSync(options: {
       const values: T[] = [];
       for (const [key, stored] of user.records) {
         if (key.startsWith(`${kind}\0`) && !stored.record.deleted_at) {
-          values.push(openSyncRecord<T>(stored.record, keyBase64));
+          values.push(openRecord(stored.record.encrypted_payload, keyBase64) as T);
         }
       }
       return values;
@@ -178,7 +178,7 @@ export function installFakeSync(options: {
       const values: T[] = [];
       for (const [key, stored] of member?.private ?? []) {
         if (key.startsWith(`${kind}\0`) && !stored.record.deleted_at) {
-          values.push(openSyncRecord<T>(stored.record, personalDekBase64));
+          values.push(openRecord(stored.record.encrypted_payload, personalDekBase64) as T);
         }
       }
       return values;
@@ -190,6 +190,24 @@ export function installFakeSync(options: {
 /** 팀을 만든 다른 사람. */
 const TEAM_OWNER = 'owner-1';
 
+/** 종류마다 빈 목록 — 바뀐 것만 주기를 모르는 서버의 빈 답. */
+export function buildEmptySyncPayload(): Record<string, SyncRecord[]> {
+  const kinds = [
+    'groups',
+    'hosts',
+    'secrets',
+    'knownHosts',
+    'portForwards',
+    'dnsOverrides',
+    'preferences',
+    'awsProfiles',
+    'snippets',
+    'workspaces',
+    'tailnets',
+  ];
+  return Object.fromEntries(kinds.map(kind => [kind, []]));
+}
+
 /** 그 키로 잠근 레코드 하나(지움이면 본문 없이 지운 시각만). */
 function sealedRecord(
   id: string,
@@ -200,7 +218,7 @@ function sealedRecord(
 ): SyncRecord {
   return {
     id,
-    encrypted_payload: deleted ? '' : encodeEncryptedPayload(value, keyBase64),
+    encrypted_payload: deleted ? '' : sealRecord(value, keyBase64),
     updated_at: updatedAt,
     deleted_at: deleted ? updatedAt : null,
   };

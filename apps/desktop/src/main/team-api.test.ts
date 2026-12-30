@@ -9,7 +9,7 @@ vi.mock("electron", () => ({
 }));
 
 const { TeamApi, TeamApiError } = await import("./team-api");
-const { SyncAuthenticationError, SyncVaultDekMismatchError } = await import("./sync-service");
+const { SyncAuthenticationError, SyncVaultDekMismatchError } = await import("./api-errors");
 
 function lease() {
   return {
@@ -146,7 +146,7 @@ describe("TeamApi", () => {
   });
 
   // 서버 앞의 리버스 프록시는 본문이 크면 서버에 닿기 전에 HTML 413 을 준다 — code 가 없다. 그것도 '요청이 너무
-  // 큼'으로 봐야 기록·녹화가 같은 요청을 끝없이 다시 보내지 않는다.
+  // 큼'으로 봐야 녹화가 같은 요청을 끝없이 다시 보내지 않는다.
   it("takes a proxy's 413 without a code as a request that is too large, and keeps the server's own 413 code", async () => {
     const api = new TeamApi({
       refreshSession: vi.fn(),
@@ -159,8 +159,7 @@ describe("TeamApi", () => {
       "fetch",
       vi.fn(async () => new Response(nginx413, { status: 413, headers: { "content-type": "text/html" } })),
     );
-    const event = { id: "6e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b", createdAt: "2026-11-17T00:00:00.000Z", payload: "x" };
-    await expect(api.appendTeamEvents(lease(), "t1", [event])).rejects.toMatchObject({
+    await expect(api.startTeamReplay(lease(), "t1", "r1", "start-meta")).rejects.toMatchObject({
       status: 413,
       code: "team_request_too_large",
     });
@@ -176,11 +175,11 @@ describe("TeamApi", () => {
 
     // 다른 상태의 code 없는 실패는 그대로 code 가 없다.
     vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>bad gateway</html>", { status: 502 })));
-    await expect(api.appendTeamEvents(lease(), "t1", [event])).rejects.toMatchObject({ status: 502, code: null });
+    await expect(api.startTeamReplay(lease(), "t1", "r1", "start-meta")).rejects.toMatchObject({ status: 502, code: null });
   });
 
-  // 개인 기록·리플레이 동기화는 팀 ID 자리에 PERSONAL_HISTORY_OWNER 를 넘긴다 — 같은 모양의 /me/history 를 부르고,
-  // 개인 볼트 DEK 로 잠근 것이라 쓰기에는 볼트 세대를 단다(팀 기록 쓰기에는 달지 않는다).
+  // 개인 녹화는 팀 ID 자리에 PERSONAL_HISTORY_OWNER 를 넘긴다 — 같은 모양의 /me/history 를 부르고, 개인 볼트 DEK 로 잠근
+  // 것이라 쓰기에는 볼트 세대를 단다(팀 녹화 쓰기에는 달지 않는다).
   it("routes the personal owner to /me/history and sends the vault epoch on its writes only", async () => {
     const api = new TeamApi({
       refreshSession: vi.fn(),
@@ -197,36 +196,27 @@ describe("TeamApi", () => {
           path: `${parsed.pathname}${parsed.search}`,
           epoch: new Headers(init.headers).get("X-Dolgate-Vault-Epoch"),
         });
-        if (parsed.pathname.endsWith("/events") && init.method === "POST") return json({ accepted: 1 }, 200);
-        if (parsed.pathname.endsWith("/events")) return json({ events: [] }, 200);
-        if (parsed.pathname.endsWith("/replays") && init.method === "POST") {
-          return json({ recordingId: "r1", state: "live", segmentCount: 0, lastSegment: -1 }, 200);
-        }
-        if (parsed.pathname.endsWith("/replays")) return json({ replays: [] }, 200);
-        return new Response(null, { status: 204 });
+        return init.method === "POST" && parsed.pathname.endsWith("/replays")
+          ? json({ recordingId: "r1", state: "live", segmentCount: 0, lastSegment: -1 }, 200)
+          : new Response(init.method === "GET" ? "{}" : null, { status: init.method === "GET" ? 200 : 204 });
       }),
     );
-    const event = { id: "6e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b", createdAt: "2026-11-17T00:00:00.000Z", payload: "x" };
     const recordingId = "7e0a1b2c-3d4e-4f60-8a7b-9c0d1e2f3a4b";
 
-    await api.appendTeamEvents(lease(), "personal", [event]);
-    await api.listTeamEvents(lease(), "personal", { after: 7, limit: 200 });
-    await api.listTeamReplays(lease(), "personal", { ids: [recordingId] });
+    await api.getTeamReplay(lease(), "personal", recordingId);
     await api.startTeamReplay(lease(), "personal", recordingId, "start-meta");
     await api.putTeamReplaySegment(lease(), "personal", recordingId, 0, "info", new Uint8Array(4));
     await api.putTeamReplayExtra(lease(), "personal", recordingId, "commands", 0, new Uint8Array(4));
     await api.completeTeamReplay(lease(), "personal", recordingId, { endMeta: "end", lastSegment: 0, cut: false });
-    await api.appendTeamEvents(lease(), "11111111-1111-4111-8111-111111111111", [event]);
+    await api.startTeamReplay(lease(), "11111111-1111-4111-8111-111111111111", recordingId, "start-meta");
 
     expect(calls).toEqual([
-      { method: "POST", path: "/me/history/events", epoch: "5" },
-      { method: "GET", path: "/me/history/events?after=7&limit=200", epoch: null },
-      { method: "GET", path: `/me/history/replays?ids=${recordingId}`, epoch: null },
+      { method: "GET", path: `/me/history/replays/${recordingId}`, epoch: null },
       { method: "POST", path: "/me/history/replays", epoch: "5" },
       { method: "PUT", path: `/me/history/replays/${recordingId}/segments/0`, epoch: "5" },
       { method: "PUT", path: `/me/history/replays/${recordingId}/extras/commands/0`, epoch: "5" },
       { method: "POST", path: `/me/history/replays/${recordingId}/complete`, epoch: "5" },
-      { method: "POST", path: "/teams/11111111-1111-4111-8111-111111111111/events", epoch: null },
+      { method: "POST", path: "/teams/11111111-1111-4111-8111-111111111111/replays", epoch: null },
     ]);
   });
 });

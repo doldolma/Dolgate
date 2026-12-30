@@ -646,6 +646,15 @@ func NewRouter(store store.Store, authService *auth.Service, config RouterConfig
 		return nil, err
 	}
 	router.Use(gin.Logger(), gin.Recovery(), securityHeadersMiddleware())
+	// 세션 응답에는 토큰이, AWS SSO 응답에는 임시 키가 들어 있다. 캐시 지시가 없으면 아이폰의 웹 캐시가
+	// 본문을 기기에 저장해, 로그아웃한 뒤에도 남는다(실제로 겪었다).
+	router.Use(func(ctx *gin.Context) {
+		path := ctx.Request.URL.Path
+		if strings.HasPrefix(path, "/auth/") || strings.HasPrefix(path, "/api/aws-sso/") {
+			ctx.Header("Cache-Control", "no-store")
+		}
+		ctx.Next()
+	})
 	awsSsoMobileRuntime := newAwsSsoMobileRuntimeState(config)
 	shareHub := NewSessionShareHub(config.PublicBaseURL)
 	var awsSessionFactory awsSessionRunnerFactory

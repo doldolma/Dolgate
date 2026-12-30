@@ -4,7 +4,6 @@ import {
   decideVaultAccess,
   deriveVaultKek,
   formatSyncRevisionEtag,
-  normalizeSyncRevisionEtag,
   parseSyncRevisionEtag,
   VAULT_KDF_DEFAULT_COST,
 } from "@dolssh/shared-core";
@@ -36,26 +35,6 @@ describe("parseSyncRevisionEtag", () => {
     expect(parseSyncRevisionEtag('w/"42"')).toBeNull();
     expect(parseSyncRevisionEtag('"42-gzip"')).toBeNull();
     expect(parseSyncRevisionEtag('"abc"')).toBeNull();
-  });
-});
-
-describe("normalizeSyncRevisionEtag", () => {
-  it("turns a proxy-weakened etag back into the server's form", () => {
-    expect(normalizeSyncRevisionEtag('W/"42"')).toBe('"42"');
-    expect(normalizeSyncRevisionEtag(' W/"42" ')).toBe('"42"');
-    expect(normalizeSyncRevisionEtag('"42"')).toBe('"42"');
-  });
-
-  // 팀 감시의 ETag 는 리비전 셋을 싣는다 — W/ 만 뗀다.
-  it("only drops W/ from an etag that is not a single revision", () => {
-    expect(normalizeSyncRevisionEtag('W/"t4.i2.p7"')).toBe('"t4.i2.p7"');
-    expect(normalizeSyncRevisionEtag('"t4.i2.p7"')).toBe('"t4.i2.p7"');
-  });
-
-  it("leaves values that are not a revision as they came", () => {
-    expect(normalizeSyncRevisionEtag(null)).toBeNull();
-    expect(normalizeSyncRevisionEtag('"42-gzip"')).toBe('"42-gzip"');
-    expect(normalizeSyncRevisionEtag("w/\"42\"")).toBe("w/\"42\"");
   });
 });
 

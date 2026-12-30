@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { currentSave } from "../../vault-history";
+import type { AwsEc2HostRecord, ChangeLog, HostDraft } from "@shared";
 import { createAwsSftpCoordinator } from "./aws-sftp-coordinator";
-import { withVaults } from "../../vault-catalog.test-support";
+import { vaultsWith } from "../../vaults.test-support";
 import { Fault } from "../../external-mcp/operations";
 
 function createAwsHost(overrides: Record<string, unknown> = {}) {
@@ -34,12 +34,9 @@ function createCoordinator(
   hostOverrides: Record<string, unknown> = {},
 ) {
   const host = createAwsHost(hostOverrides);
-  // 팀이 없는 카탈로그를 붙인다 — 호스트 쓰기는 이 hosts 목으로 간다.
-  const deps = withVaults({
-    hosts: {
-      update: vi.fn((_id, draft) => ({ ...host, ...draft })),
-      getById: vi.fn(() => host),
-    },
+  const vaults = vaultsWith({ hosts: [host] });
+  const deps = {
+    vaults,
     awsService: {
       requireManagedProfileName: vi.fn((_id, name) => name),
       getProfileStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
@@ -52,16 +49,17 @@ function createCoordinator(
         sshPort: 22,
       }),
     },
-    queueSync: vi.fn(),
-    pullFirst: vi.fn(async () => undefined),
     emitSftpConnectionProgress: vi.fn(),
     isLocalOnly: () => false,
     ...overrides,
-  } as any);
+  } as any;
 
   return {
     deps,
     host,
+    vaults,
+    /** 볼트에 있는 지금의 호스트. */
+    saved: () => vaults.getHost("host-1") as AwsEc2HostRecord,
     coordinator: createAwsSftpCoordinator(deps),
   };
 }
@@ -108,25 +106,20 @@ describe("AWS SFTP coordinator", () => {
     );
   });
 
-  // 팀 EC2 호스트의 메타데이터는 그 팀 레코드에 쓴다 — 카탈로그가 그 호스트의 볼트로 보낸다.
-  it("writes refreshed SSH metadata through the vault that holds the host", async () => {
-    const { deps, coordinator, host } = createCoordinator({}, { awsSshUsername: null, awsSshMetadataStatus: "idle" });
-    const original = deps.vaults.updateHost;
-    const savedBy: unknown[] = [];
-    const updateHost = vi.spyOn(deps.vaults, "updateHost").mockImplementation((...args) => {
-      savedBy.push(currentSave("team-1").by);
-      return original(...args);
-    });
+  // 앱이 알아낸 값이다 — 볼트 이력 화면에 사람이 고친 것으로 보이지 않는다.
+  it("writes refreshed SSH metadata in the vault that holds the host, marked as the app's own edit", async () => {
+    const { deps, host } = createCoordinator({}, { awsSshUsername: null, awsSshMetadataStatus: "idle" });
+    const vaults = vaultsWith({}, { "team-1": { hosts: [host] } });
+    await createAwsSftpCoordinator({ ...deps, vaults }).resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true });
 
-    await coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true });
-
-    expect(updateHost).toHaveBeenCalledWith("host-1", expect.objectContaining({ awsSshMetadataStatus: "ready" }));
-    // 앱이 알아낸 값이다 — 볼트 이력 화면에 사람이 고친 것으로 보이지 않는다.
-    expect(new Set(savedBy)).toEqual(new Set([{ app: true }]));
+    const team = vaults.getScope("team-1")!;
+    expect(team.hosts.getById("host-1")).toMatchObject({ awsSshMetadataStatus: "ready", awsSshUsername: "ubuntu" });
+    const [line] = team.vault.list("changes") as unknown as ChangeLog[];
+    expect(line.changes.map(({ by }) => by)).toEqual([{ app: true }]);
   });
 
   it("preserves the AWS SSM server proxy flag while refreshing SSH metadata", async () => {
-    const { deps, coordinator, host } = createCoordinator(
+    const { saved, coordinator, host } = createCoordinator(
       {},
       {
         awsSsmServerProxyEnabled: true,
@@ -146,29 +139,19 @@ describe("AWS SFTP coordinator", () => {
       awsSshUsername: "ubuntu",
     });
 
-    expect(deps.hosts.update).toHaveBeenCalledOnce();
-    expect(deps.hosts.update).toHaveBeenCalledWith(
-      "host-1",
-      expect.objectContaining({
-        awsSsmServerProxyEnabled: true,
-        awsSshMetadataStatus: "ready",
-        awsSshUsername: "ubuntu",
-      }),
-    );
+    expect(saved()).toMatchObject({ awsSsmServerProxyEnabled: true, awsSshMetadataStatus: "ready", awsSshUsername: "ubuntu" });
   });
 
   // 붙을 때마다 도는 자동 저장이다. 묻는 데 몇 초가 걸려서, 묻기 전에 읽은 사본을 통째로 쓰면 그사이 고친 것이 되돌아간다.
   it("puts only what AWS answered on the record as it is now, not on the copy it started from", async () => {
-    const { deps, coordinator, host } = createCoordinator({}, { awsPrivateIp: null, awsSshUsername: null });
-    let current = { ...host };
-    deps.hosts.getById.mockImplementation(() => current);
-    deps.hosts.update.mockImplementation((_id: string, draft: object) => (current = { ...current, ...draft }));
+    const { deps, vaults, saved, coordinator, host } = createCoordinator({}, { awsPrivateIp: null, awsSshUsername: null });
+    const editMeanwhile = (change: object) => vaults.personal.hosts.update("host-1", { ...saved(), ...change } as HostDraft);
     deps.awsService.describeEc2Instance.mockImplementation(async () => {
-      current = { ...current, label: "renamed on another device" };
+      editMeanwhile({ label: "renamed meanwhile" });
       return { availabilityZone: "ap-northeast-2a", name: "prod", platform: "linux", privateIp: "10.0.0.99", state: "running" };
     });
     deps.awsService.loadHostSshMetadata.mockImplementation(async () => {
-      current = { ...current, tags: ["edited meanwhile"] };
+      editMeanwhile({ tags: ["edited meanwhile"] });
       return { recommendedUsername: "ubuntu", sshPort: 2222 };
     });
 
@@ -176,19 +159,18 @@ describe("AWS SFTP coordinator", () => {
       coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true }),
     ).resolves.toMatchObject({ awsPrivateIp: "10.0.0.99", awsSshUsername: "ubuntu", awsSshPort: 2222 });
 
-    expect(current).toMatchObject({
-      label: "renamed on another device",
+    expect(saved()).toMatchObject({
+      label: "renamed meanwhile",
       tags: ["edited meanwhile"],
       awsPrivateIp: "10.0.0.99",
       awsSshUsername: "ubuntu",
       awsSshPort: 2222,
     });
-    expect(deps.pullFirst.mock.invocationCallOrder[0]).toBeLessThan(deps.hosts.update.mock.invocationCallOrder[0]);
   });
 
   // 확인하지 못한 것은 이 기기의 이번 일이다 — 적어 두면 그 기록이 다른 기기까지 올라간다.
   it("tells this connection why the SSH check failed without saving it", async () => {
-    const { deps, coordinator, host } = createCoordinator();
+    const { deps, vaults, coordinator, host } = createCoordinator();
     deps.awsService.loadHostSshMetadata.mockRejectedValue(new Error("not authorized to perform: ssm:SendCommand"));
     expect(coordinator.sshMetadataErrorOf("host-1")).toBeNull();
 
@@ -199,8 +181,7 @@ describe("AWS SFTP coordinator", () => {
       awsSshMetadataStatus: "error",
       awsSshMetadataError: "not authorized to perform: ssm:SendCommand",
     });
-    expect(deps.hosts.update).not.toHaveBeenCalled();
-    expect(deps.queueSync).not.toHaveBeenCalled();
+    expect(vaults.hasPending()).toBe(false);
     expect(coordinator.sshMetadataErrorOf("host-1")).toBe("not authorized to perform: ssm:SendCommand");
 
     deps.awsService.loadHostSshMetadata.mockResolvedValue({ recommendedUsername: "ubuntu", sshPort: 22 });
@@ -209,25 +190,21 @@ describe("AWS SFTP coordinator", () => {
   });
 
   it("saves the port it found and explains when no username could be found", async () => {
-    const { deps, coordinator, host } = createCoordinator({}, { awsSshUsername: null, awsSshMetadataStatus: "idle" });
+    const { deps, saved, coordinator, host } = createCoordinator({}, { awsSshUsername: null, awsSshMetadataStatus: "idle" });
     deps.awsService.loadHostSshMetadata.mockResolvedValue({ recommendedUsername: null, sshPort: 2222 });
 
     const result = await coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true });
 
     expect(result).toMatchObject({ awsSshPort: 2222, awsSshMetadataStatus: "error" });
     expect(result.awsSshMetadataError).toBeTruthy();
-    expect(deps.hosts.update).toHaveBeenCalledOnce();
-    expect(deps.hosts.update).toHaveBeenCalledWith(
-      "host-1",
-      expect.objectContaining({ awsSshPort: 2222, awsSshMetadataStatus: "idle", awsSshMetadataError: null }),
-    );
+    expect(saved()).toMatchObject({ awsSshPort: 2222, awsSshMetadataStatus: "idle", awsSshMetadataError: null });
   });
 
   // AWS 정보를 새로 읽어 호스트를 고칠 때 화면에서 정한 설정이 지워지면 안 된다. 예전에는 입력을 만들 때 필드를 나열하다
   // 시작 명령과 에이전트 포워딩을 빠뜨려, 새로 읽을 때마다 그 두 설정이 사라졌다.
   it("keeps the startup command and agent forwarding while refreshing SSH metadata", async () => {
     const startupCommand = { type: "command", command: "cd /srv" };
-    const { deps, coordinator, host } = createCoordinator(
+    const { saved, coordinator, host } = createCoordinator(
       {},
       {
         awsSshUsername: null,
@@ -239,12 +216,7 @@ describe("AWS SFTP coordinator", () => {
 
     await coordinator.resolvePreflight({ endpointId: "endpoint-1", host, allowBrowserLogin: true });
 
-    for (const [, draft] of (deps.hosts.update as ReturnType<typeof vi.fn>).mock.calls)
-      expect(draft).toMatchObject({ startupCommand, agentForwarding: true });
-    expect(deps.hosts.update).toHaveBeenCalledWith(
-      "host-1",
-      expect.objectContaining({ awsSshMetadataStatus: "ready" }),
-    );
+    expect(saved()).toMatchObject({ startupCommand, agentForwarding: true, awsSshMetadataStatus: "ready" });
   });
 
   it("prunes stale preflight cache entries before consuming", () => {

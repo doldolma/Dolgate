@@ -830,17 +830,8 @@ export function HomeShell({
           : "ssh"
       }
       desktopPlatform={desktopPlatform}
-      // 서버가 계정 데이터 수준을 저장할 수 있을 때만 RDP 를 만들 수 있다(HostDrawer 주석 참고).
-      // 계정 없이 쓰는 동안에는 이 게이트를 끈다. 게이트가 막는 위험은 "같은 계정의 옛 기기가
-      // 그 레코드를 받고 망가진다" 인데, 그때는 계정도 다른 기기도 없다 — 막을 대상이 없다.
-      // 흡수할 때 다시 볼 필요도 없다: 1.9.0 미만 서버는 로그인 자체가 막히므로 로그인된
-      // 계정은 언제나 데이터 수준을 판정하는 서버다.
-      serverSupportsDataFloor={
-        isLocalOnlyAuthState(authState) ||
-        authState.capabilities?.dataFloor === true
-      }
       onClose={homeViewModel.closeHostDrawer}
-      onSubmit={async (draft, secrets) => {
+      onSubmit={async (draft, secrets, opened) => {
         const isEdit = homeViewModel.hostDrawer.mode === "edit";
         // 공유 폴더는 **레코드로 내보내지 않는다.** 경로가 이 기기의 것이라 동기화되면 다른
         // 기기에서 열 수 없는 값이 된다(모니터 세부 선택과 같은 이유). 저장한 뒤 그 호스트의
@@ -854,11 +845,15 @@ export function HomeShell({
             : null;
         const saved = createVaultId
           ? await homeViewModel.saveHost(null, outgoing, secrets, createVaultId)
-          : await homeViewModel.saveHost(
-              isEdit ? (currentHost?.id ?? null) : null,
-              outgoing,
-              secrets,
-            );
+          : isEdit && currentHost
+            ? await homeViewModel.saveHost(
+                currentHost.id,
+                outgoing,
+                secrets,
+                undefined,
+                opened && detachHostDrives(opened).draft,
+              )
+            : await homeViewModel.saveHost(null, outgoing, secrets);
         // 팀 호스트에 새 비밀번호를 넣었으면 그 팀 목록에 새 항목이 생긴다. 폼은 저장이 끝나면 호스트를 다시 채우는데
         // 그때 목록에 없으면 위와 같이 풀린다 — 끝나기 전에 다시 읽어 둔다(개인은 saveHost 가 스토어 목록을 다시 읽는다).
         if (isEdit && drawerTeamId) {

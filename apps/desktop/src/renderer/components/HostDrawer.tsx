@@ -1,11 +1,11 @@
-import { Fragment, forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { LEGACY_TOLERATED_HOST_KINDS, getHostBadgeLabel } from '@shared';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { getHostBadgeLabel } from '@shared';
 import type { HostRecord, SecretMetadataRecord, SnippetRecord } from '@shared';
 import { HostForm, type HostFormActionState, type HostFormHandle, type HostFormProps } from './HostForm';
 import { VaultChip, VaultSelect, type VaultChoice } from './teams/VaultMark';
 import { cn } from '../lib/cn';
 import { PERSONAL_VAULT_ID } from '../store/utils/vaults';
-import { Button, Tooltip } from '../ui';
+import { Button } from '../ui';
 import { X } from '../ui/icons';
 import type { SearchableSelectOption } from '../ui';
 import { useTranslation } from 'react-i18next';
@@ -20,34 +20,6 @@ const HOST_KIND_TABS: ReadonlyArray<{ kind: HostCreateKind; label: string }> = [
   { kind: 'vnc', label: 'VNC' },
 ];
 
-/**
- * 종류 칸 목록과, 각 칸을 지금 고를 수 있는지.
- *
- * 옛 클라이언트가 모르는 종류(RDP·VNC 등)는 서버가 계정 데이터 수준을 저장할 수 있어야 한다. 못
- * 하는 서버(자체 호스팅 옛 버전)에서 만들면, 같은 계정의 옛 기기가 그 레코드를 받아 조용히
- * 망가진다 — 서버가 막아 줄 수 없는 상태다.
- *
- * **숨기지 않고 비활성으로 둔다.** 없애면 사용자는 그 기능이 아예 없는 줄 알거나, 다른 기기에서는
- * 보이는데 여기서는 안 보이는 이유를 알 수 없다. 비활성 칸에 마우스를 올리면 서버를 업데이트하면
- * 된다고 알려 준다(호출부가 `disabledReason` 을 쓴다).
- *
- * **판정을 종류 이름으로 하지 않는다.** 예전에는 `kind !== 'rdp'` 였는데, 그러면 새 종류를 만들
- * 때마다 이 함수를 기억해야 하고 한 번 잊으면 보호 없이 열린다(데이터 수준 판정도 같은 이유로
- * 일반화했다 — sync-service 의 resolveSyncDataFloor 참고).
- *
- * 이미 만들어 둔 호스트는 그대로 둔다. 이미 올라가 있으므로 가려도 위험이 줄지 않고, 쓰던 것이
- * 사라지는 편이 더 나쁘다.
- */
-export function resolveCreatableHostKinds(input: {
-  serverSupportsDataFloor: boolean;
-}): ReadonlyArray<{ kind: HostCreateKind; label: string; disabled: boolean }> {
-  return HOST_KIND_TABS.map((tab) => ({
-    ...tab,
-    disabled:
-      !LEGACY_TOLERATED_HOST_KINDS.has(tab.kind) && !input.serverSupportsDataFloor,
-  }));
-}
-
 const HOST_KIND_BADGE_LABELS: Record<HostCreateKind, string> = {
   ssh: 'S',
   serial: 'SER',
@@ -60,7 +32,7 @@ const HOST_KIND_BADGE_LABELS: Record<HostCreateKind, string> = {
  * 위저드·컨테이너 상세가 함께 쓰는 모양이라 여기 맞춰 고치면 그 화면들이 같이 바뀌고,
  * 좁은 드로어에서는 아래 입력들과 폭·라운드가 어긋나 혼자 떠 보인다.
  *
- * 그래서 Input 과 같은 rounded-[10px]·같은 테두리·같은 배경으로 트랙을 만들고 3등분해 풀폭으로
+ * 그래서 Input 과 같은 rounded-[10px]·같은 테두리·같은 배경으로 트랙을 만들고 고르게 나눠 풀폭으로
  * 깐다.
  *
  * 선택 표시는 명도가 아니라 강조색 틴트로 한다(--selection-tint/-border). surface-* 토큰들은
@@ -68,8 +40,7 @@ const HOST_KIND_BADGE_LABELS: Record<HostCreateKind, string> = {
  * 18,32,48) 흰 칸을 얹는 방식으로는 어느 테마에서도 보이지 않는다.
  */
 const KIND_SEGMENT_TRACK_CLASS =
-  // 칸 수는 서버 능력에 따라 달라진다(resolveCreatableHostKinds). 3등분으로 고정해 두면 네 번째
-  // 칸이 줄바꿈되므로 자동 열로 둔다.
+  // 칸 수대로 고르게 나눈다.
   'grid auto-cols-fr grid-flow-col gap-[0.15rem] rounded-[10px] border border-[var(--border)] bg-[var(--surface-strong)] p-[0.2rem]';
 
 // 비활성 칸도 같은 굵기의 투명 테두리를 둬서 선택이 옮겨갈 때 칸 크기가 흔들리지 않게 한다.
@@ -90,13 +61,6 @@ interface HostDrawerProps {
   defaultGroupPath?: string | null;
   /** 생성 모드를 열 때의 초기 종류. 이후 종류는 폼 맨 위 셀렉터로 사용자가 고른다. */
   createKind?: HostCreateKind;
-  /**
-   * 붙어 있는 서버가 계정 데이터 수준을 저장·판정할 수 있는가(resolveCreatableHostKinds 참고).
-   *
-   * 기본 false — 아직 /api/info 를 못 읽었거나 오프라인이면 만들 수 있다고 보지 않는다. 잘못
-   * 열어 주면 같은 계정의 옛 기기가 망가지고, 그건 되돌리기 어렵다.
-   */
-  serverSupportsDataFloor?: boolean;
   desktopPlatform?: 'darwin' | 'win32' | 'linux' | 'unknown';
   onClose: () => void;
   onSubmit: HostFormProps['onSubmit'];
@@ -139,7 +103,6 @@ export const HostDrawer = forwardRef<HostDrawerHandle, HostDrawerProps>(function
   snippets = [],
   defaultGroupPath = null,
   createKind = 'ssh',
-  serverSupportsDataFloor = false,
   desktopPlatform = 'unknown',
   onClose,
   onSubmit,
@@ -177,7 +140,6 @@ export const HostDrawer = forwardRef<HostDrawerHandle, HostDrawerProps>(function
   // 자리다. 스토어가 준 createKind 로 시작하고(기본 SSH), 그 뒤로는 이 로컬 상태가 원본이다.
   // HostForm 은 createKind 가 바뀌면 그 종류의 빈 draft 로 스스로 갈아탄다.
   const [selectedKind, setSelectedKind] = useState<HostCreateKind>(createKind);
-  const creatableKinds = resolveCreatableHostKinds({ serverSupportsDataFloor });
   // 드로어를 다시 열면(스토어가 createKind 를 새로 정함) 그 값에서 다시 시작한다.
   useEffect(() => {
     setSelectedKind(createKind);
@@ -311,55 +273,23 @@ export const HostDrawer = forwardRef<HostDrawerHandle, HostDrawerProps>(function
         ) : null}
         {mode === 'create' ? (
           <div className={cn(KIND_SEGMENT_TRACK_CLASS, 'mb-[1.1rem]')} aria-label="Host type">
-            {creatableKinds.map((tab) => {
-              const isSelected = selectedKind === tab.kind;
-              const disabledReason = tab.disabled
-                ? translate('hostDrawer.kindNeedsServerUpdate', { kind: tab.label })
-                : undefined;
-              const button = (
-                <button
-                  type="button"
-                  aria-pressed={isSelected}
-                  disabled={tab.disabled}
-                  title={disabledReason}
-                  className={cn(
-                    KIND_SEGMENT_BASE_CLASS,
-                    'w-full',
-                    tab.disabled
-                      ? // 비활성도 자리를 지킨다 — 칸이 사라지면 다른 기기와 화면이 달라 보인다.
-                        //
-                        // pointer-events-none 이 필요하다: 비활성 버튼은 마우스 이벤트를 삼켜서
-                        // 감싼 span 의 hover 가 안 잡히고, 그러면 툴팁이 뜨지 않는다.
-                        // 커서 모양은 감싼 래퍼가 낸다 — pointer-events-none 인 요소에는
-                        // cursor 가 적용되지 않는다.
-                        'pointer-events-none border-transparent text-[var(--text-soft)] opacity-45'
-                      : isSelected
-                        ? 'border-[var(--selection-border)] bg-[var(--selection-tint)] text-[var(--accent-strong)]'
-                        : 'border-transparent text-[var(--text-soft)] hover:bg-[color-mix(in_srgb,var(--surface-muted)_70%,transparent_30%)] hover:text-[var(--text)]',
-                  )}
-                  onClick={() => handleKindChange(tab.kind)}
-                >
-                  {tab.label}
-                </button>
-              );
-
-              if (!tab.disabled) {
-                return <Fragment key={tab.kind}>{button}</Fragment>;
-              }
-              // 왜 못 고르는지 말해 준다. 비활성 버튼만 두면 사용자는 고장으로 읽는다.
-              //
-              // `title` 은 비활성 컨트롤에서 뜨지 않으므로(브라우저가 마우스 이벤트를 주지 않는다)
-              // 실제로 보이는 것은 이 Tooltip 이다. title 은 접근성 도구용으로 남긴다.
-              return (
-                <Tooltip
-                  key={tab.kind}
-                  className="w-full cursor-not-allowed"
-                  label={disabledReason ?? ''}
-                >
-                  {button}
-                </Tooltip>
-              );
-            })}
+            {HOST_KIND_TABS.map((tab) => (
+              <button
+                key={tab.kind}
+                type="button"
+                aria-pressed={selectedKind === tab.kind}
+                className={cn(
+                  KIND_SEGMENT_BASE_CLASS,
+                  'w-full',
+                  selectedKind === tab.kind
+                    ? 'border-[var(--selection-border)] bg-[var(--selection-tint)] text-[var(--accent-strong)]'
+                    : 'border-transparent text-[var(--text-soft)] hover:bg-[color-mix(in_srgb,var(--surface-muted)_70%,transparent_30%)] hover:text-[var(--text)]',
+                )}
+                onClick={() => handleKindChange(tab.kind)}
+              >
+                {tab.label}
+              </button>
+            ))}
           </div>
         ) : null}
 

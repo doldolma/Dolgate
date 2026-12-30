@@ -1651,7 +1651,7 @@ func upsertSyncRecordsTx(tx *gorm.DB, userID string, kind syncmodel.Kind, record
 			return written, readErr
 		}
 		if readErr == nil {
-			if current.UpdatedAt.After(row.UpdatedAt) {
+			if changedSinceBase(record, current.UpdatedAt) || current.UpdatedAt.After(row.UpdatedAt) {
 				continue
 			}
 			// 동일 타임스탬프 + 동일 내용은 변경이 아니다(전체 스냅샷을 매번 push 하는
@@ -1876,6 +1876,12 @@ func toSyncRecordRow(userID string, kind syncmodel.Kind, record syncmodel.Record
 		UpdatedAt:        updatedAt.UTC(),
 		DeletedAt:        deletedAt,
 	}, nil
+}
+
+// changedSinceBase 는 앱이 보고 고친 판(Record.BaseUpdatedAt) 뒤에 지금 줄이 바뀌었는지다. 앱은 서버가 준 글자를
+// 그대로 돌려보내므로 같은 모양으로 찍어 견준다(DB 가 밀리초보다 잘게 담아도 어긋나지 않는다).
+func changedSinceBase(record syncmodel.Record, current time.Time) bool {
+	return record.BaseUpdatedAt != nil && *record.BaseUpdatedAt != current.UTC().Format(syncTimestampLayout)
 }
 
 func equalTimePointers(a *time.Time, b *time.Time) bool {

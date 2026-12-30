@@ -1,21 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import { vaultsWith } from "../../vaults.test-support";
 import { createDnsPortForwardCoordinator } from "./dns-port-forward-coordinator";
-
-function scope(overrides: unknown[], rules: unknown[], id?: string) {
-  return {
-    id,
-    dnsOverrides: { list: vi.fn(() => overrides) },
-    portForwards: { list: vi.fn(() => rules) },
-  };
-}
 
 describe("DNS port-forward coordinator", () => {
   it("rewrites linked overrides before stop and restores active overrides if stop fails", async () => {
     const rewrite = vi.fn().mockResolvedValue(undefined);
     const stopError = new Error("stop failed");
-    const personal = scope([], []);
     const coordinator = createDnsPortForwardCoordinator({
-      vaults: { personal, listScopes: () => [personal] } as any,
+      vaults: vaultsWith(),
       coreManager: {
         listPortForwardRuntimes: vi.fn(() => [
           { ruleId: "rule-1" },
@@ -49,21 +41,23 @@ describe("DNS port-forward coordinator", () => {
       bindPort: 5432,
       targetHost: "db.internal",
       targetPort: 5432,
-      createdAt: at,
-      updatedAt: at,
     };
-    const personal = scope([], []);
-    const team = scope(
-      [
-        { id: "team-linked", type: "linked", hostname: "db.internal", portForwardRuleId: "team-rule", createdAt: at, updatedAt: at },
-        { id: "team-static", type: "static", hostname: "static.internal", address: "10.0.0.9", createdAt: at, updatedAt: at },
-      ],
-      [teamRule],
+    const vaults = vaultsWith(
+      {},
+      {
+        "team-1": {
+          dnsOverrides: [
+            { id: "team-linked", type: "linked", hostname: "db.internal", portForwardRuleId: "team-rule" },
+            { id: "team-static", type: "static", hostname: "static.internal", address: "10.0.0.9" },
+          ],
+          portForwards: [teamRule],
+        },
+      },
     );
     const rewrite = vi.fn().mockResolvedValue(undefined);
     const pruneStaticOverrideStates = vi.fn();
     const coordinator = createDnsPortForwardCoordinator({
-      vaults: { personal, listScopes: () => [personal, team] } as any,
+      vaults,
       coreManager: {
         listPortForwardRuntimes: vi.fn(() => [
           { ruleId: "team-rule", hostId: "team-host", transport: "ssh", mode: "local", bindAddress: "127.0.0.2", bindPort: 5432, status: "running", updatedAt: at },
@@ -103,26 +97,25 @@ describe("DNS port-forward coordinator", () => {
       bindPort: 9000,
       targetHost: "localhost",
       targetPort: 80,
-      createdAt: at,
-      updatedAt: at,
     });
-    const personal = scope(
-      [{ id: "p-static", type: "static", hostname: "grafana.lab.test", address: "10.0.0.20", createdAt: at, updatedAt: at }],
-      [rule("p-rule", "127.0.0.1")],
-      "personal",
+    const vaults = vaultsWith(
+      {
+        dnsOverrides: [{ id: "p-static", type: "static", hostname: "grafana.lab.test", address: "10.0.0.20" }],
+        portForwards: [rule("p-rule", "127.0.0.1")],
+      },
+      {
+        "team-1": {
+          dnsOverrides: [
+            { id: "t-static", type: "static", hostname: "Grafana.lab.test", address: "10.20.0.50" },
+            { id: "t-off", type: "static", hostname: "grafana.lab.test", address: "10.20.0.51" },
+            { id: "t-linked", type: "linked", hostname: "acme.internal", portForwardRuleId: "t-rule" },
+          ],
+          portForwards: [rule("t-rule", "127.0.0.2")],
+        },
+      },
     );
-    const team = scope(
-      [
-        { id: "t-static", type: "static", hostname: "Grafana.lab.test", address: "10.20.0.50", createdAt: at, updatedAt: at },
-        { id: "t-off", type: "static", hostname: "grafana.lab.test", address: "10.20.0.51", createdAt: at, updatedAt: at },
-        { id: "t-linked", type: "linked", hostname: "acme.internal", portForwardRuleId: "t-rule", createdAt: at, updatedAt: at },
-      ],
-      [rule("t-rule", "127.0.0.2")],
-      "team-1",
-    );
-    const listPortForwards = vi.fn(() => [rule("p-rule", "127.0.0.1"), rule("t-rule", "127.0.0.2")]);
     const coordinator = createDnsPortForwardCoordinator({
-      vaults: { listScopes: () => [personal, team], listPortForwards } as any,
+      vaults,
       coreManager: {
         listPortForwardRuntimes: vi.fn(() => [
           { ruleId: "t-rule", hostId: "t-rule-host", transport: "ssh", mode: "local", bindAddress: "127.0.0.2", bindPort: 9000, status: "running", updatedAt: at },

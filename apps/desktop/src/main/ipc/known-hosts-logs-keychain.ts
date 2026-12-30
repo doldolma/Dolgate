@@ -5,7 +5,7 @@ import type {
   KnownHostTrustInput,
   LoadedManagedSecretPayload,
   HostSecretInput,
-  ManagedSecretPayload,
+  VaultScope,
 } from "@shared";
 import { isSshHostRecord } from "@shared";
 import { BrowserWindow, clipboard, ipcMain } from "electron";
@@ -15,19 +15,6 @@ import { handleSave } from "./handle-save";
 import { resolveListedVault } from "./listed-vault";
 import { t } from '../i18n';
 import { logMessage } from "../activity-log-message";
-import { PERSONAL_VAULT_ID } from "../vault-catalog";
-
-/**
- * 그 저장 자격 증명이 든 볼트의 저장소. 개인이면 지금까지 쓰던 것(ctx 의 secretStore·secretMetadata·hosts·
- * syncOutbox) 그대로다 — 팀이 없으면 호출이 하나도 바뀌지 않는다. 팀 것을 바꾸거나 지우면 멤버 모두에게 간다.
- */
-function secretVaultOf(ctx: MainIpcContext, secretRef: string) {
-  const scope = ctx.vaults.scopeOfSecret(secretRef);
-  if (scope.id === PERSONAL_VAULT_ID) {
-    return { secrets: ctx.secretStore, metadata: ctx.secretMetadata, hosts: ctx.hosts, syncOutbox: ctx.syncOutbox };
-  }
-  return { secrets: scope.secrets, metadata: scope.secretMetadata, hosts: scope.hosts, syncOutbox: scope.syncOutbox };
-}
 
 function normalizeReplacementSecrets(secrets: HostSecretInput): HostSecretInput {
   const privateKeyPem =
@@ -66,46 +53,32 @@ function validateReplacementSecrets(secrets: HostSecretInput): string | null {
 }
 
 /**
- * 저장된 자격증명(비밀값)을 지운다 — 화면의 자격증명 삭제와 MCP 의 호스트 삭제 뒤 정리가 같이 쓴다. 볼트마다 지움 기록을 먼저
- * 남기고(지우는 사이 팀 동기화가 돌면 서버 사본으로 되살아난다) 비밀값·메타데이터를 지운 뒤, 그것을 가리키던 호스트의 참조를
- * 푼다. 고칠 수 없는 볼트가 하나라도 있으면 아무것도 하지 않고 거절한다.
+ * 저장된 자격증명(비밀값)을 지운다 — 화면의 자격증명 삭제와 MCP 의 호스트 삭제 뒤 정리가 같이 쓴다. 그것을 쓰던 호스트에서도 빠진다.
+ * 고칠 수 없는 볼트가 하나라도 있으면 아무것도 지우지 않는다. 팀 것을 지우면 멤버 모두에게서 없어진다.
  */
-export async function removeSavedCredentials(ctx: MainIpcContext, secretRefs: readonly unknown[]) {
-  const refsByVault = new Map<string, string[]>();
+export function removeSavedCredentials(ctx: Pick<MainIpcContext, "vaults" | "activityLogs">, secretRefs: readonly unknown[]): void {
+  const refsByScope = new Map<VaultScope, string[]>();
   for (const secretRef of new Set(secretRefs.filter((ref): ref is string => typeof ref === "string"))) {
-    const vaultId = ctx.vaults.scopeOfSecret(secretRef).id;
-    refsByVault.set(vaultId, [...(refsByVault.get(vaultId) ?? []), secretRef]);
+    const scope = ctx.vaults.scopeOf("secrets", secretRef);
+    refsByScope.set(scope, [...(refsByScope.get(scope) ?? []), secretRef]);
   }
-  for (const vaultId of refsByVault.keys()) {
-    ctx.vaults.assertCanEditVault(vaultId);
-  }
-  for (const [vaultId, refs] of refsByVault) {
-    // 그 볼트의 호스트만 이 비밀값을 가리킨다(볼트를 넘는 참조는 메인이 거절한다).
-    const vault = secretVaultOf(ctx, refs[0]!);
-    vault.syncOutbox.upsertDeletions("secrets", refs);
+  ctx.vaults.assertWritable(refsByScope.keys());
+  for (const [scope, refs] of refsByScope) {
+    scope.credentials.removeMany(refs);
     for (const secretRef of refs) {
-      await vault.secrets.remove(secretRef);
-    }
-    vault.metadata.removeMany(refs);
-    vault.hosts.clearSecretRefs(refs);
-    for (const secretRef of refs) {
-      ctx.activityLogs.append("warn", "audit", logMessage('knownHostsIpc.secretRemoved'), {
-        vaultId,
-        secretRef,
-      });
+      ctx.activityLogs.append("warn", "audit", logMessage('knownHostsIpc.secretRemoved'), { vaultId: scope.id, secretRef });
     }
   }
-  ctx.queueSync();
 }
 
 export function registerKnownHostsLogsKeychainIpcHandlers(
   ctx: MainIpcContext,
 ): void {
   // 설정 화면이 볼트를 골라 본다. 고르지 않았으면 개인 볼트다(지금까지와 같다).
-  ipcMain.handle(ipcChannels.knownHosts.list, async (_event, vaultId?: string | null) => {
-    const vault = resolveListedVault(ctx.vaults, vaultId);
-    return vault === "personal" ? ctx.knownHosts.list() : (vault?.knownHosts.list() ?? []);
-  });
+  ipcMain.handle(
+    ipcChannels.knownHosts.list,
+    async (_event, vaultId?: string | null) => resolveListedVault(ctx.vaults, vaultId)?.knownHosts.list() ?? [],
+  );
 
   ipcMain.handle(
     ipcChannels.knownHosts.probeHost,
@@ -193,7 +166,6 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
   };
 
   handleSave(
-    ctx,
     ipcChannels.knownHosts.trust,
     async (_event, rawInput: KnownHostTrustInput) => {
       const input = resolveTrustScope(rawInput);
@@ -210,13 +182,11 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
           fingerprintSha256: input.fingerprintSha256,
         },
       );
-      ctx.queueSync();
       return record;
     },
   );
 
   handleSave(
-    ctx,
     ipcChannels.knownHosts.replace,
     async (_event, rawInput: KnownHostTrustInput) => {
       const input = resolveTrustScope(rawInput);
@@ -226,23 +196,13 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
         port: input.port,
         fingerprintSha256: input.fingerprintSha256,
       });
-      ctx.queueSync();
       return record;
     },
   );
 
-  handleSave(ctx, ipcChannels.knownHosts.remove, async (_event, id: string) => {
+  handleSave(ipcChannels.knownHosts.remove, async (_event, id: string) => {
     // 그 기록이 든 볼트에서 지운다 — 팀 것은 멤버 모두가 다음 접속에서 다시 확인한다.
-    const scope = ctx.vaults.scopeOfKnownHost(id);
-    // 지움 기록을 먼저 남기므로 권한부터 본다(고칠 수 없는 팀이면 기록도 남기지 않는다).
-    ctx.vaults.assertCanEditVault(scope.id);
-    if (scope.id === PERSONAL_VAULT_ID) {
-      ctx.syncOutbox.upsertDeletion("knownHosts", id);
-      ctx.knownHosts.remove(id);
-    } else {
-      scope.syncOutbox.upsertDeletion("knownHosts", id);
-      scope.knownHosts.remove(id);
-    }
+    ctx.vaults.scopeOf("knownHosts", id).knownHosts.remove(id);
     ctx.activityLogs.append(
       "info",
       "audit",
@@ -251,7 +211,6 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
         knownHostId: id,
       },
     );
-    ctx.queueSync();
   });
 
   ipcMain.handle(ipcChannels.logs.list, async () => ctx.listActivityLogs());
@@ -259,7 +218,7 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
   ipcMain.handle(ipcChannels.logs.clear, async () => {
     ctx.activityLogs.clear();
     // 받아 둔 다른 기기 줄도 지운다(그 전의 줄은 다시 받지 않는다). 서버의 기록은 그대로다.
-    ctx.personalHistory?.clearRemote();
+    ctx.logs.clearPersonal();
   });
 
   ipcMain.handle(
@@ -295,162 +254,66 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     ctx.sessionReplayService.getStorageUsage(),
   );
 
-  ipcMain.handle(ipcChannels.keychain.list, async (_event, vaultId?: string | null) => {
-    const vault = resolveListedVault(ctx.vaults, vaultId);
-    return vault === "personal" ? ctx.secretMetadata.list() : (vault?.secretMetadata.list() ?? []);
+  ipcMain.handle(
+    ipcChannels.keychain.list,
+    async (_event, vaultId?: string | null) => resolveListedVault(ctx.vaults, vaultId)?.credentials.listMetadata() ?? [],
+  );
+
+  ipcMain.handle(ipcChannels.keychain.load, async (_event, secretRef: string): Promise<LoadedManagedSecretPayload | null> => {
+    const secret = ctx.vaults.getCredential(secretRef);
+    if (!secret?.certificateText?.trim()) {
+      return secret;
+    }
+    return { ...secret, certificateInfo: await ctx.inspectCertificate(secret.certificateText) };
   });
 
-  ipcMain.handle(
-    ipcChannels.keychain.load,
-    async (_event, secretRef: string) => {
-      const vault = secretVaultOf(ctx, secretRef);
-      const metadata = vault.metadata.getBySecretRef(secretRef);
-      if (!metadata) {
-        return null;
-      }
-      const raw = await vault.secrets.load(secretRef);
-      if (!raw) {
-        return null;
-      }
-      const payload = JSON.parse(raw) as ManagedSecretPayload;
-      const certificateInfo =
-        payload.certificateText && payload.certificateText.trim().length > 0
-          ? await ctx.inspectCertificate(payload.certificateText)
-          : undefined;
-      return {
-        ...payload,
-        secretRef,
-        label: metadata.label,
-        updatedAt: payload.updatedAt ?? metadata.updatedAt,
-        certificateInfo,
-      } satisfies LoadedManagedSecretPayload;
-    },
-  );
-
-  ipcMain.handle(
-    ipcChannels.keychain.copyPassword,
-    async (_event, secretRef: string) => {
-      const vault = secretVaultOf(ctx, secretRef);
-      const metadata = vault.metadata.getBySecretRef(secretRef);
-      if (!metadata) {
-        throw new Error(t('knownHostsIpc.secretNotFound'));
-      }
-
-      const raw = await vault.secrets.load(secretRef);
-      if (!raw) {
-        throw new Error(t('knownHostsIpc.secretLoadFailed'));
-      }
-
-      const payload = JSON.parse(raw) as ManagedSecretPayload;
-      if (!payload.password) {
-        throw new Error(t('knownHostsIpc.noStoredPassword'));
-      }
-
-      await clipboard.writeText(payload.password);
-    },
-  );
+  ipcMain.handle(ipcChannels.keychain.copyPassword, async (_event, secretRef: string) => {
+    const secret = ctx.vaults.getCredential(secretRef);
+    if (!secret) {
+      throw new Error(t('knownHostsIpc.secretNotFound'));
+    }
+    if (!secret.password) {
+      throw new Error(t('knownHostsIpc.noStoredPassword'));
+    }
+    await clipboard.writeText(secret.password);
+  });
 
   // 여러 개를 한 번에 받는다(호스트를 지우며 안 쓰게 된 것, 안 쓰는 것 정리). 하나씩 부르면 지울 때마다 상태 쓰기·동기화·
   // 화면 새로 읽기가 한 바퀴씩 돌고, 그러다 화면이 죽으면 반쯤 지운 채 남았다. 볼트마다 모아 지운다.
-  handleSave(ctx, ipcChannels.keychain.remove, (_event, secretRefs: string[]) =>
+  handleSave(ipcChannels.keychain.remove, (_event, secretRefs: string[]) =>
     removeSavedCredentials(ctx, Array.isArray(secretRefs) ? secretRefs : []),
   );
 
   handleSave(
-    ctx,
     ipcChannels.keychain.update,
     async (_event, input: KeychainSecretUpdateInput) => {
-      const vault = secretVaultOf(ctx, input.secretRef);
-      const currentMetadata = vault.metadata.getBySecretRef(input.secretRef);
-      if (!currentMetadata) {
+      const { credentials } = ctx.vaults.scopeOf("secrets", input.secretRef);
+      const current = credentials.getById(input.secretRef);
+      if (!current) {
         throw new Error("Keychain secret not found");
       }
-
       const replacementSecrets = normalizeReplacementSecrets(input.secrets);
       const validationError = validateReplacementSecrets(replacementSecrets);
       if (validationError) {
         throw new Error(validationError);
       }
-      const currentRaw = await vault.secrets.load(input.secretRef);
-      const currentPayload = currentRaw
-        ? (JSON.parse(currentRaw) as ManagedSecretPayload)
-        : null;
-      const keepPublicKeyMetadata =
-        currentPayload?.privateKeyPem &&
-        currentPayload.privateKeyPem === replacementSecrets.privateKeyPem;
-      // 이름은 암호화 레코드와 평문 메타데이터 양쪽에 있다. 한쪽만 바꾸면 목록과 편집 화면이
-      // 서로 다른 이름을 말한다. 빈 값은 "그대로" 로 본다 — 이름 없는 자격증명은 고를 수 없다.
-      const nextLabel = input.label?.trim() ? input.label.trim() : currentMetadata.label;
-
-      await vault.secrets.save(
-        input.secretRef,
-        JSON.stringify({
-          secretRef: input.secretRef,
-          label: nextLabel,
-          password: replacementSecrets.password,
-          passphrase: replacementSecrets.passphrase,
-          privateKeyPem: replacementSecrets.privateKeyPem,
-          certificateText: replacementSecrets.certificateText,
-          publicKey: keepPublicKeyMetadata ? currentPayload.publicKey : undefined,
-          publicKeyFingerprintSha256: keepPublicKeyMetadata
-            ? currentPayload.publicKeyFingerprintSha256
-            : undefined,
-          keyAlgorithm: keepPublicKeyMetadata
-            ? currentPayload.keyAlgorithm
-            : undefined,
-          privateKeyEncrypted: keepPublicKeyMetadata
-            ? currentPayload.privateKeyEncrypted
-            : undefined,
-          keyCurve: keepPublicKeyMetadata ? currentPayload.keyCurve : undefined,
-          keyBits: keepPublicKeyMetadata ? currentPayload.keyBits : undefined,
-          privateKeyCipher: keepPublicKeyMetadata
-            ? currentPayload.privateKeyCipher
-            : undefined,
-          privateKeyKdfRounds: keepPublicKeyMetadata
-            ? currentPayload.privateKeyKdfRounds
-            : undefined,
-          passphraseSaved: keepPublicKeyMetadata
-            ? currentPayload.passphraseSaved
-            : undefined,
-          generatedByApp: keepPublicKeyMetadata
-            ? currentPayload.generatedByApp
-            : undefined,
-          updatedAt: new Date().toISOString(),
-        } satisfies ManagedSecretPayload),
-      );
-      vault.metadata.upsert({
+      // 키가 그대로면 키에서 읽어 둔 것(지문 등)도 그대로다. 다른 키면 옛 키의 것이라 비운다.
+      const keepsKey = Boolean(current.privateKeyPem) && current.privateKeyPem === replacementSecrets.privateKeyPem;
+      const { kind, username, domain } = current;
+      credentials.save({
+        ...(keepsKey ? current : { kind, username, domain }),
+        ...replacementSecrets,
         secretRef: input.secretRef,
-        label: nextLabel,
-        hasPassword: Boolean(replacementSecrets.password),
-        hasPassphrase: Boolean(replacementSecrets.passphrase),
-        hasManagedPrivateKey: Boolean(replacementSecrets.privateKeyPem),
-        hasCertificate: Boolean(replacementSecrets.certificateText),
-        privateKeyEncrypted: keepPublicKeyMetadata
-          ? currentPayload.privateKeyEncrypted
-          : undefined,
-        keyAlgorithm: keepPublicKeyMetadata ? currentPayload.keyAlgorithm : undefined,
-        keyCurve: keepPublicKeyMetadata ? currentPayload.keyCurve : undefined,
-        keyBits: keepPublicKeyMetadata ? currentPayload.keyBits : undefined,
-        privateKeyCipher: keepPublicKeyMetadata
-          ? currentPayload.privateKeyCipher
-          : undefined,
-        privateKeyKdfRounds: keepPublicKeyMetadata
-          ? currentPayload.privateKeyKdfRounds
-          : undefined,
-        passphraseSaved: keepPublicKeyMetadata
-          ? currentPayload.passphraseSaved
-          : undefined,
+        // 빈 이름은 "그대로" 로 본다 — 이름 없는 자격증명은 고를 수 없다.
+        label: input.label?.trim() || current.label,
       });
-
       ctx.activityLogs.append("info", "audit", logMessage('knownHostsIpc.sharedSecretUpdated'), {
         secretRef: input.secretRef,
       });
-      ctx.queueSync();
     },
   );
 
   handleSave(
-    ctx,
     ipcChannels.keychain.cloneForHost,
     async (_event, input: KeychainSecretCloneInput) => {
       const host = ctx.vaults.getHost(input.hostId);
@@ -467,17 +330,14 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
       }
 
       // 새 비밀값은 그 호스트의 볼트에 둔다(팀 호스트면 그 팀).
-      const vault = ctx.vaults.scopeOfHost(sshHost.id);
+      const scope = ctx.vaults.scopeOfHost(sshHost.id);
       const label = input.label?.trim() ? input.label.trim() : ctx.describeHostLabel(sshHost);
-      const nextSecretRef =
-        vault === ctx.vaults.personal
-          ? await ctx.persistSecret(label, replacementSecrets)
-          : await ctx.persistSecret(label, replacementSecrets, vault);
+      const nextSecretRef = await ctx.persistSecret(label, replacementSecrets, scope);
       if (!nextSecretRef) {
         throw new Error(t('knownHostsIpc.secretCreateFailed'));
       }
 
-      ctx.vaults.writeHost(sshHost.id, (hosts) => hosts.updateSecretRef(sshHost.id, nextSecretRef));
+      scope.hosts.setSecretRef(sshHost.id, nextSecretRef);
       ctx.activityLogs.append(
         "info",
         "audit",
@@ -488,7 +348,6 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
           nextSecretRef,
         },
       );
-      ctx.queueSync();
     },
   );
 }

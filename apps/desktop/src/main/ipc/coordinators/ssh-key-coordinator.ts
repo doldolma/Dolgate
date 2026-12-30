@@ -1,4 +1,4 @@
-import { keyInstallCorrelationId } from "@shared";
+import { keyInstallCorrelationId, PERSONAL_VAULT_ID } from "@shared";
 import type {
   AuthType,
   HostSecretInput,
@@ -6,9 +6,8 @@ import type {
   SshKeyInstallInput,
   SshKeyInstallResult,
   SshKeyMaterialResult,
+  VaultSet,
 } from "@shared";
-import type { HostRepository } from "../../database";
-import { PERSONAL_VAULT_ID, type VaultCatalog } from "../../vault-catalog";
 import { fingerprintSha256FromPublicKey } from "../../ssh-key-material";
 import type {
   ResolvedAuthorizedKeyInstallPayload,
@@ -65,8 +64,7 @@ function normalizeAlgorithm(input: SshKeyGenerateInput): NonNullable<SshKeyGener
 }
 
 export function createSshKeyCoordinator(deps: {
-  hosts: HostRepository;
-  vaults: VaultCatalog;
+  vaults: VaultSet;
   persistSecret: (
     label: string,
     secrets?: HostSecretInput,
@@ -115,10 +113,8 @@ export function createSshKeyCoordinator(deps: {
     payload: ResolvedAuthorizedKeyInstallPayload,
     correlationId?: string,
   ) => Promise<ResolvedAuthorizedKeyInstallResult>;
-  queueSync: () => void;
 }): SshKeyCoordinator {
   const {
-    hosts,
     vaults,
     persistSecret,
     loadSecrets,
@@ -130,7 +126,6 @@ export function createSshKeyCoordinator(deps: {
     inspectPrivateKey,
     generatePrivateKey,
     installAuthorizedKey,
-    queueSync,
   } = deps;
 
   const generateSshKey = async (
@@ -166,7 +161,6 @@ export function createSshKeyCoordinator(deps: {
     if (!secretRef) {
       throw new Error(t('sshKeyIpc.saveFailed'));
     }
-    queueSync();
     return {
       secretRef,
       label,
@@ -284,13 +278,14 @@ export function createSshKeyCoordinator(deps: {
         ),
         keyInstallCorrelationId(host.id),
       );
-      if (vaults.scopeOfHost(host.id).id === PERSONAL_VAULT_ID) {
-        hosts.updateSshAuthSecret(host.id, "privateKey", keyMaterial.secretRef);
+      const { id: vaultId, hosts, mine } = vaults.scopeOfHost(host.id);
+      if (vaultId === PERSONAL_VAULT_ID) {
+        hosts.setSshKey(host.id, "privateKey", keyMaterial.secretRef);
       } else {
         // 팀 호스트의 인증을 내 키로 바꾸면 팀원은 그 키가 없어 못 붙는다 — 내 자격 증명(멤버 개인 칸)을
         // 이 키로 바꾸고, 팀 호스트의 인증은 그대로 둔다. 개인 호스트처럼 전에 쓰던 비밀값은 버린다.
-        const username = vaults.getMyHostCredentials(host.id)?.username;
-        vaults.setMyHostCredentials(host.id, {
+        const username = mine!.credentials(host.id)?.username;
+        mine!.setCredentials(host.id, {
           ...(username ? { username } : {}),
           authType: "privateKey",
           privateKeyPem: keySecrets.privateKeyPem,
@@ -356,9 +351,6 @@ export function createSshKeyCoordinator(deps: {
       }
     }
 
-    if (results.some((result) => result.status !== "failed")) {
-      queueSync();
-    }
     return {
       secretRef: input.secretRef,
       mode,

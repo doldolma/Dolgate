@@ -1,7 +1,4 @@
-import { randomUUID } from "node:crypto";
-import type { GroupRecord, HostDraft, HostRecord, HostSecretInput } from "@shared";
-import type { GroupRepository, HostRepository } from "../database";
-import { PERSONAL_VAULT_ID } from "../vault-root";
+import { newId, PERSONAL_VAULT_ID, type GroupRecord, type HostDraft, type HostRecord, type HostSecretInput, type VaultSet } from "@shared";
 import type { MainIpcContext } from "./context";
 
 /** 가져온 비밀번호·SSH 키를 둔 자리. */
@@ -21,31 +18,20 @@ export interface ImportTarget {
   createHost(id: string, draft: HostDraft, secret: ImportedSecret | null): HostRecord;
 }
 
-/** 개인 볼트 — 지금까지와 같은 저장소 쓰기. */
-export function createPersonalImportTarget(deps: {
-  groups: Pick<GroupRepository, "list" | "create">;
-  hosts: Pick<HostRepository, "create">;
-  persistSecret: (label: string, secrets: HostSecretInput) => Promise<string | null>;
-}): ImportTarget {
+/** 가져오기가 쓰는 곳 — 개인 볼트. */
+export function personalImportTarget({
+  vaults,
+  persistImportedSecret,
+}: Pick<MainIpcContext, "persistImportedSecret"> & { vaults: Pick<VaultSet, "personal"> }): ImportTarget {
+  const { groups, hosts } = vaults.personal;
   return {
     vaultId: PERSONAL_VAULT_ID,
-    listGroupPaths: () => deps.groups.list().map((group) => group.path),
-    createGroup: (name, parentPath) => deps.groups.create(randomUUID(), name, parentPath),
+    listGroupPaths: () => groups.list().map((group) => group.path),
+    createGroup: (name, parentPath) => groups.create(newId(), name, parentPath),
     persistSecret: async (label, secrets) => {
-      const secretRef = await deps.persistSecret(label, secrets);
+      const secretRef = await persistImportedSecret(label, secrets);
       return secretRef ? { secretRef } : null;
     },
-    createHost: (id, draft, secret) => deps.hosts.create(id, draft, secret?.secretRef ?? null),
+    createHost: (id, draft, secret) => hosts.create(id, draft, secret?.secretRef),
   };
-}
-
-/** 가져오기가 쓰는 곳 — 개인 볼트. */
-export function personalImportTarget(
-  ctx: Pick<MainIpcContext, "groups" | "hosts" | "persistImportedSecret">,
-): ImportTarget {
-  return createPersonalImportTarget({
-    groups: ctx.groups,
-    hosts: ctx.hosts,
-    persistSecret: ctx.persistImportedSecret,
-  });
 }

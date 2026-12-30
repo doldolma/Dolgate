@@ -198,7 +198,9 @@ export function SessionPanelSnippets({ sessionId, sender }: SessionPanelSnippets
       <SnippetEditDialog
         open={editing !== null}
         snippet={editing?.snippet ?? null}
-        onSave={saveSnippet}
+        onSave={(id, draft) =>
+          editing?.snippet ? saveSnippet(id, draft, undefined, editing.snippet) : saveSnippet(null, draft)
+        }
         onRemove={removeSnippet}
         hostUsageCount={
           editing?.snippet ? countHostsUsingSnippet(hosts, editing.snippet.id) : 0

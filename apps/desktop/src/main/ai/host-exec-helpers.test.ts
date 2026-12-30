@@ -6,15 +6,11 @@ import { buildAiToolHelpers } from './host-exec-helpers';
 
 function helpersFor(transport: string | undefined) {
   return buildAiToolHelpers({
-    coreManager: {
-      getSessionTransport: () => transport,
-      listTabs: () => [],
-      runInTerminalCapture: vi.fn(),
-      runCommand: vi.fn(),
-    } as never,
-    hosts: {} as never,
-    activityLogs: {} as never,
-  });
+    getSessionTransport: () => transport,
+    listTabs: () => [],
+    runInTerminalCapture: vi.fn(),
+    runCommand: vi.fn(),
+  } as never);
 }
 
 const platform = process.platform;

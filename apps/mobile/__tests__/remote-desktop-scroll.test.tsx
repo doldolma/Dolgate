@@ -11,13 +11,6 @@ import {
   nativeScroll,
 } from '@dolssh/react-native-remote-desktop';
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-
 // 제스처 **중재**(무엇이 스크롤이고 무엇이 클릭인가)는 라이브러리가 한다 — 손가락 수를
 // 선언해 두면 둘째 손가락이 닿는 순간 한 손가락 제스처가 취소된다. 그래서 여기서는 그것을
 // 다시 시험하지 않고, **우리 손에 있는 부분**만 본다: 각 제스처가 원격에 무엇을 보내는가.

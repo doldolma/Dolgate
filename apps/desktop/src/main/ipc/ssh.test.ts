@@ -27,7 +27,8 @@ import {
   resolveAgentForwardingEndpoint,
 } from "./ssh";
 import { connectAwsEc2OverSsm } from "./aws-ec2-ssh-over-ssm";
-import { withVaults } from "../vault-catalog.test-support";
+import type { VaultSet } from "@shared";
+import { seed, vaultsWith } from "../vaults.test-support";
 import { HostGoneError } from "../host-gone-error";
 
 const connectAwsEc2OverSsmMock = vi.mocked(connectAwsEc2OverSsm);
@@ -36,10 +37,8 @@ function createContext() {
   // 신뢰 키 조회는 두 이름으로 불린다(엄격/관대). 테스트는 값 하나만 세우면 되도록 같은 mock 을
   // 공유한다 — ssh-core 가 붙는 경로는 관대한 쪽을, AWS SSM·키 설치는 엄격한 쪽을 쓴다.
   const trustedHostKeys = vi.fn();
-  return withVaults({
-    hosts: {
-      getById: vi.fn(),
-    },
+  return {
+    vaults: vaultsWith(),
     activityLogs: {
       append: vi.fn(),
     },
@@ -78,7 +77,12 @@ function createContext() {
     resolveJumpHostTarget: vi.fn().mockResolvedValue(undefined),
     ensureCertificateAuthReady: vi.fn(),
     pendingSessionSecrets: new Map(),
-  }) as any;
+  } as any;
+}
+
+/** 붙는 사이 호스트가 없어졌다(지웠거나 팀에서 빠졌다). */
+function leave(ctx: { vaults: VaultSet }) {
+  ctx.vaults.personal.hosts.removeMany(ctx.vaults.listHosts().map(({ id }) => id));
 }
 
 describe("registerSshIpcHandlers", () => {
@@ -245,7 +249,7 @@ describe("registerSshIpcHandlers", () => {
 
   it("blocks certificate auth before connect when certificate inspection reports an error", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "host-1",
       kind: "ssh",
       label: "Prod",
@@ -254,7 +258,7 @@ describe("registerSshIpcHandlers", () => {
       username: "ubuntu",
       authType: "certificate",
       secretRef: "secret-1",
-    });
+    }] });
     ctx.requireTrustedHostKey.mockReturnValue("trusted");
     ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
     ctx.resolveSshAuth.mockImplementation(async (host: { authType: string }) => ({
@@ -292,7 +296,7 @@ describe("registerSshIpcHandlers", () => {
   // 요청 창에서 바꾼 사용자 이름은 이번 시도에 쓰고, 붙으면 저장하도록 세션에 걸어 둔다(코어 이벤트 다리가 저장).
   it("connects with the username typed into the prompt and keeps it until the session connects", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "host-1",
       kind: "ssh",
       label: "Prod",
@@ -300,7 +304,7 @@ describe("registerSshIpcHandlers", () => {
       port: 22,
       username: "ubuntu",
       authType: "password",
-    });
+    }] });
     ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
     ctx.resolveSshAuth.mockResolvedValue({
       username: "bob",
@@ -336,7 +340,7 @@ describe("registerSshIpcHandlers", () => {
 
     function chainContext() {
       const ctx = createContext();
-      ctx.hosts.getById.mockImplementation((id: string) => ({ bastion, target })[id as "bastion" | "target"]);
+      seed(ctx.vaults.personal, { hosts: [bastion, target] });
       ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
       ctx.resolveSshAuth.mockImplementation(async (host: { username: string; authType: string }, provided?: { password?: string }) => ({
         username: host.username,
@@ -374,7 +378,7 @@ describe("registerSshIpcHandlers", () => {
         jumpSecrets: { bastion: { password: "jump-pw" } },
       });
 
-      expect(ctx.resolveJumpHostTarget).toHaveBeenCalledWith(target, { bastion: { password: "jump-pw" } });
+      expect(ctx.resolveJumpHostTarget).toHaveBeenCalledWith(expect.objectContaining(target), { bastion: { password: "jump-pw" } });
       expect(ctx.pendingSessionSecrets.get("session-chain")).toEqual({
         hostId: "target",
         label: "Target",
@@ -387,7 +391,7 @@ describe("registerSshIpcHandlers", () => {
 
   it("forwards startup commands for direct SSH sessions", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "host-1",
       kind: "ssh",
       label: "Prod",
@@ -395,7 +399,7 @@ describe("registerSshIpcHandlers", () => {
       port: 22,
       username: "ubuntu",
       authType: "password",
-    });
+    }] });
     ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
     ctx.resolveSshAuth.mockImplementation(async (host: { authType: string }) => ({
       username: "ubuntu",
@@ -424,7 +428,7 @@ describe("registerSshIpcHandlers", () => {
 
   it("forwards SSH agent forwarding settings for direct SSH sessions", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "host-1",
       kind: "ssh",
       label: "Prod",
@@ -433,7 +437,7 @@ describe("registerSshIpcHandlers", () => {
       username: "ubuntu",
       authType: "password",
       agentForwarding: true,
-    });
+    }] });
     ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
     ctx.resolveSshAuth.mockImplementation(async (host: { authType: string }) => ({
       username: "ubuntu",
@@ -472,7 +476,7 @@ describe("registerSshIpcHandlers", () => {
 
   it("forwards startup commands for Warpgate SSH sessions", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "warpgate-1",
       kind: "warpgate-ssh",
       label: "Warpgate Prod",
@@ -482,7 +486,7 @@ describe("registerSshIpcHandlers", () => {
       warpgateTargetId: "target-1",
       warpgateTargetName: "prod",
       warpgateUsername: "operator",
-    });
+    }] });
     ctx.requireTrustedHostKeys.mockReturnValue(["trusted"]);
     ctx.coreManager.connect.mockResolvedValue({ sessionId: "session-warpgate" });
     registerSshIpcHandlers(ctx);
@@ -505,7 +509,7 @@ describe("registerSshIpcHandlers", () => {
 
   it("uses the local AWS SSM session path when server proxy is disabled", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-1",
       kind: "aws-ec2",
       label: "AWS Prod",
@@ -514,7 +518,7 @@ describe("registerSshIpcHandlers", () => {
       awsRegion: "ap-southeast-2",
       awsInstanceId: "i-123",
       awsSsmServerProxyEnabled: false,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildManagedSessionEnvSpec.mockReturnValue({
       env: { AWS_CONFIG_FILE: "/managed/config" },
@@ -550,7 +554,7 @@ describe("registerSshIpcHandlers", () => {
 
   it("issues an in-process SSM session token and forwards it to the core", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-1",
       kind: "aws-ec2",
       label: "AWS Prod",
@@ -559,7 +563,7 @@ describe("registerSshIpcHandlers", () => {
       awsRegion: "ap-southeast-2",
       awsInstanceId: "i-123",
       awsSsmServerProxyEnabled: false,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildManagedSessionEnvSpec.mockReturnValue({
       env: { AWS_CONFIG_FILE: "/managed/config" },
@@ -606,7 +610,7 @@ describe("registerSshIpcHandlers", () => {
   // 떨어지고, 폴백 기억은 10분이면 만료돼 같은 실패를 주기적으로 반복한다.
   it("skips the SSH-over-SSM attempt for Windows instances and goes straight to the SSM shell", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-win",
       kind: "aws-ec2",
       label: "AWS Win",
@@ -616,7 +620,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-win",
       awsPlatform: "Windows",
       awsSsmServerProxyEnabled: false,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildManagedSessionEnvSpec.mockReturnValue({
       env: {},
@@ -647,7 +651,7 @@ describe("registerSshIpcHandlers", () => {
    */
   it("tells the session it fell back to the SSM shell, and why", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-fallback",
       kind: "aws-ec2",
       label: "AWS Linux",
@@ -657,7 +661,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-fallback",
       awsSshUsername: "ec2-user",
       awsSsmServerProxyEnabled: false,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildManagedSessionEnvSpec.mockReturnValue({ env: {}, unsetEnv: [] });
     ctx.awsService.shouldUseInProcessSsm.mockReturnValue(false);
@@ -694,7 +698,7 @@ describe("registerSshIpcHandlers", () => {
    */
   it("names the unverified username when the metadata probe was denied", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-unverified",
       kind: "aws-ec2",
       label: "AWS Linux",
@@ -704,7 +708,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-unverified",
       awsSshUsername: "ec2-user",
       awsSsmServerProxyEnabled: false,
-    });
+    }] });
     ctx.awsSshMetadataErrorOf.mockReturnValue(
       "[SSM 명령 전송] ... not authorized to perform: ssm:SendCommand ...",
     );
@@ -734,7 +738,7 @@ describe("registerSshIpcHandlers", () => {
    */
   it("still tells the session why when the fallback memo skips SSH", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-memo",
       kind: "aws-ec2",
       label: "AWS Linux",
@@ -744,7 +748,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-memo",
       awsSshUsername: "ubuntu",
       awsSsmServerProxyEnabled: false,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildManagedSessionEnvSpec.mockReturnValue({ env: {}, unsetEnv: [] });
     ctx.awsService.shouldUseInProcessSsm.mockReturnValue(false);
@@ -775,7 +779,7 @@ describe("registerSshIpcHandlers", () => {
 
   it("still attempts SSH-over-SSM for non-Windows instances", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-linux",
       kind: "aws-ec2",
       label: "AWS Linux",
@@ -785,7 +789,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-linux",
       awsPlatform: "Linux/UNIX",
       awsSsmServerProxyEnabled: false,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildManagedSessionEnvSpec.mockReturnValue({
       env: {},
@@ -808,7 +812,7 @@ describe("registerSshIpcHandlers", () => {
 
   it("rejects a tmux connect on Windows instead of silently opening a plain SSM shell", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-win",
       kind: "aws-ec2",
       label: "AWS Win",
@@ -818,7 +822,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-win",
       awsPlatform: "Windows",
       awsSsmServerProxyEnabled: false,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildManagedSessionEnvSpec.mockReturnValue({
       env: {},
@@ -858,7 +862,7 @@ describe("registerSshIpcHandlers", () => {
         ),
       ),
     );
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-1",
       kind: "aws-ec2",
       label: "AWS Prod",
@@ -867,7 +871,7 @@ describe("registerSshIpcHandlers", () => {
       awsRegion: "ap-southeast-2",
       awsInstanceId: "i-123",
       awsSsmServerProxyEnabled: true,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue("managed-prod");
     ctx.awsService.buildServerProxySessionEnvSpec.mockResolvedValue({
       env: {
@@ -918,7 +922,7 @@ describe("registerSshIpcHandlers", () => {
 
   function createAwsEc2Context(hostOverrides: Record<string, unknown> = {}) {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-1",
       kind: "aws-ec2",
       label: "AWS Prod",
@@ -928,7 +932,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-123",
       awsSsmServerProxyEnabled: false,
       ...hostOverrides,
-    });
+    }] });
     ctx.awsService.requireManagedProfileName.mockReturnValue(
       "managed-prod",
     );
@@ -1116,7 +1120,7 @@ describe("registerSshIpcHandlers", () => {
     // 앱 안에서 SSM 세션을 여는 길 — 열면 AWS 쪽에 세션이 생긴다. 빠진 호스트에는 열지도 않는다.
     ctx.awsService.shouldUseInProcessSsm.mockReturnValue(true);
     connectAwsEc2OverSsmMock.mockImplementation(async () => {
-      ctx.hosts.getById.mockReturnValue(null);
+      leave(ctx);
       throw new Error("EIC not supported");
     });
 
@@ -1144,7 +1148,7 @@ describe("registerSshIpcHandlers", () => {
     const connectHandler = ipcHandlers.get(ipcChannels.ssh.connect);
     const result = connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
     await vi.waitFor(() => expect(ctx.awsService.startSsmShellSession).toHaveBeenCalled());
-    ctx.hosts.getById.mockReturnValue(null);
+    leave(ctx);
     opened({ sessionId: "ssm-1", streamUrl: "wss://ssm", tokenValue: "t" });
 
     await expect(result).rejects.toThrow(new HostGoneError("Host not found"));
@@ -1173,7 +1177,7 @@ describe("registerSshIpcHandlers", () => {
     const connectHandler = ipcHandlers.get(ipcChannels.ssh.connect);
     const result = connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
     await vi.waitFor(() => expect(ctx.awsService.buildServerProxySessionEnvSpec).toHaveBeenCalled());
-    ctx.hosts.getById.mockReturnValue(null);
+    leave(ctx);
     envReady({ env: {}, unsetEnv: [] });
 
     await expect(result).rejects.toThrow(new HostGoneError("Host not found"));
@@ -1207,7 +1211,7 @@ describe("registerSshIpcHandlers", () => {
     await connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
 
     // 호스트의 SSH 포트가 바뀌면 시그니처가 달라져 SSH부터 다시 시도한다.
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-1",
       kind: "aws-ec2",
       label: "AWS Prod",
@@ -1217,7 +1221,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-123",
       awsSsmServerProxyEnabled: false,
       awsSshPort: 2222,
-    });
+    }] });
     await connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
 
     expect(connectAwsEc2OverSsmMock).toHaveBeenCalledTimes(2);
@@ -1232,7 +1236,7 @@ describe("registerSshIpcHandlers", () => {
 
     await connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
 
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-1",
       kind: "aws-ec2",
       label: "AWS Prod",
@@ -1242,7 +1246,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-123",
       awsSsmServerProxyEnabled: false,
       awsSshUsername: "ec2-user",
-    });
+    }] });
     await connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
 
     expect(connectAwsEc2OverSsmMock).toHaveBeenCalledTimes(2);
@@ -1257,7 +1261,7 @@ describe("registerSshIpcHandlers", () => {
 
     await connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
 
-    ctx.hosts.getById.mockReturnValue({
+    seed(ctx.vaults.personal, { hosts: [{
       id: "aws-host-1",
       kind: "aws-ec2",
       label: "AWS Prod",
@@ -1267,7 +1271,7 @@ describe("registerSshIpcHandlers", () => {
       awsInstanceId: "i-123",
       awsSsmServerProxyEnabled: false,
       awsAvailabilityZone: "ap-southeast-2b",
-    });
+    }] });
     await connectHandler?.(null, { hostId: "aws-host-1", cols: 120, rows: 32 });
 
     expect(connectAwsEc2OverSsmMock).toHaveBeenCalledTimes(2);

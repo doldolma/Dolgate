@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipcChannels } from "../../common/ipc-channels";
 import { registerAwsIpcHandlers } from "./aws";
-import { withVaults } from "../vault-catalog.test-support";
+import { ecsHost, seed, vaultsWith } from "../vaults.test-support";
 
 const electronSpies = vi.hoisted(() => ({
   ipcMainHandle: vi.fn(),
@@ -18,96 +18,24 @@ describe("registerAwsIpcHandlers", () => {
     electronSpies.ipcMainHandle.mockReset();
   });
 
-  it("records an awsProfiles tombstone when deleting a managed AWS profile", async () => {
+  function open(awsService: object, records: Record<string, object[]> = {}) {
     const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
     electronSpies.ipcMainHandle.mockImplementation((channel, handler) => {
       handlers.set(channel, handler);
     });
+    const vaults = vaultsWith(records, { "team-1": {} });
+    registerAwsIpcHandlers({ vaults, awsService } as any);
+    return { vaults, team: vaults.getScope("team-1")!, call: (channel: string, ...args: unknown[]) => handlers.get(channel)!({}, ...args) };
+  }
 
-    const getProfileDetails = vi.fn().mockResolvedValue({
-      id: "profile-default",
-      profileName: "default",
-    });
-    const deleteProfile = vi.fn().mockResolvedValue(undefined);
-    const listProfiles = vi.fn().mockResolvedValue([]);
-    const clearAwsProfileRefs = vi.fn();
-    const upsertDeletion = vi.fn();
-    const queueSync = vi.fn();
-
-    registerAwsIpcHandlers(withVaults({
-      awsService: {
-        listProfiles,
-        listExternalProfiles: vi.fn(),
-        createProfile: vi.fn(),
-        prepareSsoProfile: vi.fn(),
-        getProfileDetails,
-        getExternalProfileDetails: vi.fn(),
-        importExternalProfiles: vi.fn(),
-        updateProfile: vi.fn(),
-        renameProfile: vi.fn(),
-        deleteProfile,
-        getProfileStatus: vi.fn(),
-        login: vi.fn(),
-        listRegions: vi.fn(),
-        listEc2Instances: vi.fn(),
-        listEcsClusters: vi.fn(),
-        requireManagedProfileName: vi.fn(),
-        describeEcsClusterSnapshot: vi.fn(),
-        describeEcsClusterUtilization: vi.fn(),
-        describeEcsServiceActionContext: vi.fn(),
-        loadEcsServiceLogs: vi.fn(),
-        openEcsExecShell: vi.fn(),
-        inspectHostSshMetadata: vi.fn(),
-      },
-      syncOutbox: {
-        upsertDeletion,
-      },
-      queueSync,
-      pullFirst: async () => undefined,
-      hosts: {
-        clearAwsProfileRefs,
-        getById: vi.fn(),
-      },
-      assertAwsEcsHost: vi.fn(),
-      coreManager: {
-        connectAwsSession: vi.fn(),
-      },
-    }) as any);
-
-    const handler = handlers.get(ipcChannels.aws.deleteProfile);
-    expect(handler).toBeTypeOf("function");
-    if (!handler) {
-      throw new Error("expected aws.deleteProfile handler to be registered");
-    }
-
-    await handler({}, "default");
-
-    expect(getProfileDetails).toHaveBeenCalledWith("default");
-    expect(deleteProfile).toHaveBeenCalledWith("default");
-    expect(clearAwsProfileRefs).toHaveBeenCalledWith("profile-default");
-    expect(upsertDeletion).toHaveBeenCalledWith("awsProfiles", "profile-default");
-    expect(queueSync).toHaveBeenCalledTimes(1);
-  });
-
-  it("lists the AWS profiles of the vault the settings screen picks, names only for a team", async () => {
-    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
-    electronSpies.ipcMainHandle.mockImplementation((channel, handler) => {
-      handlers.set(channel, handler);
-    });
-    const listProfiles = vi.fn().mockResolvedValue([{ id: "p-1", name: "personal" }]);
-    const listMetadata = vi.fn(() => [
-      { id: "t-1", name: "team-static", kind: "static", region: "ap-northeast-2", updatedAt: "t" },
-    ]);
-    registerAwsIpcHandlers(
-      withVaults({ awsService: { listProfiles } }, { "team-1": { awsProfiles: { listMetadata } } }) as any,
-    );
-    const list = handlers.get(ipcChannels.aws.listProfiles)!;
-
-    await expect(list({})).resolves.toEqual([{ id: "p-1", name: "personal" }]);
-    await expect(list({}, "personal")).resolves.toEqual([{ id: "p-1", name: "personal" }]);
-    await expect(list({}, "team-1")).resolves.toEqual([{ id: "t-1", name: "team-static" }]);
-    await expect(list({}, "team-gone")).resolves.toEqual([]);
-    expect(listProfiles).toHaveBeenCalledTimes(2);
+  it("lists the AWS profiles of the vault the settings screen picks — names only, no keys", async () => {
+    const profile = (id: string, name: string) => ({ id, name, kind: "static", region: "ap-northeast-2", accessKeyId: "AK", secretAccessKey: "secret" });
+    const { call, team } = open({}, { awsProfiles: [profile("p-1", "personal")] });
+    seed(team, { awsProfiles: [profile("t-1", "team-static")] });
+    await expect(call(ipcChannels.aws.listProfiles)).resolves.toEqual([{ id: "p-1", name: "personal" }]);
+    await expect(call(ipcChannels.aws.listProfiles, "personal")).resolves.toEqual([{ id: "p-1", name: "personal" }]);
+    await expect(call(ipcChannels.aws.listProfiles, "team-1")).resolves.toEqual([{ id: "t-1", name: "team-static" }]);
+    await expect(call(ipcChannels.aws.listProfiles, "team-gone")).resolves.toEqual([]);
   });
 
   it("resolves host authentication operations by managed profile ID", async () => {
@@ -124,13 +52,13 @@ describe("registerAwsIpcHandlers", () => {
     });
     const login = vi.fn().mockResolvedValue(undefined);
 
-    registerAwsIpcHandlers(withVaults({
+    registerAwsIpcHandlers({
       awsService: {
         requireManagedProfileName,
         getProfileStatus,
         login,
       },
-    }) as any);
+    } as any);
 
     await handlers.get(ipcChannels.aws.getProfileStatusById)?.(
       {},
@@ -152,177 +80,38 @@ describe("registerAwsIpcHandlers", () => {
     expect(login).toHaveBeenCalledWith("prod-admin");
   });
 
-  // 설정의 팀 묶음에서 만들고 고친 것은 그 팀으로 간다(4-7). 개인 경로는 지금 그대로다.
-  it("manages a team's AWS profiles in that team, and the team's hosts follow a rename or delete", async () => {
-    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
-    electronSpies.ipcMainHandle.mockImplementation((channel, handler) => {
-      handlers.set(channel, handler);
-    });
-    const awsService = {
-      createProfile: vi.fn().mockResolvedValue(undefined),
-      prepareSsoProfile: vi.fn().mockResolvedValue({}),
-      getProfileDetails: vi.fn().mockResolvedValue({ id: "t-1", profileName: "prod" }),
-      updateProfile: vi.fn().mockResolvedValue(undefined),
-      updateProfileRegion: vi.fn().mockResolvedValue(undefined),
-      renameProfile: vi.fn().mockResolvedValue(undefined),
-      deleteProfile: vi.fn().mockResolvedValue(undefined),
-      getProfileStatus: vi.fn().mockResolvedValue({}),
-      login: vi.fn().mockResolvedValue(undefined),
-      listProfiles: vi.fn(),
-    };
-    const teamProfiles = [{ id: "t-1", name: "prod-team", kind: "static", updatedAt: "t" }];
-    const team = {
-      awsProfiles: {
-        listMetadata: vi.fn(() => teamProfiles),
-        getMetadataByName: vi.fn((name: string) => teamProfiles.find((profile) => profile.name === name) ?? null),
-      },
-      hosts: { updateAwsProfileCache: vi.fn(), clearAwsProfileRefs: vi.fn() },
-      syncOutbox: { upsertDeletion: vi.fn(), clear: vi.fn() },
-    };
-    const personalHosts = { updateAwsProfileCache: vi.fn(), clearAwsProfileRefs: vi.fn() };
-    const personalOutbox = { upsertDeletion: vi.fn() };
-    const queueSync = vi.fn();
-    registerAwsIpcHandlers(
-      withVaults({ awsService, hosts: personalHosts, syncOutbox: personalOutbox, queueSync, pullFirst: async () => undefined }, { "team-1": team }) as any,
-    );
-    const call = (channel: string, ...args: unknown[]) => handlers.get(channel)!({}, ...args);
-    const vault = { teamId: "team-1", profiles: team.awsProfiles };
+  // 설정과 가져오기 창에서 고른 볼트로 간다. 고르지 않았으면 개인이다.
+  it.each([
+    ["createProfile", (vaultId?: string) => [{ kind: "static", profileName: "prod", accessKeyId: "A", secretAccessKey: "S", vaultId }]],
+    ["prepareSsoProfile", (vaultId?: string) => [{ profileName: "corp", ssoStartUrl: "u", ssoRegion: "r", vaultId }]],
+    ["getProfileDetails", (vaultId?: string) => ["prod", vaultId]],
+    ["updateProfile", (vaultId?: string) => [{ profileName: "prod", accessKeyId: "A", secretAccessKey: "S", vaultId }]],
+    ["updateProfileRegion", (vaultId?: string) => [{ profileName: "prod", region: "us-east-1", vaultId }]],
+    ["renameProfile", (vaultId?: string) => [{ profileName: "prod", nextProfileName: "prod-2", vaultId }]],
+    ["deleteProfile", (vaultId?: string) => ["prod", vaultId]],
+    ["getProfileStatus", (vaultId?: string) => ["prod", vaultId]],
+    ["login", (vaultId?: string) => ["corp", vaultId]],
+    ["listRegions", (vaultId?: string) => ["prod", vaultId]],
+    ["listEc2Instances", (vaultId?: string) => ["prod", "us-east-1", vaultId]],
+    ["listEcsClusters", (vaultId?: string) => ["prod", "us-east-1", vaultId]],
+    ["getWindowsPassword", (vaultId?: string) => [{ profileName: "prod", region: "r", instanceId: "i-win", privateKeyPem: "pem", vaultId }]],
+    ["inspectHostSshMetadata", (vaultId?: string) => [{ profileName: "prod", region: "r", instanceId: "i-1", vaultId }]],
+  ] as const)("%s goes to the vault the screen picked", async (name, argsFor) => {
+    const method = vi.fn().mockResolvedValue(undefined);
+    const { call, team, vaults } = open({ [name]: method });
+    const scopeOfLastCall = () => method.mock.lastCall!.at(-1);
 
-    await call(ipcChannels.aws.createProfile, {
-      kind: "static",
-      profileName: "prod",
-      accessKeyId: "AKIA",
-      secretAccessKey: "secret",
-      vaultId: "team-1",
-    });
-    await call(ipcChannels.aws.prepareSsoProfile, { profileName: "corp", ssoStartUrl: "u", ssoRegion: "r", vaultId: "team-1" });
-    await call(ipcChannels.aws.getProfileDetails, "prod", "team-1");
-    await call(ipcChannels.aws.updateProfile, { profileName: "prod", accessKeyId: "AKIA", secretAccessKey: "s", vaultId: "team-1" });
-    await call(ipcChannels.aws.updateProfileRegion, { profileName: "prod", region: "us-east-1", vaultId: "team-1" });
-    await call(ipcChannels.aws.getProfileStatus, "prod", "team-1");
-    await call(ipcChannels.aws.login, "corp", "team-1");
+    await call(ipcChannels.aws[name], ...argsFor("team-1"));
+    expect(scopeOfLastCall()).toBe(team);
+    await call(ipcChannels.aws[name], ...argsFor());
+    expect(scopeOfLastCall()).toBe(vaults.personal);
+    await call(ipcChannels.aws[name], ...argsFor("personal"));
+    expect(scopeOfLastCall()).toBe(vaults.personal);
 
-    expect(awsService.createProfile).toHaveBeenCalledWith(expect.objectContaining({ profileName: "prod" }), vault);
-    expect(awsService.prepareSsoProfile).toHaveBeenCalledWith(expect.objectContaining({ profileName: "corp" }), vault);
-    expect(awsService.getProfileDetails).toHaveBeenCalledWith("prod", vault);
-    expect(awsService.updateProfile).toHaveBeenCalledWith(expect.objectContaining({ profileName: "prod" }), vault);
-    expect(awsService.updateProfileRegion).toHaveBeenCalledWith(expect.objectContaining({ region: "us-east-1" }), vault);
-    expect(awsService.getProfileStatus).toHaveBeenCalledWith("prod", vault);
-    expect(awsService.login).toHaveBeenCalledWith("corp", vault);
-
-    // 이름 바꾸기·지우기 — 그 팀 호스트가 기억하는 프로필 이름이 따라가고, 지움 표시는 그 팀에 남는다. 지움 기록이
-    // 먼저다: 지운 뒤 펼치는 사이 팀 동기화가 돌아도 서버 사본으로 되살리지 않게(실제 앱에서 잠깐 되살아났다).
-    awsService.deleteProfile.mockImplementationOnce(async () => {
-      expect(team.syncOutbox.upsertDeletion).toHaveBeenCalledWith("awsProfiles", "t-1");
-    });
-    await call(ipcChannels.aws.renameProfile, { profileName: "prod", nextProfileName: "prod-team", vaultId: "team-1" });
-    expect(awsService.renameProfile).toHaveBeenCalledWith(expect.objectContaining({ nextProfileName: "prod-team" }), vault);
-    expect(team.hosts.updateAwsProfileCache).toHaveBeenCalledWith("t-1", "prod-team");
-    await call(ipcChannels.aws.deleteProfile, "prod-team", "team-1");
-    expect(awsService.deleteProfile).toHaveBeenCalledWith("prod-team", vault);
-    expect(team.hosts.clearAwsProfileRefs).toHaveBeenCalledWith("t-1");
-    expect(team.syncOutbox.upsertDeletion).toHaveBeenCalledWith("awsProfiles", "t-1");
-    expect(queueSync).toHaveBeenCalledTimes(5);
-    // 개인 쪽은 건드리지 않고, 팀 이름 바꾸기·지우기는 상세(STS)를 다시 부르지 않는다.
-    expect(personalHosts.updateAwsProfileCache).not.toHaveBeenCalled();
-    expect(personalHosts.clearAwsProfileRefs).not.toHaveBeenCalled();
-    expect(personalOutbox.upsertDeletion).not.toHaveBeenCalled();
-    expect(awsService.getProfileDetails).toHaveBeenCalledTimes(1);
-
-    // 이 기기에 없는 팀이면 쓰지 않는다.
-    await expect(
-      call(ipcChannels.aws.createProfile, { kind: "static", profileName: "x", accessKeyId: "A", secretAccessKey: "S", vaultId: "team-gone" }),
-    ).rejects.toThrow();
-    expect(awsService.createProfile).toHaveBeenCalledTimes(1);
-
-    // 못 지우면 남긴 지움 기록도 거둔다 — 남기면 다음 동기화가 서버에서 지워 버린다.
-    awsService.deleteProfile.mockRejectedValueOnce(new Error("locked"));
-    await expect(call(ipcChannels.aws.deleteProfile, "prod-team", "team-1")).rejects.toThrow("locked");
-    expect(team.syncOutbox.clear).toHaveBeenCalledWith("awsProfiles", "t-1");
-  });
-
-  // 가져오기 창이 팀을 고르면 찾기 다섯이 그 팀의 프로필로 간다. 개인은 지금까지의 인자 그대로다.
-  it("finds with the team the import window picked, and keeps personal lookups as they were", async () => {
-    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
-    electronSpies.ipcMainHandle.mockImplementation((channel, handler) => {
-      handlers.set(channel, handler);
-    });
-    const awsService = {
-      listRegions: vi.fn().mockResolvedValue([]),
-      listEc2Instances: vi.fn().mockResolvedValue([]),
-      listEcsClusters: vi.fn().mockResolvedValue([]),
-      getWindowsPassword: vi.fn().mockResolvedValue({ password: null, reason: "not-available" }),
-      inspectHostSshMetadata: vi.fn().mockResolvedValue({}),
-    };
-    const team = { awsProfiles: { listMetadata: vi.fn(() => []) } };
-    registerAwsIpcHandlers(withVaults({ awsService }, { "team-1": team }) as any);
-    const call = (channel: string, ...args: unknown[]) => handlers.get(channel)!({}, ...args);
-    const vault = { teamId: "team-1", profiles: team.awsProfiles };
-    const password = { profileName: "prod", region: "us-east-1", instanceId: "i-win", privateKeyPem: "pem" };
-    const inspection = { profileName: "prod", region: "us-east-1", instanceId: "i-1", availabilityZone: "us-east-1a" };
-
-    await call(ipcChannels.aws.listRegions, "prod", "team-1");
-    await call(ipcChannels.aws.listEc2Instances, "prod", "us-east-1", "team-1");
-    await call(ipcChannels.aws.listEcsClusters, "prod", "us-east-1", "team-1");
-    await call(ipcChannels.aws.getWindowsPassword, { ...password, vaultId: "team-1" });
-    await call(ipcChannels.aws.inspectHostSshMetadata, { ...inspection, vaultId: "team-1" });
-
-    expect(awsService.listRegions.mock.lastCall).toEqual(["prod", vault]);
-    expect(awsService.listEc2Instances.mock.lastCall).toEqual(["prod", "us-east-1", vault]);
-    expect(awsService.listEcsClusters.mock.lastCall).toEqual(["prod", "us-east-1", vault]);
-    // 볼트는 입력에서 떼어 따로 넘긴다 — 서비스의 입력은 지금 모양 그대로다.
-    expect(awsService.getWindowsPassword.mock.lastCall).toEqual([password, vault]);
-    expect(awsService.inspectHostSshMetadata.mock.lastCall).toEqual([inspection, vault]);
-
-    // 개인(볼트 없음·"personal")은 볼트 없이 부른다.
-    await call(ipcChannels.aws.listRegions, "default");
-    await call(ipcChannels.aws.listEc2Instances, "default", "us-east-1");
-    await call(ipcChannels.aws.listEcsClusters, "default", "us-east-1", "personal");
-    await call(ipcChannels.aws.getWindowsPassword, password);
-    await call(ipcChannels.aws.inspectHostSshMetadata, inspection);
-
-    expect(awsService.listRegions.mock.lastCall).toEqual(["default"]);
-    expect(awsService.listEc2Instances.mock.lastCall).toEqual(["default", "us-east-1"]);
-    expect(awsService.listEcsClusters.mock.lastCall).toEqual(["default", "us-east-1"]);
-    expect(awsService.getWindowsPassword.mock.lastCall).toEqual([password]);
-    expect(awsService.inspectHostSshMetadata.mock.lastCall).toEqual([inspection]);
-
-    // 이 기기에 없는 팀이면 찾지 않는다(막 빠진 팀을 창이 들고 있을 수 있다).
-    await expect(call(ipcChannels.aws.listEc2Instances, "prod", "us-east-1", "team-gone")).rejects.toThrow();
-    expect(awsService.listEc2Instances).toHaveBeenCalledTimes(2);
-  });
-
-  it("updates an aws profile region and queues sync", async () => {
-    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
-    electronSpies.ipcMainHandle.mockImplementation((channel, handler) => {
-      handlers.set(channel, handler);
-    });
-
-    const updateProfileRegion = vi.fn().mockResolvedValue(undefined);
-    const queueSync = vi.fn();
-
-    registerAwsIpcHandlers(withVaults({
-      awsService: {
-        requireManagedProfileName: vi.fn(),
-        updateProfileRegion,
-      },
-      queueSync,
-      pullFirst: async () => undefined,
-    }) as any);
-
-    const handler = handlers.get(ipcChannels.aws.updateProfileRegion);
-    expect(handler).toBeTypeOf("function");
-    if (!handler) {
-      throw new Error("expected aws.updateProfileRegion handler to be registered");
-    }
-
-    await handler({}, { profileName: "corp-sso", region: "ap-southeast-2" });
-
-    expect(updateProfileRegion).toHaveBeenCalledWith({
-      profileName: "corp-sso",
-      region: "ap-southeast-2",
-    });
-    expect(queueSync).toHaveBeenCalledTimes(1);
+    // 이 기기에 없는 팀이면 부르지 않는다(막 빠진 팀을 창이 들고 있을 수 있다).
+    method.mockClear();
+    await expect(call(ipcChannels.aws[name], ...argsFor("team-gone"))).rejects.toThrow("이 기기에 없는 팀입니다.");
+    expect(method).not.toHaveBeenCalled();
   });
 
   it("retries ECS exec shell setup once with a fresh action context when the cached task selection is stale", async () => {
@@ -357,22 +146,14 @@ describe("registerAwsIpcHandlers", () => {
       (_ownerWebContentsId: number, action: () => Promise<unknown>) => action(),
     );
 
-    registerAwsIpcHandlers(withVaults({
+    registerAwsIpcHandlers({
       awsService: {
         requireManagedProfileName: vi.fn().mockReturnValue("default"),
         startEcsExecSession,
         describeEcsServiceActionContext,
         invalidateEcsServiceActionContext,
       },
-      hosts: {
-        getById: vi.fn().mockReturnValue({
-          id: "host-1",
-          label: "prod",
-          awsProfileName: "default",
-          awsRegion: "ap-northeast-2",
-          awsEcsClusterArn: "arn:aws:ecs:ap-northeast-2:123456789012:cluster/prod",
-        }),
-      },
+      vaults: vaultsWith({ hosts: [ecsHost("host-1")] }),
       assertAwsEcsHost: vi.fn(),
       coreManager: {
         connectAwsSession,
@@ -382,7 +163,7 @@ describe("registerAwsIpcHandlers", () => {
         noteSessionConfigured,
       },
       normalizeEcsExecPermissionError: vi.fn((error) => error as Error),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.aws.openEcsExecShell);
     expect(handler).toBeTypeOf("function");
@@ -449,7 +230,7 @@ describe("registerAwsIpcHandlers", () => {
     const connectAwsSession = vi.fn().mockResolvedValue({ sessionId: "session-1" });
     const noteSessionConfigured = vi.fn();
 
-    registerAwsIpcHandlers(withVaults({
+    registerAwsIpcHandlers({
       awsService: {
         requireManagedProfileName: vi.fn().mockReturnValue("default"),
         ensureAwsCliAvailable,
@@ -458,15 +239,7 @@ describe("registerAwsIpcHandlers", () => {
         describeEcsServiceActionContext,
         invalidateEcsServiceActionContext: vi.fn(),
       },
-      hosts: {
-        getById: vi.fn().mockReturnValue({
-          id: "host-1",
-          label: "prod",
-          awsProfileName: "default",
-          awsRegion: "ap-northeast-2",
-          awsEcsClusterArn: "arn:aws:ecs:ap-northeast-2:123456789012:cluster/prod",
-        }),
-      },
+      vaults: vaultsWith({ hosts: [ecsHost("host-1")] }),
       assertAwsEcsHost: vi.fn(),
       coreManager: {
         connectAwsSession,
@@ -475,7 +248,7 @@ describe("registerAwsIpcHandlers", () => {
         noteSessionConfigured,
       },
       normalizeEcsExecPermissionError: vi.fn((error) => error as Error),
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.aws.openEcsExecShell);
     if (!handler) {
@@ -534,27 +307,19 @@ describe("registerAwsIpcHandlers", () => {
       .mockRejectedValueOnce(new Error("stale target"))
       .mockResolvedValueOnce({ ruleId: "runtime-1" });
 
-    registerAwsIpcHandlers(withVaults({
+    registerAwsIpcHandlers({
       awsService: {
         requireManagedProfileName: vi.fn().mockReturnValue("default"),
         ensureAwsCliAvailable: vi.fn().mockResolvedValue(undefined),
         resolveEcsTaskTunnelTargetForTask,
         invalidateEcsServiceActionContext,
       },
-      hosts: {
-        getById: vi.fn().mockReturnValue({
-          id: "host-1",
-          label: "prod",
-          awsProfileName: "default",
-          awsRegion: "ap-northeast-2",
-          awsEcsClusterArn: "arn:aws:ecs:ap-northeast-2:123456789012:cluster/prod",
-        }),
-      },
+      vaults: vaultsWith({ hosts: [ecsHost("host-1")] }),
       assertAwsEcsHost: vi.fn(),
       coreManager: {
         startSsmPortForward,
       },
-    }) as any);
+    } as any);
 
     const handler = handlers.get(ipcChannels.aws.startEcsServiceTunnel);
     expect(handler).toBeTypeOf("function");

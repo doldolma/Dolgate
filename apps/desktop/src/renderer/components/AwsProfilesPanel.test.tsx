@@ -85,7 +85,6 @@ function installMockApi(input?: {
   externalProfiles?: Array<{ name: string }>
   detailsByProfileName?: Record<string, AwsProfileDetails>
   externalDetailsByProfileName?: Record<string, AwsProfileDetails>
-  awsProfilesServerSupport?: 'unknown' | 'supported' | 'unsupported'
   listProfilesImpl?: () => Promise<Array<{ name: string }>>
   getProfileDetailsImpl?: (profileName: string) => Promise<AwsProfileDetails>
 }) {
@@ -104,15 +103,6 @@ function installMockApi(input?: {
   }
 
   const api = {
-    sync: {
-      status: vi.fn().mockResolvedValue({
-        status: 'ready',
-        lastSuccessfulSyncAt: '2026-04-07T00:00:00.000Z',
-        pendingPush: false,
-        errorMessage: null,
-        awsProfilesServerSupport: input?.awsProfilesServerSupport ?? 'supported',
-      }),
-    },
     aws: {
       listProfiles: vi
         .fn()
@@ -290,20 +280,6 @@ describe('AwsProfilesPanel', () => {
 
     expect(
       screen.getByText(/앱 전용 AWS CLI 프로필을 확인하고 생성, 수정, 이름 변경, 삭제할 수 있습니다/),
-    ).toBeInTheDocument()
-  })
-
-  it('shows a server update warning when aws profile sync is unsupported', async () => {
-    installMockApi({
-      awsProfilesServerSupport: 'unsupported',
-    })
-
-    render(<AwsProfilesPanel hosts={[]} />)
-
-    expect(
-      await screen.findByText(
-        '현재 서버는 AWS 프로필 동기화를 아직 지원하지 않습니다. 서버를 업데이트하기 전까지 이 기기에서만 저장됩니다.',
-      ),
     ).toBeInTheDocument()
   })
 

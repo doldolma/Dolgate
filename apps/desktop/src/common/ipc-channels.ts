@@ -22,11 +22,7 @@ export const ipcChannels = {
     event: 'auth:event'
   },
   sync: {
-    bootstrap: 'sync:bootstrap',
-    pushDirty: 'sync:push-dirty',
-    pullFirst: 'sync:pull-first',
-    status: 'sync:status',
-    exportDecryptedSnapshot: 'sync:export-decrypted-snapshot'
+    bootstrap: 'sync:bootstrap'
   },
   bootstrap: {
     getInitialSnapshot: 'bootstrap:get-initial-snapshot',

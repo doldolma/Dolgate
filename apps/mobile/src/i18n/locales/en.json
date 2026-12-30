@@ -228,7 +228,6 @@
     "awsSftpAzRequired": "Availability zone information is required for AWS SFTP.",
     "awsSftpHostKeyFailed": "Could not verify the AWS SFTP host key.",
     "hostKindUnsupported": "This host kind is not supported on mobile yet.",
-    "hostKindNeedsDataFloor": "This server cannot record the account data floor, so RDP and VNC hosts cannot be created. Update the server to enable them.",
     "authKindUnsupported": "This authentication method is not supported on mobile.",
     "connectCancelled": "The connection was cancelled.",
     "sshConnectFailed": "The SSH connection failed.",
@@ -521,8 +520,7 @@
       },
       "sessionHint": "An admin session uses no license and connects even when sessions are full."
     },
-    "kindSection": "Kind",
-    "kindUnsupported": "This server cannot host RDP or VNC entries. Update the server to enable them."
+    "kindSection": "Kind"
   },
   "home": {
     "favorites": "Favorites",
@@ -732,7 +730,6 @@
     "requestMissing": "The sign-in request was not found. Sign in again.",
     "stateMissing": "The sign-in verification state is missing. Sign in again.",
     "stateMismatch": "The sign-in verification state does not match.",
-    "syncFailedAfterLogin": "Signed in, but the sync failed.",
     "syncFailed": "The sync failed."
   },
   "hostActions": {

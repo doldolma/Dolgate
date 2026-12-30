@@ -1,22 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { HostDraft, ManagedSecretPayload, VaultChangeSet, VaultRestoreOutcome } from "@shared";
+import { VaultReadOnlyError, type HostDraft, type VaultChangeSet, type VaultRestoreOutcome } from "@shared";
+import { asOneSave, setChangeAuthor } from "./vault-history";
+import { VaultHistoryService } from "./vault-history-service";
+import { addTeam, createTestVaults, seed } from "./vaults.test-support";
 
-// 볼트 이력 — 저장한 것이 이력에 남고, 보고, 복원되는지 실제 저장소로 본다. 개인 볼트와 팀 볼트가 똑같아야 하므로 같은
-// 시험을 두 볼트에 돌린다.
-
-let tempDir = "";
-
-vi.mock("electron", () => ({
-  app: { getPath: vi.fn((name: string) => (name === "userData" ? tempDir : os.tmpdir())), isPackaged: false },
-  safeStorage: {
-    isEncryptionAvailable: vi.fn(() => true),
-    encryptString: vi.fn((value: string) => Buffer.from(`locked:${value}`, "utf8")),
-    decryptString: vi.fn((value: Buffer) => value.toString("utf8").replace(/^locked:/, "")),
-  },
-}));
+// 볼트 이력 — 저장한 것이 이력에 남고, 보고, 복원되는지 본다. 개인 볼트와 팀 볼트가 똑같아야 하므로 같은 시험을 두 볼트에 돌린다.
 
 const TEAM = "team-1";
 const ME = { userId: "me", email: "me@acme.dev" };
@@ -35,68 +23,29 @@ const draft = (label: string, extra: Partial<HostDraft> = {}): HostDraft =>
     ...extra,
   }) as HostDraft;
 
-const secret = (secretRef: string, label: string, password: string): ManagedSecretPayload =>
-  ({ secretRef, label, password, updatedAt: new Date().toISOString() }) as ManagedSecretPayload;
+const secret = (secretRef: string, label: string, password: string) => ({ secretRef, label, password });
 
-async function open(vaultId: string) {
-  vi.resetModules();
-  process.env.DOLSSH_USER_DATA_DIR = tempDir;
-  const stateStorage = await import("./state-storage");
-  stateStorage.resetDesktopStateStorageForTests();
-  const storage = stateStorage.getDesktopStateStorage();
-  storage.updateState((state) => {
-    state.settings.developerMode = true;
-    state.teams[TEAM] = stateStorage.createTeamState({
-      name: "Acme",
-      role: "member",
-      wrappedTeamDek: "w",
-      dataFloor: 1,
-      updatedAt: new Date().toISOString(),
-    });
-  });
-  const db = await import("./database");
-  const { SecretStore } = await import("./secret-store");
-  const { createVaultCatalog, pickVaultRepositories } = await import("./vault-catalog");
-  const { createStoredTeamVaults } = await import("./team-vault-scope");
-  const { VaultHistoryService } = await import("./vault-history-service");
-  const history = await import("./vault-history");
-  history.setChangeAuthor(() => ME);
-  const vaults = createVaultCatalog(
-    pickVaultRepositories(
-      {
-        hosts: new db.HostRepository(),
-        groups: new db.GroupRepository(),
-        tailnets: new db.TailnetRepository(),
-        portForwards: new db.PortForwardRepository(),
-        dnsOverrides: new db.DnsOverrideRepository(),
-        snippets: new db.SnippetRepository(),
-        savedWorkspaces: new db.SavedWorkspaceRepository(),
-        knownHosts: new db.KnownHostRepository(),
-        secretMetadata: new db.SecretMetadataRepository(),
-        awsProfiles: new db.AwsProfileRepository(),
-        syncOutbox: new db.SyncOutboxRepository(),
-      },
-      new SecretStore(),
-    ),
-    createStoredTeamVaults(),
-  );
+function open(vaultId: string) {
+  setChangeAuthor(() => ME);
+  const vaults = createTestVaults();
+  addTeam(vaults, TEAM, { name: "Acme" });
   const onRestored = vi.fn();
   const service = new VaultHistoryService({ vaults, onRestored });
   const vault = vaults.getScope(vaultId)!;
+  /** 볼트가 간직한 이력 전부. */
+  const stored = () => JSON.stringify(vault.vault.list("changes"));
   /** 저장 하나 — 화면의 저장 창구가 하는 것과 같다. */
-  const save = <T>(run: () => T, by?: { agent: string }): T => history.asOneSave(run, by);
-  return { storage, vaults, vault, service, onRestored, save, list: () => service.list(vaultId).sets };
+  const save = <T>(run: () => T, by?: { agent: string }): T => asOneSave(run, by);
+  return { vaults, vault, service, onRestored, stored, save, list: () => service.list(vaultId).sets };
 }
 
 beforeEach(() => {
-  tempDir = mkdtempSync(path.join(os.tmpdir(), "dolgate-history-"));
   vi.useFakeTimers({ now: new Date("2026-12-24T01:00:00.000Z"), toFake: ["Date"] });
 });
 
 afterEach(() => {
   vi.useRealTimers();
-  delete process.env.DOLSSH_USER_DATA_DIR;
-  rmSync(tempDir, { recursive: true, force: true });
+  setChangeAuthor(() => undefined);
 });
 
 const later = (minutes: number) => vi.setSystemTime(Date.now() + minutes * 60_000);
@@ -111,8 +60,8 @@ describe.each([
   ["개인 볼트", "personal"],
   ["팀 볼트", TEAM],
 ])("%s의 이력", (_name, vaultId) => {
-  it("고칠 때마다 누가 무엇을 무엇으로 바꿨는지 남고, 만든 것은 남기지 않는다", async () => {
-    const { vault, save, list } = await open(vaultId);
+  it("고칠 때마다 누가 무엇을 무엇으로 바꿨는지 남고, 만든 것은 남기지 않는다", () => {
+    const { vault, save, list } = open(vaultId);
     save(() => vault.hosts.create("web", draft("web")));
     expect(list()).toEqual([]);
     later(1);
@@ -147,8 +96,8 @@ describe.each([
     expect(notes).toMatchObject({ by: { agent: "Claude Code" }, items: [{ fields: [{ name: "notes" }] }] });
   });
 
-  it("바뀐 것이 없는 저장, 별표, 앱이 알아낸 OS 는 보이지 않는다", async () => {
-    const { vault, save, list } = await open(vaultId);
+  it("바뀐 것이 없는 저장, 별표, 앱이 알아낸 OS 는 보이지 않는다", () => {
+    const { vault, save, list } = open(vaultId);
     save(() => vault.hosts.create("web", draft("web")));
     later(1);
     save(() => vault.hosts.update("web", draft("web")));
@@ -157,8 +106,8 @@ describe.each([
     expect(list()).toEqual([]);
   });
 
-  it("고친 것을 복원하면 그때 바뀐 필드만 돌아오고, 그것도 이력에 남는다", async () => {
-    const { vault, service, save, list, onRestored } = await open(vaultId);
+  it("고친 것을 복원하면 그때 바뀐 필드만 돌아오고, 그것도 이력에 남는다", () => {
+    const { vault, service, save, list, onRestored } = open(vaultId);
     save(() => vault.hosts.create("web", draft("web")));
     later(1);
     save(() => vault.hosts.update("web", draft("web", { port: 2222 })));
@@ -167,7 +116,7 @@ describe.each([
     later(1);
 
     const portChange = list()[1];
-    const outcome = restored(await service.restore(vaultId, { set: portChange.set }));
+    const outcome = restored(service.restore(vaultId, { set: portChange.set }));
     expect(outcome.restored).toEqual([{ kind: "hosts", recordId: "web", label: "web" }]);
     expect(vault.hosts.getById("web")).toMatchObject({ port: 22, username: "deploy" });
     expect(onRestored).toHaveBeenCalledTimes(1);
@@ -179,12 +128,12 @@ describe.each([
     expect(sets[0].items[0].fields).toEqual([{ name: "port", was: 2222, now: 22 }]);
     expect(sets[2]).toMatchObject({ set: portChange.set, restored: true });
     // 이미 지금과 같으면 쓸 것이 없다.
-    expect(restored(await service.restore(vaultId, { set: portChange.set })).restored).toEqual([]);
+    expect(restored(service.restore(vaultId, { set: portChange.set })).restored).toEqual([]);
     expect(list()).toHaveLength(3);
   });
 
-  it("그 뒤에 다시 바뀐 것을 덮게 되면 먼저 묻는다", async () => {
-    const { vault, service, save, list } = await open(vaultId);
+  it("그 뒤에 다시 바뀐 것을 덮게 되면 먼저 묻는다", () => {
+    const { vault, service, save, list } = open(vaultId);
     save(() => vault.hosts.create("web", draft("web")));
     later(1);
     save(() => vault.hosts.update("web", draft("web", { port: 2222 })));
@@ -193,33 +142,27 @@ describe.each([
 
     const first = list()[1];
     expect(first.changedLater).toBe(true);
-    expect(await service.restore(vaultId, { set: first.set })).toEqual({
+    expect(service.restore(vaultId, { set: first.set })).toEqual({
       status: "needs-confirm",
       overwrites: [{ kind: "hosts", recordId: "web", label: "web", by: expect.objectContaining({ agent: "Codex" }), at: "2026-12-24T01:02:00.000Z" }],
     });
     expect(vault.hosts.getById("web")).toMatchObject({ port: 3333 });
-    restored(await service.restore(vaultId, { set: first.set }, { overwrite: true }));
+    restored(service.restore(vaultId, { set: first.set }, { overwrite: true }));
     expect(vault.hosts.getById("web")).toMatchObject({ port: 22 });
   });
 
-  it("지운 호스트를 복원하면 비밀번호와 점프 호스트까지 함께 돌아온다", async () => {
-    const { vault, service, save, list } = await open(vaultId);
-    await vault.secrets.save("secret:web", JSON.stringify(secret("secret:web", "web", "pw-1")));
-    vault.secretMetadata.upsert({ secretRef: "secret:web", label: "web", hasPassword: true, hasPassphrase: false });
+  it("지운 호스트를 복원하면 비밀번호와 점프 호스트까지 함께 돌아온다", () => {
+    const { vault, service, save, list } = open(vaultId);
+    vault.credentials.save(secret("secret:web", "web", "pw-1"));
     save(() => vault.hosts.create("bastion", draft("bastion")));
     save(() => vault.hosts.create("web", draft("web", { jumpHostIds: ["bastion"] } as never), "secret:web"));
     later(1);
     // 화면의 호스트 삭제와 같다 — 호스트들을 지우고, 이어서 아무도 쓰지 않는 비밀번호를 지운다.
     save(() => {
       vault.hosts.removeMany(["bastion", "web"]);
-      vault.syncOutbox.upsertDeletions("hosts", ["bastion", "web"]);
     });
     later(1);
-    await save(async () => {
-      vault.syncOutbox.upsertDeletions("secrets", ["secret:web"]);
-      await vault.secrets.remove("secret:web");
-      vault.secretMetadata.removeMany(["secret:web"]);
-    });
+    save(() => vault.credentials.remove("secret:web"));
 
     expect(list().map(summary)).toEqual([
       [["secrets", "web", "deleted"]],
@@ -229,17 +172,18 @@ describe.each([
       ],
     ]);
     later(1);
-    const outcome = restored(await service.restore(vaultId, { set: list()[1].set, record: { kind: "hosts", id: "web" } }));
+    const outcome = restored(service.restore(vaultId, { set: list()[1].set, record: { kind: "hosts", id: "web" } }));
     expect(outcome.restored.map((record) => record.recordId)).toEqual(["web"]);
     expect(outcome.dependencies.map((record) => [record.kind, record.recordId]).sort()).toEqual([
       ["hosts", "bastion"],
       ["secrets", "secret:web"],
     ]);
     expect(vault.hosts.getById("web")).toMatchObject({ label: "web", secretRef: "secret:web", jumpHostIds: ["bastion"] });
-    expect(JSON.parse((await vault.secrets.load("secret:web"))!)).toMatchObject({ password: "pw-1" });
-    expect(vault.secretMetadata.getBySecretRef("secret:web")).toMatchObject({ label: "web", hasPassword: true });
-    // 아직 올리지 못한 지움은 치운다 — 남으면 다음 올리기가 되살린 것을 지운다.
-    expect(vault.syncOutbox.list()).toEqual([]);
+    expect(vault.credentials.getById("secret:web")).toMatchObject({ password: "pw-1" });
+    // 아직 올리지 못한 지움 대신 되살린 것을 올린다.
+    const waiting = vault.vault.pending().filter(({ kind }) => kind !== "changes");
+    expect(waiting).toHaveLength(3);
+    expect(waiting.every(({ edit }) => edit.after !== null)).toBe(true);
     // 되살린 것도 누가 언제 했는지 한 묶음으로 남는다. 되돌릴 것은 없다.
     const [revival, ...deletions] = list();
     expect(revival).toMatchObject({ isRestore: true, restorable: false, restored: false, changedLater: false, by: ME });
@@ -254,19 +198,18 @@ describe.each([
     later(1);
     save(() => {
       vault.hosts.removeMany(["web"]);
-      vault.syncOutbox.upsertDeletions("hosts", ["web"]);
     });
     expect(list()[1]).toMatchObject({ set: revival.set, restorable: false, restored: false, changedLater: false });
-    expect(restored(await service.restore(vaultId, { set: revival.set })).restored).toEqual([]);
+    expect(restored(service.restore(vaultId, { set: revival.set })).restored).toEqual([]);
     expect(vault.hosts.getById("web")).toBeNull();
   });
 
-  it("비밀번호는 호스트의 이력에 바뀌었다고만 보이고, 복원하면 이전 비밀번호로 돌아간다", async () => {
-    const { vault, service, save } = await open(vaultId);
-    await vault.secrets.save("secret:web", JSON.stringify(secret("secret:web", "web", "pw-old")));
+  it("비밀번호는 호스트의 이력에 바뀌었다고만 보이고, 복원하면 이전 비밀번호로 돌아간다", () => {
+    const { vault, service, save } = open(vaultId);
+    vault.credentials.save(secret("secret:web", "web", "pw-old"));
     save(() => vault.hosts.create("web", draft("web"), "secret:web"));
     later(1);
-    await save(() => vault.secrets.save("secret:web", JSON.stringify(secret("secret:web", "web", "pw-new"))));
+    save(() => vault.credentials.save(secret("secret:web", "web", "pw-new")));
 
     const [change] = service.listRecord(vaultId, "hosts", "web");
     expect(change.items).toEqual([
@@ -274,41 +217,14 @@ describe.each([
     ]);
     // 화면으로 가는 것에도, 디스크에 둔 것에도 이전 비밀번호가 그대로 보이지 않는다.
     expect(JSON.stringify([service.list(vaultId), service.listRecord(vaultId, "hosts", "web")])).not.toContain("pw-");
-    expect(readFileSync(path.join(tempDir, "storage", "state.json"), "utf8")).not.toContain("pw-");
 
     later(1);
-    restored(await service.restore(vaultId, { set: change.set, record: { kind: "hosts", id: "web" } }));
-    expect(JSON.parse((await vault.secrets.load("secret:web"))!)).toMatchObject({ password: "pw-old" });
+    restored(service.restore(vaultId, { set: change.set, record: { kind: "hosts", id: "web" } }));
+    expect(vault.credentials.getById("secret:web")).toMatchObject({ password: "pw-old" });
   });
 
-  it("이력을 남기지 않는 앱(폰, 1.9.15)이 바꾼 비밀번호도 보이고 복원된다", async () => {
-    const { storage, vault, service, save } = await open(vaultId);
-    const { encodeSecretForStorage } = await import("./secret-store");
-    const { reconcileReceived } = await import("./vault-history-sync");
-    const { vaultRootOf } = await import("./vault-root");
-    const before = secret("secret:web", "web", "pw-old");
-    await vault.secrets.save("secret:web", JSON.stringify(before));
-    vault.secretMetadata.upsert({ secretRef: "secret:web", label: "web", hasPassword: true, hasPassphrase: false });
-    save(() => vault.hosts.create("web", draft("web"), "secret:web"));
-    later(1);
-    const after = secret("secret:web", "web", "pw-phone");
-    storage.updateState((state) => {
-      const root = vaultRootOf(vaultId);
-      root.secure(state).managedSecretsByRef["secret:web"] = encodeSecretForStorage(JSON.stringify(after));
-      reconcileReceived(root.data(state), "mac", {
-        records: [{ kind: "secrets", id: "secret:web", time: after.updatedAt, before, after }],
-        logs: [],
-      });
-    });
-    const [change] = service.listRecord(vaultId, "hosts", "web");
-    expect(change.items).toMatchObject([{ kind: "secrets", label: "web", fields: [{ name: "secret" }] }]);
-    expect(JSON.stringify(change)).not.toMatch(/pw-/);
-    restored(await service.restore(vaultId, change));
-    expect(JSON.parse((await vault.secrets.load("secret:web"))!)).toMatchObject({ password: "pw-old" });
-  });
-
-  it("환경 변수는 값 없이, 가리키는 것은 이름으로 보인다", async () => {
-    const { vault, service, save } = await open(vaultId);
+  it("환경 변수는 값 없이, 가리키는 것은 이름으로 보인다", () => {
+    const { vault, service, save } = open(vaultId);
     save(() => vault.hosts.create("bastion", draft("bastion")));
     save(() => vault.hosts.create("web", draft("web")));
     later(1);
@@ -329,55 +245,42 @@ describe.each([
     expect(JSON.stringify(change)).not.toContain("s3cret");
   });
 
-  it("폰이 만든 자격 증명(id 모양이 다르다)을 고쳐도 남고, 자격 증명이 아닌 값은 남기지 않는다", async () => {
-    const { vault, save, list } = await open(vaultId);
-    const ref = "secret-1798117031853-a1b2c3d4";
-    await vault.secrets.save(ref, JSON.stringify(secret(ref, "web", "p1")));
-    later(1);
-    await save(() => vault.secrets.save(ref, JSON.stringify(secret(ref, "web", "p2"))));
-    const { SecretStore } = await import("./secret-store");
-    await new SecretStore().save("ai:key", JSON.stringify({ key: "a" }));
-    await new SecretStore().save("ai:key", JSON.stringify({ key: "b" }));
-    expect(list().map(summary)).toEqual([[["secrets", "web", ["secret"]]]]);
-  });
-
-  it("다른 버전이 모르는 모양으로 남긴 자격 증명의 이력도 값은 보이지 않고, 나머지 이력은 그대로 열린다", async () => {
-    const { storage, vault, save, list } = await open(vaultId);
-    const { vaultRootOf } = await import("./vault-root");
+  it("다른 버전이 모르는 모양으로 남긴 자격 증명의 이력도 값은 보이지 않고, 나머지 이력은 그대로 열린다", () => {
+    const { vault, save, list } = open(vaultId);
     save(() => vault.hosts.create("web", draft("web")));
     later(1);
     save(() => vault.hosts.update("web", draft("web2")));
-    storage.updateState((state) => {
-      vaultRootOf(vaultId).data(state).changes.push({
-        id: "other",
-        kind: "secrets",
-        recordId: "secret:web",
-        deviceId: "other",
-        changes: [{ set: "other", time: new Date().toISOString(), fields: { password: ["pw-1", "pw-2"] } }],
-        updatedAt: new Date().toISOString(),
-      });
+    seed(vault, {
+      changes: [
+        {
+          id: "other",
+          kind: "secrets",
+          recordId: "secret:web",
+          deviceId: "other",
+          changes: [{ set: "other", time: new Date().toISOString(), fields: { password: ["pw-1", "pw-2"] } }],
+        },
+      ],
     });
     expect(JSON.stringify(list())).not.toMatch(/pw-/);
     expect(list().flatMap((set) => set.items.map((item) => item.kind)).sort()).toEqual(["hosts", "secrets"]);
   });
 
-  it("비밀번호를 새로 넣어 같은 이름의 자격 증명으로 바뀌면 이름을 되풀이하지 않고, 복원하면 이전 것을 다시 쓴다", async () => {
-    const { vault, service, save } = await open(vaultId);
+  it("비밀번호를 새로 넣어 같은 이름의 자격 증명으로 바뀌면 이름을 되풀이하지 않고, 복원하면 이전 것을 다시 쓴다", () => {
+    const { vault, service, save } = open(vaultId);
     for (const ref of ["secret:old", "secret:new"]) {
-      await vault.secrets.save(ref, JSON.stringify(secret(ref, "web", ref)));
-      vault.secretMetadata.upsert({ secretRef: ref, label: "web", hasPassword: true, hasPassphrase: false });
+      vault.credentials.save(secret(ref, "web", ref));
     }
     save(() => vault.hosts.create("web", draft("web"), "secret:old"));
     later(1);
     save(() => vault.hosts.update("web", draft("web"), "secret:new"));
     const [changed] = service.listRecord(vaultId, "hosts", "web");
     expect(changed.items[0].fields).toEqual([{ name: "secretRef" }]);
-    restored(await service.restore(vaultId, changed));
+    restored(service.restore(vaultId, changed));
     expect(vault.hosts.getById("web")).toMatchObject({ secretRef: "secret:old" });
   });
 
-  it("그룹 이름을 바꾼 것은 안의 호스트까지 한 묶음이고, 함께 되돌아간다", async () => {
-    const { vault, service, save, list } = await open(vaultId);
+  it("그룹 이름을 바꾼 것은 안의 호스트까지 한 묶음이고, 함께 되돌아간다", () => {
+    const { vault, service, save, list } = open(vaultId);
     save(() => vault.groups.create("g", "prod"));
     save(() => vault.hosts.create("web", draft("web", { groupName: "prod" })));
     later(1);
@@ -388,13 +291,13 @@ describe.each([
       ["hosts", "web", ["groupName"]],
     ]);
     later(1);
-    restored(await service.restore(vaultId, { set: change.set }));
+    restored(service.restore(vaultId, { set: change.set }));
     expect(vault.groups.list().map((group) => group.path)).toEqual(["prod"]);
     expect(vault.hosts.getById("web")).toMatchObject({ groupName: "prod" });
   });
 
-  it("메모는 레코드 하나의 이력에 고치기 전후의 글이 함께 온다", async () => {
-    const { vault, service, save } = await open(vaultId);
+  it("메모는 레코드 하나의 이력에 고치기 전후의 글이 함께 온다", () => {
+    const { vault, service, save } = open(vaultId);
     save(() => vault.hosts.create("web", draft("web")));
     later(1);
     save(() => vault.hosts.updateNotes("web", () => ({ text: "첫 줄" })));
@@ -409,54 +312,45 @@ describe.each([
     ]);
   });
 
-  it("AWS 프로필은 키를 이력에 남기지 않고, 복원해도 이 기기의 키를 그대로 둔다", async () => {
-    const { storage, vault, service, save, list } = await open(vaultId);
-    const profile = {
-      id: "p",
-      name: "prod",
-      kind: "static",
-      region: "ap-northeast-2",
-      accessKeyId: "AKIA-1",
-      secretAccessKey: "aws-secret",
-      updatedAt: new Date().toISOString(),
-    } as never;
-    save(() => vault.awsProfiles.upsert(profile));
+  it("AWS 프로필은 키를 이력에 남기지 않고, 복원해도 지금 키를 그대로 둔다", () => {
+    const { vault, service, save, list, stored } = open(vaultId);
+    const profile = { id: "p", name: "prod", kind: "static" as const, region: "ap-northeast-2", accessKeyId: "AKIA-1", secretAccessKey: "aws-secret" };
+    save(() => vault.awsProfiles.save(profile));
     later(1);
-    save(() => vault.awsProfiles.upsert({ ...(profile as object), region: "us-east-1", updatedAt: new Date().toISOString() } as never));
+    save(() => vault.awsProfiles.save({ ...profile, region: "us-east-1" }));
     expect(summary(list()[0])).toEqual([["awsProfiles", "prod", ["region"]]]);
-    expect(JSON.stringify(storage.getState().data.changes) + JSON.stringify(storage.getState().teams)).not.toContain("AKIA");
+    expect(stored()).not.toContain("AKIA");
     later(1);
-    restored(await service.restore(vaultId, { set: list()[0].set }));
-    expect(vault.awsProfiles.getPayloadById("p")).toMatchObject({ region: "ap-northeast-2", secretAccessKey: "aws-secret" });
+    restored(service.restore(vaultId, { set: list()[0].set }));
+    expect(vault.awsProfiles.getById("p")).toMatchObject({ region: "ap-northeast-2", secretAccessKey: "aws-secret" });
   });
 
-  it("다른 볼트가 쓰는 id 는 복원하지 않고 건너뛴 까닭을 준다", async () => {
-    const { vaults, vault, service, save, list } = await open(vaultId);
+  it("다른 볼트가 쓰는 id 는 복원하지 않고 건너뛴 까닭을 준다", () => {
+    const { vaults, vault, service, save, list } = open(vaultId);
     save(() => vault.hosts.create("web", draft("web")));
     later(1);
     save(() => {
       vault.hosts.remove("web");
-      vault.syncOutbox.upsertDeletion("hosts", "web");
     });
     const other = vaults.getScope(vaultId === "personal" ? TEAM : "personal")!;
     other.hosts.create("web", draft("moved"));
-    const outcome = restored(await service.restore(vaultId, { set: list()[0].set }));
+    const outcome = restored(service.restore(vaultId, { set: list()[0].set }));
     expect(outcome).toMatchObject({ restored: [], skipped: [{ recordId: "web", reason: "other-vault" }] });
   });
 });
 
 describe("팀의 읽기 전용 멤버", () => {
-  it("이력을 보지만 복원하지 못한다", async () => {
-    const { storage, vault, service, save, list } = await open(TEAM);
+  it("이력을 보지만 복원하지 못한다", () => {
+    const { vaults, vault, service, save, list } = open(TEAM);
     save(() => vault.hosts.create("web", draft("web")));
     later(1);
     save(() => vault.hosts.update("web", draft("web", { port: 2222 })));
-    storage.updateState((state) => {
-      state.teams[TEAM].info.role = "viewer";
-    });
+    // 서버에 올라간 뒤에 보기만 하는 멤버가 됐다.
+    seed(vault, { hosts: [...vault.vault.list("hosts")], changes: [...vault.vault.list("changes")] });
+    addTeam(vaults, TEAM, { role: "viewer" });
     const [change] = list();
     expect(change.items[0].fields).toEqual([{ name: "port", was: 22, now: 2222 }]);
-    await expect(service.restore(TEAM, { set: change.set })).rejects.toThrow();
+    expect(() => service.restore(TEAM, { set: change.set })).toThrow(VaultReadOnlyError);
     expect(vault.hosts.getById("web")).toMatchObject({ port: 2222 });
   });
 });

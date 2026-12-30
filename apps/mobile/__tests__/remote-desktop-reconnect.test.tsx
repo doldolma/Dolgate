@@ -3,13 +3,6 @@ import { ScrollView } from 'react-native';
 import renderer, { act } from 'react-test-renderer';
 import { RemoteDesktopSurface } from '../src/components/RemoteDesktopSurface';
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-
 // SSH 는 오류 배너에 재연결이 있는데 원격 데스크톱에는 없어서, 실패한 탭에서는 다시 붙을
 // 길이 없었다(탭을 닫고 홈에서 들어와야 했다). error 상태는 탭이 유지되므로 — 탭 목록은
 // status !== 'closed' 를 살아 있는 것으로 본다 — 그 자리에 버튼이 있어야 한다.

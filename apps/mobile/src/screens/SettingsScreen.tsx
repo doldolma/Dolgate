@@ -38,6 +38,7 @@ import type {
 import { useScreenPadding } from "../lib/screen-layout";
 import { describeTeamsLeftOnVaultReset } from "../lib/vault-reset-teams";
 import { useMobileAppStore } from "../store/useMobileAppStore";
+import { useVaults, vaults } from "../store/vaults";
 import { useMobilePalette } from "../theme";
 import {
   getAccountPasswordValidationMessage,
@@ -86,8 +87,8 @@ function SettingsContent({
   const vault = useMobileAppStore((state) => state.vault);
   const settings = useMobileAppStore((state) => state.settings);
   const syncStatus = useMobileAppStore((state) => state.syncStatus);
-  const knownHosts = useMobileAppStore((state) => state.knownHosts);
-  const secretMetadata = useMobileAppStore((state) => state.secretMetadata);
+  const knownHostCount = useVaults(() => vaults.personal.knownHosts.list().length);
+  const credentialCount = useVaults(() => vaults.personal.credentials.list().length);
   const logout = useMobileAppStore((state) => state.logout);
   const deleteAccount = useMobileAppStore((state) => state.deleteAccount);
   const listTeamsLeftOnVaultReset = useMobileAppStore(
@@ -651,12 +652,12 @@ function SettingsContent({
           <SettingsRow
             icon="finger-print-outline"
             label={translate("settings.knownHosts")}
-            value={String(knownHosts.length)}
+            value={String(knownHostCount)}
           />
           <SettingsRow
             icon="shield-outline"
             label={translate("settings.credentials")}
-            value={String(secretMetadata.length)}
+            value={String(credentialCount)}
           />
         </SettingsGroup>
       ) : null}

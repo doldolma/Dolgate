@@ -1,20 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { isSshHostDraft, normalizeHostEnvVars } from "@shared";
+import { hasCredentialSecret, isSshHostDraft, newId, PERSONAL_VAULT_ID } from "@shared";
 import type {
   HostDraft,
-  HostEnvVar,
   HostSecretInput,
-  ManagedSecretPayload,
   SshCertificateInfo,
+  TeamHostCredentials,
+  VaultScope,
+  VaultSet,
 } from "@shared";
-import type {
-  ActivityLogRepository,
-  HostRepository,
-  SecretMetadataRepository,
-} from "../../database";
-import type { SecretStore } from "../../secret-store";
-import { PERSONAL_VAULT_ID, type VaultCatalog, type VaultScope } from "../../vault-catalog";
-import { hasCredentialSecret, type TeamHostCredentials } from "../../team-member-prefs";
+import type { ActivityLogRepository } from "../../activity-log-repository";
 import type { ResolvedSshAuth, SshHostRecord } from "../context";
 import { t } from '../../i18n';
 import { logMessage } from "../../activity-log-message";
@@ -69,7 +62,7 @@ export interface SecretCoordinator {
   persistSecret: (
     label: string,
     secrets?: HostSecretInput,
-    target?: Pick<VaultScope, "secrets" | "secretMetadata">,
+    target?: Pick<VaultScope, "credentials">,
   ) => Promise<string | null>;
   persistImportedSecret: (
     label: string,
@@ -143,37 +136,16 @@ function toHostSecretInput(credentials: TeamHostCredentials): HostSecretInput {
 }
 
 export function createSecretCoordinator(deps: {
-  secretStore: SecretStore;
-  secretMetadata: SecretMetadataRepository;
-  hosts: HostRepository;
   /**
    * 비밀값은 모든 볼트에서 찾고(secretRef 는 볼트를 넘어 겹치지 않는다), 팀 호스트를 가린다. 팀 호스트는 내
    * 자격 증명(멤버 개인 칸)이 먼저다.
    */
-  vaults: Pick<
-    VaultCatalog,
-    | "loadSecret"
-    | "scopeOfHost"
-    | "getHost"
-    | "getMyHostCredentials"
-    | "setMyHostCredentials"
-    | "setHostLoginUsername"
-  >;
+  vaults: VaultSet;
   activityLogs: ActivityLogRepository;
-  queueSync: () => void;
-  pullFirst: () => Promise<void>;
   inspectCertificate: (certificateText: string) => Promise<SshCertificateInfo>;
 }): SecretCoordinator {
-  const {
-    secretStore,
-    secretMetadata,
-    hosts,
-    vaults,
-    activityLogs,
-    queueSync,
-    pullFirst,
-    inspectCertificate,
-  } = deps;
+  const { vaults, activityLogs, inspectCertificate } = deps;
+  const myCredentials = (hostId: string) => vaults.scopeOfHost(hostId).mine?.credentials(hostId) ?? null;
 
   const hasSecretValue = (secrets: HostSecretInput): boolean =>
     Boolean(
@@ -237,130 +209,18 @@ export function createSecretCoordinator(deps: {
   const persistSecret = async (
     label: string,
     secrets?: HostSecretInput,
-    target?: Pick<VaultScope, "secrets" | "secretMetadata">,
+    target: Pick<VaultScope, "credentials"> = vaults.personal,
   ): Promise<string | null> => {
     if (!secrets || !hasSecretValue(secrets)) {
       return null;
     }
-
-    const secretRef = `secret:${randomUUID()}`;
-    const updatedAt = new Date().toISOString();
-    await (target?.secrets ?? secretStore).save(
-      secretRef,
-      JSON.stringify({
-        secretRef,
-        label,
-        kind: secrets.kind,
-        username: secrets.username,
-        domain: secrets.domain,
-        password: secrets.password,
-        passphrase: secrets.passphrase,
-        privateKeyPem: secrets.privateKeyPem,
-        certificateText: secrets.certificateText,
-        publicKey: secrets.publicKey,
-        publicKeyFingerprintSha256: secrets.publicKeyFingerprintSha256,
-        keyAlgorithm: secrets.keyAlgorithm,
-        privateKeyEncrypted: secrets.privateKeyEncrypted,
-        keyCurve: secrets.keyCurve,
-        keyBits: secrets.keyBits,
-        privateKeyCipher: secrets.privateKeyCipher,
-        privateKeyKdfRounds: secrets.privateKeyKdfRounds,
-        passphraseSaved: secrets.passphraseSaved,
-        generatedByApp: secrets.generatedByApp,
-        updatedAt,
-      } satisfies ManagedSecretPayload),
-    );
-    (target?.secretMetadata ?? secretMetadata).upsert({
-      secretRef,
-      label,
-      kind: secrets.kind,
-      // 평문으로 한 번 더 적는다. 목록 표시와 접속이 복호화 없이 계정을 알아야 한다.
-      // 쓰는 곳이 여기 하나뿐이라 번들과 갈리지 않는다.
-      username: secrets.username,
-      domain: secrets.domain,
-      hasPassword: Boolean(secrets.password),
-      hasPassphrase: Boolean(secrets.passphrase),
-      hasManagedPrivateKey: Boolean(secrets.privateKeyPem),
-      hasCertificate: Boolean(secrets.certificateText),
-        privateKeyEncrypted: secrets.privateKeyEncrypted,
-        keyAlgorithm: secrets.keyAlgorithm,
-        keyCurve: secrets.keyCurve,
-        keyBits: secrets.keyBits,
-        privateKeyCipher: secrets.privateKeyCipher,
-        privateKeyKdfRounds: secrets.privateKeyKdfRounds,
-        passphraseSaved: secrets.passphraseSaved,
-      });
+    const secretRef = `secret:${newId()}`;
+    target.credentials.save({ ...secrets, secretRef, label });
     return secretRef;
   };
 
-  const loadSecrets = async (
-    secretRef?: string | null,
-  ): Promise<HostSecretInput> => {
-    if (!secretRef) {
-      return {};
-    }
-    const secretJson = await vaults.loadSecret(secretRef);
-    if (!secretJson) {
-      return {};
-    }
-    const parsed = JSON.parse(secretJson) as Record<string, unknown>;
-    return {
-      secretRef,
-      label: typeof parsed.label === "string" ? parsed.label : secretRef,
-      kind: parsed.kind === "rdp" ? "rdp" : undefined,
-      username: typeof parsed.username === "string" ? parsed.username : undefined,
-      domain: typeof parsed.domain === "string" ? parsed.domain : undefined,
-      password: typeof parsed.password === "string" ? parsed.password : undefined,
-      passphrase:
-        typeof parsed.passphrase === "string" ? parsed.passphrase : undefined,
-      privateKeyPem:
-        typeof parsed.privateKeyPem === "string"
-          ? parsed.privateKeyPem
-          : undefined,
-      certificateText:
-        typeof parsed.certificateText === "string"
-          ? parsed.certificateText
-          : undefined,
-      publicKey:
-        typeof parsed.publicKey === "string" ? parsed.publicKey : undefined,
-      publicKeyFingerprintSha256:
-        typeof parsed.publicKeyFingerprintSha256 === "string"
-          ? parsed.publicKeyFingerprintSha256
-          : undefined,
-      keyAlgorithm:
-        typeof parsed.keyAlgorithm === "string"
-          ? parsed.keyAlgorithm
-          : undefined,
-      privateKeyEncrypted:
-        typeof parsed.privateKeyEncrypted === "boolean"
-          ? parsed.privateKeyEncrypted
-          : undefined,
-      keyCurve:
-        typeof parsed.keyCurve === "string" ? parsed.keyCurve : undefined,
-      keyBits:
-        typeof parsed.keyBits === "number" ? parsed.keyBits : undefined,
-      privateKeyCipher:
-        typeof parsed.privateKeyCipher === "string"
-          ? parsed.privateKeyCipher
-          : undefined,
-      privateKeyKdfRounds:
-        typeof parsed.privateKeyKdfRounds === "number"
-          ? parsed.privateKeyKdfRounds
-          : undefined,
-      passphraseSaved:
-        typeof parsed.passphraseSaved === "boolean"
-          ? parsed.passphraseSaved
-          : undefined,
-      generatedByApp:
-        typeof parsed.generatedByApp === "boolean"
-          ? parsed.generatedByApp
-          : undefined,
-      updatedAt:
-        typeof parsed.updatedAt === "string"
-          ? parsed.updatedAt
-          : new Date().toISOString(),
-    } as ManagedSecretPayload;
-  };
+  const loadSecrets = async (secretRef?: string | null): Promise<HostSecretInput> =>
+    (secretRef && vaults.getCredential(secretRef)) || {};
 
   const persistImportedSecret = (
     label: string,
@@ -380,7 +240,7 @@ export function createSecretCoordinator(deps: {
     const host = vaults.getHost(hostId);
     const team = host && "secretRef" in host ? await loadSecrets(host.secretRef) : {};
     const typed: TeamHostCredentials = {};
-    // SSH 의 사용자 이름은 여기서 옮기지 않는다 — 요청 창에서 넣은 것만 따로 저장한다(setHostLoginUsername).
+    // SSH 의 사용자 이름은 여기서 옮기지 않는다 — 요청 창에서 넣은 것만 따로 저장한다(setLoginUsername).
     for (const field of ["domain", "password", "passphrase", "privateKeyPem", "certificateText"] as const) {
       const value = secrets[field];
       if (typeof value === "string" && value && value !== team[field]) {
@@ -388,7 +248,7 @@ export function createSecretCoordinator(deps: {
       }
     }
     let changed = Object.keys(typed).length > 0;
-    const next: TeamHostCredentials = { ...(vaults.getMyHostCredentials(hostId) ?? {}), ...typed };
+    const next: TeamHostCredentials = { ...myCredentials(hostId), ...typed };
     // RDP·VNC 는 계정이 자격 증명에 딸린다. 내 비밀번호가 있으면 접속은 계정까지 내 것만 쓰므로(loadHostSecrets) 비밀번호를
     // 둘 때는 쓴 계정도 함께 둔다(비웠으면 뺀다). 비밀번호가 팀 것 그대로면 팀 것과 다른 계정만 둔다 — 팀 비밀번호에 얹힌다.
     // RDP 의 도메인은 계정의 일부라 같이 다룬다 — 팀 것과 같다고 빼면 내 비밀번호로 붙을 때 도메인이 사라진다.
@@ -420,9 +280,8 @@ export function createSecretCoordinator(deps: {
     if (!changed) {
       return;
     }
-    vaults.setMyHostCredentials(hostId, next);
+    vaults.scopeOfHost(hostId).mine!.setCredentials(hostId, next);
     activityLogs.append("info", "audit", logMessage("teams.myCredentialsSaved"), { hostId });
-    queueSync();
   };
 
   const persistHostSpecificSecret = async (
@@ -436,11 +295,9 @@ export function createSecretCoordinator(deps: {
       // 붙은 값만 이 실행 동안 재연결에 다시 쓴다(위 resolveRuntimeSshSecrets).
       writeRuntimeSecretCache(hostId, { password: secrets.password, passphrase: secrets.passphrase });
     }
-    await pullFirst();
     // 사용자 이름을 먼저 둔다 — 화면은 "붙었다"를 받자마자 호스트 목록을 다시 읽는다.
     if (typedUsername?.trim()) {
-      vaults.setHostLoginUsername(hostId, typedUsername);
-      queueSync();
+      vaults.scopeOfHost(hostId).hosts.setLoginUsername(hostId, typedUsername);
     }
     if (!hasSecret) {
       return null;
@@ -458,7 +315,7 @@ export function createSecretCoordinator(deps: {
       return null;
     }
 
-    hosts.updateSecretRef(hostId, secretRef);
+    vaults.personal.hosts.setSecretRef(hostId, secretRef);
     activityLogs.append(
       "info",
       "audit",
@@ -468,7 +325,6 @@ export function createSecretCoordinator(deps: {
         secretRef,
       },
     );
-    queueSync();
     return secretRef;
   };
 
@@ -510,7 +366,7 @@ export function createSecretCoordinator(deps: {
   ): Promise<ResolvedSshAuth> => {
     // 팀 호스트는 내 자격 증명이 먼저다(내 것 → 팀 것 → 요청 창). 비운 칸은 호스트 것을 쓴다. 요청 창에 넣은
     // 사용자 이름은 이번 시도의 것이고, 붙으면 저장된다(persistHostSpecificSecret).
-    const mine = vaults.getMyHostCredentials(host.id);
+    const mine = myCredentials(host.id);
     const typedUsername = provided?.username?.trim() || null;
     const username = (typedUsername ?? mine?.username ?? host.username).trim();
     if (!username) {
@@ -538,7 +394,7 @@ export function createSecretCoordinator(deps: {
   };
 
   const loadHostSecrets = async (host: { id: string; secretRef?: string | null }): Promise<HostSecretInput> => {
-    const mine = vaults.getMyHostCredentials(host.id);
+    const mine = myCredentials(host.id);
     if (mine && hasCredentialSecret(mine)) {
       return toHostSecretInput(mine);
     }

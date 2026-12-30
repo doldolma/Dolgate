@@ -31,6 +31,7 @@ export function AwsSsoWaitingModal({
       animationType="slide"
       presentationStyle="fullScreen"
       visible={Boolean(prompt)}
+      onShow={prompt?.onShown}
       onRequestClose={onCancel}
     >
       <SafeAreaView

@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { AwsProfileDetails, ManagedAwsProfilePayload } from '@shared';
+import type { AwsProfileDetails, ManagedAwsProfilePayload, TeamScope, VaultSet } from '@shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fromIni } from '@aws-sdk/credential-provider-ini';
 import {
@@ -9,13 +9,8 @@ import {
   buildSshMetadataProbeCommands,
   teamAwsProfileName,
 } from './aws-service';
-import { AwsProfileRepository } from './database';
-import {
-  createTeamState,
-  getDesktopStateStorage,
-  resetDesktopStateStorageForTests,
-} from './state-storage';
-import { createTeamVaultScope, listStoredTeamAwsProfiles } from './team-vault-scope';
+import { resetDesktopStateStorageForTests } from './state-storage';
+import { addTeam, createTestVaults, seed } from './vaults.test-support';
 
 vi.mock('electron', () => ({
   app: {
@@ -130,10 +125,10 @@ function createManagedAwsService(
   rootDir: string,
   profiles: ManagedAwsProfilePayload[] = [],
   externalRootDir = rootDir,
+  vaults: VaultSet = createTestVaults(),
 ): AwsService {
-  const repository = new AwsProfileRepository();
-  repository.replaceAll(profiles);
-  return new AwsService(repository, rootDir, externalRootDir);
+  seed(vaults.personal, { awsProfiles: profiles });
+  return new AwsService(vaults, rootDir, externalRootDir);
 }
 
 async function writeSsoCacheToken(
@@ -160,7 +155,7 @@ afterEach(async () => {
 
 describe('AwsService.isManagedInstance', () => {
   it('returns true when the target instance is present in the managed instance list', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       isManagedInstance: (profileName: string, region: string, instanceId: string) => Promise<boolean>;
     };
@@ -175,7 +170,7 @@ describe('AwsService.isManagedInstance', () => {
   });
 
   it('returns false when the instance is not currently managed by SSM', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       isManagedInstance: (profileName: string, region: string, instanceId: string) => Promise<boolean>;
     };
@@ -190,7 +185,7 @@ describe('AwsService.isManagedInstance', () => {
   });
 
   it('returns false when Session Manager reports ConnectionLost', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       isManagedInstance: (profileName: string, region: string, instanceId: string) => Promise<boolean>;
     };
@@ -207,7 +202,7 @@ describe('AwsService.isManagedInstance', () => {
 
 describe('AwsService.listRegions', () => {
   function createListRegionsService(send: ReturnType<typeof vi.fn>) {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       listRegions: (profileName: string) => Promise<string[]>;
     };
@@ -261,7 +256,7 @@ describe('AwsService.listRegions', () => {
 
 describe('AwsService.getProfileStatus', () => {
   it('includes the configured region when the profile is authenticated', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       readConfigValue: ReturnType<typeof vi.fn>;
       resolveSsoChainFromRoot: ReturnType<typeof vi.fn>;
       stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn>;
@@ -293,7 +288,7 @@ describe('AwsService.getProfileStatus', () => {
   });
 
   it('returns null configuredRegion when the profile has no default region', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       readConfigValue: ReturnType<typeof vi.fn>;
       resolveSsoChainFromRoot: ReturnType<typeof vi.fn>;
       stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn>;
@@ -320,7 +315,7 @@ describe('AwsService.getProfileStatus', () => {
   // source_profile 쪽에 두므로, 자기 섹션만 보면 false 가 되어 로그인 시도 없이 "저장된 자격
   // 증명으로 인증 실패" 로 끝났다.
   it('marks an assume-role profile as SSO when the source profile owns the login', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn>;
       getProfileStatusFromRoot: (
         profileName: string,
@@ -356,7 +351,7 @@ sso_region = us-east-1
   });
 
   it('keeps an assume-role profile backed by static keys out of the browser login path', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn>;
       getProfileStatusFromRoot: (
         profileName: string,
@@ -397,7 +392,7 @@ describe('AwsService.buildManagedSessionEnvSpec', () => {
       throw new Error('DOLSSH_USER_DATA_DIR is not configured for the test');
     }
 
-    const service = new AwsService();
+    const service = new AwsService(createTestVaults());
     const awsHomeDir = path.join(userDataDir, 'storage', 'aws');
     const awsRootDir = path.join(awsHomeDir, '.aws');
 
@@ -577,7 +572,7 @@ describe('AwsService.createProfile', () => {
   });
 
   it('fails validation without writing any profile values when credentials are invalid', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       listProfiles: ReturnType<typeof vi.fn>;
       stsGetCallerIdentityWithStaticCredentials: ReturnType<typeof vi.fn>;
       saveStaticProfileValues: ReturnType<typeof vi.fn>;
@@ -616,7 +611,7 @@ describe('AwsService.createProfile', () => {
   });
 
   it('keeps unmapped validation errors as raw messages for debugging', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       listProfiles: ReturnType<typeof vi.fn>;
       stsGetCallerIdentityWithStaticCredentials: ReturnType<typeof vi.fn>;
       saveStaticProfileValues: ReturnType<typeof vi.fn>;
@@ -902,7 +897,7 @@ describe('AwsService.createProfile', () => {
       'utf8',
     );
 
-    const service = new AwsService(rootDir) as unknown as {
+    const service = new AwsService(createTestVaults(), rootDir) as unknown as {
       stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn>;
       pendingSsoPreparations: Map<string, unknown>;
       createProfile: (input: {
@@ -1074,27 +1069,17 @@ describe('AwsService AWS profile management', () => {
       accessToken: 'old-account-token',
     });
 
-    const repository = new AwsProfileRepository();
-    const service = new AwsService(
-      repository,
-      managedRootDir,
-      externalRootDir,
-    );
+    const vaults = createTestVaults();
+    const service = new AwsService(vaults, managedRootDir, externalRootDir);
 
     await expect(service.listProfiles()).resolves.toEqual([]);
     await expect(readFile(path.join(managedRootDir, 'config'), 'utf8')).resolves.toBe('');
     await expect(readFile(path.join(managedRootDir, 'credentials'), 'utf8')).resolves.toBe('');
 
-    repository.upsert({
-      id: 'current-profile',
-      kind: 'static',
-      name: 'current',
-      region: 'ap-northeast-2',
-      accessKeyId: 'AKIACURRENT1234',
-      secretAccessKey: 'current-secret',
-      updatedAt: '2026-07-17T00:00:00.000Z',
-    });
+    vaults.personal.awsProfiles.save(managedStaticProfile('current'));
     await service.materializeManagedProfiles();
+    // 로그아웃 — 볼트를 비우고 펼쳐 둔 것도 치운다.
+    vaults.clear();
     await service.purgeManagedProfileArtifacts();
 
     await expect(service.listProfiles()).resolves.toEqual([]);
@@ -1114,11 +1099,7 @@ describe('AwsService AWS profile management', () => {
         '',
       ].join('\n'),
     });
-    const restartedService = new AwsService(
-      repository,
-      managedRootDir,
-      externalRootDir,
-    );
+    const restartedService = new AwsService(vaults, managedRootDir, externalRootDir);
 
     await expect(restartedService.listProfiles()).resolves.toEqual([]);
     await expect(readFile(path.join(managedRootDir, 'credentials'), 'utf8')).resolves.toBe('');
@@ -1145,7 +1126,7 @@ describe('AwsService AWS profile management', () => {
       'utf8',
     );
 
-    const service = new AwsService(rootDir) as unknown as {
+    const service = new AwsService(createTestVaults(), rootDir) as unknown as {
       createTempAwsRoot: () => Promise<{ homeDir: string; awsRootDir: string }>;
       destroyTempAwsRoot: (homeDir: string) => Promise<void>;
     };
@@ -1337,7 +1318,7 @@ describe('AwsService AWS profile management', () => {
       region: 'ap-northeast-2',
     });
 
-    const service = new AwsService(managedRootDir, externalRootDir);
+    const service = new AwsService(createTestVaults(), managedRootDir, externalRootDir);
 
     await expect(service.listProfiles()).resolves.toEqual([]);
     await expect(
@@ -1368,7 +1349,7 @@ describe('AwsService AWS profile management', () => {
       region: 'ap-northeast-2',
     });
 
-    const service = new AwsService(managedRootDir, externalRootDir) as unknown as {
+    const service = new AwsService(createTestVaults(), managedRootDir, externalRootDir) as unknown as {
       syncSsoCacheIntoManagedRoot: (sourceAwsRootDir: string) => Promise<void>;
     };
 
@@ -1793,7 +1774,7 @@ describe('AwsService AWS profile management', () => {
 // 때와 같은 자격 증명이다. 볼트가 없으면 이름 그대로다.
 describe('AwsService lookups for the import window', () => {
   function createLookupService() {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       getSsmClient: ReturnType<typeof vi.fn>;
       getEcsClient: ReturnType<typeof vi.fn>;
@@ -1815,7 +1796,7 @@ describe('AwsService lookups for the import window', () => {
     return service;
   }
 
-  async function lookUpEverything(service: ReturnType<typeof createLookupService>, vault?: Parameters<AwsService['listRegions']>[1]) {
+  async function lookUpEverything(service: ReturnType<typeof createLookupService>, vault?: TeamScope) {
     await service.listRegions('prod', vault);
     await service.listEc2Instances('prod', 'us-east-1', vault);
     await service.listEcsClusters('prod', 'us-east-1', vault);
@@ -1827,7 +1808,7 @@ describe('AwsService lookups for the import window', () => {
   }
 
   it.each([
-    ['a team', { teamId: 'team-1', profiles: new AwsProfileRepository() }, teamAwsProfileName('team-1', 'prod')],
+    ['a team', addTeam(createTestVaults(), 'team-1'), teamAwsProfileName('team-1', 'prod')],
     ['no vault', undefined, 'prod'],
   ])('builds the clients of every lookup with %s under the right name', async (_name, vault, sdkName) => {
     const service = createLookupService();
@@ -1848,7 +1829,7 @@ describe('AwsService lookups for the import window', () => {
 
 describe('AwsService EC2 helpers', () => {
   it('includes availability zone when listing EC2 instances', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       getSsmClient: ReturnType<typeof vi.fn>;
       listEc2Instances: (profileName: string, region: string) => Promise<Array<Record<string, unknown>>>;
@@ -1896,7 +1877,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('marks inactive managed instances unavailable with a more specific reason', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       getSsmClient: ReturnType<typeof vi.fn>;
       listEc2Instances: (profileName: string, region: string) => Promise<Array<Record<string, unknown>>>;
@@ -1943,7 +1924,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('marks ConnectionLost managed instances unavailable with an offline reason', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       getSsmClient: ReturnType<typeof vi.fn>;
       listEc2Instances: (profileName: string, region: string) => Promise<Array<Record<string, unknown>>>;
@@ -1990,7 +1971,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('marks non-running instances unavailable with a state-specific reason', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       getSsmClient: ReturnType<typeof vi.fn>;
       listEc2Instances: (profileName: string, region: string) => Promise<Array<Record<string, unknown>>>;
@@ -2037,7 +2018,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('keeps the EC2 list but marks every instance unknown when SSM availability lookup fails', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       getSsmClient: ReturnType<typeof vi.fn>;
       listEc2Instances: (profileName: string, region: string) => Promise<Array<Record<string, unknown>>>;
@@ -2082,7 +2063,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('keeps the EC2 list but marks every instance unknown when SSM availability lookup times out', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       getSsmClient: ReturnType<typeof vi.fn>;
       listEc2Instances: (profileName: string, region: string) => Promise<Array<Record<string, unknown>>>;
@@ -2129,7 +2110,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('caps paginated SSM availability lookup calls to the remaining timeout budget', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       getSsmClient: ReturnType<typeof vi.fn>;
       listEc2Instances: (profileName: string, region: string) => Promise<Array<Record<string, unknown>>>;
@@ -2189,7 +2170,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('describes a single EC2 instance and returns null when no instance is present', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2Client: ReturnType<typeof vi.fn>;
       describeEc2Instance: (profileName: string, region: string, instanceId: string) => Promise<Record<string, unknown> | null>;
     };
@@ -2231,7 +2212,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('sends the SSH public key with the expected EIC parameters', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getEc2InstanceConnectClient: ReturnType<typeof vi.fn>;
       sendSshPublicKey: (input: {
         profileName: string;
@@ -2270,7 +2251,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('loads SSH metadata over SSM and recommends a username', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       ensureAwsCliAvailable: () => Promise<void>;
       sendRunCommand: ReturnType<typeof vi.fn>;
       getCommandInvocation: ReturnType<typeof vi.fn>;
@@ -2314,7 +2295,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('retries polling when the invocation is not registered yet (InvocationDoesNotExist)', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       loadHostSshMetadata: (input: {
         profileName: string;
@@ -2363,7 +2344,7 @@ describe('AwsService EC2 helpers', () => {
 
   it('times out SSH metadata polling after the shorter SSM probe budget', async () => {
     vi.useFakeTimers();
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       ensureAwsCliAvailable: () => Promise<void>;
       sendRunCommand: ReturnType<typeof vi.fn>;
       getCommandInvocation: ReturnType<typeof vi.fn>;
@@ -2415,7 +2396,7 @@ describe('AwsService EC2 helpers', () => {
   });
 
   it('returns a structured inspection error result with a default SSH port recommendation', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       loadHostSshMetadata: ReturnType<typeof vi.fn>;
       inspectHostSshMetadata: (input: {
         profileName: string;
@@ -2452,7 +2433,7 @@ describe('AwsService EC2 helpers', () => {
 
 describe('AwsService.startSsmShellSession', () => {
   it('returns the session token issued by StartSession', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       startSsmShellSession: (
         profileName: string,
@@ -2485,7 +2466,7 @@ describe('AwsService.startSsmShellSession', () => {
   // 계정 설정에서 세션 암호화를 켜 두면 에이전트가 handshake 에서 데이터 키를 요구하고, 못 내놓으면
   // 세션이 취소된다(협상 불가). ssh-core 는 AWS 자격증명이 없으므로 여기서 미리 만들어 넘겨야 한다.
   it('generates a session data key when the account enables KMS encryption', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       getKmsClient: ReturnType<typeof vi.fn>;
       startSsmShellSession: (
@@ -2538,7 +2519,7 @@ describe('AwsService.startSsmShellSession', () => {
   // 설정 문서를 못 읽는 계정(문서 없음·ssm:GetDocument 권한 없음)에서 접속 자체를 막지 않는다.
   // KMS 를 안 쓰는 계정이 대부분이고, 실제로 켜져 있으면 에이전트가 분명한 이유로 거절한다.
   it('connects without a data key when the session preferences cannot be read', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       getKmsClient: ReturnType<typeof vi.fn>;
       startSsmShellSession: (
@@ -2574,7 +2555,7 @@ describe('AwsService.startSsmShellSession', () => {
   });
 
   it('fails when the StartSession response is missing stream details', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       startSsmShellSession: (
         profileName: string,
@@ -2595,7 +2576,7 @@ describe('AwsService.startSsmShellSession', () => {
 
 describe('AwsService.startSsmPortForwardSession', () => {
   it('includes localPortNumber for direct instance port forwarding', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       startSsmPortForwardSession: (input: {
         profileName: string;
@@ -2634,7 +2615,7 @@ describe('AwsService.startSsmPortForwardSession', () => {
   });
 
   it('includes localPortNumber for remote-host forwarding', async () => {
-    const service = new AwsService() as unknown as {
+    const service = new AwsService(createTestVaults()) as unknown as {
       getSsmClient: ReturnType<typeof vi.fn>;
       startSsmPortForwardSession: (input: {
         profileName: string;
@@ -2693,14 +2674,22 @@ describe('AwsService team vault profiles', () => {
     managedRoleProfile('stray', 'profile:prod', { id: 'team:stray' }),
   ];
 
+  /** 팀을 열고 프로필을 둔다. 정적 키는 이 기기의 것이다. */
+  function addTeamProfiles(vaults: VaultSet, profiles: ManagedAwsProfilePayload[]): TeamScope {
+    const scope = addTeam(vaults, TEAM_ID);
+    profiles.forEach((profile) => scope.awsProfiles.save(profile));
+    return scope;
+  }
+
   it('writes team profiles after the personal ones under names that never collide', async () => {
     const rootDir = await createTempAwsProfileDir();
-    const service = createManagedAwsService(rootDir, personalProfiles());
+    const vaults = createTestVaults();
+    const service = createManagedAwsService(rootDir, personalProfiles(), rootDir, vaults);
     await service.materializeManagedProfiles();
     const personalConfig = await readFile(path.join(rootDir, 'config'), 'utf8');
     const personalCredentials = await readFile(path.join(rootDir, 'credentials'), 'utf8');
 
-    service.setTeamProfileSource(() => [{ teamId: TEAM_ID, payloads: teamProfiles() }]);
+    addTeamProfiles(vaults, teamProfiles());
     await service.materializeManagedProfiles();
     const config = await readFile(path.join(rootDir, 'config'), 'utf8');
     const credentials = await readFile(path.join(rootDir, 'credentials'), 'utf8');
@@ -2730,7 +2719,7 @@ describe('AwsService team vault profiles', () => {
     await expect(read('prod')).resolves.toMatchObject({ secretAccessKey: 'prod-secret' });
 
     // 팀에서 빠지면 다시 펼칠 때 팀 섹션이 사라진다.
-    service.setTeamProfileSource(() => []);
+    vaults.removeTeam(TEAM_ID);
     await service.materializeManagedProfiles();
     await expect(readFile(path.join(rootDir, 'config'), 'utf8')).resolves.toBe(personalConfig);
     await expect(readFile(path.join(rootDir, 'credentials'), 'utf8')).resolves.toBe(personalCredentials);
@@ -2739,11 +2728,10 @@ describe('AwsService team vault profiles', () => {
   // SDK 는 기한이 없는 키를 한 번 읽고 붙든다. 클라이언트를 그대로 두면 키를 고쳐도 앱을 다시 켤 때까지 옛 키로 요청한다.
   it('uses the new key right after a profile key changes, and keeps its clients while nothing changes', async () => {
     const rootDir = await createTempAwsProfileDir();
-    const service = createManagedAwsService(rootDir, []);
-    let accessKeyId = 'AKIAOLD';
-    service.setTeamProfileSource(() => [
-      { teamId: TEAM_ID, payloads: [managedStaticProfile('prod', { id: 'team:prod', accessKeyId, secretAccessKey: 's' })] },
-    ]);
+    const vaults = createTestVaults();
+    const service = createManagedAwsService(rootDir, [], rootDir, vaults);
+    const keyed = (accessKeyId: string) => managedStaticProfile('prod', { id: 'team:prod', accessKeyId, secretAccessKey: 's' });
+    const { awsProfiles } = addTeamProfiles(vaults, [keyed('AKIAOLD')]);
     await service.materializeManagedProfiles();
     const name = teamAwsProfileName(TEAM_ID, 'prod');
     const internals = service as unknown as Record<
@@ -2759,7 +2747,7 @@ describe('AwsService team vault profiles', () => {
     await service.materializeManagedProfiles();
     expect(internals.getEc2Client(name, 'ap-northeast-2')).toBe(before);
 
-    accessKeyId = 'AKIANEW';
+    awsProfiles.save(keyed('AKIANEW'));
     await service.materializeManagedProfiles();
     expect(await keyOf('getEc2Client')).toBe('AKIANEW');
     expect(await keyOf('getEcsClient')).toBe('AKIANEW');
@@ -2769,14 +2757,10 @@ describe('AwsService team vault profiles', () => {
   // 키를 빼고 공유한 팀 정적 프로필에 내 키도 없으면 키 줄을 쓰지 않는다 — 빈 키로 붙으려 하지 않게.
   it('writes no key lines for a team static profile that was shared without keys', async () => {
     const rootDir = await createTempAwsProfileDir();
-    const service = createManagedAwsService(rootDir, []);
-    service.setTeamProfileSource(() => [
-      {
-        teamId: TEAM_ID,
-        payloads: [
-          managedStaticProfile('keyless', { id: 'team:keyless', accessKeyId: '', secretAccessKey: '', region: 'us-east-1' }),
-        ],
-      },
+    const vaults = createTestVaults();
+    const service = createManagedAwsService(rootDir, [], rootDir, vaults);
+    addTeamProfiles(vaults, [
+      managedStaticProfile('keyless', { id: 'team:keyless', accessKeyId: '', secretAccessKey: '', region: 'us-east-1' }),
     ]);
 
     await service.materializeManagedProfiles();
@@ -2788,8 +2772,9 @@ describe('AwsService team vault profiles', () => {
 
   it('connects a team host through the team profile, found by id, and checks it as a managed profile', async () => {
     const rootDir = await createTempAwsProfileDir();
-    const service = createManagedAwsService(rootDir, personalProfiles());
-    service.setTeamProfileSource(() => [{ teamId: TEAM_ID, payloads: teamProfiles() }]);
+    const vaults = createTestVaults();
+    const service = createManagedAwsService(rootDir, personalProfiles(), rootDir, vaults);
+    addTeamProfiles(vaults, teamProfiles());
 
     expect(service.requireManagedProfileName('team:prod', 'prod')).toBe(teamAwsProfileName(TEAM_ID, 'prod'));
     expect(service.requireManagedProfileName('profile:prod', 'prod')).toBe('prod');
@@ -2816,29 +2801,16 @@ describe('AwsService team vault profiles', () => {
 describe('AwsService team profile management', () => {
   const TEAM_ID = '7a1c2e3f-4b5d-4c6e-9f80-1a2b3c4d5e6f';
 
-  function addTeamVault() {
-    getDesktopStateStorage().updateState((state) => {
-      state.teams[TEAM_ID] = createTeamState({
-        name: 'Acme',
-        role: 'owner',
-        wrappedTeamDek: 'wrapped',
-        dataFloor: 1,
-        updatedAt: '2026-10-21T00:00:00.000Z',
-      });
-    });
-    const scope = createTeamVaultScope(TEAM_ID);
-    return { scope, vault: { teamId: TEAM_ID, profiles: scope.awsProfiles } };
-  }
-
   async function createTeamService(personal: ManagedAwsProfilePayload[] = []) {
     const rootDir = await createTempAwsProfileDir();
-    const service = createManagedAwsService(rootDir, personal);
-    service.setTeamProfileSource(listStoredTeamAwsProfiles);
-    return { rootDir, service, ...addTeamVault() };
+    const vaults = createTestVaults();
+    const service = createManagedAwsService(rootDir, personal, rootDir, vaults);
+    const vault = addTeam(vaults, TEAM_ID, { role: 'owner' });
+    return { rootDir, service, vaults, vault, profiles: vault.awsProfiles };
   }
 
   it('makes, re-regions, rekeys, renames and deletes a team static profile inside the team, its keys kept in it on this device', async () => {
-    const { rootDir, service, scope, vault } = await createTeamService([
+    const { rootDir, service, vaults, vault, profiles } = await createTeamService([
       managedStaticProfile('prod', { region: 'ap-northeast-2' }),
     ]);
     const sts = service as unknown as { stsGetCallerIdentityWithStaticCredentials: ReturnType<typeof vi.fn> };
@@ -2852,7 +2824,7 @@ describe('AwsService team profile management', () => {
       vault,
     );
     // 키도 개인 것처럼 그 팀 볼트에 둔다(팀에 올리지 않는 것은 팀 동기화가 한다).
-    const [teamProd] = scope.awsProfiles.listPayloads();
+    const [teamProd] = profiles.list();
     expect(teamProd).toMatchObject({
       name: 'prod',
       region: 'us-east-1',
@@ -2866,34 +2838,34 @@ describe('AwsService team profile management', () => {
 
     // 리전은 팀 설정이다 — 바꿔도 키는 그대로.
     await service.updateProfileRegion({ profileName: 'prod', region: 'eu-west-1' }, vault);
-    expect(scope.awsProfiles.getPayloadById(teamProd!.id)).toMatchObject({ region: 'eu-west-1', accessKeyId: 'AKIAMINE' });
+    expect(profiles.getById(teamProd!.id)).toMatchObject({ region: 'eu-west-1', accessKeyId: 'AKIAMINE' });
 
     // 키만 바꾸면(리전을 보내지 않으면) 리전은 그대로 둔다.
     await service.updateProfile({ profileName: 'prod', accessKeyId: 'AKIANEW', secretAccessKey: 'new-secret' }, vault);
-    expect(scope.awsProfiles.getPayloadById(teamProd!.id)).toMatchObject({
+    expect(profiles.getById(teamProd!.id)).toMatchObject({
       region: 'eu-west-1',
       accessKeyId: 'AKIANEW',
       secretAccessKey: 'new-secret',
     });
 
     await service.renameProfile({ profileName: 'prod', nextProfileName: 'prod-team' }, vault);
-    expect(scope.awsProfiles.listMetadata().map((profile) => profile.name)).toEqual(['prod-team']);
-    expect(scope.awsProfiles.getPayloadById(teamProd!.id)).toMatchObject({ accessKeyId: 'AKIANEW' });
+    expect(profiles.listMetadata().map((profile) => profile.name)).toEqual(['prod-team']);
+    expect(profiles.getById(teamProd!.id)).toMatchObject({ accessKeyId: 'AKIANEW' });
     await expect(credentials()).resolves.toContain(`[${teamName('prod-team')}]\naws_access_key_id = AKIANEW`);
 
     await service.deleteProfile('prod-team', vault);
-    expect(scope.awsProfiles.listMetadata()).toEqual([]);
-    expect(scope.awsProfiles.getPayloadById(teamProd!.id)).toBeNull();
+    expect(profiles.listMetadata()).toEqual([]);
+    expect(profiles.getById(teamProd!.id)).toBeNull();
     await expect(credentials()).resolves.not.toContain('@team-');
     // 개인 것은 손대지 않았다.
-    expect(new AwsProfileRepository().listPayloads()).toEqual([
+    expect(vaults.personal.awsProfiles.list()).toEqual([
       expect.objectContaining({ name: 'prod', region: 'ap-northeast-2', secretAccessKey: 'prod-secret' }),
     ]);
   });
 
   it('makes a team assume-role only from a source in the same team, checked under the team name', async () => {
-    const { service, scope, vault } = await createTeamService([managedStaticProfile('corp-only')]);
-    scope.awsProfiles.upsert(managedStaticProfile('base', { id: 'team:base', accessKeyId: 'AKIAMINE', secretAccessKey: 'mine' }));
+    const { service, vault, profiles } = await createTeamService([managedStaticProfile('corp-only')]);
+    profiles.save(managedStaticProfile('base', { id: 'team:base', accessKeyId: 'AKIAMINE', secretAccessKey: 'mine' }));
     await service.materializeManagedProfiles();
     const sts = service as unknown as { stsAssumeRoleWithSourceProfile: ReturnType<typeof vi.fn> };
     sts.stsAssumeRoleWithSourceProfile = vi.fn().mockResolvedValue(undefined);
@@ -2906,7 +2878,7 @@ describe('AwsService team profile management', () => {
     expect(sts.stsAssumeRoleWithSourceProfile).toHaveBeenCalledWith(
       expect.objectContaining({ sourceProfileName: teamAwsProfileName(TEAM_ID, 'base') }),
     );
-    expect(scope.awsProfiles.getPayloadById(scope.awsProfiles.getMetadataByName('admin')!.id)).toMatchObject({
+    expect(profiles.getById(profiles.getByName('admin')!.id)).toMatchObject({
       kind: 'role',
       sourceProfileId: 'team:base',
     });
@@ -2926,11 +2898,11 @@ describe('AwsService team profile management', () => {
   });
 
   it('says a team static profile needs a key on this device instead of asking AWS, for the profile and for a role on it', async () => {
-    const { service, scope, vault } = await createTeamService();
-    scope.awsProfiles.upsert(
+    const { service, vault, profiles } = await createTeamService();
+    profiles.save(
       managedStaticProfile('keyless', { id: 'team:keyless', accessKeyId: '', secretAccessKey: '', region: 'us-east-1' }),
     );
-    scope.awsProfiles.upsert(managedRoleProfile('ops', 'team:keyless', { id: 'team:ops' }));
+    profiles.save(managedRoleProfile('ops', 'team:keyless', { id: 'team:ops' }));
     await service.materializeManagedProfiles();
     const sts = service as unknown as { stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn> };
     sts.stsGetCallerIdentityFromRoot = vi.fn().mockResolvedValue({ account: '123456789012', arn: 'arn:aws:iam::123456789012:user/me' });
@@ -2949,7 +2921,7 @@ describe('AwsService team profile management', () => {
     expect(sts.stsGetCallerIdentityFromRoot).not.toHaveBeenCalled();
 
     // 키를 넣으면 보통처럼 AWS 에 묻는다.
-    scope.awsProfiles.upsert(
+    profiles.save(
       managedStaticProfile('keyless', { id: 'team:keyless', accessKeyId: 'AKIAMINE', secretAccessKey: 'mine', region: 'us-east-1' }),
     );
     await service.materializeManagedProfiles();
@@ -2959,11 +2931,11 @@ describe('AwsService team profile management', () => {
   });
 
   it('calls a team static profile without this device key static in the details, with the key slot to fill', async () => {
-    const { service, scope, vault } = await createTeamService();
-    scope.awsProfiles.upsert(
+    const { service, vault, profiles } = await createTeamService();
+    profiles.save(
       managedStaticProfile('keyless', { id: 'team:keyless', accessKeyId: '', secretAccessKey: '', region: 'us-east-1' }),
     );
-    scope.awsProfiles.upsert(managedRoleProfile('ops', 'team:keyless', { id: 'team:ops' }));
+    profiles.save(managedRoleProfile('ops', 'team:keyless', { id: 'team:ops' }));
     await service.materializeManagedProfiles();
     const sts = service as unknown as { stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn> };
     sts.stsGetCallerIdentityFromRoot = vi.fn().mockRejectedValue(new Error('should not ask AWS'));
@@ -2982,11 +2954,11 @@ describe('AwsService team profile management', () => {
   });
 
   it('gives the key slot again when AWS rejects the key this device put in a team static profile, for the profile and for a role on it', async () => {
-    const { service, scope, vault } = await createTeamService([managedStaticProfile('mine')]);
-    scope.awsProfiles.upsert(
+    const { service, vault, profiles } = await createTeamService([managedStaticProfile('mine')]);
+    profiles.save(
       managedStaticProfile('keyed', { id: 'team:keyed', accessKeyId: 'AKIAOLD', secretAccessKey: 'old', region: 'us-east-1' }),
     );
-    scope.awsProfiles.upsert(managedRoleProfile('ops', 'team:keyed', { id: 'team:ops' }));
+    profiles.save(managedRoleProfile('ops', 'team:keyed', { id: 'team:ops' }));
     await service.materializeManagedProfiles();
     const sts = service as unknown as { stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn> };
     const awsError = (name: string, message: string) => Object.assign(new Error(message), { name });
@@ -3027,10 +2999,10 @@ describe('AwsService team profile management', () => {
   });
 
   it('shows a team profile under its own name in the details, and logs in to a team SSO profile by that name', async () => {
-    const { service, scope, vault } = await createTeamService();
-    scope.awsProfiles.upsert(managedStaticProfile('prod', { id: 'team:prod', accessKeyId: 'AKIAMINE', secretAccessKey: 'mine' }));
-    scope.awsProfiles.upsert(managedRoleProfile('ops', 'team:prod', { id: 'team:ops' }));
-    scope.awsProfiles.upsert(managedSsoProfile('corp', { id: 'team:corp', ssoStartUrl: 'https://acme.awsapps.com/start' }));
+    const { service, vault, profiles } = await createTeamService();
+    profiles.save(managedStaticProfile('prod', { id: 'team:prod', accessKeyId: 'AKIAMINE', secretAccessKey: 'mine' }));
+    profiles.save(managedRoleProfile('ops', 'team:prod', { id: 'team:ops' }));
+    profiles.save(managedSsoProfile('corp', { id: 'team:corp', ssoStartUrl: 'https://acme.awsapps.com/start' }));
     await service.materializeManagedProfiles();
     const probe = service as unknown as {
       stsGetCallerIdentityFromRoot: ReturnType<typeof vi.fn>;
@@ -3055,49 +3027,5 @@ describe('AwsService team profile management', () => {
     expect(probe.performSsoLoginForRoot).toHaveBeenCalledWith(
       expect.objectContaining({ startUrl: 'https://acme.awsapps.com/start' }),
     );
-  });
-});
-
-// 스모크 시험은 가짜 AWS 세션이라 프로필 메타데이터만 넣고 비밀값은 넣지 않는다. 프로필 id 를 비밀값까지
-// 꺼내 찾게 바뀐 뒤(팀 볼트 작업 3), 있는 프로필을 "앱 전용 프로필 없음"으로 판정해 AWS 를 쓰는 스모크
-// 넷이 모두 실패했다(실측). id 는 메타데이터로 찾는다.
-describe('AwsService 프로필 id 는 비밀값 없이 찾는다', () => {
-  const previousFakeMode = process.env.DOLSSH_E2E_FAKE_AWS_SESSION;
-
-  afterEach(() => {
-    if (previousFakeMode === undefined) {
-      delete process.env.DOLSSH_E2E_FAKE_AWS_SESSION;
-    } else {
-      process.env.DOLSSH_E2E_FAKE_AWS_SESSION = previousFakeMode;
-    }
-  });
-
-  async function serviceWithoutStoredSecret() {
-    const rootDir = await createTempAwsProfileDir();
-    const service = createManagedAwsService(rootDir, [managedStaticProfile('default')]);
-    // 메타데이터는 그대로 두고 비밀값만 없앤다 — 스모크가 심는 상태와 같다.
-    getDesktopStateStorage().updateState((state) => {
-      delete state.secure.managedAwsProfilesById['profile:default'];
-    });
-    return service;
-  }
-
-  it('가짜 AWS 세션에서 프로필 상태가 비밀값 없이도 그 프로필을 찾는다', async () => {
-    process.env.DOLSSH_E2E_FAKE_AWS_SESSION = 'process';
-    const service = await serviceWithoutStoredSecret();
-
-    await expect(service.getProfileStatus('default')).resolves.toMatchObject({
-      id: 'profile:default',
-      available: true,
-    });
-  });
-
-  it('가짜 AWS 세션에서 프로필 상세도 비밀값 없이 id 를 낸다', async () => {
-    process.env.DOLSSH_E2E_FAKE_AWS_SESSION = 'process';
-    const service = await serviceWithoutStoredSecret();
-
-    await expect(service.getProfileDetails('default')).resolves.toMatchObject({
-      id: 'profile:default',
-    });
   });
 });

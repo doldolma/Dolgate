@@ -4,13 +4,6 @@ import { SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import renderer, { act } from 'react-test-renderer';
 import { RemoteDesktopSurface } from '../src/components/RemoteDesktopSurface';
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-
 /** 화면 맨 위에서 그 이름의 것까지의 거리. 위에서부터 놓인 자리를 준 바깥 뷰에서 읽는다. */
 function topOf(root: renderer.ReactTestInstance, accessibilityLabel: string): number {
   let node: renderer.ReactTestInstance | null = root.findAllByProps({ accessibilityLabel })[0];

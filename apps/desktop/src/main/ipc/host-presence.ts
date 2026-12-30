@@ -1,6 +1,6 @@
+import { PERSONAL_VAULT_ID } from "@shared";
 import { HostGoneError } from "../host-gone-error";
 import { t } from "../i18n";
-import { PERSONAL_VAULT_ID } from "../vault-catalog";
 import type { MainIpcContext } from "./context";
 
 /**

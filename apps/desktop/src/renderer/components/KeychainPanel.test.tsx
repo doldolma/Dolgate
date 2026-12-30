@@ -1,6 +1,7 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { HostRecord, SecretMetadataRecord } from '@shared';
+import { keyInstallCorrelationId } from '@shared';
+import type { HostRecord, SecretMetadataRecord, SshKeyInstallInput, SshKeyInstallResult } from '@shared';
 import { appStore } from '../store/appStore';
 import { createEmptyVaultIndex } from '../store/utils';
 
@@ -45,6 +46,9 @@ function renderPanel(
   entries: SecretMetadataRecord[] = ENTRIES,
   searchQuery = '',
   hosts: HostRecord[] = [],
+  onInstallSshPublicKey: (input: SshKeyInstallInput) => Promise<SshKeyInstallResult> = vi
+    .fn()
+    .mockResolvedValue({} as never),
 ) {
   const onSearchQueryChange = vi.fn();
   render(
@@ -57,7 +61,7 @@ function renderPanel(
       onEditSecret={vi.fn()}
       onGenerateSshKey={vi.fn().mockResolvedValue({} as never)}
       onCopySshPublicKey={vi.fn().mockResolvedValue(undefined)}
-      onInstallSshPublicKey={vi.fn().mockResolvedValue({} as never)}
+      onInstallSshPublicKey={onInstallSshPublicKey}
     />,
   );
   return { onSearchQueryChange };
@@ -312,5 +316,107 @@ describe('KeychainPanel with a read-only team', () => {
     // 개인 것은 그대로다.
     expect(section('personal').getByRole('button', { name: '편집' })).toBeInTheDocument();
     expect(section('personal').getByRole('button', { name: '사용하지 않는 인증 정보 1개 삭제' })).toBeInTheDocument();
+  });
+});
+
+// 설치하는 도중 호스트가 OTP 나 비밀번호를 되물으면 이 창에서 답해야 한다. 칸이 없으면 "설치 중"에 5분 멈춰 있다가 실패한다.
+describe('KeychainPanel 키 설치 중 호스트가 묻는 인증', () => {
+  // 코어로 나가는 답. 스토어는 진짜를 쓴다.
+  const respondKeyboardInteractive = vi.fn();
+
+  beforeEach(() => {
+    respondKeyboardInteractive.mockReset().mockResolvedValue(undefined);
+    vi.stubGlobal('dolssh', { ssh: { respondKeyboardInteractive } });
+    // 코어 이벤트는 잠시 뒤 기록을 다시 읽는 타이머를 건다. 시험이 끝난 뒤에 울리지 않게 한다.
+    vi.useFakeTimers();
+    return () => {
+      cleanup();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    };
+  });
+
+  const host = (id: string) =>
+    ({ id, kind: 'ssh', label: id, hostname: `${id}.example.com`, port: 22, username: 'ubuntu' }) as HostRecord;
+
+  /** 코어가 올린 물음. */
+  const ask = (hostId: string, challengeId: string, label: string) =>
+    act(() => {
+      appStore.getState().handleCoreEvent({
+        type: 'keyboardInteractiveChallenge',
+        sessionId: keyInstallCorrelationId(hostId),
+        payload: {
+          challengeId,
+          instruction: '',
+          prompts: [{ label, echo: false, masked: false }],
+          hop: { host: `${hostId}.example.com`, port: 22, username: 'ubuntu' },
+        },
+      } as never);
+    });
+
+  /** 설치 창을 열어 호스트들을 고르고 설치를 누른다. 설치는 finish 를 부를 때까지 끝나지 않는다. */
+  function startInstall(hostIds: string[]) {
+    let finish!: (result: SshKeyInstallResult) => void;
+    renderPanel(
+      [secret({ secretRef: 'secret:key', label: 'deploy key', hasManagedPrivateKey: true, hasPassword: false })],
+      '',
+      hostIds.map(host),
+      () => new Promise((resolve) => { finish = resolve; }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '호스트에 설치' }));
+    const dialog = screen.getByRole('dialog');
+    for (const id of hostIds) {
+      fireEvent.click(within(dialog).getByRole('checkbox', { name: new RegExp(id) }));
+    }
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Install' }));
+    return {
+      dialog,
+      finish: () => act(async () => finish({ secretRef: 'secret:key', mode: 'installOnly', results: [] } as never)),
+    };
+  }
+
+  it('물음을 창 안에 보이고, 답을 그 물음에 보낸다', async () => {
+    const { dialog } = startInstall(['otp-host']);
+
+    ask('otp-host', 'challenge-1', 'Verification code:');
+    fireEvent.change(within(dialog).getByLabelText('Verification code:'), { target: { value: '123456' } });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: '응답 보내기' }));
+    });
+
+    expect(respondKeyboardInteractive).toHaveBeenCalledExactlyOnceWith({
+      sessionId: keyInstallCorrelationId('otp-host'),
+      challengeId: 'challenge-1',
+      responses: ['123456'],
+    });
+  });
+
+  it('여러 호스트에 설치하는 사이 선택을 풀어도 그 호스트의 물음은 남는다', () => {
+    const { dialog } = startInstall(['first-host', 'second-host']);
+
+    ask('second-host', 'challenge-2', 'Verification code:');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Clear' }));
+
+    expect(within(dialog).getByLabelText('Verification code:')).toBeInTheDocument();
+  });
+
+  it('설치가 끝나면 답하지 못한 물음도 닫혀, 다음 설치에 옛 물음이 뜨지 않는다', async () => {
+    const { dialog, finish } = startInstall(['otp-host']);
+    ask('otp-host', 'challenge-1', 'Verification code:');
+
+    await finish();
+
+    expect(within(dialog).queryByLabelText('Verification code:')).not.toBeInTheDocument();
+    expect(appStore.getState().pendingInteractiveAuths).toEqual([]);
+  });
+
+  it('다음 물음으로 넘어갈 때 앞 물음을 취소하지 않는다', () => {
+    const { dialog } = startInstall(['otp-host']);
+
+    ask('otp-host', 'challenge-1', 'Password:');
+    ask('otp-host', 'challenge-2', 'Verification code:');
+
+    expect(within(dialog).getByLabelText('Verification code:')).toBeInTheDocument();
+    expect(respondKeyboardInteractive).not.toHaveBeenCalled();
   });
 });

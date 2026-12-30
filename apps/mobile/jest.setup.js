@@ -1,5 +1,9 @@
 require("react-native-gesture-handler/jestSetup");
 
+// 앱 저장소와 키체인 — 메모리에 두는 가짜다. 시험마다 비운다(jest.each-test.js).
+jest.mock("@react-native-async-storage/async-storage", () => require("./test-support/storage").asyncStorageModule);
+jest.mock("react-native-keychain", () => require("./test-support/storage").keychainModule);
+
 jest.mock("@react-native-documents/picker", () => ({
   pick: jest.fn(),
   keepLocalCopy: jest.fn(),

@@ -29,21 +29,9 @@ import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
 } from "../src/store/useMobileAppStore";
+import { vaults } from "../src/store/vaults";
+import { setAppState } from "../test-support/app-vaults";
 
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
 jest.mock("../src/lib/mobile-file-transfer", () => ({
   pickUploadFile: jest.fn(),
   pickDownloadFile: jest.fn(),
@@ -126,7 +114,7 @@ const secret: LoadedManagedSecretPayload = {
 };
 
 function resetStore(hosts: SshHostRecord[] = []): void {
-  useMobileAppStore.setState({
+  setAppState({
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -139,7 +127,6 @@ function resetStore(hosts: SshHostRecord[] = []): void {
     awsProfiles: [],
     tailnets: [],
     knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     sftpSessions: [],
     sftpTransfers: [],
@@ -150,15 +137,10 @@ function resetStore(hosts: SshHostRecord[] = []): void {
     activeConnectionTab: null,
     connectionViews: {},
     secretsByRef: { [secret.secretRef]: secret },
-    teamVaults: [],
-    teamSecrets: {},
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
     pendingCredentialRetry: null,
     pendingInteractiveAuthPrompt: null,
-    syncOutbox: [],
-    changes: [],
-    syncPosition: null,
   });
 }
 
@@ -292,7 +274,7 @@ describe("several servers asking for trust at once", () => {
       "error",
       "connected",
     ]);
-    expect(store().knownHosts.map(record => record.host).sort()).toEqual([
+    expect(vaults.personal.knownHosts.list().map(record => record.host).sort()).toEqual([
       "a.example.com",
       "c.example.com",
     ]);
@@ -316,7 +298,7 @@ describe("several servers asking for trust at once", () => {
     expect(answers).toEqual({ "a-1": true, "a-2": true });
     expect(store().sessions[0].status).toBe("connected");
     expect(store().sftpSessions[0].status).toBe("connected");
-    expect(store().knownHosts).toHaveLength(1);
+    expect(vaults.personal.knownHosts.list()).toHaveLength(1);
   });
 
   it("answers every waiting question when the account signs out", async () => {

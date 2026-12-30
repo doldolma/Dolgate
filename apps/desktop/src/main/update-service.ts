@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { UpdateEvent, UpdateReleaseInfo, UpdateState } from '@shared';
 import { ipcChannels } from '../common/ipc-channels';
-import { SettingsRepository } from './database';
+import type { SettingsRepository } from './settings-repository';
 import { t } from './i18n';
 
 // deb/rpm 설치본에서 설치 직후 app.relaunch()로 자동 재시작하면 Ubuntu 24.04+의

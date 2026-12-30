@@ -28,8 +28,7 @@ import {
   readReplaySegment,
   type ReplaySegmentRecord,
 } from "./session-replay-events";
-import { isTeamApiError, type TeamApi } from "./team-api";
-import type { TeamAccess, TeamHistoryLimits } from "./team-history-service";
+import { isTeamApiError, type ReplayLimits, type TeamAccess, type TeamApi } from "./team-api";
 
 /*
  * 팀 녹화 실시간 올리기.
@@ -175,7 +174,7 @@ export interface TeamReplayUploadsOptions {
    * 서버의 녹화 한도(서버 정보를 서버마다 기억한다). 녹화를 모르는 서버면 null. 팀 ID 자리가 PERSONAL_HISTORY_OWNER 면
    * 개인 기록의 한도다.
    */
-  getHistoryLimits(access: TeamAccess, teamId: string): Promise<TeamHistoryLimits | null>;
+  getHistoryLimits(access: TeamAccess, teamId: string): Promise<ReplayLimits | null>;
   openTeamAccess(teamId: string): TeamAccess | null;
   scanHost: ReplayScanHost;
   /** 그 녹화가 이 실행에서 아직 녹화 중인가. 아니고 끝을 모르면 앱이 죽었던 녹화다. */

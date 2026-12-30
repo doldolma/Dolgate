@@ -23,7 +23,7 @@ vi.mock("electron", () => ({
 }));
 
 const { registerVncIpcHandlers } = await import("./vnc");
-const { PERSONAL_VAULT_ID } = await import("../vault-catalog");
+const { vaultsWith } = await import("../vaults.test-support");
 const { VncConnectError } = await import("../vnc-manager");
 const { DesktopControl } = await import("../external-mcp/desktop/control");
 
@@ -151,14 +151,8 @@ describe("registerVncIpcHandlers when the host leaves its vault while connecting
       username: "ops",
       authType: "password" as const,
     };
-    let present = true;
     const ctx = {
-      vaults: {
-        getHost: vi.fn((hostId: string) =>
-          hostId === host.id ? (present ? host : null) : hostId === gateway.id ? gateway : null,
-        ),
-        scopeOfHost: vi.fn(() => ({ id: PERSONAL_VAULT_ID })),
-      },
+      vaults: vaultsWith({ hosts: [host, gateway] }),
       loadHostSecrets: vi.fn(async () => ({ password: "pw" })),
       coreManager: {
         openTailnetForward: vi.fn(async () => "127.0.0.1:55900"),
@@ -192,9 +186,7 @@ describe("registerVncIpcHandlers when the host leaves its vault while connecting
     return {
       ctx,
       vncManager,
-      gone: () => {
-        present = false;
-      },
+      gone: () => ctx.vaults.personal.hosts.remove(host.id),
       connect: () =>
         handlers.get("vnc:connect")!({ sender: { id: 7 } }, "sess-v", host.id) as Promise<unknown>,
     };
@@ -322,11 +314,7 @@ describe("registerVncIpcHandlers asks for the SSH tunnel host's password", () =>
       authType: "password" as const,
     };
     const ctx = {
-      vaults: {
-        getHost: vi.fn((hostId: string) => (hostId === host.id ? host : hostId === gateway.id ? gateway : null)),
-        getHostInSameVault: vi.fn(() => null),
-        scopeOfHost: vi.fn(() => ({ id: PERSONAL_VAULT_ID })),
-      },
+      vaults: vaultsWith({ hosts: [host, gateway] }),
       loadHostSecrets: vi.fn(async () => ({ password: "vnc-pw" })),
       coreManager: {
         startPortForward: vi.fn(async () => ({ bindAddress: "127.0.0.1", bindPort: 55901 })),
@@ -416,11 +404,7 @@ describe("registerVncIpcHandlers asks for the VNC host's own credentials", () =>
       secretRef: null,
     };
     const ctx = {
-      vaults: {
-        getHost: vi.fn((hostId: string) => (hostId === host.id ? host : null)),
-        getHostInSameVault: vi.fn(() => null),
-        scopeOfHost: vi.fn(() => ({ id: PERSONAL_VAULT_ID })),
-      },
+      vaults: vaultsWith({ hosts: [host] }),
       loadHostSecrets: vi.fn(async () => stored),
       coreManager: {
         startPortForward: vi.fn(),

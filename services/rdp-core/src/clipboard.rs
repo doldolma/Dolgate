@@ -52,6 +52,8 @@ pub struct TextClipboardBackend {
     local_text: Option<String>,
     /// 서버가 클립보드 채널을 받아들였는가. 정책으로 막은 서버는 끝내 알리지 않는다.
     ready: bool,
+    /// 들고만 있고 원격에 알리지 못한 글이 있는가. 채널이 열리면 알린다.
+    unannounced: bool,
 }
 
 impl TextClipboardBackend {
@@ -62,6 +64,7 @@ impl TextClipboardBackend {
             outbound,
             local_text: None,
             ready: false,
+            unannounced: false,
         }
     }
 }
@@ -109,6 +112,14 @@ impl CliprdrBackend for TextClipboardBackend {
     fn on_ready(&mut self) {
         self.ready = true;
         debug!(session_id = %self.session_id, "clipboard channel ready");
+        // 첫 목록을 보낸 뒤 채널이 열리기 전에 복사한 글.
+        if std::mem::take(&mut self.unannounced) {
+            let _ = self
+                .outbound
+                .send(ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(
+                    cf_unicodetext(),
+                )]));
+        }
     }
 
     fn on_process_negotiated_capabilities(
@@ -132,6 +143,7 @@ impl CliprdrBackend for TextClipboardBackend {
         } else {
             Vec::new()
         };
+        self.unannounced = false;
         let _ = self.outbound.send(ClipboardMessage::SendInitiateCopy(formats));
     }
 
@@ -214,6 +226,10 @@ impl TextClipboardBackend {
     }
 
     /// Records bounded local clipboard text so a later paste on the remote can be answered.
+    ///
+    /// 지금 원격에 알려도 되면 true 다. 채널이 열리기 전이면 들고만 있는다 — 규격은 서버가 Monitor
+    /// Ready 를 보낸 뒤에야 보내라 하고([MS-RDPECLIP] 3.2.5.1), 클립보드를 다루지 않는 서버는 그
+    /// 신호 없이 알리면 연결을 끊는다(FreeRDP 서버에서 붙자마자 끊기기를 되풀이했다).
     pub fn set_local_text(&mut self, text: String) -> bool {
         let Some(bytes) = encoded_utf16_len(&text) else {
             warn!(
@@ -226,7 +242,8 @@ impl TextClipboardBackend {
         };
         debug!(session_id = %self.session_id, bytes, "stored local clipboard");
         self.local_text = Some(text);
-        true
+        self.unannounced = !self.ready;
+        self.ready
     }
 }
 
@@ -309,6 +326,51 @@ mod tests {
         assert!(!backend.is_ready());
         backend.on_ready();
         assert!(backend.is_ready());
+    }
+
+    /// 원격에 알린 것을 순서대로. true 는 글이 있다는 알림, false 는 빈 목록이다.
+    fn announced(messages: &std::sync::mpsc::Receiver<ClipboardMessage>) -> Vec<bool> {
+        messages
+            .try_iter()
+            .map(|message| match message {
+                ClipboardMessage::SendInitiateCopy(formats) => !formats.is_empty(),
+                other => panic!("unexpected message: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn holds_local_text_until_the_server_asks_for_it() {
+        let (outbound, messages) = std::sync::mpsc::channel();
+        let output = Arc::new(Output::with_writer(std::io::sink()));
+        let mut backend = TextClipboardBackend::new("s".to_owned(), output, outbound);
+
+        // 클립보드를 다루지 않는 서버는 여기서 더 나아가지 않는다. 그런 서버에는 아무것도 보내지 않는다.
+        assert!(!backend.set_local_text("before".to_owned()));
+        assert!(announced(&messages).is_empty());
+
+        // 서버가 목록을 달라고 하면 들고 있던 글이 거기 실린다. 채널이 열렸다고 또 알리지 않는다.
+        backend.on_request_format_list();
+        backend.on_ready();
+        assert_eq!(announced(&messages), [true]);
+
+        // 열린 뒤에는 부른 쪽이 바로 알린다.
+        assert!(backend.set_local_text("after".to_owned()));
+        assert!(announced(&messages).is_empty());
+    }
+
+    #[test]
+    fn announces_text_copied_while_the_channel_was_opening() {
+        let (outbound, messages) = std::sync::mpsc::channel();
+        let output = Arc::new(Output::with_writer(std::io::sink()));
+        let mut backend = TextClipboardBackend::new("s".to_owned(), output, outbound);
+
+        backend.on_request_format_list();
+        assert!(!backend.set_local_text("in between".to_owned()));
+        assert_eq!(announced(&messages), [false], "첫 목록은 비어 있다");
+
+        backend.on_ready();
+        assert_eq!(announced(&messages), [true], "열리자마자 한 번 알린다");
     }
 
     #[test]

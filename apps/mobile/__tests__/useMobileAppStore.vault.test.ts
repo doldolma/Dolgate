@@ -17,12 +17,11 @@ import {
 import { fromByteArray, toByteArray } from 'base64-js';
 import { Buffer } from 'buffer';
 import {
-  buildEmptySyncPayload,
   createDefaultMobileSettings,
   createDefaultSyncStatus,
   createUnauthenticatedState,
 } from '../src/lib/mobile';
-import { installFakeSync } from '../test-support/fake-sync';
+import { buildEmptySyncPayload, installFakeSync } from '../test-support/fake-sync';
 import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
@@ -46,6 +45,8 @@ function mockFakeArgon2(passphrase: Uint8Array, salt: Uint8Array): Uint8Array {
 // (예전에는 삭제된 russh 모킹이 이 역할을 했다. 엔진 표면은 base64 문자열을
 // 주고받으므로 경계에서 인코딩만 맞춰준다.)
 import { NativeModules } from 'react-native';
+import { vaults } from '../src/store/vaults';
+import { personalSecrets, putTeamVault, setAppState } from '../test-support/app-vaults';
 
 (
   NativeModules.GoSshEngineModule as {
@@ -57,21 +58,6 @@ import { NativeModules } from 'react-native';
       mockFakeArgon2(toByteArray(passphraseBase64), toByteArray(saltBase64)),
     ),
 );
-
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock('react-native-keychain', () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
 
 const keychainMock = jest.requireMock('react-native-keychain') as {
   getGenericPassword: jest.Mock;
@@ -289,7 +275,7 @@ function resetStore(overrides?: {
   auth?: AuthState;
   vault?: ReturnType<typeof useMobileAppStore.getState>['vault'];
 }): void {
-  useMobileAppStore.setState({
+  setAppState({
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -303,7 +289,6 @@ function resetStore(overrides?: {
     hosts: [],
     awsProfiles: [],
     knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     sftpSessions: [],
     sftpTransfers: [],
@@ -315,9 +300,6 @@ function resetStore(overrides?: {
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
     pendingCredentialRetry: null,
-    syncOutbox: [],
-    changes: [],
-    syncPosition: null,
   });
 }
 
@@ -621,7 +603,7 @@ describe('useMobileAppStore vault flows', () => {
       await useMobileAppStore.getState().syncNow();
     });
     expect(useMobileAppStore.getState().vault.status).toBe('locked');
-    expect(useMobileAppStore.getState().hosts).toHaveLength(0);
+    expect(vaults.personal.hosts.list()).toHaveLength(0);
     // 잠긴 동안은 개인 볼트를 받지 않는다 — 풀지 못해 버릴 것이다.
     expect(ifNoneMatchSeen).toEqual([]);
 
@@ -633,7 +615,7 @@ describe('useMobileAppStore vault flows', () => {
 
     const state = useMobileAppStore.getState();
     expect(state.vault.status).toBe('unlocked');
-    expect(state.hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
     // 잠긴 동안은 받지 않는다(받아도 풀지 못해 버린다). 잠금 해제 때의 받기는 If-None-Match 없이(null) 나가야 한다 — 잠긴
     // 동안 "5" 를 저장해 두지 않았다.
     expect(ifNoneMatchSeen).toEqual([null]);
@@ -678,7 +660,7 @@ describe('useMobileAppStore vault flows', () => {
 
     const state = useMobileAppStore.getState();
     expect(state.vault).toEqual({ status: 'legacy', epoch: 0, migrationRequired: true });
-    expect(state.hosts).toHaveLength(0);
+    expect(vaults.personal.hosts.list()).toHaveLength(0);
     expect(syncPaths).toEqual([]);
     expect(state.syncStatus.status).toBe('ready');
   });
@@ -972,7 +954,7 @@ describe('useMobileAppStore vault flows', () => {
     await act(async () => {
       await useMobileAppStore.getState().syncNow();
     });
-    expect(useMobileAppStore.getState().hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
 
     await act(async () => {
       await useMobileAppStore.getState().syncNow();
@@ -980,7 +962,7 @@ describe('useMobileAppStore vault flows', () => {
     // 첫 요청은 If-None-Match 없이, 둘째는 첫 응답의 ETag 를 실어 보내 304 를 받는다.
     expect(ifNoneMatchSeen).toEqual([null, '"7"']);
     // 304 이므로 로컬 데이터는 그대로 유지된다.
-    expect(useMobileAppStore.getState().hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
     expect(useMobileAppStore.getState().vault.status).toBe('unlocked');
   });
 
@@ -1069,7 +1051,7 @@ describe('useMobileAppStore vault flows', () => {
     const state = useMobileAppStore.getState();
     expect(state.settings.serverUrl).toBe('https://next.example.com');
     expect(state.auth.status).toBe('unauthenticated');
-    expect(state.hosts).toHaveLength(0);
+    expect(vaults.personal.hosts.list()).toHaveLength(0);
     expect(state.vaultMigrationDeferred).toBe(false);
   });
 
@@ -1169,7 +1151,7 @@ describe('useMobileAppStore vault flows', () => {
 
     const state = useMobileAppStore.getState();
     expect(state.vault.status).toBe('locked');
-    expect(state.hosts).toEqual([]);
+    expect(vaults.personal.hosts.list()).toEqual([]);
     expect(state.syncStatus.status).toBe('ready');
   });
 
@@ -1245,8 +1227,8 @@ describe('useMobileAppStore vault flows', () => {
 
     let state = useMobileAppStore.getState();
     expect(state.vault.status).toBe('unlocked');
-    expect(state.hosts).toHaveLength(1);
-    expect(state.hosts[0]?.label).toBe('Vault host');
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
+    expect(vaults.personal.hosts.list()[0]?.label).toBe('Vault host');
 
     // 다른 기기에서 볼트 초기화 후 재설정 — 레코드가 새 DEK 로 암호화되어 내려온다.
     // 복호화 실패 → 세션 갱신으로 재판정 → 새 verifier 불일치 → 캐시 폐기 + 잠금.
@@ -1364,7 +1346,7 @@ describe('useMobileAppStore vault flows', () => {
     if (state.vault.status === 'unlocked') {
       expect(state.vault.epoch).toBe(5);
     }
-    expect(state.hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
     // 방금 만든 DEK 를 절대 지우면 안 된다.
     expect(keychainMock.resetGenericPassword).not.toHaveBeenCalled();
   });
@@ -1505,7 +1487,7 @@ describe('useMobileAppStore vault flows', () => {
           wrapRevision: 0,
         },
       });
-      useMobileAppStore.setState({
+      setAppState({
         hosts: [createHostRecord()],
       });
     });
@@ -1519,7 +1501,7 @@ describe('useMobileAppStore vault flows', () => {
     expect(resetExpectedEpoch).toBe(1);
     // 로컬 데이터는 지우지 않는다 — 재설정 직후 setupVault 가 새 DEK 로 재암호화해
     // 서버로 재업로드하는 자연 복구 경로(데스크톱과 동일 시맨틱).
-    expect(state.hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
     expect(keychainMock.resetGenericPassword).toHaveBeenCalledWith({
       service: VAULT_DEK_SERVICE,
     });
@@ -1563,7 +1545,7 @@ describe('useMobileAppStore vault flows', () => {
           wrapRevision: 0,
         },
       });
-      useMobileAppStore.setState({ hosts: [createHostRecord()] });
+      setAppState({ hosts: [createHostRecord()] });
     });
 
     await expect(
@@ -1575,7 +1557,7 @@ describe('useMobileAppStore vault flows', () => {
       version: 0,
       epoch: 2,
     });
-    expect(state.hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
   });
 
   // 새 동기화 암호로 초기화 — 지우기와 새 암호 설정을 한 번에 한다. 다른 기기가 "암호 없음" 사이를 보고 새 암호를
@@ -1598,7 +1580,7 @@ describe('useMobileAppStore vault flows', () => {
           wrapRevision: 0,
         },
       });
-      useMobileAppStore.setState({ hosts: [createHostRecord()] });
+      setAppState({ hosts: [createHostRecord()] });
     });
   }
 
@@ -1659,7 +1641,7 @@ describe('useMobileAppStore vault flows', () => {
       .map(([input]) => new URL(String(input)).pathname);
     expect(posts).not.toContain('/auth/vault');
     // 이 폰의 로컬 데이터는 남아 새 키로 다시 올라간다.
-    expect(state.hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
     expect(state.auth.session?.vaultBootstrap).toMatchObject({ version: 2, epoch: 3 });
   });
 
@@ -1814,7 +1796,7 @@ describe('useMobileAppStore vault flows', () => {
     if (state.vault.status === 'error') {
       expect(state.vault.errorMessage).toContain('앱을 업데이트');
     }
-    expect(state.hosts).toEqual([]);
+    expect(vaults.personal.hosts.list()).toEqual([]);
   });
 
   it('re-uploads surviving local data on setup right after a reset', async () => {
@@ -1862,7 +1844,7 @@ describe('useMobileAppStore vault flows', () => {
         vault: { status: 'setup-required', epoch: 0 },
       });
       // 초기화에서 살아남은 로컬 데이터.
-      useMobileAppStore.setState({ hosts: [createHostRecord()] });
+      setAppState({ hosts: [createHostRecord()] });
     });
 
     await act(async () => {
@@ -1883,7 +1865,7 @@ describe('useMobileAppStore vault flows', () => {
     // 새 세대의 첫 맞추기는 받기부터(빈 서버) — 그래도 로컬은 지우지 않고 서버에 없는 것으로 올린다.
     expect(pullIndex).toBeGreaterThanOrEqual(0);
     expect(pushIndex).toBeGreaterThan(pullIndex);
-    expect(useMobileAppStore.getState().hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
   });
 
   it('floors a stale post-setup refresh descriptor to the synthesized epoch', async () => {
@@ -1986,7 +1968,7 @@ describe('useMobileAppStore vault flows', () => {
           wrapRevision: 0,
         },
       });
-      useMobileAppStore.setState({ hosts: [createHostRecord()] });
+      setAppState({ hosts: [createHostRecord()] });
     });
 
     await act(async () => {
@@ -2000,7 +1982,7 @@ describe('useMobileAppStore vault flows', () => {
       version: 0,
       epoch: 2,
     });
-    expect(state.hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
     expect(state.syncStatus.pendingPush).toBe(true);
   });
 
@@ -2047,7 +2029,7 @@ describe('useMobileAppStore vault flows', () => {
           wrapRevision: 0,
         },
       });
-      useMobileAppStore.setState({ hosts: [createHostRecord()] });
+      setAppState({ hosts: [createHostRecord()] });
     });
     await act(async () => {
       await useMobileAppStore.getState().syncNow();
@@ -2070,7 +2052,7 @@ describe('useMobileAppStore vault flows', () => {
     expect(state.vault.status).toBe('locked');
     expect(refreshes.length).toBeGreaterThan(refreshesBefore);
     // 이 폰의 로컬 데이터는 그대로다(새 암호로 열면 다시 올라간다).
-    expect(state.hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
   });
 
   it('aborts setup recovery when the re-upload push fails (no wipe-by-pull)', async () => {
@@ -2102,7 +2084,7 @@ describe('useMobileAppStore vault flows', () => {
         auth: createAuthenticatedState(session),
         vault: { status: 'setup-required', epoch: 0 },
       });
-      useMobileAppStore.setState({ hosts: [createHostRecord()] });
+      setAppState({ hosts: [createHostRecord()] });
     });
 
     await act(async () => {
@@ -2113,7 +2095,7 @@ describe('useMobileAppStore vault flows', () => {
     expect(state.vault.status).toBe('unlocked');
     // 빈 서버를 먼저 받았지만 로컬 데이터는 살아 있다(서버에 없는 로컬은 올릴 것이다) — 올리기가 실패해도 남는다.
     expect(pullAttempted).toBe(true);
-    expect(state.hosts).toHaveLength(1);
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
   });
 
   it('changes the passphrase by rewrapping the same DEK', async () => {
@@ -2588,8 +2570,7 @@ describe('useMobileAppStore vault flows', () => {
   });
 
   it('keeps an unpushed secret from being wiped by a pulled snapshot', async () => {
-    // pull 은 비밀 맵을 서버 것으로 통째로 덮는다. 아직 못 올린 비밀이 여기서 사라지면
-    // 큐 항목은 보낼 것을 못 찾아 조용히 버려진다 — 호스트만 남고 비밀번호가 증발한다.
+    // 앱을 켜고 처음에는 서버의 것을 통째로 받는다. 아직 못 올린 비밀은 거기 없어도 남아야 한다.
     const keyBase64 = Buffer.alloc(32, 6).toString('base64');
     const session = createLegacyAuthSession(keyBase64);
     fetchMock.mockImplementation(async (input, init) => {
@@ -2611,26 +2592,13 @@ describe('useMobileAppStore vault flows', () => {
         auth: createAuthenticatedState(session),
         vault: { status: 'legacy', epoch: 0, migrationRequired: false },
       });
-      useMobileAppStore.setState({
-        hosts: [{ ...offlineEditedHost(), secretRef: 'secret-1' }],
-        secretsByRef: {
-          'secret-1': {
-            secretRef: 'secret-1',
-            label: 'Offline edit',
-            updatedAt: '2026-08-01T00:00:00.000Z',
-            password: 'hunter2',
-          },
-        },
-        syncOutbox: [
-          { kind: 'hosts', id: 'host-1', op: 'upsert' },
-          { kind: 'secrets', id: 'secret-1', op: 'upsert' },
-        ],
-      });
+      vaults.personal.vault.put('hosts', 'host-1', { ...offlineEditedHost(), secretRef: 'secret-1' });
+      vaults.personal.credentials.save({ secretRef: 'secret-1', label: 'Offline edit', password: 'hunter2' });
       await useMobileAppStore.getState().syncNow();
     });
 
     expect(
-      useMobileAppStore.getState().secretsByRef['secret-1']?.password,
+      personalSecrets()['secret-1']?.password,
     ).toBe('hunter2');
   });
 
@@ -2653,24 +2621,24 @@ describe('useMobileAppStore vault flows', () => {
         auth: createAuthenticatedState(session),
         vault: { status: 'legacy', epoch: 0, migrationRequired: false },
       });
-      useMobileAppStore.setState({ hosts: [offlineEditedHost()] });
-      await useMobileAppStore.getState().flushSyncOutbox();
+      vaults.personal.vault.put('hosts', 'host-1', offlineEditedHost());
+      await useMobileAppStore.getState().syncNow();
     });
     // 한 번 실패로는 오류라고 하지 않는다.
     expect(useMobileAppStore.getState().syncStatus.status).not.toBe('error');
 
     await act(async () => {
-      await useMobileAppStore.getState().flushSyncOutbox();
+      await useMobileAppStore.getState().syncNow();
     });
     expect(useMobileAppStore.getState().syncStatus.status).toBe('error');
-    expect(useMobileAppStore.getState().syncStatus.errorMessage).toContain(
-      'push rejected',
+    expect(useMobileAppStore.getState().syncStatus.errorMessage).toBe(
+      '동기화에 실패했습니다.',
     );
 
     // 올라가고 나면 오류 표시가 걷히고 마지막 동기화 시각이 움직인다.
     pushFails = false;
     await act(async () => {
-      await useMobileAppStore.getState().flushSyncOutbox();
+      await useMobileAppStore.getState().syncNow();
     });
     expect(fake.personalRecord('hosts', 'host-1')).toBeDefined();
     expect(useMobileAppStore.getState().syncStatus.status).toBe('ready');
@@ -2679,62 +2647,6 @@ describe('useMobileAppStore vault flows', () => {
       useMobileAppStore.getState().syncStatus.lastSuccessfulSyncAt,
     ).toBeTruthy();
     globalThis.fetch = withLoopDefaults(fetchMock);
-  });
-  it('does not apply a pulled snapshot before the keychain secrets are restored', async () => {
-    // 콜드스타트에서는 Keychain 복원과 동기화가 같이 시작된다. 복원 전에 적용하면 그 시점의
-    // secretsByRef 가 비어 있어 병합이 "로컬에 없다" 고 보고, 서버 것으로 Keychain 까지
-    // 덮어쓴다 — 오프라인에서 만든 비밀이 지워지고 큐 항목은 보낼 것을 못 찾아 버려진다.
-    // 그래서 호스트만 올라가고 비밀번호는 사라졌다.
-    const keyBase64 = Buffer.alloc(32, 8).toString('base64');
-    const session = createLegacyAuthSession(keyBase64);
-    fetchMock.mockImplementation(async (input, init) => {
-      const path = new URL(String(input)).pathname;
-      if (path === '/api/info') {
-        return serverInfoResponse();
-      }
-      if (path === '/sync') {
-        if (init?.method === 'POST') {
-          throw new Error('offline');
-        }
-        return createJsonResponse(buildEmptySyncPayload(), 200, '"9"');
-      }
-      throw new Error(`unexpected fetch path: ${path}`);
-    });
-
-    await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(session),
-        vault: { status: 'legacy', epoch: 0, migrationRequired: false },
-      });
-      useMobileAppStore.setState({
-        secureStateReady: false,
-        hosts: [{ ...offlineEditedHost(), secretRef: 'secret-1' }],
-        secretsByRef: {
-          'secret-1': {
-            secretRef: 'secret-1',
-            label: 'Offline edit',
-            updatedAt: '2026-08-01T00:00:00.000Z',
-            password: 'hunter2',
-          },
-        },
-        syncOutbox: [
-          { kind: 'hosts', id: 'host-1', op: 'upsert' },
-          { kind: 'secrets', id: 'secret-1', op: 'upsert' },
-        ],
-      });
-      await useMobileAppStore.getState().syncNow();
-    });
-
-    // 비밀도 큐도 그대로 살아 있어야 한다.
-    expect(
-      useMobileAppStore.getState().secretsByRef['secret-1']?.password,
-    ).toBe('hunter2');
-    expect(
-      useMobileAppStore
-        .getState()
-        .syncOutbox.map(entry => entry.kind)
-        .sort(),
-    ).toEqual(['hosts', 'secrets']);
   });
   // 동기화 암호를 초기화하면 서버가 모든 팀에서 빼고 혼자인 팀은 지운다 — 확인 창이 알리려고 묻는다(2026-11-02 리뷰).
   it('lists the teams a vault reset would leave, from the server or else from this phone', async () => {
@@ -2764,26 +2676,7 @@ describe('useMobileAppStore vault flows', () => {
       { name: 'Solo', soleMember: true },
     ]);
 
-    useMobileAppStore.setState({
-      teamVaults: [
-        {
-          id: 't-1',
-          name: 'Acme',
-          role: 'member',
-          wrappedTeamDek: 'w',
-          state: 'ready',
-          errorMessage: null,
-          hosts: [],
-          groups: [],
-          knownHosts: [],
-          awsProfiles: [],
-          tailnets: [],
-          snippets: [],
-          hostPrefs: [],
-        },
-      ],
-      teamSecrets: {},
-    });
+    putTeamVault({ id: 't-1', name: 'Acme' });
     fetchMock.mockImplementation(async () =>
       createJsonResponse({ error: 'down' }, 500),
     );

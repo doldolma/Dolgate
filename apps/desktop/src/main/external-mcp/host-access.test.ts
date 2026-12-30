@@ -2,8 +2,9 @@
 // 호스트·그룹은 에이전트가 고치거나 옮기거나 지우지 못한다.
 
 import { describe, expect, it, vi } from "vitest";
-import { mcpHostRuleId, type McpHostAccess, type McpHostRuleRecord } from "@shared";
+import type { McpHostAccess } from "@shared";
 import type { MainIpcContext } from "../ipc/context";
+import { vaultsWith } from "../vaults.test-support";
 import { DesktopBackend } from "./backend";
 import type { ConnectConfirmAnswer, ConnectConfirmRequest } from "./host-access";
 import { Fault, type Args, type Job } from "./operations";
@@ -26,7 +27,7 @@ const saving = vi.hoisted(() => ({
   moveGroup: vi.fn(),
   renameGroup: vi.fn(),
   removeGroup: vi.fn(),
-  groupVault: vi.fn(),
+  scopeOf: vi.fn(),
 }));
 vi.mock("../ipc/hosts-groups", () => ({ hostGroupActions: () => saving }));
 
@@ -61,20 +62,14 @@ const groups = [
   { id: "g-stage", name: "stage", path: "stage", parentPath: null, createdAt: at, updatedAt: at },
   { id: "g-dev", name: "dev", path: "dev", parentPath: null, createdAt: at, updatedAt: at },
 ];
-const rule = (target: "host" | "group", targetId: string, access: McpHostAccess): McpHostRuleRecord => ({
-  id: mcpHostRuleId(target, targetId),
-  target,
-  targetId,
-  access,
-  updatedAt: at,
-});
-const defaultRules = [
-  rule("group", "g-prod", "block"),
-  rule("host", "prod-db", "ask"),
-  rule("group", "g-stage", "ask"),
+type Rule = [target: "host" | "group", targetId: string, access: McpHostAccess];
+const defaultRules: Rule[] = [
+  ["group", "g-prod", "block"],
+  ["host", "prod-db", "ask"],
+  ["group", "g-stage", "ask"],
 ];
 
-function setup(options: { rules?: McpHostRuleRecord[]; confirm?: ConnectConfirmAnswer | "manual" } = {}) {
+function setup(options: { rules?: Rule[]; confirm?: ConnectConfirmAnswer | "manual" } = {}) {
   const rules = options.rules ?? defaultRules;
   const listeners = new Set<(event: { type: string; requestId: string; sessionId: string }) => boolean | void>();
   const status = new Map<string, string>();
@@ -108,34 +103,20 @@ function setup(options: { rules?: McpHostRuleRecord[]; confirm?: ConnectConfirmA
         }),
     ),
   };
-  const scope = {
-    id: "personal",
-    groups: { list: () => groups },
-    secretMetadata: { getBySecretRef: () => null, list: () => [] },
-  };
   const forwardRules = [
     { id: "fw-prod", label: "prod db", hostId: "prod-web", transport: "ssh", mode: "local", bindAddress: "127.0.0.1", bindPort: 1, targetHost: "x", targetPort: 1, createdAt: at, updatedAt: at },
     { id: "fw-stage", label: "stage api", hostId: "stage-api", transport: "ssh", mode: "local", bindAddress: "127.0.0.1", bindPort: 2, targetHost: "x", targetPort: 2, createdAt: at, updatedAt: at },
   ];
-  saving.groupVault.mockReturnValue({ groups: { list: () => groups } });
+  const vaults = vaultsWith({ hosts, groups, portForwards: forwardRules });
+  saving.scopeOf.mockImplementation((id: string) => vaults.getScope(id));
+  for (const [target, targetId, access] of rules) vaults.personal.settings.setMcpHostRule(target, targetId, access);
   const ctx = {
     coreManager: core,
     activityLogs: { append: vi.fn() },
     settings: { get: () => ({ serverUrl: "local" }) },
     teams: { list: () => [] },
-    vaults: {
-      getHost: (id: string) => hosts.find((h) => h.id === id) ?? null,
-      getHostInSameVault: (_anchor: string, id: string) => hosts.find((h) => h.id === id) ?? null,
-      listHosts: () => [...hosts],
-      scopeOfHost: () => scope,
-      getScope: (id: string) => (id === "personal" ? scope : null),
-      listScopes: () => [scope],
-      canEditVault: () => true,
-      getPortForward: (id: string) => forwardRules.find((r) => r.id === id) ?? null,
-      scopeOfPortForward: () => scope,
-    },
+    vaults,
     listPortForwardSnapshot: () => ({ rules: forwardRules, runtimes: [] }),
-    mcpHostRules: { list: () => rules },
     resolveTailnetRoute: () => ({}),
     stopAwsSftpTunnelForEndpoint: async () => {},
     emitWorkspaceChanged: vi.fn(),
@@ -198,7 +179,7 @@ describe("목록과 거절", () => {
   });
 
   it("list_groups 는 막은 그룹을 빼되, 안에 따로 허용한 호스트가 있으면 그 경로는 보인다", () => {
-    const blockedOnly = setup({ rules: [rule("group", "g-prod", "block")] });
+    const blockedOnly = setup({ rules: [["group", "g-prod", "block"]] });
     const paths = (r: { groups: Array<{ path: string }> }) => r.groups.map((g) => g.path);
     expect(paths(blockedOnly.backend.read("list_groups", {} as Args, "acct") as never)).toEqual(["dev", "stage"]);
     const { backend } = setup();
@@ -246,7 +227,7 @@ describe("목록과 거절", () => {
   });
 
   it("허용인 그룹이라도 안에 규칙이 걸린 호스트가 있으면 지우지 못한다", () => {
-    const { backend, reason } = setup({ rules: [rule("host", "dev-box", "ask")] });
+    const { backend, reason } = setup({ rules: [["host", "dev-box", "ask"]] });
     expect(reason(() => backend.admit("delete_group", { path: "dev" } as unknown as Args))).toBe(
       "host_restricted",
     );

@@ -1,43 +1,32 @@
-import { gcm } from '@noble/ciphers/aes.js';
 import { randomBytes } from '@noble/ciphers/utils.js';
-import type { SyncRecord } from '@dolssh/shared-core';
+import type { JsonObject, SyncRecord } from '@dolssh/shared-core';
 import {
   createTeamDek,
   createTeamInviteSecret,
   deriveTeamInviteJoinToken,
   hashTeamInviteJoinToken,
-  normalizeTeamHostCredentials,
-  normalizeTeamHostPrefsRecord,
+  openRecord,
   openTeamEventBody,
   openTeamInviteBox,
+  sealRecord,
   sealTeamInviteBox,
   sealTeamInviteSecret,
   wrapTeamDek,
 } from '@dolssh/shared-core';
 import { fromByteArray } from 'base64-js';
-import { Buffer } from 'buffer';
-import { APP_VERSION } from '../src/lib/app-metadata';
-import { decodeSyncRecords } from '../src/lib/mobile';
-import { createMobileSync, type MobileSync } from '../src/store/mobile-sync';
-import type { PersonalSyncStoreState } from '../src/store/personal-vault-sync';
-import {
-  createTeamSync,
-  type TeamSync,
-  type TeamSyncStoreState,
-} from '../src/store/team-sync';
-import {
-  createTeamHistory,
-  type TeamHistorySource,
-} from '../src/store/team-history';
+import { createSessionLog, type SessionLogSource } from '../src/store/session-log';
+import { MobileVaultSync } from '../src/store/vault-sync';
+import { logs, vaults } from '../src/store/vaults';
+import '../test-support/app-vaults';
+import { savedApp } from '../test-support/storage';
 
 /*
- * 폰의 팀 받기를 실제 서버(services/sync-api)에 붙여 본다(작업 8-2).
+ * 폰의 동기화를 실제 서버(services/sync-api)에 붙여 본다.
  *
- * 다른 팀 받기 시험은 가짜 서버에 붙는다. 그 가짜는 실제 서버를 보고 따라 만든 것이라, 필드 이름·머리·ETag·감시
- * 응답이 어긋나도 통과한다. 여기서는 서버를 빌드해 임시 SQLite 로 띄우고 계정 둘(A·B)을 API 로 만든다. A 는
- * 데스크톱이 하는 대로 팀을 만들어 레코드를 올리고 링크로 B 를 들인다. B 의 폰은 모바일의 실제 동기화 코드(팀 어댑터
- * store/team-sync.ts 를 붙인 루프 store/mobile-sync.ts)로 받고, 내 개인 칸에 쓴 것을 올린다. 팀 호스트 접속 줄은 팀
- * 기록에 올리고, A 가 같은 팀 키로 푼다.
+ * 다른 시험은 가짜 서버에 붙는다. 그 가짜는 실제 서버를 보고 따라 만든 것이라, 필드 이름·머리·ETag·감시 응답이 어긋나도 통과한다. 여기서는
+ * 서버를 빌드해 임시 SQLite 로 띄우고 계정 둘(A·B)을 API 로 만든다. A 는 데스크톱이 하는 대로 팀을 만들어 레코드를 올리고 링크로 B 를
+ * 들인다. B 의 폰은 앱의 실제 볼트와 동기화(store/vaults.ts·vault-sync.ts)다 — 시험마다 빈 폰으로 시작한다. 팀 호스트 접속 줄은 팀의 로그에
+ * 올리고, A 가 같은 팀 키로 푼다.
  *
  * Go 가 있어야 하고 빌드까지 1분 안팎이라 평소 시험에서는 건너뛴다. 돌리려면:
  *   DOLGATE_TEAM_E2E=1 npm run test:mobile -- --runInBand __tests__/team-sync.e2e.test.ts
@@ -108,35 +97,6 @@ const DESKTOP_HEADERS = {
 };
 const UPDATED_AT = '2026-10-27T00:00:00.000Z';
 
-jest.mock('@react-native-async-storage/async-storage', () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-
-const mockKeychainStore = new Map<string, string>();
-
-jest.mock('react-native-keychain', () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
-  },
-  getGenericPassword: jest.fn(async (options?: { service?: string }) => {
-    const value = mockKeychainStore.get(options?.service ?? 'default');
-    return value ? { username: 'dolgate', password: value } : false;
-  }),
-  setGenericPassword: jest.fn(
-    async (_user: string, value: string, options?: { service?: string }) => {
-      mockKeychainStore.set(options?.service ?? 'default', value);
-      return true;
-    },
-  ),
-  resetGenericPassword: jest.fn(async (options?: { service?: string }) => {
-    mockKeychainStore.delete(options?.service ?? 'default');
-    return true;
-  }),
-}));
-
 interface Account {
   email: string;
   userId: string;
@@ -160,19 +120,19 @@ function uuid(): string {
 }
 
 /** 클라이언트가 쓰는 봉투로 잠근 레코드 한 건. */
-function sealed<T>(id: string, value: T, key: Uint8Array): SyncRecord {
-  const iv = randomBytes(12);
-  const box = gcm(key, iv).encrypt(Buffer.from(JSON.stringify(value), 'utf8'));
+function sealed(id: string, value: object, key: Uint8Array): SyncRecord {
   return {
     id,
-    encrypted_payload: JSON.stringify({
-      v: 1,
-      iv: fromByteArray(iv),
-      tag: fromByteArray(box.slice(box.length - 16)),
-      ciphertext: fromByteArray(box.slice(0, box.length - 16)),
-    }),
+    encrypted_payload: sealRecord(value, fromByteArray(key)),
     updated_at: UPDATED_AT,
   };
+}
+
+/** 데스크톱처럼 푼다. 지운 것은 뺀다. */
+function opened(records: unknown, key: Uint8Array): JsonObject[] {
+  return ((records ?? []) as SyncRecord[])
+    .filter(record => !record.deleted_at)
+    .map(record => openRecord(record.encrypted_payload, fromByteArray(key)) as JsonObject);
 }
 
 function sshHost(
@@ -298,123 +258,50 @@ async function freePort(): Promise<number> {
       };
     }
 
-    interface Phone {
-      state(): PersonalSyncStoreState & TeamSyncStoreState;
-      teams: TeamSync;
-      sync: MobileSync;
-      errors: unknown[];
-      /** 로그인·볼트가 풀린 채로 루프를 띄우고 한 판 맞출 때까지 기다린다. */
-      start(): Promise<void>;
-      stop(): void;
-    }
-    const phones: Phone[] = [];
+    const phones: MobileVaultSync[] = [];
 
-    /** B 의 폰 — 모바일의 실제 동기화 코드(팀 어댑터 + 루프). 상태는 스토어 대신 평범한 객체 하나다. */
-    function phoneOf(account: Account): Phone {
-      let state: PersonalSyncStoreState & TeamSyncStoreState = {
-        hosts: [],
-        groups: [],
-        knownHosts: [],
-        awsProfiles: [],
-        tailnets: [],
-        snippets: [],
-        secretsByRef: {},
-        syncOutbox: [],
-        changes: [],
-        syncPosition: null,
-        teamVaults: [],
-        teamSecrets: {},
-      };
-      const setState = (patch: Partial<typeof state>) => {
-        state = { ...state, ...patch };
-      };
-      let running = false;
-      const errors: unknown[] = [];
-      let sync: MobileSync | null = null;
-      const teams = createTeamSync({
-        getState: () => state,
-        setState,
-        send: request => sync!.request(request),
-        onLocalEdit: vault => sync!.wake('localEdit', vault),
-      });
-      sync = createMobileSync({
-        getState: () => state,
-        setState,
-        teams,
-        appVersion: APP_VERSION,
-        access: () =>
-          running
-            ? {
-                userId: account.userId,
-                serverUrl: baseUrl,
-                accessToken: account.accessToken,
-                vaultKeyBase64: fromByteArray(account.dek),
-                vaultEpoch: account.epoch,
-              }
-            : null,
-        refreshAccessToken: async () => null,
-        readServerInfo: async serverUrl => {
-          const response = await fetch(new URL('/api/info', serverUrl).toString());
-          return { kind: 'info', info: await response.json() };
-        },
-        dataFloor: () => 0,
-        canPush: () => true,
-        saveSecrets: async () => undefined,
-        saveAwsProfiles: async () => undefined,
-        saveTailnets: async () => undefined,
-        commitPersonal: write => {
-          setState({
-            ...write.records,
-            ...(write.syncOutbox ? { syncOutbox: write.syncOutbox } : {}),
-            syncPosition: write.syncPosition,
-          });
-        },
-        onServerInfo: () => undefined,
-        onSyncing: () => undefined,
+    /** 그 계정의 폰. 로그인하고 볼트가 풀린 채로 켜서 한 판 맞춘다. */
+    async function startPhone(account: Account): Promise<MobileVaultSync> {
+      const phone = new MobileVaultSync({
+        access: () => ({
+          userId: account.userId,
+          serverUrl: baseUrl,
+          keyBase64: fromByteArray(account.dek),
+          epoch: account.epoch,
+        }),
+        token: () => account.accessToken,
+        refreshToken: async () => null,
+        teamsEnabled: () => true,
+        onStarted: () => undefined,
         onIdle: () => undefined,
-        onChanged: () => undefined,
-        onError: error => {
-          errors.push(error);
-        },
+        onError: () => undefined,
         onStopped: () => undefined,
+        onTeamsChanged: () => undefined,
+        onTeamRemoved: () => undefined,
         timing: { retryMs: [50, 100, 200] },
       });
-      const phone: Phone = {
-        state: () => state,
-        teams,
-        sync,
-        errors,
-        start: async () => {
-          running = true;
-          sync!.ensure();
-          await sync!.settled();
-        },
-        stop: () => {
-          running = false;
-          sync!.stop();
-        },
-      };
       phones.push(phone);
+      await phone.refresh();
       return phone;
     }
+
+    const team = () => vaults.getTeam(teamId)!;
+    const teamHostIds = () =>
+      vaults.getTeam(teamId)?.vault.list('hosts').map(({ id }) => id).sort() ?? [];
+    const myLogin = (hostId: string) =>
+      team().mine.get('hostCredentials', hostId)?.credentials ?? null;
+    const setMyLogin = (hostId: string, credentials: object) =>
+      team().mine.put('hostCredentials', hostId, { id: hostId, credentials });
 
     /** B 의 내 개인 칸을 데스크톱처럼 읽어 푼다. */
     async function readMine() {
       const slot = await api(accountB.accessToken, 'GET', `/teams/${teamId}/me`);
       expect(slot.status).toBe(200);
-      const prefs = decodeSyncRecords<unknown>(
-        (slot.body.hostPrefs ?? []) as SyncRecord[],
-        fromByteArray(accountB.dek),
-      ).map(normalizeTeamHostPrefsRecord);
-      const credentialRows = (slot.body.hostCredentials ?? []) as SyncRecord[];
-      const credentials = decodeSyncRecords<{ id: string; credentials: unknown }>(
-        credentialRows.filter(row => !row.deleted_at),
-        fromByteArray(accountB.dek),
-      ).map(record => ({
-        id: record.id,
-        credentials: normalizeTeamHostCredentials(record.credentials),
-      }));
-      return { prefs, credentials, credentialRows };
+      return {
+        prefs: opened(slot.body.hostPrefs, accountB.dek),
+        credentials: opened(slot.body.hostCredentials, accountB.dek),
+        credentialRows: (slot.body.hostCredentials ?? []) as SyncRecord[],
+      };
     }
 
     /** 서버가 조건을 맞출 때까지 묻는다(폰의 올리기는 뒤에서 돈다). */
@@ -585,7 +472,7 @@ async function freePort(): Promise<number> {
         { 'X-Dolgate-Invite-Token': deriveTeamInviteJoinToken(secret) },
       );
       expect(joined.status).toBeLessThan(300);
-      const opened = openTeamInviteBox({
+      const invited = openTeamInviteBox({
         secret,
         teamId,
         box: String(joined.body.inviteBox),
@@ -594,7 +481,7 @@ async function freePort(): Promise<number> {
         accountB.accessToken,
         'PUT',
         `/teams/${teamId}/key`,
-        { wrappedTeamDek: wrapTeamDek(opened.teamDek, accountB.dek, teamId) },
+        { wrappedTeamDek: wrapTeamDek(invited.teamDek, accountB.dek, teamId) },
         { 'X-Dolgate-Vault-Epoch': String(accountB.epoch) },
       );
       expect(keyed.status).toBeLessThan(300);
@@ -634,63 +521,23 @@ async function freePort(): Promise<number> {
       );
       expect(privateSlot.status).toBeLessThan(300);
 
-      const phone = phoneOf(accountB);
-      await phone.start();
-
-      expect(phone.state().teamVaults).toHaveLength(1);
-      const vault = phone.state().teamVaults[0];
-      expect(vault).toMatchObject({
-        id: teamId,
-        name: 'Acme',
-        role: 'member',
-        state: 'ready',
-      });
-      expect(vault.hosts.map(host => host.id)).toEqual([
-        'e2e-app',
-        'e2e-bastion',
-      ]);
-      expect(vault.hosts[0]).toMatchObject({ favorite: null });
-      expect(vault.hostPrefs).toEqual([
-        expect.objectContaining({ id: 'e2e-app', favorite: true }),
-      ]);
-      expect(phone.state().teamSecrets[teamId]).toEqual({
-        secretsByRef: {
-          'e2e-secret': expect.objectContaining({ password: 'team-pw' }),
-        },
-        hostCredentials: { 'e2e-bastion': { username: 'b', password: 'b-pw' } },
-      });
+      await startPhone(accountB);
+      expect(vaults.listTeams()).toMatchObject([{ id: teamId, name: 'Acme', role: 'member' }]);
+      expect(teamHostIds()).toEqual(['e2e-app', 'e2e-bastion']);
+      expect(vaults.getHost('e2e-app')).toMatchObject({ label: 'app', favorite: true });
+      expect(vaults.getCredential('e2e-secret')?.password).toBe('team-pw');
+      expect(myLogin('e2e-bastion')).toEqual({ username: 'b', password: 'b-pw' });
     }, 60_000);
 
-    it('B 의 폰이 별표·호스트 키·자격 증명을 고치면 내 개인 칸에 올라가고, 데스크톱이 푸는 그대로 나온다', async () => {
-      const phone = phoneOf(accountB);
-      await phone.start();
-      const trusted = {
-        id: 'known-e2e-bastion',
-        host: 'bastion.internal',
-        port: 22,
-        algorithm: 'ssh-ed25519',
-        publicKeyBase64: fromByteArray(randomBytes(51)),
-        fingerprintSha256: 'SHA256:e2e-bastion',
-        createdAt: UPDATED_AT,
-        lastSeenAt: UPDATED_AT,
-        updatedAt: UPDATED_AT,
-      };
-
-      phone.teams.updateHostPrefs(teamId, 'e2e-bastion', prefs => ({
-        ...prefs,
-        favorite: true,
-        knownHosts: [trusted],
-      }));
-      await phone.teams.updateHostCredentials(teamId, 'e2e-app', current => ({
-        ...current,
-        username: 'b-app',
-        password: 'b-app-pw',
-      }));
+    it('B 의 폰이 별표와 자격 증명을 고치면 내 개인 칸에 올라가고, 데스크톱이 푸는 그대로 나온다', async () => {
+      const phone = await startPhone(accountB);
+      vaults.scopeOfHost('e2e-bastion').hosts.setFavorite('e2e-bastion', true);
+      setMyLogin('e2e-app', { username: 'b-app', password: 'b-app-pw' });
       await eventually(async () => {
         const mine = await readMine();
         return (
           mine.credentials.some(record => record.id === 'e2e-app') &&
-          mine.prefs.some(record => record?.id === 'e2e-bastion' && record.favorite === true)
+          mine.prefs.some(record => record.id === 'e2e-bastion' && record.favorite === true)
         );
       });
 
@@ -699,79 +546,56 @@ async function freePort(): Promise<number> {
       expect(prefs).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ id: 'e2e-app', favorite: true }),
-          expect.objectContaining({
-            id: 'e2e-bastion',
-            favorite: true,
-            knownHosts: [trusted],
-          }),
+          expect.objectContaining({ id: 'e2e-bastion', favorite: true }),
         ]),
       );
       expect(credentials).toEqual(
         expect.arrayContaining([
-          {
-            id: 'e2e-bastion',
-            credentials: { username: 'b', password: 'b-pw' },
-          },
-          {
-            id: 'e2e-app',
-            credentials: { username: 'b-app', password: 'b-app-pw' },
-          },
+          expect.objectContaining({ id: 'e2e-bastion', credentials: { username: 'b', password: 'b-pw' } }),
+          expect.objectContaining({ id: 'e2e-app', credentials: { username: 'b-app', password: 'b-app-pw' } }),
         ]),
       );
       // 폰에도 그대로 남는다 — 다시 받아도 덮이지 않는다.
-      phone.sync.wake('foreground');
-      await phone.sync.settled();
-      expect(phone.state().teamSecrets[teamId]?.hostCredentials['e2e-app']).toEqual({
-        username: 'b-app',
-        password: 'b-app-pw',
-      });
+      await phone.refresh();
+      expect(myLogin('e2e-app')).toEqual({ username: 'b-app', password: 'b-app-pw' });
     }, 60_000);
 
     // 오프라인에서 누른 별표가 네트워크가 돌아와도 안 올라갔다 — 앱을 앞으로 가져와야 올라갔다.
     it('B 의 폰이 서버에 닿지 않는 동안 고친 별표는, 다시 닿으면 다른 부름 없이 루프의 다시 하기가 올린다', async () => {
-      const phone = phoneOf(accountB);
-      await phone.start();
+      await startPhone(accountB);
       const slotFavorite = async () =>
-        (await readMine()).prefs.find(record => record?.id === 'e2e-bastion')?.favorite ?? null;
+        (await readMine()).prefs.find(record => record.id === 'e2e-bastion')?.favorite ?? null;
       expect(await slotFavorite()).toBe(true);
-      const mine = { kind: 'teamMine' as const, teamId };
 
       unreachable = true;
       try {
-        phone.teams.updateHostPrefs(teamId, 'e2e-bastion', prefs => ({
-          ...prefs,
-          favorite: null,
-        }));
-        await waitUntil(() => phone.errors.length > 0);
-        expect(phone.teams.outbox(mine)).toHaveLength(1);
+        vaults.scopeOfHost('e2e-bastion').hosts.setFavorite('e2e-bastion', false);
+        // 팀의 실패는 그 팀의 상태로 남는다. 올릴 것은 그대로다.
+        await new Promise(resolve => setTimeout(resolve, 300));
+        expect(team().mine.pending()).toHaveLength(1);
       } finally {
         unreachable = false;
       }
-      expect(await slotFavorite()).toBe(true);
 
-      // 다시 닿는다 — 다른 부름 없이 루프가 다시 해 올린다.
-      await waitUntil(() => phone.teams.outbox(mine).length === 0);
+      // 다시 닿는다 — 다른 부름 없이 다시 해 올린다.
+      await waitUntil(() => team().mine.pending().length === 0);
       expect(await slotFavorite()).toBeNull();
     }, 60_000);
 
-    it('B 의 폰이 팀 호스트에 붙었다 끊으면 그 줄이 팀 기록에 오르고, A 가 같은 팀 키로 풀면 모바일 줄이다', async () => {
-      const phone = phoneOf(accountB);
-      await phone.start();
+    it('B 의 폰이 팀 호스트에 붙었다 끊으면 그 줄이 팀의 로그에 오르고, A 가 같은 팀 키로 풀면 모바일 줄이다', async () => {
+      const phone = await startPhone(accountB);
 
-      // 스토어 대신 세션 칸만 가진 작은 스토어 — 팀 칸은 폰이 받은 것이다.
-      let state: TeamHistorySource = {
-        hosts: [],
-        teamVaults: phone.state().teamVaults,
-        teamSecrets: phone.state().teamSecrets,
+      // 스토어 대신 세션 칸만 가진 작은 스토어.
+      let state: SessionLogSource = {
         sessions: [],
         sftpSessions: [],
         remoteDesktopSessions: [],
         sftpTransfers: [],
       };
       const listeners: Array<
-        (next: TeamHistorySource, previous: TeamHistorySource) => void
+        (next: SessionLogSource, previous: SessionLogSource) => void
       > = [];
-      const setSessions = (status: 'connected' | 'closed') => {
+      const setSessions = (status: 'connected') => {
         const previous = state;
         state = {
           ...state,
@@ -794,30 +618,23 @@ async function freePort(): Promise<number> {
         };
         listeners.forEach(listener => listener(state, previous));
       };
-      const storage = new Map<string, string>();
-      const history = createTeamHistory({
+      const sessionLog = createSessionLog({
         subscribe: listener => {
           listeners.push(listener);
           return () => undefined;
         },
-        send: (teamIdToSend, events) =>
-          phone.teams.sendTeamEvents(teamIdToSend, events),
+        note: (record, noted) => logs.note(record, noted),
         storage: {
-          getItem: async key => storage.get(key) ?? null,
-          setItem: async (key, value) => {
-            storage.set(key, value);
-          },
-          removeItem: async key => {
-            storage.delete(key);
-          },
+          getItem: async key => savedApp.get(key) ?? null,
+          setItem: async (key, value) => void savedApp.set(key, value),
+          removeItem: async key => void savedApp.delete(key),
         },
       });
-      history.start();
+      sessionLog.start();
       setSessions('connected');
-      setSessions('closed');
-      // 로그아웃 직전과 같은 길 — 남은 것을 바로 올린다.
-      await history.finishBeforeLogout(10_000);
-      await new Promise(resolve => setTimeout(resolve, 50));
+      // 붙은 채로 로그아웃한다 — 끝 줄까지 올린다.
+      sessionLog.closeAll();
+      await phone.flushLogs(10_000);
 
       const listed = await api(
         accountA.accessToken,
@@ -866,12 +683,12 @@ async function freePort(): Promise<number> {
           recordingId: null,
         },
       });
-      expect(storage.size).toBe(0);
+      // 다 올라갔으므로 폰에 남은 줄이 없다.
+      expect([...savedApp.keys()].filter(key => key.startsWith('dolgate-log:'))).toEqual([]);
     }, 60_000);
 
     it('감시 하나로 개인과 팀을 함께 기다린다 — A 가 올리면 그 팀만 받고, B 의 다른 기기가 개인 볼트를 고치면 개인만 받는다', async () => {
-      const phone = phoneOf(accountB);
-      await phone.start();
+      await startPhone(accountB);
       // 첫 감시는 팀 목록 표식을 배우느라 바로 답한다 — 그다음 감시가 서버에서 기다린다.
       await waitUntil(() => phoneRequests.filter(line => line === 'GET /sync/watch').length >= 2);
       await new Promise(resolve => setTimeout(resolve, 300));
@@ -889,7 +706,7 @@ async function freePort(): Promise<number> {
       );
       expect(pushed.status).toBeLessThan(300);
       await waitUntil(
-        () => phone.state().teamVaults[0]?.hosts.some(host => host.id === 'e2e-cache') === true,
+        () => teamHostIds().includes('e2e-cache'),
         5_000,
       );
       expect(Date.now() - startedAt).toBeLessThan(5_000);
@@ -923,7 +740,7 @@ async function freePort(): Promise<number> {
         { 'X-Dolgate-Vault-Epoch': String(accountB.epoch) },
       );
       expect(own.status).toBeLessThan(300);
-      await waitUntil(() => phone.state().snippets.some(snippet => snippet.id === 'b-snippet'), 5_000);
+      await waitUntil(() => vaults.personal.snippets.getById('b-snippet') !== null, 5_000);
       expect(Date.now() - startedAt).toBeLessThan(5_000);
       pulls = phoneRequests.slice(from).filter(line => line.startsWith('GET ') && !line.endsWith('/watch'));
       expect(pulls).toContain('GET /sync');
@@ -935,8 +752,7 @@ async function freePort(): Promise<number> {
     // 시계 빠른 내 다른 기기(데스크톱)가 지운 내 자격 증명을 폰에서 다시 두면, 예전에는 폰이
     // '지금'으로 올려 서버가 받지 않았고(지움 그대로) 다음 받기에서 폰에서도 사라졌다.
     it('B 의 시계 빠른 데스크톱이 지운 내 자격 증명을 폰에서 다시 두면, 그 지움보다 뒤로 올라가 서버와 폰에 남는다', async () => {
-      const phone = phoneOf(accountB);
-      await phone.start();
+      const phone = await startPhone(accountB);
       const aheadOfPhone = new Date(Date.now() + 60 * 60 * 1000).toISOString();
       const cleared = await api(
         accountB.accessToken,
@@ -955,13 +771,9 @@ async function freePort(): Promise<number> {
         { 'X-Dolgate-Vault-Epoch': String(accountB.epoch) },
       );
       expect(cleared.status).toBeLessThan(300);
-      await waitUntil(() => phone.state().teamSecrets[teamId]?.hostCredentials['e2e-app'] === undefined);
+      await waitUntil(() => myLogin('e2e-app') === null);
 
-      await phone.teams.updateHostCredentials(teamId, 'e2e-app', current => ({
-        ...current,
-        username: 'b-app',
-        password: 'set-again-on-phone',
-      }));
+      setMyLogin('e2e-app', { username: 'b-app', password: 'set-again-on-phone' });
       await eventually(async () =>
         (await readMine()).credentialRows.some(row => row.id === 'e2e-app' && !row.deleted_at),
       );
@@ -974,17 +786,12 @@ async function freePort(): Promise<number> {
         password: 'set-again-on-phone',
       });
       // 다시 받아도 폰에 남는다.
-      phone.sync.wake('foreground');
-      await phone.sync.settled();
-      expect(phone.state().teamSecrets[teamId]?.hostCredentials['e2e-app']).toEqual({
-        username: 'b-app',
-        password: 'set-again-on-phone',
-      });
+      await phone.refresh();
+      expect(myLogin('e2e-app')).toEqual({ username: 'b-app', password: 'set-again-on-phone' });
     }, 60_000);
 
     it('감시로 A 가 올린 것을 받고, A 가 B 를 빼면 B 의 폰에서 그 팀이 지워진다', async () => {
-      const phone = phoneOf(accountB);
-      await phone.start();
+      await startPhone(accountB);
 
       const pushed = await api(
         accountA.accessToken,
@@ -994,7 +801,7 @@ async function freePort(): Promise<number> {
         { 'X-Dolgate-Sync-Data-Floor': '1' },
       );
       expect(pushed.status).toBeLessThan(300);
-      await waitUntil(() => phone.state().teamVaults[0]?.hosts.some(host => host.id === 'e2e-db') === true);
+      await waitUntil(() => teamHostIds().includes('e2e-db'));
 
       const removed = await api(
         accountA.accessToken,
@@ -1002,8 +809,8 @@ async function freePort(): Promise<number> {
         `/teams/${teamId}/members/${accountB.userId}/remove`,
       );
       expect(removed.status).toBeLessThan(300);
-      await waitUntil(() => phone.state().teamVaults.length === 0);
-      expect(phone.state().teamSecrets).toEqual({});
+      await waitUntil(() => vaults.listTeams().length === 0);
+      expect(vaults.listHosts()).toEqual([]);
     }, 60_000);
   },
 );

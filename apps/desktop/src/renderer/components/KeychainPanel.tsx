@@ -36,6 +36,7 @@ import {
   SelectField,
 } from '../ui';
 import { DialogBackdrop } from './DialogBackdrop';
+import { KeyInstallAuthCard } from './KeyInstallAuthCard';
 import { SshKeyGenerateDialog } from './SshKeyGenerateDialog';
 import { describeSecretType, getSecretKindLabel } from '../lib/secret-display';
 import { matchesKeyboardLayoutQuery } from '../lib/keyboard-layout-search';
@@ -116,7 +117,9 @@ export function KeychainPanel({
   const [selectedInstallHostIds, setSelectedInstallHostIds] = useState<string[]>([]);
   const [installHostSearchQuery, setInstallHostSearchQuery] = useState('');
   const [installPassphrase, setInstallPassphrase] = useState('');
-  const [installBusy, setInstallBusy] = useState(false);
+  // 지금 설치하고 있는 호스트들. 물음은 고른 것이 아니라 이 목록을 따라 보인다 — 설치하는 사이에도 선택은 바꿀 수 있다.
+  const [installingHostIds, setInstallingHostIds] = useState<string[]>([]);
+  const installBusy = installingHostIds.length > 0;
   const [installError, setInstallError] = useState<string | null>(null);
   const [installResult, setInstallResult] = useState<SshKeyInstallResult | null>(null);
 
@@ -663,6 +666,9 @@ export function KeychainPanel({
                   </div>
                 ) : null}
               </div>
+              {installingHostIds.map((hostId) => (
+                <KeyInstallAuthCard key={hostId} hostId={hostId} />
+              ))}
               {installError ? (
                 <div role="alert" className="text-sm font-semibold text-[var(--danger-text)]">
                   {installError}
@@ -699,7 +705,7 @@ export function KeychainPanel({
                     installPassphrase.trim().length === 0)
                 }
                 onClick={async () => {
-                  setInstallBusy(true);
+                  setInstallingHostIds(selectedInstallHostIds);
                   setInstallError(null);
                   setInstallResult(null);
                   try {
@@ -720,7 +726,7 @@ export function KeychainPanel({
                         : translate('keychain.install.failed'),
                     );
                   } finally {
-                    setInstallBusy(false);
+                    setInstallingHostIds([]);
                   }
                 }}
               >

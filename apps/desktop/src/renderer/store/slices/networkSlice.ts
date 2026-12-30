@@ -207,9 +207,9 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
     },
     tailnetStatuses: {},
     localTailnetNodeName: null,
-    savePortForward: async (ruleId, draft) => {
+    savePortForward: async (ruleId, draft, opened) => {
             const next = ruleId
-              ? await api.portForwards.update(ruleId, draft)
+              ? await api.portForwards.update(ruleId, draft, opened)
               : await api.portForwards.create(draft);
             set((state) => ({
               portForwards: sortPortForwards([
@@ -220,9 +220,9 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
             // 팀 호스트의 규칙은 팀 볼트에 생긴다 — 볼트 표를 다시 읽어야 그 묶음에 보인다. 팀이 없으면 안 읽는다.
             await refreshVaultIndexWithTeams();
           },
-    saveDnsOverride: async (overrideId, draft, vaultId) => {
+    saveDnsOverride: async (overrideId, draft, vaultId, opened) => {
             const next = overrideId
-              ? await api.dnsOverrides.update(overrideId, draft)
+              ? await api.dnsOverrides.update(overrideId, draft, opened)
               : vaultId === undefined
                 ? await api.dnsOverrides.create(draft)
                 : await api.dnsOverrides.create(draft, vaultId);
@@ -258,9 +258,9 @@ export function createNetworkSlice(deps: SliceDeps): NetworkSlice {
             }));
             await syncOperationalData(set);
           },
-    saveSnippet: async (snippetId, draft, vaultId) => {
+    saveSnippet: async (snippetId, draft, vaultId, opened) => {
             const next = snippetId
-              ? await api.snippets.update(snippetId, draft)
+              ? await api.snippets.update(snippetId, draft, opened)
               : vaultId === undefined
                 ? await api.snippets.create(draft)
                 : await api.snippets.create(draft, vaultId);

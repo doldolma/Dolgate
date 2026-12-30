@@ -74,87 +74,25 @@ export interface BrowserAuthExchangeRequest {
   code: string;
 }
 
-export type SyncKind =
-  | 'groups'
-  | 'hosts'
-  | 'secrets'
-  | 'knownHosts'
-  | 'portForwards'
-  | 'dnsOverrides'
-  | 'preferences'
-  | 'awsProfiles'
-  | 'snippets'
-  | 'workspaces'
-  | 'tailnets'
-  | 'historySettings'
-  | 'mcpHostRules'
-  | 'changes';
-
 // 서버는 payload를 해석하지 않고 암호문 그대로 저장한다.
 export interface SyncRecord {
   id: string;
   encrypted_payload: string;
   updated_at: string;
   deleted_at?: string | null;
-}
-
-// 동기화 조회/업서트 응답 본문.
-export interface SyncPayloadV2 {
-  groups: SyncRecord[];
-  hosts: SyncRecord[];
-  secrets: SyncRecord[];
-  knownHosts: SyncRecord[];
-  portForwards: SyncRecord[];
-  dnsOverrides: SyncRecord[];
-  preferences: SyncRecord[];
-  awsProfiles: SyncRecord[];
-  snippets: SyncRecord[];
-  /** 저장된 데스크톱 split 배치. 모바일은 읽지 않고 빈 변경으로 보존한다. */
-  workspaces: SyncRecord[];
-  /** 서버는 kind 를 열거하지 않는다 — 항목 추가는 클라이언트만 고치면 된다. */
-  tailnets: SyncRecord[];
   /**
-   * 개인 기록·리플레이 동기화 설정(계정 단위, 레코드 하나: PersonalHistorySettingsRecord). 모르는 앱(옛 데스크톱·폰)은
-   * 이 종류를 읽지도 올리지도 않는다 — `preferences` 에 함께 두면 옛 데스크톱이 그 레코드를 터미널 테마로 읽는다.
-   * 폰은 다루지 않으므로 선택 칸이다(부분 push 에서 빈 것과 같다).
+   * 올릴 때만 — 내가 보고 고친 서버 것의 updated_at(서버에 없던 것이면 빈 글). 그 사이 다른 기기가 고쳤으면 서버가 쓰지 않는다. 옛 서버는
+   * 모르고 지나친다.
    */
-  historySettings?: SyncRecord[];
-  /**
-   * MCP 호스트 권한(규칙 하나가 레코드 하나: McpHostRuleRecord). 데스크톱만 다룬다 — 폰과 옛 데스크톱은 이 종류를 읽지도
-   * 올리지도 않는다(historySettings 와 같은 방식). 서버는 종류를 따로 가리지 않는다.
-   */
-  mcpHostRules?: SyncRecord[];
-  /** 볼트 이력(줄 하나가 레코드 하나: ChangeLog, vault-changes.ts). 이력을 모르는 앱은 읽지도 올리지도 않는다. */
-  changes?: SyncRecord[];
+  base_updated_at?: string;
 }
 
 export interface ServerInfoResponse {
   serverVersion: string;
   capabilities: {
     sync: {
-      awsProfiles: boolean;
-      /**
-       * 서버가 계정 데이터 수준(sync_data_floor)을 저장·판정하는가.
-       *
-       * 이 값이 없는 서버(자체 호스팅 옛 버전)에서는 클라이언트가 보내는 수준 헤더를 아무도
-       * 읽지 않아, 옛 클라이언트를 막아 주는 장치가 조용히 없는 상태가 된다. 화면은 이 값으로
-       * 그 보호가 필요한 기능(RDP 호스트 추가)을 닫는다.
-       */
+      /** 서버가 계정마다 앱의 최소 버전을 정할 수 있는가(1.9.0 부터). 아니면 로그인하지 않는다 — 너무 오래된 서버다. */
       dataFloor?: boolean;
-      /**
-       * 변경 대기(GET /sync/watch, 롱폴링)를 지원하는가. 없으면 30초 폴링으로 물러선다.
-       */
-      watch?: boolean;
-      /**
-       * 합친 감시(POST /sync/watch/all — 개인과 내 팀들을 한 요청으로 기다림)를 지원하는가. 없으면(옛 서버) 폰은
-       * 개인 감시와 팀마다 감시를 따로 붙잡는다.
-       */
-      watchAll?: boolean;
-      /**
-       * 바뀐 것만 받기(GET /sync/changes, GET /teams/:id/sync/changes)를 지원하는가. 없으면(옛 서버) 볼트를 통째로
-       * 받는다.
-       */
-      changes?: boolean;
     };
     sessions: {
       awsSsm: boolean;
@@ -262,53 +200,4 @@ export interface AwsSftpWriteChunkRequest {
   path: string;
   offset: number;
   bytesBase64: string;
-}
-
-export interface AwsTemporaryCredentialPayload {
-  accessKeyId: string;
-  secretAccessKey: string;
-  sessionToken?: string;
-  expiresAt?: string | null;
-}
-
-export interface AwsSsoMobileLoginStartRequest {
-  targetProfileName: string;
-  sourceProfileName: string;
-  sourceProfileFingerprint: string;
-  ssoStartUrl: string;
-  ssoRegion: string;
-  ssoAccountId: string;
-  ssoRoleName: string;
-  redirectUri: string;
-}
-
-export interface AwsSsoMobileLoginHandoffRequest {
-  code?: string;
-  state?: string;
-  error?: string;
-  errorDescription?: string;
-}
-
-export type AwsSsoLoginState =
-  | "pending"
-  | "ready"
-  | "cancelled"
-  | "expired"
-  | "error";
-
-export interface AwsSsoMobileLoginStartResponse {
-  loginId: string;
-  status: AwsSsoLoginState;
-  browserUrl?: string | null;
-  expiresAt?: string | null;
-  message?: string | null;
-  credential?: AwsTemporaryCredentialPayload | null;
-}
-
-export interface AwsSsoMobileHandoffResponse {
-  loginId: string;
-  status: AwsSsoLoginState;
-  expiresAt?: string | null;
-  message?: string | null;
-  credential?: AwsTemporaryCredentialPayload | null;
 }

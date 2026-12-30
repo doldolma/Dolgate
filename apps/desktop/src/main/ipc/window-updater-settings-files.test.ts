@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { app, dialog, ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
 import { registerWindowUpdaterSettingsFilesIpcHandlers } from "./window-updater-settings-files";
-import { withVaults } from "../vault-catalog.test-support";
+import { sshHost, vaultsWith } from "../vaults.test-support";
 
 vi.mock("electron", () => ({
   app: {
@@ -32,14 +32,12 @@ function getRegisteredHandler(channel: string) {
 }
 
 function createContext() {
-  return withVaults({
+  return {
+    vaults: vaultsWith({ hosts: [sshHost("host-1")] }),
     buildWindowState: vi.fn(),
     resolveWindowFromSender: vi.fn(),
     coreManager: {
       listTabs: vi.fn(),
-    },
-    hosts: {
-      getById: vi.fn(),
     },
     updater: {
       getState: vi.fn(),
@@ -76,7 +74,7 @@ function createContext() {
       chmod: vi.fn(),
       delete: vi.fn(),
     },
-  }) as any;
+  } as any;
 }
 
 describe("registerWindowUpdaterSettingsFilesIpcHandlers", () => {
@@ -183,7 +181,7 @@ describe("registerWindowUpdaterSettingsFilesIpcHandlers", () => {
     const handler = getRegisteredHandler(ipcChannels.settings.update);
 
     await handler({}, { developerMode: true });
-    expect(ctx.teams.applyDeveloperMode).toHaveBeenCalledExactlyOnceWith(true);
+    expect(ctx.teams.applyDeveloperMode).toHaveBeenCalledExactlyOnceWith();
 
     ctx.teams.applyDeveloperMode.mockClear();
     ctx.settings.get.mockReturnValue({ serverUrl: "https://sync.example.com", developerMode: true });
@@ -193,7 +191,6 @@ describe("registerWindowUpdaterSettingsFilesIpcHandlers", () => {
 
   it("opens a validated host in a new window and consumes its launch intent once", async () => {
     const ctx = createContext();
-    ctx.hosts.getById.mockReturnValue({ id: "host-1" });
     const runtime = {
       openWindow: vi.fn().mockResolvedValue(undefined),
       consumeLaunchIntent: vi

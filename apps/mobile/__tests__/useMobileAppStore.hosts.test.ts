@@ -1,14 +1,12 @@
 import { act } from "react-test-renderer";
-import { gcm } from "@noble/ciphers/aes.js";
 import type {
   AuthSession,
   AuthState,
   LoadedManagedSecretPayload,
   SshHostRecord,
-  SyncPayloadV2,
+  SyncRecord,
 } from "@dolssh/shared-core";
-import { isSshHostRecord, normalizeJumpHostIds } from "@dolssh/shared-core";
-import { toByteArray } from "base64-js";
+import { isSshHostRecord, normalizeJumpHostIds, openRecord } from "@dolssh/shared-core";
 import { Buffer } from "buffer";
 import {
   createDefaultMobileSettings,
@@ -20,21 +18,12 @@ import {
   useMobileAppStore,
 } from "../src/store/useMobileAppStore";
 import { installFakeSync, type FakeSync } from "../test-support/fake-sync";
-
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
+import { vaults } from "../src/store/vaults";
+import {
+  personalSecrets,
+  putTeamVault,
+  setAppState,
+} from "../test-support/app-vaults";
 
 const VAULT_KEY_BASE64 = Buffer.alloc(32, 7).toString("base64");
 
@@ -66,40 +55,9 @@ function createAuthenticatedState(): AuthState {
   };
 }
 
-function createJsonResponse(
-  body: unknown,
-  status = 200,
-  etag?: string,
-): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: {
-      get: (name: string) =>
-        name.toLowerCase() === "etag" ? (etag ?? null) : null,
-    },
-    json: async () => body,
-    text: async () =>
-      typeof body === "string" ? body : JSON.stringify(body),
-  } as unknown as Response;
-}
-
 // push 페이로드의 암호화 레코드를 열어서 실제 내용까지 검증한다.
 function decryptRecord<T>(encryptedPayload: string): T {
-  const envelope = JSON.parse(encryptedPayload) as {
-    iv: string;
-    tag: string;
-    ciphertext: string;
-  };
-  const key = toByteArray(VAULT_KEY_BASE64);
-  const iv = toByteArray(envelope.iv);
-  const tag = toByteArray(envelope.tag);
-  const ciphertext = toByteArray(envelope.ciphertext);
-  const sealed = new Uint8Array(ciphertext.length + tag.length);
-  sealed.set(ciphertext);
-  sealed.set(tag, ciphertext.length);
-  const plaintext = gcm(key, iv).decrypt(sealed);
-  return JSON.parse(Buffer.from(plaintext).toString("utf8")) as T;
+  return openRecord(encryptedPayload, VAULT_KEY_BASE64) as T;
 }
 
 function createExistingHost(): SshHostRecord {
@@ -129,7 +87,7 @@ function resetStore(overrides?: {
   secretsByRef?: Record<string, LoadedManagedSecretPayload>;
 }): void {
   const auth = overrides?.auth ?? createUnauthenticatedState();
-  useMobileAppStore.setState({
+  setAppState({
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -144,7 +102,6 @@ function resetStore(overrides?: {
     hosts: overrides?.hosts ?? [],
     awsProfiles: [],
     knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     sftpSessions: [],
     sftpTransfers: [],
@@ -152,15 +109,10 @@ function resetStore(overrides?: {
     activeSessionTabId: null,
     activeConnectionTab: null,
     secretsByRef: overrides?.secretsByRef ?? {},
-    teamVaults: [],
-    teamSecrets: {},
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
     pendingCredentialRetry: null,
-    syncOutbox: [],
-    changes: [],
-    syncPosition: null,
   });
 }
 
@@ -213,24 +165,22 @@ describe("useMobileAppStore host mutations", () => {
         return undefined;
       },
     });
-    const state = useMobileAppStore.getState();
-    for (const host of state.hosts) {
-      fake.writePersonal("hosts", host.id, host, host.updatedAt, VAULT_KEY_BASE64);
-    }
-    for (const secret of Object.values(state.secretsByRef)) {
-      fake.writePersonal("secrets", secret.secretRef, secret, secret.updatedAt, VAULT_KEY_BASE64);
+    for (const [kind, idName] of [["hosts", "id"], ["secrets", "secretRef"]]) {
+      for (const record of vaults.personal.vault.list(kind)) {
+        fake.writePersonal(kind, String(record[idName]), record, String(record.updatedAt), VAULT_KEY_BASE64);
+      }
     }
     return fake;
   }
   /** 앱이 서버에 올린 본문(POST /sync). */
-  const pushedPayloads = (): SyncPayloadV2[] =>
+  const pushedPayloads = (): Record<string, SyncRecord[]>[] =>
     (fake?.requests ?? [])
       .filter((request) => request.method === "POST" && request.path === "/sync")
-      .map((request) => request.body as SyncPayloadV2);
+      .map((request) => request.body as Record<string, SyncRecord[]>);
   /** 루프가 올릴 것을 다 올릴 때까지 기다린다. */
   async function flush(): Promise<void> {
     await act(async () => {
-      await useMobileAppStore.getState().flushSyncOutbox();
+      await useMobileAppStore.getState().syncNow();
     });
   }
 
@@ -275,15 +225,10 @@ describe("useMobileAppStore host mutations", () => {
     expect(pushedSecret.password).toBe("hunter2");
 
     // 로컬 반영 검증.
-    const state = useMobileAppStore.getState();
-    expect(state.hosts).toHaveLength(1);
-    expect(state.hosts[0].label).toBe("New host");
+    expect(vaults.personal.hosts.list().map(({ label }) => label)).toEqual(["New host"]);
     const secretRef = pushedHost.secretRef ?? "";
-    expect(state.secretsByRef[secretRef]?.password).toBe("hunter2");
-    expect(
-      state.secretMetadata.find((entry) => entry.secretRef === secretRef)
-        ?.linkedHostCount,
-    ).toBe(1);
+    expect(personalSecrets()[secretRef]?.password).toBe("hunter2");
+    expect(vaults.personal.credentials.getMetadata(secretRef)?.linkedHostCount).toBe(1);
   });
 
   // 인증서 인증은 개인 키와 인증서를 한 시크릿에 함께 담아야 한다 — 엔진이 둘을 같이 받는다.
@@ -326,11 +271,7 @@ describe("useMobileAppStore host mutations", () => {
     );
     expect(pushedSecret.passphrase).toBe("pass");
     expect(
-      useMobileAppStore
-        .getState()
-        .secretMetadata.find(
-          (entry) => entry.secretRef === pushedHost.secretRef,
-        )?.hasCertificate,
+      vaults.personal.credentials.getMetadata(pushedHost.secretRef!)?.hasCertificate,
     ).toBe(true);
   });
 
@@ -354,11 +295,10 @@ describe("useMobileAppStore host mutations", () => {
         },
       }),
     ).rejects.toThrow();
-    expect(useMobileAppStore.getState().hosts).toHaveLength(0);
+    expect(vaults.personal.hosts.list()).toHaveLength(0);
   });
 
-  // 쓰기는 로컬 우선이다 — 서버가 죽어 있어도 호스트는 저장되고, 못 민 변경은 아웃박스에
-  // 남아 다음 기회에 나간다. 예전에는 push 가 실패하면 로컬도 안 바뀌어 오프라인에서
+  // 쓰기는 로컬 우선이다 — 서버가 죽어 있어도 호스트는 저장되고, 못 민 변경은 남아 다음 기회에 나간다. 예전에는 push 가 실패하면 로컬도 안 바뀌어 오프라인에서
   // 아무것도 할 수 없었다.
   it("keeps the local change and queues it when the push fails", async () => {
     await act(async () => {
@@ -378,8 +318,8 @@ describe("useMobileAppStore host mutations", () => {
     });
     await flush();
 
-    // 로컬에는 남고, 못 올린 것이 있다고 표시한다(고친 것은 대기열이 아니라 '서버에 있는 시각' 표가 센다).
-    expect(useMobileAppStore.getState().hosts).toHaveLength(1);
+    // 로컬에는 남고, 못 올린 것이 있다고 표시한다.
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
     expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
     expect(server.personal("hosts", VAULT_KEY_BASE64)).toEqual([]);
 
@@ -439,7 +379,7 @@ describe("useMobileAppStore host mutations", () => {
     // 자격증명을 안 넣었으니 시크릿은 push 되지 않는다.
     expect(pushedPayloads()[0].secrets ?? []).toHaveLength(0);
 
-    expect(useMobileAppStore.getState().hosts[0].label).toBe("Renamed host");
+    expect(vaults.personal.hosts.list()[0].label).toBe("Renamed host");
   });
 
   // 읽는 쪽(normalizeJumpHostIds)은 배열이 비면 레거시 jumpHostId 로 폴백한다. 배열만 비우면
@@ -467,7 +407,7 @@ describe("useMobileAppStore host mutations", () => {
       });
     });
 
-    const saved = useMobileAppStore.getState().hosts[0] as SshHostRecord & {
+    const saved = vaults.personal.hosts.list()[0] as SshHostRecord & {
       jumpHostId?: string | null;
     };
     expect(saved.jumpHostIds).toBeNull();
@@ -497,74 +437,11 @@ describe("useMobileAppStore host mutations", () => {
       });
     });
 
-    const saved = useMobileAppStore.getState().hosts[0] as SshHostRecord & {
+    const saved = vaults.personal.hosts.list()[0] as SshHostRecord & {
       jumpHostId?: string | null;
     };
     expect(saved.jumpHostIds).toEqual(["jump-2", "jump-3"]);
     expect(saved.jumpHostId).toBe("jump-2");
-  });
-
-  // 화면이 종류 칸을 막는 것은 UI 뿐이다 — 폼을 열어 둔 사이 서버 판정이 떨어지거나 라우트로
-  // 종류가 들어오면 그대로 저장됐다. 이 레코드는 같은 계정의 옛 클라이언트가 받아 조용히
-  // 망가지므로 저장 자리에서 한 번 더 본다.
-  it("rejects creating an RDP host when the server cannot judge the data floor", async () => {
-    await act(async () => {
-      resetStore();
-    });
-    useMobileAppStore.setState(state => ({
-      syncStatus: {
-        ...state.syncStatus,
-        dataFloorServerSupport: "unsupported",
-      },
-    }));
-
-    await expect(
-      useMobileAppStore.getState().saveRemoteDesktopHost({
-        kind: "rdp",
-        label: "Office PC",
-        hostname: "pc.example.com",
-        port: 3389,
-        credentialMode: "replace",
-        credentials: { username: "Administrator", password: "hunter2" },
-      }),
-    ).rejects.toThrow();
-    expect(useMobileAppStore.getState().hosts).toHaveLength(0);
-  });
-
-  // 고치는 것은 막지 않는다 — 다른 기기에서 만들어 동기화된 호스트를 손볼 길이 없어진다.
-  it("still edits an existing RDP host on a server without the data floor", async () => {
-    const existing = {
-      id: "rdp-1",
-      kind: "rdp",
-      label: "Office PC",
-      hostname: "10.0.0.5",
-      port: 3389,
-      secretRef: null,
-      groupName: null,
-      createdAt: "2026-08-01T00:00:00.000Z",
-      updatedAt: "2026-08-01T00:00:00.000Z",
-    } as unknown as SshHostRecord;
-    await act(async () => {
-      resetStore({ hosts: [existing] });
-    });
-    useMobileAppStore.setState(state => ({
-      syncStatus: {
-        ...state.syncStatus,
-        dataFloorServerSupport: "unsupported",
-      },
-    }));
-
-    await act(async () => {
-      await useMobileAppStore.getState().saveRemoteDesktopHost({
-        hostId: existing.id,
-        kind: "rdp",
-        label: "Renamed",
-        hostname: existing.hostname,
-        port: existing.port,
-      });
-    });
-
-    expect(useMobileAppStore.getState().hosts[0].label).toBe("Renamed");
   });
 
   // 비운 것과 안 보낸 것을 같게 다루면, 도메인을 지우고 저장해도 옛 값이 되살아난다 —
@@ -605,11 +482,40 @@ describe("useMobileAppStore host mutations", () => {
       });
     });
 
-    const saved = useMobileAppStore.getState().secretsByRef["secret-rdp"];
+    const saved = personalSecrets()["secret-rdp"];
     expect(saved?.domain).toBeUndefined();
     // 손대지 않은 것은 그대로다 — 지운 것은 도메인뿐이다.
     expect(saved?.username).toBe("Administrator");
     expect(saved?.password).toBe("hunter2");
+  });
+
+  it("unlinks the credential of an RDP host", async () => {
+    const existing = {
+      id: "rdp-1",
+      kind: "rdp",
+      label: "Office PC",
+      hostname: "10.0.0.5",
+      port: 3389,
+      secretRef: "secret-rdp",
+      createdAt: "2026-08-01T00:00:00.000Z",
+      updatedAt: "2026-08-01T00:00:00.000Z",
+    } as unknown as SshHostRecord;
+    await act(async () => {
+      resetStore({ hosts: [existing] });
+    });
+
+    await act(async () => {
+      await useMobileAppStore.getState().saveRemoteDesktopHost({
+        hostId: existing.id,
+        kind: "rdp",
+        label: existing.label,
+        hostname: existing.hostname,
+        port: existing.port,
+        credentialMode: "remove",
+      });
+    });
+
+    expect(vaults.personal.vault.get("hosts", "rdp-1")?.secretRef).toBeNull();
   });
 
   it("replaces an existing host credential only when explicitly requested", async () => {
@@ -649,7 +555,7 @@ describe("useMobileAppStore host mutations", () => {
         pushedPayloads()[0].secrets[0].encrypted_payload,
       ).password,
     ).toBe("new-password");
-    expect(useMobileAppStore.getState().secretsByRef["secret-1"]?.password).toBe(
+    expect(personalSecrets()["secret-1"]?.password).toBe(
       "new-password",
     );
   });
@@ -757,14 +663,10 @@ describe("useMobileAppStore host mutations", () => {
     const pushedHost = decryptRecord<SshHostRecord>(
       pushedPayloads()[0].hosts[0].encrypted_payload,
     );
-    expect(pushedHost.secretRef).toBeUndefined();
+    expect(pushedHost.secretRef).toBeNull();
     expect(pushedPayloads()[0].secrets ?? []).toHaveLength(0);
-    const state = useMobileAppStore.getState();
-    expect(state.secretsByRef["secret-1"]?.password).toBe("shared-password");
-    expect(
-      state.secretMetadata.find((entry) => entry.secretRef === "secret-1")
-        ?.linkedHostCount,
-    ).toBe(0);
+    expect(personalSecrets()["secret-1"]?.password).toBe("shared-password");
+    expect(vaults.personal.credentials.getMetadata("secret-1")?.linkedHostCount).toBe(0);
   });
 
   it("deletes a host with a tombstone push and keeps the shared secret", async () => {
@@ -797,14 +699,9 @@ describe("useMobileAppStore host mutations", () => {
     expect(tombstone.deleted_at).toBeTruthy();
     expect(tombstone.updated_at).toBe(tombstone.deleted_at);
 
-    const state = useMobileAppStore.getState();
-    expect(state.hosts).toHaveLength(0);
-    // 시크릿은 남고 linkedHostCount 만 0 으로 갱신된다.
-    expect(state.secretsByRef["secret-1"]).toBeDefined();
-    expect(
-      state.secretMetadata.find((entry) => entry.secretRef === "secret-1")
-        ?.linkedHostCount,
-    ).toBe(0);
+    expect(vaults.personal.hosts.list()).toHaveLength(0);
+    // 시크릿은 남고 linkedHostCount 만 0 이 된다.
+    expect(vaults.personal.credentials.getMetadata("secret-1")?.linkedHostCount).toBe(0);
   });
 
   // 지우는 규칙은 데스크톱과 같은 것이다 — 지운 호스트를 남은 호스트의 점프 호스트 목록에서도 빼고, 그렇게 고친 호스트는
@@ -830,7 +727,7 @@ describe("useMobileAppStore host mutations", () => {
       jumpHostIds: null,
       jumpHostId: null,
     });
-    expect(useMobileAppStore.getState().hosts).toEqual([
+    expect(vaults.personal.hosts.list()).toEqual([
       expect.objectContaining({ id: "app", jumpHostIds: null, jumpHostId: null }),
     ]);
   });
@@ -847,8 +744,8 @@ describe("useMobileAppStore host mutations", () => {
       });
     });
 
-    expect(useMobileAppStore.getState().hosts).toHaveLength(1);
-    // 올릴 것으로 남는다 — 로그인하면 첫 맞추기가 서버에 없는 이 호스트를 올린다('서버에 있는 시각' 표).
+    expect(vaults.personal.hosts.list()).toHaveLength(1);
+    // 올릴 것으로 남는다 — 로그인하면 올라간다.
     expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
     // 세션이 없으니 서버에 닿지도 않는다.
     expect(fetchMock).not.toHaveBeenCalled();
@@ -882,7 +779,7 @@ describe("useMobileAppStore host mutations", () => {
     expect(
       decryptRecord<SshHostRecord>(pushedPayloads()[0].hosts[0].encrypted_payload)
         .startupCommand,
-    ).toEqual({ type: "snippet", snippetId: "snippet-1" });
+    ).toMatchObject({ type: "snippet", snippetId: "snippet-1" });
 
     // null 은 해제다 — 보존(생략)과 구분돼야 한다.
     await act(async () => {
@@ -953,12 +850,9 @@ describe("useMobileAppStore host mutations", () => {
         .submitCredentialRetry({ username: "  admin  ", password: "fresh" });
     });
 
-    const host = useMobileAppStore
-      .getState()
-      .hosts.find((item) => item.id === "host-1");
+    const host = vaults.personal.hosts.list().find((item) => item.id === "host-1");
     expect(host).toMatchObject({ username: "admin" });
-    // 로컬 우선 + 아웃박스 — 로그인·네트워크 없이도 고쳐져야 한다.
-    // 올릴 것으로 남는다(고친 시각이 서버에 있는 시각과 다르다).
+    // 로컬 우선 — 로그인·네트워크 없이도 고쳐지고, 올릴 것으로 남는다.
     expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
 
     // 저장된(틀린) 비밀번호가 아니라 방금 넣은 것으로 다시 붙는다. 이 덮어쓰기가 없으면
@@ -970,7 +864,7 @@ describe("useMobileAppStore host mutations", () => {
 
     // 비밀은 아직 저장하지 않는다 — 연결이 성공해야 저장한다.
     expect(
-      useMobileAppStore.getState().secretsByRef["secret-1"]?.password,
+      personalSecrets()["secret-1"]?.password,
     ).toBe("stale-password");
   });
 
@@ -1008,9 +902,7 @@ describe("useMobileAppStore host mutations", () => {
         .submitCredentialRetry({ username: "admin", password: "fresh" });
     });
 
-    const host = useMobileAppStore
-      .getState()
-      .hosts.find((item) => item.id === "host-1");
+    const host = vaults.personal.hosts.list().find((item) => item.id === "host-1");
     expect(host).toMatchObject({ username: "admin" });
     expect(Date.parse(host!.updatedAt)).toBeGreaterThan(Date.parse(future));
   });
@@ -1051,7 +943,6 @@ describe("useMobileAppStore host mutations", () => {
     });
     useMobileAppStore.setState({
       resumeSession,
-      syncOutbox: [],
       pendingCredentialRetry: {
         hostId: "host-1",
         hostLabel: "Existing host",
@@ -1068,11 +959,10 @@ describe("useMobileAppStore host mutations", () => {
         .submitCredentialRetry({ username: "ubuntu", password: "fresh" });
     });
 
-    // 비밀번호만 고친 경우다. 호스트를 건드리지 않아야 updatedAt 이 튀지 않고, 아웃박스에도
-    // 올릴 것이 없다.
-    expect(useMobileAppStore.getState().syncOutbox).toEqual([]);
+    // 비밀번호만 고친 경우다. 호스트를 건드리지 않아야 updatedAt 이 튀지 않고, 올릴 것도 없다.
+    expect(vaults.personal.vault.pending()).toEqual([]);
     expect(
-      useMobileAppStore.getState().hosts.find((item) => item.id === "host-1")
+      vaults.personal.hosts.list().find((item) => item.id === "host-1")
         ?.updatedAt,
     ).toBe("2026-07-01T00:00:00.000Z");
     expect(resumeSession).toHaveBeenCalled();
@@ -1083,7 +973,6 @@ describe("useMobileAppStore host mutations", () => {
       hosts: [createExistingHost()],
     });
     useMobileAppStore.setState({
-      syncOutbox: [],
       pendingCredentialPrompt: {
         hostId: "host-1",
         hostLabel: "Existing host",
@@ -1103,37 +992,19 @@ describe("useMobileAppStore host mutations", () => {
     // 이 창에서 고친 사용자명도 호스트에 남아야 한다 — 안 그러면 붙어 보고 실패할 때까지
     // 기다렸다 재시도 창에서 다시 고쳐야 한다.
     expect(
-      useMobileAppStore.getState().hosts.find((item) => item.id === "host-1"),
+      vaults.personal.hosts.list().find((item) => item.id === "host-1"),
     ).toMatchObject({ username: "admin" });
-    // 올릴 것으로 남는다(고친 시각이 서버에 있는 시각과 다르다).
+    // 올릴 것으로 남는다.
     expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
     expect(useMobileAppStore.getState().pendingCredentialPrompt).toBeNull();
   });
 
-  // 팀 호스트(작업 8-2)는 개인 편집 길로 고치지 않는다 — 그 길은 개인 볼트에 쓰고 개인 동기화로 올라가므로,
-  // 고친 사용자명을 남기면 팀 호스트가 통째로 개인 볼트로 샌다(내 개인 칸에 남기는 것은 8-4).
+  // 팀 호스트의 사용자 이름을 고치면 내 칸에만 남는다 — 팀 것을 바꾸거나, 팀 호스트가 개인 볼트로 새면 안 된다.
   it("does not copy a team host into the personal vault when its username is corrected", async () => {
     const teamHost = { ...createExistingHost(), id: "team-host-1", label: "Team host" };
     resetStore({ auth: createAuthenticatedState(), hosts: [] });
+    putTeamVault({ id: "team-1", hosts: [teamHost] });
     useMobileAppStore.setState({
-      syncOutbox: [],
-      teamVaults: [
-        {
-          id: "team-1",
-          name: "Acme",
-          role: "member",
-          wrappedTeamDek: "wrapped",
-          state: "ready",
-          errorMessage: null,
-          hosts: [teamHost],
-          groups: [],
-          knownHosts: [],
-          awsProfiles: [],
-          tailnets: [],
-          snippets: [],
-          hostPrefs: [],
-        },
-      ],
       pendingCredentialPrompt: {
         hostId: "team-host-1",
         hostLabel: "Team host",
@@ -1150,13 +1021,12 @@ describe("useMobileAppStore host mutations", () => {
         .submitCredentialPrompt({ username: "admin", password: "fresh" });
     });
 
-    expect(useMobileAppStore.getState().hosts).toEqual([]);
-    expect(
-      useMobileAppStore
-        .getState()
-        .syncOutbox.some((entry) => entry.kind === "hosts"),
-    ).toBe(false);
-    expect(useMobileAppStore.getState().teamVaults[0]?.hosts).toEqual([teamHost]);
+    expect(vaults.personal.hosts.list()).toEqual([]);
+    const team = vaults.getTeam("team-1")!;
+    expect(team.vault.get("hosts", "team-host-1")).toEqual(teamHost);
+    expect([...vaults.personal.vault.pending(), ...team.vault.pending()]).toEqual([]);
+    // 고친 이름은 내 칸에 남아 내 기기끼리 맞춰진다.
+    expect(team.mine.get("hostCredentials", "team-host-1")).toMatchObject({ credentials: { username: "admin" } });
     expect(useMobileAppStore.getState().pendingCredentialPrompt).toBeNull();
   });
 
@@ -1185,67 +1055,29 @@ describe("useMobileAppStore host mutations", () => {
 
     expect(useMobileAppStore.getState().pendingCredentialPrompt).toEqual(prompt);
   });
-  it("does not push before the keychain secrets are restored", async () => {
-    // 비밀은 앱 시작 후 뒤늦게 복원된다. 그 전에 맞추면 비밀값이 로컬에 없는 것으로 보여, 호스트만 올라가고
-    // **비밀번호는 영영 안 올라간다.** 그래서 복원 전에는 루프가 서지 않는다.
+  it("does not sync until the keychain is read, then uploads what was waiting", async () => {
+    // 비밀이 든 기록은 키체인에 있다. 읽기 전에 맞추면 없는 것으로 보인다. 읽지 못했으면(폰이 잠겨 있었다) 앱이 앞으로 올 때 다시 읽는다.
     resetStore({
       auth: createAuthenticatedState(),
       hosts: [createExistingHost()],
     });
-    useMobileAppStore.setState({ secureStateReady: false, secretsByRef: {} });
     const server = useServer();
+    vaults.personal.credentials.save({ secretRef: "secret-1", label: "Existing host", password: "hunter2" });
+    setAppState({ secureStateReady: false });
 
     await flush();
-    expect(pushedPayloads()).toHaveLength(0);
-    expect(server.requests).toHaveLength(0);
+    expect(server.requests.filter(({ path }) => path !== "/api/info")).toEqual([]);
 
-    // 복원이 끝나면 그때 함께 올라간다.
-    useMobileAppStore.setState({
-      secureStateReady: true,
-      secretsByRef: {
-        "secret-1": {
-          secretRef: "secret-1",
-          label: "Existing host",
-          updatedAt: "2026-07-02T00:00:00.000Z",
-          password: "hunter2",
-        },
-      },
+    await act(async () => useMobileAppStore.getState().ensureSecureStateRestored());
+    await act(async () => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
     });
+    expect(useMobileAppStore.getState().secureStateReady).toBe(true);
     await flush();
 
     expect(server.personal<LoadedManagedSecretPayload>("secrets", VAULT_KEY_BASE64).map((secret) => secret.password)).toEqual([
       "hunter2",
     ]);
-  });
-
-  it("retries the keychain restore instead of stalling sync forever", async () => {
-    // 비밀 복원이 실패하면 secureStateReady 가 false 로 남고, 그동안은 루프가 서지 않는다(비밀 값 없이 맞추면 비밀번호가
-    // 사라진다). 그대로 두면 앱을 껐다 켜기 전까지 동기화가 멈춘 채이므로, 포그라운드 복귀 때 다시 시도해 스스로 풀린다.
-    resetStore({
-      auth: createAuthenticatedState(),
-      hosts: [createExistingHost()],
-    });
-    useServer();
-    // 서버에는 그 호스트의 앞선 판만 있다 — 이 기기에서 고친 것(아직 못 올림)이 올라가야 한다.
-    useMobileAppStore.setState({
-      secureStateReady: false,
-      hosts: [{ ...createExistingHost(), label: "edited", updatedAt: "2026-07-02T00:00:00.000Z" }],
-    });
-
-    await flush();
-    expect(pushedPayloads()).toHaveLength(0);
-
-    // 복원 재시도가 성공하면 secureStateReady 가 켜지고, 그때부터 올라간다.
-    await act(async () => {
-      useMobileAppStore.getState().ensureSecureStateRestored();
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(useMobileAppStore.getState().secureStateReady).toBe(true);
-
-    await flush();
-    expect(pushedPayloads()).toHaveLength(1);
   });
 
   it("uploads the password created while offline once the network returns", async () => {
@@ -1269,13 +1101,11 @@ describe("useMobileAppStore host mutations", () => {
     await flush();
 
     // 로컬에는 비밀이 들어갔고, 아직 못 올렸다.
-    const created = useMobileAppStore
-      .getState()
-      .hosts.filter(isSshHostRecord)
+    const created = vaults.personal.hosts.list().filter(isSshHostRecord)
       .find((host) => host.hostname === "offline.example.com");
     expect(created?.secretRef).toBeTruthy();
     expect(
-      useMobileAppStore.getState().secretsByRef[created!.secretRef!]?.password,
+      personalSecrets()[created!.secretRef!]?.password,
     ).toBe("hunter2");
     expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
     expect(pushedPayloads()).toHaveLength(0);
@@ -1318,9 +1148,7 @@ describe("useMobileAppStore host mutations", () => {
     });
     await flush();
 
-    const updated = useMobileAppStore
-      .getState()
-      .hosts.filter(isSshHostRecord)
+    const updated = vaults.personal.hosts.list().filter(isSshHostRecord)
       .find((host) => host.id === bare.id);
     expect(updated?.secretRef).toBeTruthy();
 

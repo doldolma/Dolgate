@@ -68,7 +68,7 @@ describe('SnippetsPanel vaults', () => {
     );
   });
 
-  it("edits a team snippet in its own vault — the save carries only its id", async () => {
+  it("edits a team snippet in its own vault — the save carries its id and what the form opened with", async () => {
     const props = renderPanel();
 
     fireEvent.click(within(section(TEAM)).getByRole('button', { name: '편집' }));
@@ -77,7 +77,8 @@ describe('SnippetsPanel vaults', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '저장' }));
 
     await waitFor(() => expect(props.onSave).toHaveBeenCalled());
-    expect(props.onSave.mock.calls[0]).toEqual(['t-restart', { label: 'Restart app', command: 'systemctl restart app', keyword: null }]);
+    const saved = { label: 'Restart app', command: 'systemctl restart app', keyword: null };
+    expect(props.onSave.mock.calls[0]).toEqual(['t-restart', saved, undefined, expect.objectContaining({ id: 't-restart', label: 'Restart app' })]);
   });
 
   it('shows only the vaults with matches while searching', () => {

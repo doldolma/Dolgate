@@ -674,7 +674,6 @@
       "ssoLogin": "AWS SSO 로그인",
       "ssoLoggingIn": "로그인 시작 중..."
     },
-    "syncUnsupported": "현재 서버는 AWS 프로필 동기화를 아직 지원하지 않습니다. 서버를 업데이트하기 전까지 이 기기에서만 저장됩니다.",
     "loadingList": "AWS 프로필 목록을 불러오는 중입니다.",
     "loadingDetails": "AWS 프로필 상세 정보를 불러오는 중입니다.",
     "empty": {
@@ -699,7 +698,6 @@
       "createDescription": "앱 전용 AWS CLI 프로필로 저장합니다.",
       "editDescription": "Static access key 기반 프로필만 수정할 수 있습니다.",
       "wizardTitle": "새 AWS 프로필 생성",
-      "wizardSyncUnsupported": "현재 서버는 AWS 프로필 동기화를 지원하지 않아 이 기기에서만 저장됩니다.",
       "staticEditTitle": "Static AWS 프로필 수정",
       "staticEditDescription": "수정 전 STS 호출로 자격 증명을 다시 검증합니다.",
       "updateSubmit": "프로필 업데이트",
@@ -1161,15 +1159,12 @@
       "missingRuleHost": "{{label}}: 연결된 호스트가 파일에 없습니다.",
       "missingDnsRule": "{{label}}: 연결된 포트 포워딩이 파일에 없습니다.",
       "secureValueMissing": "{{label}}의 보안 저장 값을 찾을 수 없습니다.",
-      "secureValueUnreadable": "{{label}}의 보안 저장 값을 읽을 수 없습니다.",
-      "secureValueCorrupt": "{{label}}의 저장 값이 손상되었습니다.",
       "selectHostRequired": "내보낼 호스트를 선택해 주세요.",
       "selectAssetRequired": "내보낼 호스트 또는 Workspace를 하나 이상 선택해 주세요.",
       "selectedHostMissing": "선택한 호스트를 찾을 수 없습니다. 목록을 새로고침해 주세요.",
       "selectedWorkspaceMissing": "선택한 Workspace를 찾을 수 없습니다. 목록을 새로고침해 주세요.",
       "jumpHostCycle": "{{label}}: 점프 호스트 연결에 순환 참조가 있습니다.",
       "awsRoleCycle": "AWS 역할 프로필 연결에 순환 참조가 있습니다.",
-      "secretIdMismatch": "자격증명 ID와 저장 값이 일치하지 않습니다.",
       "startupSnippetMissing": "연결된 startup snippet을 찾을 수 없습니다.",
       "awsProfileRenamed": "AWS 프로필 {{from}}은(는) {{to}}(으)로 이름을 바꿨습니다.",
       "dnsOverrideSkipped": "{{hostname}} DNS override가 이미 있어 가져오지 않았습니다.",
@@ -1410,8 +1405,6 @@
     "profile": {
       "wizardTitle": "새 AWS 프로필 생성",
       "wizardDescription": "앱 전용 AWS CLI 프로필로 저장됩니다.",
-      "wizardSyncUnsupported": "현재 서버는 AWS 프로필 동기화를 지원하지 않아 이 기기에서만 저장됩니다.",
-      "syncUnsupported": "현재 서버는 AWS 프로필 동기화를 아직 지원하지 않습니다. 서버를 업데이트하기 전까지 이 기기에서만 저장됩니다.",
       "ssoLoginNeeded": "이 프로필은 아직 로그인되지 않았습니다. 브라우저에서 AWS SSO 로그인을 완료해 주세요.",
       "credentialsNeeded": "이 프로필은 AWS CLI 자격 증명이 필요합니다."
     },
@@ -2893,7 +2886,6 @@
     "hostKeyReplaced": "호스트 키를 교체했습니다.",
     "hostKeyRemoved": "호스트 키를 신뢰 목록에서 제거했습니다.",
     "secretNotFound": "저장된 인증 정보를 찾지 못했습니다.",
-    "secretLoadFailed": "저장된 인증 정보를 불러오지 못했습니다.",
     "noStoredPassword": "이 인증 정보에는 저장된 비밀번호가 없습니다.",
     "secretRemoved": "호스트 secret을 제거했습니다.",
     "sharedSecretUpdated": "공유 secret을 갱신했습니다.",
@@ -2937,8 +2929,6 @@
     "strongRed": "강한 적색 콘솔"
   },
   "sync": {
-    "generationChanged": "동기화 작업의 계정 또는 볼트 세대가 변경되었습니다.",
-    "decryptFailed": "동기화 데이터를 복호화하지 못했습니다.",
     "htmlResponse": "{{fallback}} 서버가 API 응답 대신 HTML 페이지를 반환했습니다. 배포 주소 또는 리버스 프록시 설정을 확인해 주세요. ({{status}})",
     "pausedOffline": "오프라인 모드에서는 동기화를 일시 중지합니다.",
     "pausedNeedsVault": "동기화 암호를 입력하면 동기화를 시작합니다.",
@@ -3531,6 +3521,7 @@
     "keychainTitle": "OS 키체인에 접근할 수 없습니다",
     "keychainMessage": "OS 키체인(보안 저장소)에 접근할 수 없어 저장된 호스트와 로그인 정보를 불러올 수 없습니다.",
     "keychainDetail": "Linux 자동 로그인 세션에서는 키링(GNOME Keyring/KWallet)이 잠긴 채 시작되어 발생할 수 있습니다. 로그아웃 후 비밀번호로 다시 로그인하거나 키링 잠금을 해제한 뒤 앱을 다시 실행해 주세요.",
+    "keychainDetailMac": "앱을 다시 실행하고, macOS가 키체인 접근을 물으면 허용해 주세요.",
     "ok": "확인",
     "newWindow": "새 창",
     "newWindowDescription": "새 Dolgate 창 열기",
@@ -4182,7 +4173,6 @@
     "workspaceDetail": "이 Workspace 를 표시할 수 없습니다 — {{label}}"
   },
   "hostDrawer": {
-    "kindNeedsServerUpdate": "동기화 서버가 {{kind}} 호스트를 지원하지 않습니다. 서버를 업데이트하면 열립니다.",
     "vault": "Vault"
   },
   "vnc": {

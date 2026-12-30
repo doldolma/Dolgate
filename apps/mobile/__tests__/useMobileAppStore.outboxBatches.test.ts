@@ -5,7 +5,8 @@ import type {
   LoadedManagedSecretPayload,
   SshHostRecord,
 } from "@dolssh/shared-core";
-import { computeVaultDekVerifier, createVaultKdfDescriptor, resetSyncPushBatchBytes } from "@dolssh/shared-core";
+import { computeVaultDekVerifier, createVaultKdfDescriptor } from "@dolssh/shared-core";
+import { resetPushBatches } from "../../../packages/shared-core/src/vault-core/push-batches";
 import { toByteArray } from "base64-js";
 import { Buffer } from "buffer";
 import {
@@ -17,29 +18,16 @@ import {
   useMobileAppStore,
 } from "../src/store/useMobileAppStore";
 import { installFakeSync, jsonResponse, type FakeSync } from "../test-support/fake-sync";
+import { vaults } from "../src/store/vaults";
+import { setAppState } from "../test-support/app-vaults";
 
 /*
  * 모바일 올리기 — 묶음으로 나눠, 너무 큰 레코드는 이름을 알리고 다시 보내지 않는다.
  *
  * 서버 앞의 리버스 프록시(nginx 기본 1MB)는 본문이 크면 서버에 닿기 전에 413 을 준다. 올릴 것이 많으면(오프라인에서 많이
- * 고쳤을 때·출시된 앱의 데이터를 처음 맞출 때) 요청 하나가 그것을 넘어 통째로 못 올라갔다(2026-11-13). 묶음 나누기는 공통
- * 루프가 한다 — 여기서는 폰의 루프째(토큰 갱신·실패 뒤 다시 하기 포함) 본다.
+ * 고쳤을 때) 요청 하나가 그것을 넘어 통째로 못 올라갔다(2026-11-13). 묶음 나누기는 코어가 한다 — 여기서는 폰의 동기화째(토큰
+ * 갱신·실패 뒤 다시 하기 포함) 본다.
  */
-
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
 
 const VAULT_KEY_BASE64 = Buffer.alloc(32, 7).toString("base64");
 const T1 = "2026-11-13T00:00:00.000Z";
@@ -159,7 +147,7 @@ function e2eeState(): { auth: AuthState; vault: ReturnType<typeof useMobileAppSt
 }
 
 function seed(input: { hosts: SshHostRecord[]; secrets: LoadedManagedSecretPayload[]; e2ee?: boolean }): void {
-  useMobileAppStore.setState({
+  setAppState({
     hydrated: true,
     bootstrapping: false,
     authGateResolved: true,
@@ -169,25 +157,19 @@ function seed(input: { hosts: SshHostRecord[]; secrets: LoadedManagedSecretPaylo
     ...(input.e2ee ? e2eeState() : {}),
     settings: createDefaultMobileSettings(),
     syncStatus: createDefaultSyncStatus(),
-    groups: [],
-    hosts: input.hosts,
-    awsProfiles: [],
-    knownHosts: [],
-    secretMetadata: [],
     sessions: [],
-    teamVaults: [],
-    teamSecrets: {},
-    secretsByRef: Object.fromEntries(input.secrets.map(item => [item.secretRef, item])),
-    // 출시된 앱의 데이터처럼 서버 위치가 없다 — 처음 맞추기가 받은 뒤 서버에 없는 것을 모두 올린다.
-    syncOutbox: [],
-    changes: [],
-    syncPosition: null,
+  });
+  // 아직 서버에 없는 것 — 끊긴 채 만든 것과 같다.
+  const { vault } = vaults.personal;
+  vault.batch(() => {
+    input.hosts.forEach(item => vault.put("hosts", item.id, item));
+    input.secrets.forEach(item => vault.put("secrets", item.secretRef, item));
   });
 }
 
 async function flush(): Promise<void> {
   await act(async () => {
-    await useMobileAppStore.getState().flushSyncOutbox();
+    await useMobileAppStore.getState().syncNow();
   });
 }
 
@@ -213,7 +195,7 @@ describe("mobile push in batches", () => {
 
   beforeEach(() => {
     resetMobileStoreRuntimeForTests();
-    resetSyncPushBatchBytes();
+    resetPushBatches();
   });
 
   afterEach(() => {
@@ -267,9 +249,7 @@ describe("mobile push in batches", () => {
     expect(useMobileAppStore.getState().auth.session?.tokens.accessToken).toBe("access-2");
   });
 
-  // E2EE 볼트다 — 받기가 바뀐 것만 주어 '서버에 있는 시각' 표의 그 표시가 남는다. 옛 v1 볼트는 받기가 늘 통째라 표시가
-  // 지워져, 받을 때마다 한 번 더 보내 본다(1MB 넘는 레코드 하나 + 옛 볼트일 때만). 알림은 데스크톱과 같이 그 판 끝까지 남고,
-  // 다음 판(같은 판에 올라간 것의 메아리 받기)이 끝나면 지워진다.
+  // 알림은 그 기록을 줄이거나 지울 때까지 남는다.
   it("names a record too large for the proxy, does not resend it, and sends it once it shrinks", async () => {
     const server = startServer();
     const notices: string[] = [];
@@ -298,19 +278,14 @@ describe("mobile push in batches", () => {
 
     // 그대로면 다시 보내지 않는다 — 다른 기기의 변경을 받아도.
     server.fake.writePersonal("hosts", "host-9", host(9, "from desktop"), "2026-11-13T02:00:00.000Z", VAULT_KEY_BASE64);
-    await waitUntil("the other edit arrives", () => useMobileAppStore.getState().hosts.some(item => item.id === "host-9"));
+    await waitUntil("the other edit arrives", () => vaults.personal.hosts.list().some(item => item.id === "host-9"));
     await flush();
     expect(server.bodies().filter(bytes => bytes > LIMIT)).toHaveLength(1);
     expect(server.fake.personalRecord("secrets", "secret-1")).toBeUndefined();
 
     // 줄이면(새 시각) 다시 간다.
     act(() => {
-      useMobileAppStore.setState(current => ({
-        secretsByRef: {
-          ...current.secretsByRef,
-          "secret-1": secret(1, "now-short", "2026-11-13T01:00:00.000Z"),
-        },
-      }));
+      vaults.personal.credentials.save({ ...secret(1, "now-short") });
     });
     await flush();
     state = useMobileAppStore.getState();

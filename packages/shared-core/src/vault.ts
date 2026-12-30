@@ -26,45 +26,6 @@ export const VAULT_KDF_ALGORITHM = "argon2id";
 // 대조해 옛 세대의 쓰기를 커밋 시점에 거부한다.
 export const VAULT_EPOCH_HEADER = "X-Dolgate-Vault-Epoch";
 
-/**
- * push 시 "이 계정의 데이터를 다루려면 클라이언트가 이 수준이어야 한다" 를 알리는 헤더.
- *
- * 서버는 페이로드가 암호문이라 안을 볼 수 없다. 그래서 이 값을 클라이언트가 알려 주고, 서버는
- * 계정 행에 max 로만 반영한다(단조). 그 수준을 못 갖춘 클라이언트는 동기화가 426 으로 막히고
- * 업데이트 안내를 받는다 — 계정 단위라, 문제 되는 항목을 쓰지 않는 사용자는 영향이 없다.
- *
- * 수준 1 = 1.8.10 이하 데스크톱이 견디지 못하는 종류의 호스트가 있다. 그 버전은 모르는 종류를
- * SSH 로 간주해 화면이 비거나 레코드를 고쳐 되올린다. RDP 가 첫 사례였고 그 뒤에 생기는 종류도
- * 모두 같다 — 그래서 이 수준은 "RDP 가 있다" 가 아니라 "옛 버전이 모르는 종류가 있다" 로 판정한다
- * (LEGACY_TOLERATED_HOST_KINDS).
- */
-export const SYNC_DATA_FLOOR_HEADER = "X-Dolgate-Sync-Data-Floor";
-
-/**
- * 옛 버전이 모르는 종류의 호스트가 있는 계정의 데이터 수준.
- *
- * 새 종류가 생겨도 이 값은 그대로다. 1.9.0 부터는 모르는 종류를 무시하고 **보존**하므로, 필요한
- * 것은 "그 종류를 안다" 가 아니라 "모르는 종류를 견딘다" 이고 그 능력은 수준 1 이 이미 뜻한다.
- * 수준을 새로 만들어야 하는 것은 견디는 것만으로 부족한 변경(예: 1.9.0 이 망가뜨릴 새 페이로드
- * 구획)이 생겼을 때뿐이다.
- */
-export const SYNC_DATA_FLOOR_LEGACY_INTOLERANT_KINDS = 1;
-
-/**
- * 1.8.10 이하 데스크톱이 알던 호스트 종류.
- *
- * **이 목록은 늘어나지 않는다.** 지난 빌드가 무엇을 알았는지에 대한 기록이므로 새 종류를 여기
- * 추가하면 그 종류를 저장한 계정이 옛 클라이언트에 그대로 열려 흰 화면이 된다. 새 종류는
- * KNOWN_HOST_KINDS 에만 추가한다.
- */
-export const LEGACY_TOLERATED_HOST_KINDS: ReadonlySet<string> = new Set([
-  "ssh",
-  "aws-ec2",
-  "aws-ecs",
-  "warpgate-ssh",
-  "serial",
-]);
-
 // push 거부 응답의 code — 두 값 모두 "세션을 갱신해 볼트를 재판정하라"로 처리한다.
 // (vault_reset: 볼트 부재(초기화 직후) / vault_dek_mismatch: DEK 세대 불일치)
 export const VAULT_RESET_CODE = "vault_reset";
@@ -376,20 +337,6 @@ export function parseSyncRevisionEtag(etag: string | null): number | null {
   }
   const value = Number(match[1]);
   return Number.isSafeInteger(value) ? value : null;
-}
-
-// 응답에서 읽은 ETag 를 서버가 낸 모양("42")으로 되돌린다. nginx gzip·Cloudflare 같은 압축 프록시는
-// ETag 를 W/"42" 로 약하게 바꾸는데, 그대로 저장하면 자기 push 의 리비전을 못 읽어 편집마다 전체를
-// 다시 받고, 이를 같은 리비전으로 보지 못하는 옛 서버에서는 당기기를 끝없이 되풀이한다. 응답의
-// ETag 를 읽는 곳마다 거친다. 리비전 숫자가 아닌 ETag(팀 감시의 "t1.i2.p3")는 W/ 만 떼고, 따옴표로
-// 싼 모양이 아니면 받은 그대로 둔다.
-export function normalizeSyncRevisionEtag(etag: string | null): string | null {
-  const revision = parseSyncRevisionEtag(etag);
-  if (revision !== null) {
-    return formatSyncRevisionEtag(revision);
-  }
-  const weak = /^W\/(".*")$/.exec(etag?.trim() ?? "");
-  return weak ? weak[1] : etag;
 }
 
 // e2ee 볼트에서 캐시된 DEK 를 어떻게 처리할지 결정하는 순수 함수. 데스크톱·모바일이

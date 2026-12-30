@@ -11,6 +11,7 @@ import {
 } from "../src/lib/mobile";
 import { ConnectionsScreen } from "../src/screens/ConnectionsScreen";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
+import { setAppState } from "../test-support/app-vaults";
 
 const mockNavigate = jest.fn();
 
@@ -20,12 +21,6 @@ jest.mock("@react-navigation/native", () => ({
   }),
 }));
 jest.mock("react-native-vector-icons/Ionicons", () => "Ionicons");
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
 jest.mock("../src/lib/screen-layout", () => ({
   useScreenPadding: () => ({
     paddingLeft: 16,
@@ -113,7 +108,7 @@ describe("ConnectionsScreen", () => {
 
   beforeEach(() => {
     mockNavigate.mockReset();
-    useMobileAppStore.setState({
+    setAppState({
       hydrated: true,
       bootstrapping: false,
       authGateResolved: true,
@@ -124,7 +119,6 @@ describe("ConnectionsScreen", () => {
       groups: [],
       hosts,
       knownHosts: [],
-      secretMetadata: [],
       sessions,
       activeSessionTabId: "session-live",
       secretsByRef: {},

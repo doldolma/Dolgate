@@ -25,20 +25,28 @@ export type AppTheme = 'system' | 'light' | 'dark';
 // UI 언어 선택. 'system' 은 OS 언어를 따르고(한국어면 한국어, 그 외 영어),
 // 'ko'/'en' 은 사용자가 명시적으로 고른 언어다.
 export type AppLanguage = 'system' | 'ko' | 'en';
-export type TerminalThemeId =
-  | 'dolssh-dark'
-  | 'dolssh-light'
-  | 'kanagawa-wave'
-  | 'kanagawa-dragon'
-  | 'kanagawa-lotus'
-  | 'everforest-dark'
-  | 'everforest-light'
-  | 'night-owl'
-  | 'light-owl'
-  | 'rose-pine'
-  | 'hacker-green'
-  | 'hacker-blue'
-  | 'hacker-red';
+export const TERMINAL_THEME_IDS = [
+  'dolssh-dark',
+  'dolssh-light',
+  'kanagawa-wave',
+  'kanagawa-dragon',
+  'kanagawa-lotus',
+  'everforest-dark',
+  'everforest-light',
+  'night-owl',
+  'light-owl',
+  'rose-pine',
+  'hacker-green',
+  'hacker-blue',
+  'hacker-red',
+] as const;
+export type TerminalThemeId = (typeof TERMINAL_THEME_IDS)[number];
+
+/** 이 앱이 아는 팔레트인가 — 새 앱이 더한 것일 수 있다. */
+export function isTerminalThemeId(value: unknown): value is TerminalThemeId {
+  return (TERMINAL_THEME_IDS as readonly unknown[]).includes(value);
+}
+
 export type GlobalTerminalThemeId = TerminalThemeId | 'system';
 export type TerminalFontFamilyId =
   | 'sf-mono'
@@ -95,7 +103,7 @@ export type ActivityLogKind =
  */
 export type AuthStatus = 'loading' | 'unauthenticated' | 'local-only' | 'authenticating' | 'authenticated' | 'offline-authenticated' | 'error';
 export type SyncBootstrapStatus = 'idle' | 'syncing' | 'ready' | 'paused' | 'error';
-export type AwsProfilesServerSupport = 'unknown' | 'supported' | 'unsupported';
+export type ServerSupport = 'unknown' | 'supported' | 'unsupported';
 export type TermiusProbeStatus = 'ready' | 'unsupported' | 'not-installed' | 'no-data' | 'error';
 export type AwsSshMetadataStatus = 'idle' | 'loading' | 'ready' | 'error';
 export type SessionConnectionKind = 'local' | 'ssh' | 'mosh' | 'aws-ssm' | 'warpgate' | 'aws-ecs-exec' | 'serial' | 'rdp' | 'vnc';
@@ -806,18 +814,6 @@ export function isKnownHostKind(kind: unknown): kind is HostKind {
 
 export function isSshHostDraft(host: HostDraft): host is SshHostDraft {
   return host.kind === 'ssh';
-}
-
-export function isAwsEc2HostDraft(host: HostDraft): host is AwsEc2HostDraft {
-  return host.kind === 'aws-ec2';
-}
-
-export function isAwsEcsHostDraft(host: HostDraft): host is AwsEcsHostDraft {
-  return host.kind === 'aws-ecs';
-}
-
-export function isWarpgateSshHostDraft(host: HostDraft): host is WarpgateSshHostDraft {
-  return host.kind === 'warpgate-ssh';
 }
 
 export function isSerialHostDraft(host: HostDraft): host is SerialHostDraft {
@@ -1916,16 +1912,6 @@ export interface AuthState {
   // 서버 URL이 바뀌면 /api/info 재조회 전까지 false로 취급한다(서버별 지원이 다르므로).
   capabilities?: {
     webauthn: boolean;
-    /**
-     * 서버가 계정 데이터 수준(sync_data_floor)을 저장·판정할 수 있는가.
-     *
-     * 이걸 못 하는 서버(자체 호스팅 옛 버전)에서는 **옛 클라이언트를 막아 주는 장치가 없다** —
-     * 우리가 보내는 수준 헤더를 아무도 읽지 않으므로, RDP 호스트를 만들면 그 계정의 옛 기기가
-     * 조용히 망가진다. 그래서 이 값이 false 면 RDP 호스트 추가를 열지 않는다.
-     *
-     * 서버 URL 이 바뀌면 /api/info 재조회 전까지 false 로 본다(webauthn 과 같은 규칙).
-     */
-    dataFloor: boolean;
   } | null;
 }
 
@@ -1946,19 +1932,10 @@ export interface SyncStatus {
   lastDataChangeAt?: string | null;
   pendingPush: boolean;
   errorMessage?: string | null;
-  awsProfilesServerSupport?: AwsProfilesServerSupport;
-  awsSsmServerSupport?: AwsProfilesServerSupport;
-  awsSftpServerSupport?: AwsProfilesServerSupport;
+  awsSsmServerSupport?: ServerSupport;
+  awsSftpServerSupport?: ServerSupport;
   // 서버가 E2EE 볼트(v2)를 지원하는지 — 기존(v1) 유저에게 전환 프롬프트를 띄울지 판단.
-  vaultE2eeServerSupport?: AwsProfilesServerSupport;
-  /**
-   * 서버가 계정 데이터 수준(sync_data_floor)을 저장·판정하는지.
-   *
-   * 못 하는 서버에서 RDP·VNC 호스트를 만들면 그 계정의 옛 클라이언트가 그 레코드를 받고
-   * 조용히 망가진다 — 막아 줄 장치가 아무 데도 없다. 그래서 화면은 이 값이 supported 일
-   * 때만 그 종류를 만들게 연다(데스크톱 HostDrawer 와 같은 규칙).
-   */
-  dataFloorServerSupport?: AwsProfilesServerSupport;
+  vaultE2eeServerSupport?: ServerSupport;
 }
 
 // UpdateReleaseInfo는 GitHub Releases에서 읽어온 배포 메타데이터를 정규화한 형태다.

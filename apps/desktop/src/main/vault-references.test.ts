@@ -1,31 +1,32 @@
 import { describe, expect, it } from "vitest";
 import type { HostDraft, HostRecord } from "@shared";
 import { findCrossVaultReference, listHostReferences } from "./vault-references";
-import type { VaultScope } from "./vault-catalog";
+import { sshHost, vaultsWith } from "./vaults.test-support";
 
 // 볼트는 완전히 나뉜다 — 호스트가 다른 볼트의 레코드를 가리키면 저장하지 않는다. 다만 어디에도 없는(지워진) 참조와
 // 고치기 전과 같은 참조는 그대로 둔다(옛 레코드를 고칠 때 저장을 막지 않게).
 
-function scope(id: string, ids: { host?: string; tailnet?: string; aws?: string; snippet?: string; secret?: string }) {
-  return {
-    id,
-    hosts: { getById: (value: string) => (value === ids.host ? { id: value } : null) },
-    tailnets: { list: () => (ids.tailnet ? [{ id: ids.tailnet }] : []) },
-    awsProfiles: { getMetadataById: (value: string) => (value === ids.aws ? { id: value } : null) },
-    snippets: { getById: (value: string) => (value === ids.snippet ? { id: value } : null) },
-    secretMetadata: { getBySecretRef: (value: string) => (value === ids.secret ? { secretRef: value } : null) },
-  } as unknown as VaultScope;
-}
-
-const personal = scope("personal", { host: "my-jump", tailnet: "my-tailnet", aws: "my-aws", snippet: "my-snippet", secret: "secret:mine" });
-const team = scope("team-1", { host: "team-jump", tailnet: "team-tailnet", aws: "team-aws", snippet: "team-snippet", secret: "secret:team" });
-// 볼트 카탈로그처럼 — 호스트는 모든 볼트에서 찾고, 팀에서 찾으면 그 팀, 아니면 개인이다.
-const scopes = [personal, team];
-const vaults = {
-  listScopes: () => scopes,
-  getHost: (id: string) => scopes.map((scope) => scope.hosts.getById(id)).find(Boolean) ?? null,
-  scopeOfHost: (id: string) => scopes.find((scope) => scope.id !== "personal" && scope.hosts.getById(id)) ?? personal,
-} as never;
+const awsProfile = (id: string) => ({ id, name: id, kind: "static", accessKeyId: "A", secretAccessKey: "S" });
+const vaults = vaultsWith(
+  {
+    hosts: [sshHost("my-jump")],
+    tailnets: [{ id: "my-tailnet", label: "내 망" }],
+    awsProfiles: [awsProfile("my-aws")],
+    snippets: [{ id: "my-snippet", label: "s", command: "ls" }],
+    secrets: [{ secretRef: "secret:mine", label: "s", password: "p" }],
+  },
+  {
+    "team-1": {
+      hosts: [sshHost("team-jump")],
+      tailnets: [{ id: "team-tailnet", label: "팀 망" }],
+      awsProfiles: [awsProfile("team-aws")],
+      snippets: [{ id: "team-snippet", label: "s", command: "ls" }],
+      secrets: [{ secretRef: "secret:team", label: "s", password: "p" }],
+    },
+  },
+);
+const { personal } = vaults;
+const team = vaults.getScope("team-1")!;
 
 const ssh = (overrides: Record<string, unknown> = {}) =>
   ({ kind: "ssh", label: "h", hostname: "h", port: 22, username: "u", authType: "password", ...overrides }) as unknown as HostDraft;
@@ -102,8 +103,9 @@ describe("findCrossVaultReference", () => {
   });
 
   it("checks nothing without teams — there is no other vault to cross into", () => {
+    const alone = vaultsWith();
     expect(
-      findCrossVaultReference({ listScopes: () => [personal], getHost: () => null, scopeOfHost: () => personal } as never, personal, ssh({ secretRef: "secret:team", tailnetId: "x" })),
+      findCrossVaultReference(alone, alone.personal, ssh({ secretRef: "secret:team", tailnetId: "x" })),
     ).toBeNull();
   });
 });

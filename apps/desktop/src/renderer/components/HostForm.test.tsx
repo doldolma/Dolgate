@@ -215,7 +215,9 @@ describe('HostForm', () => {
       expect.objectContaining({
         label: 'Prod API'
       }),
-      undefined
+      undefined,
+      // 폼을 연 때의 값 — 이것과 다른 칸만 고친 것이다.
+      expect.objectContaining({ label: 'Prod' }),
     );
     expect(onLabelChange).toHaveBeenLastCalledWith('Prod API');
     await waitFor(() =>
@@ -255,6 +257,7 @@ describe('HostForm', () => {
     expect(onSubmit).toHaveBeenCalledWith(
       expect.objectContaining({ tailnetId: 'net-corp' }),
       undefined,
+      expect.objectContaining({ tailnetId: 'net-corp' }),
     );
   });
 
@@ -284,6 +287,7 @@ describe('HostForm', () => {
     expect(onSubmit).toHaveBeenCalledWith(
       expect.objectContaining({ tailnetId: null }),
       undefined,
+      expect.objectContaining({ tailnetId: expect.any(String) }),
     );
   });
 
@@ -397,6 +401,7 @@ describe('HostForm', () => {
         },
       }),
       undefined,
+      expect.objectContaining({ startupCommand: null }),
     );
   });
 
@@ -421,6 +426,7 @@ describe('HostForm', () => {
         agentForwarding: true,
       }),
       undefined,
+      expect.objectContaining({ agentForwarding: null }),
     );
   });
 
@@ -941,7 +947,8 @@ describe('HostForm', () => {
         awsSshUsername: 'ec2-user',
         awsSshPort: 2222
       }),
-      undefined
+      undefined,
+      expect.objectContaining({ kind: 'aws-ec2' }),
     );
   });
 
@@ -971,7 +978,7 @@ describe('HostForm', () => {
 
     await saveEdit(ref);
 
-    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ port: 80 }), undefined);
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ port: 80 }), undefined, expect.objectContaining({ port: 22 }));
   });
 
   it.each([
@@ -1038,6 +1045,7 @@ describe('HostForm', () => {
         awsProfileName: 'prod-admin',
       }),
       undefined,
+      expect.objectContaining({ kind: 'aws-ec2' }),
     );
   });
 
@@ -1065,6 +1073,7 @@ describe('HostForm', () => {
         awsSsmServerProxyEnabled: true,
       }),
       undefined,
+      expect.objectContaining({ awsSsmServerProxyEnabled: false }),
     );
   });
 });
@@ -1257,6 +1266,7 @@ describe('HostForm RDP credential selection', () => {
         domain: 'CORP',
         password: 'pw',
       }),
+      expect.objectContaining({ kind: 'rdp' }),
     );
   });
 
@@ -1353,6 +1363,7 @@ describe('HostForm RDP credential selection', () => {
     expect(onSubmit).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'rdp' }),
       expect.objectContaining({ username: 'Administrator', password: 'pw' }),
+      expect.objectContaining({ kind: 'rdp' }),
     );
   });
 
@@ -1439,6 +1450,7 @@ describe('HostForm RDP credential selection', () => {
         imageQuality: 'balanced',
       }),
       undefined,
+      expect.objectContaining({ kind: 'vnc', imageQuality: 'balanced' }),
     );
   });
 
@@ -1722,6 +1734,7 @@ describe('HostForm RDP credential selection', () => {
       expect.objectContaining({ kind: 'vnc' }),
       // 종류가 'rdp' 로 굳어 있으면 VNC 자격증명이 RDP 목록에 섞인다.
       expect.objectContaining({ kind: 'vnc', password: 'secret12' }),
+      expect.objectContaining({ kind: 'vnc' }),
     );
   });
 

@@ -1,4 +1,5 @@
 import type { GroupRecord } from './models';
+import { compareText } from './text-compare';
 
 // 그룹 수동 정렬(직접 순서)의 계산 규칙.
 //
@@ -29,12 +30,12 @@ export function compareGroupSiblings(
     if (leftRank !== rightRank) {
       return leftRank - rightRank;
     }
-    return (left.id ?? '').localeCompare(right.id ?? '');
+    return compareText(left.id ?? '', right.id ?? '');
   }
   if (leftRank !== null) return -1;
   if (rightRank !== null) return 1;
 
-  return left.path.localeCompare(right.path);
+  return compareText(left.path, right.path);
 }
 
 /** 목록 끝에 붙일 랭크. 그룹을 새로 만들 때 쓴다. */

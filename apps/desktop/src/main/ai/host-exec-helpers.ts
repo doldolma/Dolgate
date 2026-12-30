@@ -1,5 +1,4 @@
 import type { CoreManager } from "../core-manager";
-import type { ActivityLogRepository, HostRepository } from "../database";
 import type { AiToolExecutorHelpers } from "../ai-service";
 import { t } from '../i18n';
 
@@ -18,13 +17,7 @@ const EXEC_CAPTURE_TRANSPORTS = new Set<string>([
 //  - runInTerminal: 사용자의 활성 터미널(PTY)에 명령 입력(사용자가 실행/출력을 직접 봄).
 //  - execCapture: 별도 exec 채널로 읽기전용 조회 → 출력 캡처(AI가 분석·요약).
 // AI 도구 사용 내역은 AI 패널의 작업 내역에만 남기고 전역 Logs 페이지에는 기록하지 않는다.
-export function buildAiToolHelpers(deps: {
-  coreManager: CoreManager;
-  hosts: HostRepository;
-  activityLogs: ActivityLogRepository;
-}): AiToolExecutorHelpers {
-  const { coreManager } = deps;
-
+export function buildAiToolHelpers(coreManager: CoreManager): AiToolExecutorHelpers {
   const connectedTab = (sessionId: string) =>
     coreManager.listTabs().find((tab) => tab.sessionId === sessionId && tab.status === "connected");
 

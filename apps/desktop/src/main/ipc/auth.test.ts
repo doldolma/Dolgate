@@ -26,11 +26,11 @@ describe("registerAuthIpcHandlers", () => {
 
   it("invalidates sync before and after vault migration, then bootstraps", async () => {
     const migrateVault = vi.fn().mockResolvedValue(undefined);
-    const resetVaultRecoveryState = vi.fn();
+    const pause = vi.fn();
     const bootstrap = vi.fn().mockResolvedValue(undefined);
     const ctx = {
       authService: { migrateVault },
-      syncService: { resetVaultRecoveryState, bootstrap },
+      syncService: { pause, bootstrap },
     } as never;
 
     registerAuthIpcHandlers(ctx);
@@ -38,15 +38,15 @@ describe("registerAuthIpcHandlers", () => {
     await handler({}, "sync-passphrase");
 
     expect(migrateVault).toHaveBeenCalledWith("sync-passphrase");
-    expect(resetVaultRecoveryState).toHaveBeenCalledTimes(2);
+    expect(pause).toHaveBeenCalledTimes(2);
     expect(bootstrap).toHaveBeenCalledOnce();
-    expect(resetVaultRecoveryState.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(pause.mock.invocationCallOrder[0]).toBeLessThan(
       migrateVault.mock.invocationCallOrder[0] as number,
     );
     expect(migrateVault.mock.invocationCallOrder[0]).toBeLessThan(
-      resetVaultRecoveryState.mock.invocationCallOrder[1] as number,
+      pause.mock.invocationCallOrder[1] as number,
     );
-    expect(resetVaultRecoveryState.mock.invocationCallOrder[1]).toBeLessThan(
+    expect(pause.mock.invocationCallOrder[1]).toBeLessThan(
       bootstrap.mock.invocationCallOrder[0] as number,
     );
   });
@@ -55,11 +55,11 @@ describe("registerAuthIpcHandlers", () => {
   it("starts sync after a reset with a new passphrase, unlike a plain reset", async () => {
     const resetVaultWithPassphrase = vi.fn().mockResolvedValue(undefined);
     const resetVault = vi.fn().mockResolvedValue(undefined);
-    const resetVaultRecoveryState = vi.fn();
+    const pause = vi.fn();
     const bootstrap = vi.fn().mockResolvedValue(undefined);
     const ctx = {
       authService: { resetVaultWithPassphrase, resetVault },
-      syncService: { resetVaultRecoveryState, bootstrap },
+      syncService: { pause, bootstrap },
     } as never;
 
     registerAuthIpcHandlers(ctx);
@@ -68,7 +68,7 @@ describe("registerAuthIpcHandlers", () => {
       "new-sync-passphrase",
     );
     expect(resetVaultWithPassphrase).toHaveBeenCalledWith("new-sync-passphrase");
-    expect(resetVaultRecoveryState).toHaveBeenCalledTimes(2);
+    expect(pause).toHaveBeenCalledTimes(2);
     expect(bootstrap).toHaveBeenCalledOnce();
 
     await getRegisteredHandler(ipcChannels.auth.resetVault)({});
@@ -78,11 +78,11 @@ describe("registerAuthIpcHandlers", () => {
 
   it("restarts the previous sync generation when vault migration fails", async () => {
     const migrateVault = vi.fn().mockRejectedValue(new Error("migration failed"));
-    const resetVaultRecoveryState = vi.fn();
+    const pause = vi.fn();
     const bootstrap = vi.fn().mockResolvedValue(undefined);
     const ctx = {
       authService: { migrateVault },
-      syncService: { resetVaultRecoveryState, bootstrap },
+      syncService: { pause, bootstrap },
     } as never;
 
     registerAuthIpcHandlers(ctx);
@@ -91,9 +91,9 @@ describe("registerAuthIpcHandlers", () => {
       "migration failed",
     );
 
-    expect(resetVaultRecoveryState).toHaveBeenCalledOnce();
+    expect(pause).toHaveBeenCalledOnce();
     expect(bootstrap).toHaveBeenCalledOnce();
-    expect(resetVaultRecoveryState.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(pause.mock.invocationCallOrder[0]).toBeLessThan(
       migrateVault.mock.invocationCallOrder[0] as number,
     );
     expect(migrateVault.mock.invocationCallOrder[0]).toBeLessThan(

@@ -1,13 +1,12 @@
 import { act } from "react-test-renderer";
-import { gcm } from "@noble/ciphers/aes.js";
 import type {
   AuthSession,
   AuthState,
   GroupRecord,
   SshHostRecord,
-  SyncPayloadV2,
+  SyncRecord,
 } from "@dolssh/shared-core";
-import { toByteArray } from "base64-js";
+import { openRecord } from "@dolssh/shared-core";
 import { Buffer } from "buffer";
 import {
   createDefaultMobileSettings,
@@ -18,22 +17,9 @@ import {
   resetMobileStoreRuntimeForTests,
   useMobileAppStore,
 } from "../src/store/useMobileAppStore";
+import { vaults } from "../src/store/vaults";
+import { fillVaults } from "../test-support/app-vaults";
 import { installFakeSync, type FakeSync } from "../test-support/fake-sync";
-
-jest.mock("@react-native-async-storage/async-storage", () => ({
-  getItem: jest.fn(async () => null),
-  setItem: jest.fn(async () => null),
-  removeItem: jest.fn(async () => null),
-  clear: jest.fn(async () => null),
-}));
-jest.mock("react-native-keychain", () => ({
-  ACCESSIBLE: {
-    WHEN_UNLOCKED_THIS_DEVICE_ONLY: "WHEN_UNLOCKED_THIS_DEVICE_ONLY",
-  },
-  getGenericPassword: jest.fn(async () => null),
-  setGenericPassword: jest.fn(async () => true),
-  resetGenericPassword: jest.fn(async () => true),
-}));
 
 const VAULT_KEY_BASE64 = Buffer.alloc(32, 7).toString("base64");
 
@@ -76,21 +62,7 @@ function createJsonResponse(body: unknown, status = 200): Response {
 }
 
 function decryptRecord<T>(encryptedPayload: string): T {
-  const envelope = JSON.parse(encryptedPayload) as {
-    iv: string;
-    tag: string;
-    ciphertext: string;
-  };
-  const key = toByteArray(VAULT_KEY_BASE64);
-  const iv = toByteArray(envelope.iv);
-  const tag = toByteArray(envelope.tag);
-  const ciphertext = toByteArray(envelope.ciphertext);
-  const sealed = new Uint8Array(ciphertext.length + tag.length);
-  sealed.set(ciphertext);
-  sealed.set(tag, ciphertext.length);
-  return JSON.parse(
-    Buffer.from(gcm(key, iv).decrypt(sealed)).toString("utf8"),
-  ) as T;
+  return openRecord(encryptedPayload, VAULT_KEY_BASE64) as T;
 }
 
 function group(path: string): GroupRecord {
@@ -125,6 +97,7 @@ function resetStore(overrides?: {
   hosts?: SshHostRecord[];
 }): void {
   const auth = overrides?.auth ?? createUnauthenticatedState();
+  fillVaults({ groups: overrides?.groups, hosts: overrides?.hosts });
   useMobileAppStore.setState({
     hydrated: true,
     bootstrapping: false,
@@ -136,21 +109,12 @@ function resetStore(overrides?: {
       : { status: "none" },
     settings: createDefaultMobileSettings(),
     syncStatus: createDefaultSyncStatus(),
-    groups: overrides?.groups ?? [],
-    hosts: overrides?.hosts ?? [],
-    awsProfiles: [],
-    knownHosts: [],
-    secretMetadata: [],
     sessions: [],
     sftpSessions: [],
     sftpTransfers: [],
     sftpCopyBuffer: null,
     activeSessionTabId: null,
     activeConnectionTab: null,
-    secretsByRef: {},
-    syncOutbox: [],
-    changes: [],
-    syncPosition: null,
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
@@ -192,24 +156,22 @@ describe("useMobileAppStore group mutations", () => {
    * 가짜 동기화 서버를 붙이고 올린 본문(POST /sync)을 돌려준다. 지금 로컬에 있는 그룹·호스트는 서버에도 있는 것으로 둔다 —
    * 맞춰 둔 상태라 고친 것만 올라간다. 상태를 다 놓은 뒤에 부른다.
    */
-  function capturePushes(): () => SyncPayloadV2[] {
+  function capturePushes(): () => Record<string, SyncRecord[]>[] {
     fake = installFakeSync();
-    const state = useMobileAppStore.getState();
-    for (const record of state.groups) {
-      fake.writePersonal("groups", record.id, record, record.updatedAt, VAULT_KEY_BASE64);
-    }
-    for (const record of state.hosts) {
-      fake.writePersonal("hosts", record.id, record, record.updatedAt, VAULT_KEY_BASE64);
+    for (const kind of ["groups", "hosts"]) {
+      for (const record of vaults.personal.vault.list(kind)) {
+        fake.writePersonal(kind, String(record.id), record, String(record.updatedAt), VAULT_KEY_BASE64);
+      }
     }
     const server = fake;
     return () =>
       server.requests
         .filter((request) => request.method === "POST" && request.path === "/sync")
-        .map((request) => request.body as SyncPayloadV2);
+        .map((request) => request.body as Record<string, SyncRecord[]>);
   }
   async function flush(): Promise<void> {
     await act(async () => {
-      await useMobileAppStore.getState().flushSyncOutbox();
+      await useMobileAppStore.getState().syncNow();
     });
   }
 
@@ -245,7 +207,7 @@ describe("useMobileAppStore group mutations", () => {
     ).toBe("office/aws");
 
     expect(
-      useMobileAppStore.getState().hosts.find((record) => record.id === "h1")
+      vaults.personal.hosts.list().find((record) => record.id === "h1")
         ?.groupName,
     ).toBe("office/aws");
   });
@@ -272,7 +234,7 @@ describe("useMobileAppStore group mutations", () => {
     await flush();
 
     expect(
-      useMobileAppStore.getState().groups.map(record => [record.id, record.path]),
+      vaults.personal.groups.list().map(record => [record.id, record.path]),
     ).toEqual([["group-a", "office"]]);
     expect(pushed()).toHaveLength(1);
     const payload = pushed()[0]!;
@@ -311,8 +273,8 @@ describe("useMobileAppStore group mutations", () => {
     });
     await flush();
 
-    expect(useMobileAppStore.getState().groups[0]?.path).toBe("office");
-    expect(useMobileAppStore.getState().hosts[0]?.groupName).toBe("office");
+    expect(vaults.personal.groups.list()[0]?.path).toBe("office");
+    expect(vaults.personal.hosts.list()[0]?.groupName).toBe("office");
     // 못 올린 것으로 남는다 — 고친 것은 '서버에 있는 시각' 표가 센다.
     expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
   });
@@ -339,8 +301,8 @@ describe("useMobileAppStore group mutations", () => {
     expect(payload.hosts).toHaveLength(1);
     expect(payload.hosts[0]?.deleted_at).toBeTruthy();
 
-    expect(useMobileAppStore.getState().groups).toHaveLength(0);
-    expect(useMobileAppStore.getState().hosts.map((record) => record.id)).toEqual([
+    expect(vaults.personal.groups.list()).toHaveLength(0);
+    expect(vaults.personal.hosts.list().map((record) => record.id)).toEqual([
       "h2",
     ]);
   });
@@ -391,9 +353,9 @@ describe("useMobileAppStore group mutations", () => {
     await flush();
 
     expect(pushed()[0]!.hosts.every((record) => !record.deleted_at)).toBe(true);
-    expect(useMobileAppStore.getState().hosts[0]?.groupName).toBe("aws");
+    expect(vaults.personal.hosts.list()[0]?.groupName).toBe("aws");
     expect(
-      useMobileAppStore.getState().groups.map((record) => record.path),
+      vaults.personal.groups.list().map((record) => record.path),
     ).toEqual(["aws"]);
   });
 
@@ -406,9 +368,8 @@ describe("useMobileAppStore group mutations", () => {
     await act(async () => {
       await useMobileAppStore.getState().renameGroup("work", "office");
     });
-    await flush();
 
-    expect(useMobileAppStore.getState().groups[0]?.path).toBe("office");
+    expect(vaults.personal.groups.list()[0]?.path).toBe("office");
     expect(useMobileAppStore.getState().syncStatus.pendingPush).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
   });

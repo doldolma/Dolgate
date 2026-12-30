@@ -201,7 +201,6 @@ export function AwsImportDialog({
   const { t: translate } = useTranslation();
   const {
     createAwsProfile,
-    getSyncStatus,
     getExternalAwsProfileDetails,
     getAwsProfileStatus,
     importExternalAwsProfiles,
@@ -247,7 +246,6 @@ export function AwsImportDialog({
   const [isCreateProfileOpen, setIsCreateProfileOpen] = useState(false);
   const [isExternalImportOpen, setIsExternalImportOpen] = useState(false);
   const [externalImportSummary, setExternalImportSummary] = useState<string | null>(null);
-  const [awsProfilesServerSupport, setAwsProfilesServerSupport] = useState<'unknown' | 'supported' | 'unsupported'>('unknown');
   const [error, setError] = useState<string | null>(null);
   const [inspectionTarget, setInspectionTarget] = useState<AwsEc2InstanceSummary | null>(null);
   const [inspectionStatus, setInspectionStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -270,17 +268,6 @@ export function AwsImportDialog({
   const portDirtyRef = useRef(false);
   const usernameValueRef = useRef('');
   const portValueRef = useRef('');
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    void getSyncStatus()
-      .then((status) => {
-        setAwsProfilesServerSupport(status.awsProfilesServerSupport ?? 'unknown');
-      })
-      .catch(() => undefined);
-  }, [getSyncStatus, open]);
 
   const resetInspection = () => {
     inspectionRequestIdRef.current += 1;
@@ -927,12 +914,7 @@ export function AwsImportDialog({
                 <AwsProfileCreateWizard
                   testId="aws-create-profile-fields"
                   title={translate('awsImport.profile.wizardTitle')}
-                  descriptions={[
-                    translate('awsImport.profile.wizardDescription'),
-                    ...(awsProfilesServerSupport === 'unsupported'
-                      ? [translate('awsImport.profile.wizardSyncUnsupported')]
-                      : []),
-                  ]}
+                  descriptions={[translate('awsImport.profile.wizardDescription')]}
                   profiles={profiles}
                   createProfile={createAwsProfile}
                   prepareSsoProfile={prepareAwsSsoProfile}
@@ -946,12 +928,6 @@ export function AwsImportDialog({
 
           {externalImportSummary ? (
             <NoticeCard tone="info">{externalImportSummary}</NoticeCard>
-          ) : null}
-
-          {awsProfilesServerSupport === 'unsupported' ? (
-            <NoticeCard tone="warning">
-              {translate('awsImport.profile.syncUnsupported')}
-            </NoticeCard>
           ) : null}
 
           {loadingMessage ? <NoticeCard tone="info">{loadingMessage}</NoticeCard> : null}

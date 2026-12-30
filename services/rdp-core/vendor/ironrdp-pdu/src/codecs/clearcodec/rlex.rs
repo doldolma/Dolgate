@@ -65,10 +65,13 @@ pub fn decode_rlex(data: &[u8]) -> DecodeResult<RlexData> {
         palette.push([b, g, r]);
     }
 
-    // Compute bit widths
+    // Compute bit widths: floor(log2(paletteCount - 1)) + 1.
+    //
+    // PATCH (Dolgate): as in 0.12.0, a one-entry palette is not a special case. stopIndex still occupies one
+    // bit and every segment keeps its packed byte. Reading it without that byte shifted every run length by
+    // one byte. In a recorded Windows 10 session all 45 such tiles add up to their area only this way.
     let stop_index_bits = if palette_count <= 1 {
-        // Edge case: only 1 palette entry
-        0
+        1
     } else {
         bit_length(u32::from(palette_count - 1))
     };
@@ -76,36 +79,16 @@ pub fn decode_rlex(data: &[u8]) -> DecodeResult<RlexData> {
 
     // Decode segments from remaining bytes
     let mut segments = Vec::new();
-    let remaining = src.len();
-
-    if stop_index_bits == 0 {
-        // Single palette entry: no stop/suite bits, only run lengths
-        // Each byte is a run length factor for palette[0]
-        decode_single_palette_segments(&mut src, &mut segments)?;
-    } else {
-        decode_multi_palette_segments(remaining, &mut src, stop_index_bits, suite_depth_bits, &mut segments)?;
-    }
+    decode_segments(&mut src, stop_index_bits, suite_depth_bits, palette_count, &mut segments)?;
 
     Ok(RlexData { palette, segments })
 }
 
-fn decode_single_palette_segments(src: &mut ReadCursor<'_>, segments: &mut Vec<RlexSegment>) -> DecodeResult<()> {
-    while !src.is_empty() {
-        let run_length = decode_run_length(src)?;
-        segments.push(RlexSegment {
-            start_index: 0,
-            stop_index: 0,
-            run_length,
-        });
-    }
-    Ok(())
-}
-
-fn decode_multi_palette_segments(
-    _remaining: usize,
+fn decode_segments(
     src: &mut ReadCursor<'_>,
     stop_index_bits: u8,
     suite_depth_bits: u8,
+    palette_count: u8,
     segments: &mut Vec<RlexSegment>,
 ) -> DecodeResult<()> {
     let stop_mask = (1u8 << stop_index_bits) - 1;
@@ -116,7 +99,14 @@ fn decode_multi_palette_segments(
         let stop_index = packed & stop_mask;
         let suite_depth = (packed >> stop_index_bits) & depth_mask;
 
-        let start_index = stop_index.saturating_sub(suite_depth);
+        // PATCH (Dolgate): as in 0.12.0, a segment that points outside the palette is an error. Clamping it
+        // would draw a shorter suite than the stream asked for and shift everything after it.
+        if stop_index >= palette_count {
+            return Err(invalid_field_err!("rlexStopIndex", "stop_index exceeds palette count"));
+        }
+        let start_index = stop_index
+            .checked_sub(suite_depth)
+            .ok_or_else(|| invalid_field_err!("rlexSuiteDepth", "suite depth exceeds stop index"))?;
 
         let run_length = decode_run_length(src)?;
 

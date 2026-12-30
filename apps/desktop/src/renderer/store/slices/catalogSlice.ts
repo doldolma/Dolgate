@@ -166,7 +166,6 @@ export function createCatalogSlice(deps: SliceDeps): CatalogSlice {
     syncOperationalData,
     syncSyncedWorkspaceData,
     refreshHostAndKeychainState,
-    readHostForSave,
   } = services;
 
   // ── 볼트별 그룹 쓰기 ──
@@ -675,9 +674,9 @@ export function createCatalogSlice(deps: SliceDeps): CatalogSlice {
       }));
       rebaseDrawerGroup(vaultId, path, result.nextPath);
     },
-    saveHost: async (hostId, draft, secrets, vaultId) => {
+    saveHost: async (hostId, draft, secrets, vaultId, opened) => {
       const next = hostId
-        ? await api.hosts.update(hostId, draft, secrets)
+        ? await api.hosts.update(hostId, draft, secrets, opened)
         : isTeamVaultId(vaultId)
           ? await api.hosts.create(draft, secrets, vaultId)
           : await api.hosts.create(draft, secrets);
@@ -760,15 +759,13 @@ export function createCatalogSlice(deps: SliceDeps): CatalogSlice {
       await syncOperationalData(set);
     },
     moveHostToGroup: async (hostId, groupPath) => {
-      const current = await readHostForSave(hostId);
+      const current = get().hosts.find((host) => host.id === hostId);
       if (!current) {
         return;
       }
 
-      const next = await api.hosts.update(hostId, {
-        ...toHostDraft(current, current.label),
-        groupName: groupPath,
-      });
+      const opened = toHostDraft(current, current.label);
+      const next = await api.hosts.update(hostId, { ...opened, groupName: groupPath }, undefined, opened);
 
       set((state) => ({
         hosts: sortHosts([

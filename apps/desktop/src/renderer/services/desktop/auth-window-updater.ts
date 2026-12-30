@@ -107,10 +107,6 @@ export function bootstrapSync() {
   return desktopApi.sync.bootstrap();
 }
 
-export function pushDirtySync() {
-  return desktopApi.sync.pushDirty();
-}
-
 export function getUpdaterState() {
   return desktopApi.updater.getState();
 }

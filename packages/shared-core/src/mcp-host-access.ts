@@ -57,19 +57,6 @@ export function normalizeMcpHostRuleRecord(value: unknown): McpHostRuleRecord | 
   return { id, target, targetId, access: record.access, updatedAt };
 }
 
-/** 규칙 목록을 고르고 같은 대상은 나중에 고친 것 하나만 남긴다. */
-export function normalizeMcpHostRules(value: unknown): McpHostRuleRecord[] {
-  if (!Array.isArray(value)) return [];
-  const byId = new Map<string, McpHostRuleRecord>();
-  for (const item of value) {
-    const rule = normalizeMcpHostRuleRecord(item);
-    if (!rule) continue;
-    const current = byId.get(rule.id);
-    if (!current || Date.parse(rule.updatedAt) > Date.parse(current.updatedAt)) byId.set(rule.id, rule);
-  }
-  return [...byId.values()];
-}
-
 export interface McpHostAccessResult {
   access: McpHostAccess;
   /** 어디서 정해졌나 — 호스트 자기 규칙, 위 그룹(그 그룹 id), 아무도 정하지 않음(허용). */
