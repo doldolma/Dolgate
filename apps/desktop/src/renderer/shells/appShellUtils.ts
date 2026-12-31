@@ -53,15 +53,13 @@ export function credentialRetryDialogRequest(
   };
 }
 
-export function toLinkedHostSummary(
-  host: Extract<HostRecord, { kind: 'ssh' }>,
-): LinkedHostSummary {
-  return {
-    id: host.id,
-    label: host.label,
-    hostname: host.hostname,
-    username: host.username,
-  };
+/** 이 인증 정보를 쓰는 호스트들. */
+export function hostsUsingSecret(hosts: readonly HostRecord[], secretRef: string): LinkedHostSummary[] {
+  return hosts.flatMap((host) =>
+    (host.kind === 'ssh' || host.kind === 'rdp' || host.kind === 'vnc') && host.secretRef === secretRef
+      ? [{ id: host.id, label: host.label, hostname: host.hostname, username: host.kind === 'ssh' ? host.username : undefined }]
+      : [],
+  );
 }
 
 export function buildXshellImportStatusMessage(result: {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SshHostRecord, TeamHostCredentials } from "@shared";
+import type { HostSecretInput, SshHostRecord, TeamHostCredentials } from "@shared";
 import { rdpHost, sshHost, vaultsWith, vncHost } from "../../vaults.test-support";
 import { clearRuntimeSecretCache, createSecretCoordinator } from "./secret-coordinator";
 
@@ -269,6 +269,35 @@ describe("keeping what was typed for a personal host", () => {
     const secretRef = await coordinator.persistHostSpecificSecret("host", "Desk", typed);
     expect(vaults.getCredential(secretRef!)).toMatchObject({ ...typed, label: "Desk" });
     expect(vaults.getHost("host")).toMatchObject({ secretRef });
+  });
+
+  // 이 호스트만 쓰던 것이면 그것을 고친다 — 새로 만들면 비밀번호가 바뀔 때마다 안 쓰는 옛것이 목록에 남는다.
+  it.each([
+    ["ssh", sshHost, { password: "old" }, { password: "typed" }],
+    ["vnc", vncHost, { kind: "vnc", username: "alice", password: "old" }, { kind: "vnc", password: "typed" }],
+    ["rdp", rdpHost, { kind: "rdp", username: "Administrator", domain: "CORP", password: "old" }, { kind: "rdp", username: "alice", password: "typed" }],
+  ] as const)("%s — replaces the credential only this host uses", async (_kind, host, saved, typed) => {
+    const { vaults, personal, coordinator } = createCoordinator(
+      vaultsWith({ hosts: [host("host", { secretRef: "secret:1" })], secrets: [{ secretRef: "secret:1", label: "My desk", ...saved }] }),
+    );
+    await expect(coordinator.persistHostSpecificSecret("host", "Desk", typed)).resolves.toBe("secret:1");
+    const stored = personal.credentials.list().map(({ updatedAt, ...secret }) => secret);
+    expect(stored).toEqual([{ secretRef: "secret:1", label: "My desk", ...typed, createdAt: expect.any(String) }]);
+    expect(vaults.getHost("host")).toMatchObject({ secretRef: "secret:1" });
+  });
+
+  it.each([
+    ["another host uses it too", { hosts: [rdpHost("host", { secretRef: "secret:1" }), rdpHost("other", { secretRef: "secret:1" })], secrets: [{ secretRef: "secret:1", label: "Shared", kind: "rdp", username: "admin", password: "old" }] }],
+    ["the saved one is gone", { hosts: [rdpHost("host", { secretRef: "secret:1" })] }],
+    ["another private key was typed", { hosts: [sshHost("host", { secretRef: "secret:1" })], secrets: [{ secretRef: "secret:1", label: "Key", privateKeyPem: "OLD" }] }, { privateKeyPem: "NEW" }],
+  ])("makes a new credential when %s", async (_name, records, typed: HostSecretInput = { kind: "rdp", username: "alice", password: "typed" }) => {
+    const { vaults, coordinator } = createCoordinator(vaultsWith(records));
+    const before = vaults.getCredential("secret:1");
+    const secretRef = await coordinator.persistHostSpecificSecret("host", "Desk", typed);
+    expect(secretRef).not.toBe("secret:1");
+    expect(vaults.getCredential(secretRef!)).toMatchObject({ label: "Desk", ...typed });
+    expect(vaults.getHost("host")).toMatchObject({ secretRef });
+    expect(vaults.getCredential("secret:1")).toEqual(before);
   });
 });
 

@@ -2833,7 +2833,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                 <span className={fieldLabelClassName}>
                   {translate('hostForm.vnc.credential')}
                 </span>
-                {credentialMode === 'existing' && selectedSecretRef && onEditExistingSecret ? (
+                {host && credentialMode === 'existing' && selectedSecretRef && onEditExistingSecret ? (
                   <button
                     type="button"
                     className="border-0 bg-transparent p-0 text-[0.9rem] font-semibold text-[var(--accent-strong)]"
@@ -3056,7 +3056,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                 <span className={fieldLabelClassName}>
                   {translate('hostForm.rdp.credential')}
                 </span>
-                {credentialMode === 'existing' && selectedSecretRef && onEditExistingSecret ? (
+                {host && credentialMode === 'existing' && selectedSecretRef && onEditExistingSecret ? (
                   <button
                     type="button"
                     className="border-0 bg-transparent p-0 text-[0.9rem] font-semibold text-[var(--accent-strong)]"

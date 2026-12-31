@@ -3357,7 +3357,8 @@ export interface LinkedHostSummary {
   id: string;
   label: string;
   hostname: string;
-  username: string;
+  /** RDP·VNC 호스트에는 없다 — 계정이 인증 정보에 딸린다. */
+  username?: string;
 }
 
 // FileEntry는 local/remote 파일 브라우저가 공통으로 쓰는 단일 파일 메타데이터 모델이다.

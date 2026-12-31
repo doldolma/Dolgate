@@ -1,4 +1,4 @@
-import { hasCredentialSecret, isSshHostDraft, newId, PERSONAL_VAULT_ID } from "@shared";
+import { getHostSecretRef, hasCredentialSecret, isSshHostDraft, newId, PERSONAL_VAULT_ID } from "@shared";
 import type {
   HostDraft,
   HostSecretInput,
@@ -310,12 +310,24 @@ export function createSecretCoordinator(deps: {
       return null;
     }
 
-    const secretRef = await persistSecret(label, secrets);
+    // 이 호스트만 쓰던 인증 정보면 그것을 고친다 — 새로 만들면 안 쓰는 옛것이 목록에 남는다. 다른 호스트도 쓰거나 다른 개인 키를
+    // 넣었으면 새로 만든다(옛 키를 덮으면 되찾을 수 없다).
+    const { credentials, hosts } = vaults.personal;
+    const host = hosts.getById(hostId);
+    const saved = credentials.getById((host && getHostSecretRef(host)) ?? "");
+    const reuse =
+      saved !== null &&
+      saved.privateKeyPem === secrets.privateKeyPem &&
+      credentials.getMetadata(saved.secretRef)?.linkedHostCount === 1;
+    if (reuse) {
+      credentials.save({ ...secrets, secretRef: saved.secretRef, label: saved.label });
+    }
+    const secretRef = reuse ? saved.secretRef : await persistSecret(label, secrets);
     if (!secretRef) {
       return null;
     }
 
-    vaults.personal.hosts.setSecretRef(hostId, secretRef);
+    hosts.setSecretRef(hostId, secretRef);
     activityLogs.append(
       "info",
       "audit",

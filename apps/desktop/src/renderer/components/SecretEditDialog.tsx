@@ -53,6 +53,11 @@ interface SecretEditDialogProps {
 
 type SecretAuthType = 'password' | 'privateKey' | 'certificate';
 
+/** RDP·VNC 호스트에는 계정이 없다 — 주소만 보인다. */
+function addressOf({ username, hostname }: LinkedHostSummary): string {
+  return username ? `${username}@${hostname}` : hostname;
+}
+
 function hasNonWhitespaceText(value: string): boolean {
   return value.trim().length > 0;
 }
@@ -213,7 +218,7 @@ export function SecretEditDialog({
         {activeRequest.linkedHosts.slice(0, MAX_AFFECTED_HOST_CHIPS).map((host) => (
           <span
             key={host.id}
-            title={`${host.username}@${host.hostname}`}
+            title={addressOf(host)}
             className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface)] px-[0.5rem] py-[0.1rem] text-[0.78rem] text-[var(--text-soft)]"
           >
             {host.label}
@@ -299,6 +304,9 @@ export function SecretEditDialog({
       };
 
   function validateSecrets(): string | null {
+    if (mode === 'clone-for-host' && activeRequest.source === 'keychain' && !targetHostId) {
+      return translate('secretEdit.validation.detachHost');
+    }
     if (isRemoteScreenSecret) {
       // 비밀번호 없는 자격증명은 인증에 쓸 수 없다. RDP 는 계정도 있어야 한다.
       if (!password) {
@@ -317,9 +325,6 @@ export function SecretEditDialog({
     }
     if (authType === 'certificate' && !hasNonWhitespaceText(certificate)) {
       return translate('secretEdit.validation.certificate');
-    }
-    if (mode === 'clone-for-host' && activeRequest.source === 'keychain' && !targetHostId) {
-      return translate('secretEdit.validation.detachHost');
     }
     return null;
   }
@@ -458,7 +463,7 @@ export function SecretEditDialog({
               <SelectField value={targetHostId} onChange={(event) => setTargetHostId(event.target.value)}>
                 {activeRequest.linkedHosts.map((host) => (
                   <option key={host.id} value={host.id}>
-                    {host.label} ({host.username}@{host.hostname})
+                    {host.label} ({addressOf(host)})
                   </option>
                 ))}
               </SelectField>

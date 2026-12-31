@@ -7,16 +7,17 @@ import type {
   HostSecretInput,
   VaultScope,
 } from "@shared";
-import { isSshHostRecord } from "@shared";
+import { getHostSecretRef, isSshHostRecord } from "@shared";
 import { BrowserWindow, clipboard, ipcMain } from "electron";
 import { ipcChannels } from "../../common/ipc-channels";
-import type { MainIpcContext, SshHostRecord } from "./context";
+import type { MainIpcContext } from "./context";
 import { handleSave } from "./handle-save";
 import { resolveListedVault } from "./listed-vault";
 import { t } from '../i18n';
 import { logMessage } from "../activity-log-message";
 
-function normalizeReplacementSecrets(secrets: HostSecretInput): HostSecretInput {
+/** 편집 창이 보낸 것. 계정(RDP 는 도메인까지)은 RDP·VNC 에서만 인증 정보에 딸려 온다. */
+function normalizeReplacementSecrets(secrets: HostSecretInput, kind: HostSecretInput["kind"]): HostSecretInput {
   const privateKeyPem =
     secrets.privateKeyPem && secrets.privateKeyPem.trim().length > 0
       ? secrets.privateKeyPem
@@ -27,6 +28,13 @@ function normalizeReplacementSecrets(secrets: HostSecretInput): HostSecretInput 
       : undefined;
 
   return {
+    ...(kind === "rdp" || kind === "vnc"
+      ? {
+          kind,
+          username: secrets.username?.trim() || undefined,
+          domain: (kind === "rdp" && secrets.domain?.trim()) || undefined,
+        }
+      : {}),
     password: secrets.password ? secrets.password : undefined,
     passphrase: secrets.passphrase ? secrets.passphrase : undefined,
     privateKeyPem,
@@ -292,14 +300,14 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
       if (!current) {
         throw new Error("Keychain secret not found");
       }
-      const replacementSecrets = normalizeReplacementSecrets(input.secrets);
+      const { kind, username, domain } = current;
+      const replacementSecrets = normalizeReplacementSecrets(input.secrets, kind);
       const validationError = validateReplacementSecrets(replacementSecrets);
       if (validationError) {
         throw new Error(validationError);
       }
       // 키가 그대로면 키에서 읽어 둔 것(지문 등)도 그대로다. 다른 키면 옛 키의 것이라 비운다.
       const keepsKey = Boolean(current.privateKeyPem) && current.privateKeyPem === replacementSecrets.privateKeyPem;
-      const { kind, username, domain } = current;
       credentials.save({
         ...(keepsKey ? current : { kind, username, domain }),
         ...replacementSecrets,
@@ -317,33 +325,31 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
     ipcChannels.keychain.cloneForHost,
     async (_event, input: KeychainSecretCloneInput) => {
       const host = ctx.vaults.getHost(input.hostId);
-      ctx.assertSshHost(host);
-      const sshHost = host as SshHostRecord;
-      if (!sshHost.secretRef || sshHost.secretRef !== input.sourceSecretRef) {
+      if (!host || !input.sourceSecretRef || getHostSecretRef(host) !== input.sourceSecretRef) {
         throw new Error("Host is not linked to the selected keychain secret");
       }
 
-      const replacementSecrets = normalizeReplacementSecrets(input.secrets);
+      const replacementSecrets = normalizeReplacementSecrets(input.secrets, ctx.vaults.getCredential(input.sourceSecretRef)?.kind);
       const validationError = validateReplacementSecrets(replacementSecrets);
       if (validationError) {
         throw new Error(validationError);
       }
 
       // 새 비밀값은 그 호스트의 볼트에 둔다(팀 호스트면 그 팀).
-      const scope = ctx.vaults.scopeOfHost(sshHost.id);
-      const label = input.label?.trim() ? input.label.trim() : ctx.describeHostLabel(sshHost);
+      const scope = ctx.vaults.scopeOfHost(host.id);
+      const label = input.label?.trim() ? input.label.trim() : ctx.describeHostLabel(host);
       const nextSecretRef = await ctx.persistSecret(label, replacementSecrets, scope);
       if (!nextSecretRef) {
         throw new Error(t('knownHostsIpc.secretCreateFailed'));
       }
 
-      scope.hosts.setSecretRef(sshHost.id, nextSecretRef);
+      scope.hosts.setSecretRef(host.id, nextSecretRef);
       ctx.activityLogs.append(
         "info",
         "audit",
         logMessage('knownHostsIpc.hostSecretCreated'),
         {
-          hostId: sshHost.id,
+          hostId: host.id,
           sourceSecretRef: input.sourceSecretRef,
           nextSecretRef,
         },

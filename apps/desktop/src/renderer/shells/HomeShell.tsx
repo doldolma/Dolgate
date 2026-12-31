@@ -4,7 +4,6 @@ import {
   buildGroupOptions,
   getGroupLabel,
   getParentGroupPath,
-  getHostSecretRef,
   detachHostDrives,
   isAwsEc2HostRecord,
   isRdpHostRecord,
@@ -75,7 +74,7 @@ import type {
 import {
   buildXshellImportStatusMessage,
   findHost,
-  toLinkedHostSummary,
+  hostsUsingSecret,
 } from "./appShellUtils";
 import { OfflineModeBanner } from "./OfflineModeBanner";
 import { useTranslation } from "react-i18next";
@@ -684,7 +683,7 @@ export function HomeShell({
   }
 
   function openHostSecretEditor(secretRef: string) {
-    if (!currentHost || !isSshHostRecord(currentHost)) {
+    if (!currentHost) {
       return;
     }
     // 팀 호스트의 자격 증명은 그 팀 목록에 있다(서랍이 읽은 것). 메인이 그 볼트에서 읽고 고친다.
@@ -695,10 +694,7 @@ export function HomeShell({
       source: "host",
       secretRef,
       label: entry?.label ?? currentHost.label,
-      linkedHosts: homeViewModel.hosts
-        .filter(isSshHostRecord)
-        .filter((host) => getHostSecretRef(host) === secretRef)
-        .map(toLinkedHostSummary),
+      linkedHosts: hostsUsingSecret(homeViewModel.hosts, secretRef),
       initialMode: "clone-for-host",
       initialHostId: currentHost.id,
     });
@@ -716,10 +712,7 @@ export function HomeShell({
       source: "keychain",
       secretRef,
       label: entry.label,
-      linkedHosts: homeViewModel.hosts
-        .filter(isSshHostRecord)
-        .filter((host) => getHostSecretRef(host) === secretRef)
-        .map(toLinkedHostSummary),
+      linkedHosts: hostsUsingSecret(homeViewModel.hosts, secretRef),
       initialMode: "update-shared",
       initialHostId: null,
     });

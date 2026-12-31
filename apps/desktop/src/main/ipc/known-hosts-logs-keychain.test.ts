@@ -24,7 +24,7 @@ vi.mock('electron', () => ({
 
 import type { SshHostRecord, VaultSet } from '@shared';
 import { registerKnownHostsLogsKeychainIpcHandlers } from './known-hosts-logs-keychain';
-import { addTeam, seed, sshHost, vaultsWith } from '../vaults.test-support';
+import { addTeam, ec2Host, rdpHost, seed, sshHost, vaultsWith, vncHost } from '../vaults.test-support';
 
 function createContext(records: Record<string, object[]> = {}, teams?: Record<string, Record<string, object[]>>) {
   return {
@@ -116,18 +116,18 @@ describe('registerKnownHostsLogsKeychainIpcHandlers', () => {
     expect(ctx.activityLogs.append).not.toHaveBeenCalled();
   });
 
-  // 편집 창은 새로 넣은 것만 보낸다 — 보내지 않은 비밀은 비운 것이다. 계정(RDP)과 종류는 편집 창에 없어 그대로 둔다.
-  it('treats an update as a full replacement, keeping the account and the label', async () => {
+  // 편집 창은 창에 있는 칸을 모두 보낸다 — 보내지 않은 비밀은 비운 것이다. SSH 의 계정은 호스트에 있어 창에 없으니 그대로 둔다.
+  it('treats an update as a full replacement, keeping the SSH account and the label', async () => {
     const ctx = createContext({
       secrets: [
-        secret('secret:1', { kind: 'rdp', username: 'admin', domain: 'CORP', password: 'old', passphrase: 'pp', privateKeyPem: 'KEY-1', publicKeyFingerprintSha256: 'SHA256:1' }),
+        secret('secret:1', { kind: 'ssh', username: 'admin', password: 'old', passphrase: 'pp', privateKeyPem: 'KEY-1', publicKeyFingerprintSha256: 'SHA256:1' }),
       ],
     });
     registerKnownHostsLogsKeychainIpcHandlers(ctx);
     const stored = () => ctx.vaults.getCredential('secret:1');
 
     await invoke(ipcChannels.keychain.update, { secretRef: 'secret:1', secrets: { privateKeyPem: 'KEY-1' } });
-    expect(stored()).toMatchObject({ label: 'Prod', kind: 'rdp', username: 'admin', domain: 'CORP', privateKeyPem: 'KEY-1', publicKeyFingerprintSha256: 'SHA256:1' });
+    expect(stored()).toMatchObject({ label: 'Prod', kind: 'ssh', username: 'admin', privateKeyPem: 'KEY-1', publicKeyFingerprintSha256: 'SHA256:1' });
     expect(stored()).not.toHaveProperty('password');
     expect(stored()).not.toHaveProperty('passphrase');
     // 다른 키면 옛 키의 지문을 남기지 않는다.
@@ -137,6 +137,19 @@ describe('registerKnownHostsLogsKeychainIpcHandlers', () => {
 
     await expect(invoke(ipcChannels.keychain.update, { secretRef: 'secret:1', secrets: {} })).rejects.toThrow();
     await expect(invoke(ipcChannels.keychain.update, { secretRef: 'secret:gone', secrets: { password: 'p' } })).rejects.toThrow();
+  });
+
+  // RDP·VNC 는 계정(RDP 는 도메인까지)이 인증 정보에 있어 편집 창에서 고친다. 비운 칸은 지운다.
+  it.each([
+    ['a changed RDP account and domain', { kind: 'rdp', username: 'Administrator', domain: 'CORP', password: 'old' }, { kind: 'rdp', username: ' operator ', domain: 'LAB', password: 'new' }, { kind: 'rdp', username: 'operator', domain: 'LAB', password: 'new' }],
+    ['an emptied RDP domain', { kind: 'rdp', username: 'Administrator', domain: 'CORP', password: 'pw' }, { kind: 'rdp', username: 'Administrator', password: 'pw' }, { kind: 'rdp', username: 'Administrator', password: 'pw' }],
+    ['an emptied VNC account', { kind: 'vnc', username: 'alice', password: 'pw' }, { kind: 'vnc', password: 'pw' }, { kind: 'vnc', password: 'pw' }],
+  ])('saves %s', async (_name, saved, secrets, expected) => {
+    const ctx = createContext({ secrets: [secret('secret:1', saved)] });
+    registerKnownHostsLogsKeychainIpcHandlers(ctx);
+    await invoke(ipcChannels.keychain.update, { secretRef: 'secret:1', secrets });
+    const { createdAt, updatedAt, ...stored } = ctx.vaults.getCredential('secret:1');
+    expect(stored).toEqual({ secretRef: 'secret:1', label: 'Prod', ...expected });
   });
 
   it('logs a connection failure when the host key probe fails', async () => {
@@ -170,6 +183,31 @@ describe('registerKnownHostsLogsKeychainIpcHandlers', () => {
       ctx.vaults.getScope('team-1'),
     );
     expect(ctx.vaults.getHost('host-1')).toMatchObject({ secretRef: 'secret:2' });
+  });
+
+  it.each([
+    ['RDP', rdpHost, { kind: 'rdp', username: 'Administrator', domain: 'CORP', password: 'old' }, { kind: 'rdp', username: 'operator', domain: 'LAB', password: 'new' }],
+    ['VNC', vncHost, { kind: 'vnc', password: 'old' }, { kind: 'vnc', username: 'alice', password: 'new' }],
+  ])('gives a host its own %s credential, with its kind and account', async (_name, remoteHost, saved, secrets) => {
+    const ctx = createContext({ hosts: [remoteHost('host-1', { secretRef: 'secret:1' }), remoteHost('host-2', { secretRef: 'secret:1' })], secrets: [secret('secret:1', saved)] });
+    ctx.persistSecret.mockResolvedValue('secret:2');
+    registerKnownHostsLogsKeychainIpcHandlers(ctx);
+
+    await invoke(ipcChannels.keychain.cloneForHost, { hostId: 'host-1', sourceSecretRef: 'secret:1', secrets, label: 'Mine' });
+    expect(ctx.persistSecret).toHaveBeenCalledWith('Mine', expect.objectContaining(secrets), ctx.vaults.personal);
+    expect(ctx.vaults.getHost('host-1')).toMatchObject({ secretRef: 'secret:2' });
+    // 함께 쓰던 호스트와 원래 것은 그대로다.
+    expect(ctx.vaults.getHost('host-2')).toMatchObject({ secretRef: 'secret:1' });
+    expect(ctx.vaults.getCredential('secret:1')).toMatchObject(saved);
+  });
+
+  it('refuses to split a credential the host does not use', async () => {
+    const ctx = createContext({ hosts: [rdpHost('host-1', { secretRef: 'secret:other' }), ec2Host('host-2')], secrets: [secret('secret:1', { password: 'pw' })] });
+    registerKnownHostsLogsKeychainIpcHandlers(ctx);
+    for (const hostId of ['host-1', 'host-2', 'gone']) {
+      await expect(invoke(ipcChannels.keychain.cloneForHost, { hostId, sourceSecretRef: 'secret:1', secrets: { password: 'new' } })).rejects.toThrow();
+    }
+    expect(ctx.persistSecret).not.toHaveBeenCalled();
   });
 });
 

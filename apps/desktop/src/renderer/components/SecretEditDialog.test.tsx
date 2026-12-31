@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { LinkedHostSummary } from '@shared';
 import { SecretEditDialog } from './SecretEditDialog';
 import { useHostFormController } from '../controllers/useHostFormController';
 import { loadSavedCredential } from '../services/desktop/settings';
@@ -302,6 +303,52 @@ describe('SecretEditDialog', () => {
 
     expect(await screen.findByLabelText('계정')).toHaveValue('operator');
     expect(screen.queryByLabelText('도메인')).not.toBeInTheDocument();
+  });
+
+  // RDP·VNC 호스트에는 계정이 없다(인증 정보에 있다) — 주소만 보인다.
+  it('RDP 자격증명도 고른 호스트만 새 인증 정보로 분리한다', async () => {
+    vi.mocked(loadSavedCredential).mockResolvedValue({
+      secretRef: 'secret-rdp',
+      label: 'Win admin',
+      kind: 'rdp',
+      username: 'Administrator',
+      password: 'pw',
+      updatedAt: '2026-04-12T00:00:00.000Z',
+    } as never);
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const request = (linkedHosts: LinkedHostSummary[]) => ({
+      source: 'keychain' as const,
+      secretRef: 'secret-rdp',
+      label: 'Win admin',
+      linkedHosts,
+      initialMode: 'update-shared' as const,
+      initialHostId: null,
+    });
+    const { rerender } = render(<SecretEditDialog request={request([])} onClose={vi.fn()} onSubmit={onSubmit} />);
+
+    // 쓰는 호스트가 없으면 분리할 것도 없다 — 저장을 누를 수 있으면 오류만 난다.
+    await screen.findByLabelText('계정');
+    const detach = () => fireEvent.click(screen.getByRole('radio', { name: /이 호스트만 새 인증 정보로 분리/ }));
+    detach();
+    expect(screen.getByRole('button', { name: '분리해서 저장' })).toBeDisabled();
+
+    rerender(
+      <SecretEditDialog
+        request={request([
+          { id: 'rdp-1', label: 'Office', hostname: '10.0.0.1' },
+          { id: 'rdp-2', label: 'Lab', hostname: '10.0.0.2' },
+        ])}
+        onClose={vi.fn()}
+        onSubmit={onSubmit}
+      />,
+    );
+    await screen.findByLabelText('계정');
+    expect(screen.getByText('Office')).toHaveAttribute('title', '10.0.0.1');
+    detach();
+    expect(screen.getByRole('option', { name: 'Lab (10.0.0.2)' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('분리할 호스트'), { target: { value: 'rdp-2' } });
+    fireEvent.click(screen.getByRole('button', { name: '분리해서 저장' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ mode: 'clone-for-host', hostId: 'rdp-2' })));
   });
 
   // 적용 범위는 라디오다. 버튼 두 개로 보이면 "누르면 실행" 으로 읽히고, 스크린리더에도

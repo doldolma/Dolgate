@@ -668,6 +668,28 @@ describe('HomeShell vaults', () => {
     );
   });
 
+  // RDP·VNC 편집 화면의 "편집"은 눌러도 아무 일이 없었다.
+  it('opens the credential editor from an RDP or VNC host, with every host that uses it', async () => {
+    const remote = (id: string, kind: 'rdp' | 'vnc') => ({ ...host(id, null), kind, username: undefined, secretRef: 'secret:screen' }) as unknown as HostRecord;
+    const hosts = [remote('office', 'rdp'), remote('lab', 'vnc'), host('my-web', null)];
+    vi.mocked(desktopApi.hosts.list).mockResolvedValue(hosts);
+    appStore.setState({ hosts });
+    render(<Home />);
+
+    for (const id of ['office', 'lab']) {
+      act(() => appStore.getState().openEditHostDrawer(id));
+      await waitFor(() => expect((drawerProps.host as HostRecord | undefined)?.id).toBe(id));
+      act(() => (drawerProps.onEditExistingSecret as (secretRef: string) => void)('secret:screen'));
+      expect(requestSecretEditor).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          source: 'host',
+          initialHostId: id,
+          linkedHosts: [expect.objectContaining({ id: 'office' }), expect.objectContaining({ id: 'lab' })],
+        }),
+      );
+    }
+  });
+
   it("never hands one team's credentials to another team's drawer", async () => {
     const TEAM2 = 'team-2';
     const hosts = [host('my-web', 'Prod'), host('team-web', 'Prod'), host('beta-web', null)];

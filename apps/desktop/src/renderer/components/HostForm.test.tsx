@@ -1201,6 +1201,24 @@ describe('HostForm RDP credential selection', () => {
     expect(selectedOptionText('인증 정보')).toContain('Win admin');
   });
 
+  it.each([
+    ['rdp', 3389],
+    ['vnc', 5900],
+  ])('opens the editor for the saved credential of a %s host', (kind, port) => {
+    const onEditExistingSecret = vi.fn();
+    render(
+      <HostForm
+        host={{ ...createRdpHost(), kind, port, secretRef: 'secret:screen' } as never}
+        keychainEntries={[]}
+        groupOptions={groupOptions}
+        onSubmit={vi.fn()}
+        onEditExistingSecret={onEditExistingSecret}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '편집' }));
+    expect(onEditExistingSecret).toHaveBeenCalledWith('secret:screen');
+  });
+
   // RDP 와 같은 증상이 VNC 에서도 났다. 같은 헬퍼를 쓰는지 여기서 본다 — 한쪽만 고치면 반복된다.
   it('VNC 도 목록에 없는 저장된 자격증명을 그대로 보여준다', () => {
     render(
