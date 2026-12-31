@@ -47,10 +47,13 @@ function renderHistory(props: Partial<ComponentProps<typeof RecordHistory>> = {}
 
 const before = appStore.getState();
 beforeEach(() => {
+  // 다른 해의 것이면 연도까지 보인다 — 오늘을 정해 두지 않으면 해가 바뀔 때 깨진다.
+  vi.useFakeTimers({ now: new Date(2026, 11, 24), toFake: ['Date'] });
   mocks.listRecordChanges.mockResolvedValue(SETS);
   mocks.restoreVaultChange.mockResolvedValue(restored);
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.clearAllMocks();
   appStore.setState(before, true);
 });
