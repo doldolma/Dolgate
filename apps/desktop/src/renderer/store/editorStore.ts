@@ -222,7 +222,7 @@ export function createEditorStore(api: DesktopApi) {
     },
 
     clearEditorError: () => set({ error: null }),
-    dismissSudoPrompt: () => set({ sudoRequired: false }),
+    dismissSudoPrompt: () => set({ sudoRequired: false, error: null }),
   }));
 }
 

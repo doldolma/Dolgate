@@ -34,6 +34,7 @@ import { setAppState } from "../test-support/app-vaults";
 
 jest.mock("../src/lib/mobile-file-transfer", () => ({
   pickUploadFile: jest.fn(),
+  askUploadClash: jest.fn(),
   pickDownloadFile: jest.fn(),
   pickDownloadFolder: jest.fn(),
   createTransferFolder: jest.fn(),
@@ -665,8 +666,9 @@ describe("transfers", () => {
     }
 
     it("hands the engine the picked copy, and removes the copy afterwards", async () => {
-      const id = await openFiles([entry("new.bin")]);
+      const id = await openFiles([entry("other.bin")]);
       const finished = await startUpload(id);
+      expect(files.askUploadClash).not.toHaveBeenCalled();
       expect(engineTransfers[0].request).toEqual({
         source: { kind: "local", path: "/tmp/up" },
         target: { kind: "remote", path: "/home" },
@@ -690,11 +692,45 @@ describe("transfers", () => {
       expect(finished()).toBe(true);
     });
 
-    // 아이폰이 예전에 자모로 풀어 올린 이름은 눈에는 똑같다. 같은 파일로 보고 덮어쓴다.
+    // 서버의 파일을 묻지 않고 덮어썼다.
+    it.each(["overwrite", "keepBoth"])(
+      "asks when the folder already has that name, and obeys: %s",
+      async (choice) => {
+        const id = await openFiles([entry("new.bin")]);
+        files.askUploadClash.mockResolvedValue(choice);
+        await startUpload(id);
+        expect(files.askUploadClash.mock.calls).toEqual([["new.bin"]]);
+        expect(engineTransfers[0].request.conflictResolution).toBe(choice);
+      },
+    );
+
+    it("uploads nothing and throws the copy away when the question is cancelled", async () => {
+      const id = await openFiles([entry("new.bin")]);
+      files.askUploadClash.mockResolvedValue(null);
+      const finished = await startUpload(id);
+      expect(engineTransfers).toEqual([]);
+      expect(files.deleteTransferFolder).toHaveBeenCalledWith("/tmp/up");
+      expect(finished()).toBe(true);
+    });
+
+    // 파일을 고르는 동안 다른 사람이 올렸을 수 있다. 화면의 목록은 그 전 것이다.
+    it("looks at the folder again before uploading", async () => {
+      const id = await openFiles([]);
+      engine.sftpList.mockResolvedValueOnce(
+        JSON.stringify({ path: "/home", entries: [entry("new.bin")] }),
+      );
+      files.askUploadClash.mockResolvedValue("keepBoth");
+      await startUpload(id);
+      expect(files.askUploadClash).toHaveBeenCalled();
+    });
+
+    // 아이폰이 예전에 자모로 풀어 올린 이름은 눈에는 똑같다. 같은 파일로 본다.
     it("replaces the file it once uploaded under a decomposed Korean name", async () => {
       const decomposed = "사진.jpg".normalize("NFD");
       const id = await openFiles([entry(decomposed)]);
+      files.askUploadClash.mockResolvedValue("overwrite");
       await startUpload(id, "사진.jpg");
+      expect(files.askUploadClash.mock.calls).toEqual([["사진.jpg"]]);
       expect(engineTransfers[0].request.items[0].name).toBe(decomposed);
     });
 

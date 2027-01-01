@@ -4,6 +4,7 @@ import type { SessionPanelSectionId } from "../lib/session-panel";
 import type { HostDetectedOs, NotesInput, TerminalThemeId } from "@shared";
 import type { McpAgentScreenChange } from "../../common/external-mcp";
 import type {
+  ConflictResolution,
   ActivityLogRecord,
   AuthType,
   AppSettings,
@@ -509,10 +510,13 @@ export interface SftpOwnershipChangeInput {
   sudoPassword?: string;
 }
 
-export interface PendingConflictDialog {
-  input: TransferStartInput;
-  names: string[];
-}
+/** 옮길 자리에 같은 이름이 있어 어떻게 할지 묻는 중(TransferConflictDialog). */
+export type PendingConflictDialog = { names: string[] } & (
+  /** SFTP 화면에서 옮기는 것. 고르면 이 전송을 시작한다. */
+  | { input: TransferStartInput }
+  /** 터미널에 끌어다 놓은 것. 업로드가 이 답을 기다린다. 그만두면 null. */
+  | { answer: (resolution: ConflictResolution | null) => void }
+);
 
 export interface PendingHostKeyPrompt {
   sessionId?: string | null;
@@ -839,7 +843,8 @@ export type TerminalUploadResult =
         | "unsupported"
         | "connect-failed"
         | "no-items"
-        | "awaiting-host-trust";
+        | "awaiting-host-trust"
+        | "cancelled";
       message?: string;
     };
 

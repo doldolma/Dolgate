@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
   DesktopApi,
   HostContainerLogsSnapshot,
   HostDraft,
   HostRecord,
+  SftpConflictPolicy,
 } from "@shared";
 import { DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS, isSshHostRecord } from "@shared";
 import type { HostContainersTabState } from "./createAppStore";
@@ -240,6 +241,46 @@ describe("createAppStore sftp", () => {
         },
       },
     });
+  });
+
+  // 다른 이름으로 보고 그냥 받으면 그 컴퓨터의 디스크에서는 같은 파일이라 있던 것이 덮어써진다.
+  it.each([
+    ["MacIntel", ["B.TXT", "한글.txt"]],
+    ["Win32", ["B.TXT", "한글.txt"]],
+    ["Linux x86_64", null],
+  ])("asks before a download lands on the same file under another spelling (%s)", async (platform, names) => {
+    const platformSpy = vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    onTestFinished(() => platformSpy.mockRestore());
+    const files = (...fileNames: string[]) =>
+      fileNames.map((name) => ({
+        name,
+        path: `/dir/${name}`,
+        isDirectory: false,
+        size: 1,
+        mtime: "2025-01-01T00:00:00.000Z",
+        kind: "file" as const,
+      }));
+    const remote = files("B.TXT", "한글.txt", "new.txt");
+    const api = createMockApi();
+    api.sftp.list = vi.fn().mockResolvedValue({ path: "/dir", entries: remote });
+    api.files.list = vi.fn().mockResolvedValue({
+      path: "/dir",
+      entries: files("b.txt", "한글.txt".normalize("NFD")),
+    });
+    const store = createAppStore(api);
+    await store.getState().bootstrap();
+    await store.getState().connectSftpHost("right", "host-1");
+    store.setState((state) => ({
+      sftp: {
+        ...state.sftp,
+        rightPane: { ...state.sftp.rightPane, selectedPaths: remote.map((file) => file.path) },
+      },
+    }));
+
+    await store.getState().downloadSftpSelection("right");
+
+    expect(store.getState().sftp.pendingConflictDialog?.names ?? null).toEqual(names);
+    expect(api.sftp.startTransfer).toHaveBeenCalledTimes(names ? 0 : 1);
   });
 
   it("uses the saved SFTP conflict policy without opening the conflict dialog", async () => {
@@ -1111,6 +1152,78 @@ describe("createAppStore sftp", () => {
     expect(api.sftp.connect).toHaveBeenCalledWith({
       hostId: "host-1",
       endpointId: expect.any(String),
+    });
+  });
+
+  // 설정이 "물어보기"(기본값)여도 터미널에서는 묻지 않고 서버의 파일을 덮어썼다.
+  describe("a drop on the terminal where a file of the same name is already there", () => {
+    const file = (folder: string, name: string) => ({
+      name,
+      path: `${folder}/${name}`,
+      isDirectory: false,
+      size: 1,
+      mtime: "2025-01-01T00:00:00.000Z",
+      kind: "file" as const,
+    });
+
+    async function drop(names: string[], policy?: SftpConflictPolicy) {
+      const api = createMockApi();
+      api.files.getParentPath = vi.fn().mockResolvedValue("/Drop");
+      api.files.list = vi.fn().mockResolvedValue({
+        path: "/Drop",
+        entries: ["app.log", "new.txt"].map((name) => file("/Drop", name)),
+      });
+      api.sftp.list = vi.fn().mockResolvedValue({
+        path: "/srv/app",
+        entries: [file("/srv/app", "app.log")],
+      });
+      const store = createAppStore(api);
+      await store.getState().bootstrap();
+      if (policy) {
+        store.setState((state) => ({ settings: { ...state.settings, sftpConflictPolicy: policy } }));
+      }
+      const tab = store.getState().activeWorkspaceTab;
+      const result = store.getState().uploadLocalFilesToHost({
+        hostId: "host-1",
+        targetPath: "/srv/app",
+        localPaths: names.map((name) => `/Drop/${name}`),
+      });
+      const started = () =>
+        vi.mocked(api.sftp.startTransfer).mock.calls.map(([input]) => input.conflictResolution);
+      const asked = () => store.getState().sftp.pendingConflictDialog?.names ?? null;
+      return { store, result, started, asked, tab };
+    }
+
+    it("asks, then does what was chosen without leaving the terminal", async () => {
+      const { store, result, started, asked, tab } = await drop(["app.log", "new.txt"]);
+      await vi.waitFor(() => expect(asked()).toEqual(["app.log"]));
+      expect(started()).toEqual([]);
+
+      await store.getState().resolveSftpConflict("keepBoth");
+      await expect(result).resolves.toMatchObject({ ok: true });
+      expect(started()).toEqual(["keepBoth"]);
+      expect(asked()).toBeNull();
+      expect(store.getState().activeWorkspaceTab).toBe(tab);
+    });
+
+    it("uploads nothing when the question is dismissed", async () => {
+      const { store, result, started, asked } = await drop(["app.log"]);
+      await vi.waitFor(() => expect(asked()).not.toBeNull());
+
+      store.getState().dismissSftpConflict();
+      await expect(result).resolves.toEqual({ ok: false, reason: "cancelled" });
+      expect(started()).toEqual([]);
+      expect(asked()).toBeNull();
+    });
+
+    it.each([
+      ["nothing clashes", ["new.txt"], undefined, "overwrite"],
+      ["the setting already says what to do", ["app.log"], "skip", "skip"],
+    ] as const)("does not ask when %s", async (_when, names, policy, resolution) => {
+      const { result, started, asked } = await drop([...names], policy);
+      await expect(result).resolves.toMatchObject({ ok: true });
+      expect(started()).toEqual([resolution]);
+      expect(asked()).toBeNull();
     });
   });
 

@@ -477,6 +477,7 @@ export function resolveConnectionStages(
   const hostKeyDone =
     connected ||
     failureLayer === "ssh" ||
+    failureLayer === "tmux" ||
     (stage === "connecting" && (tailscaleReady || !failed)) ||
     stage === "waiting-shell" ||
     stage === "waiting-interactive-auth" ||
@@ -546,7 +547,7 @@ export function resolveConnectionStages(
       state:
         failureLayer === "ssh"
           ? "failed"
-          : connected
+          : connected || failureLayer === "tmux"
             ? "done"
             : failed
               ? "pending"
@@ -554,6 +555,17 @@ export function resolveConnectionStages(
                 ? "active"
                 : "pending",
       detail: failureLayer === "ssh" ? details(failureMessage) : undefined,
+    });
+  }
+
+  // 붙은 뒤 tmux 가 거절했을 때만 세운다. 평소에는 SSH 가 붙자마자 지나가 보일 것이 없다.
+  if (failureLayer === "tmux") {
+    stages.push({
+      id: "tmux",
+      group: "host",
+      label: text("connectStages.tmux"),
+      state: "failed",
+      detail: details(failureMessage),
     });
   }
 

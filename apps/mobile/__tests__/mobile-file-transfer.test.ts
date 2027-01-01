@@ -1,5 +1,6 @@
-import { NativeModules } from 'react-native';
+import { Alert, NativeModules } from 'react-native';
 import {
+  askUploadClash,
   pickDownloadFile,
   pickUploadFile,
   saveDownload,
@@ -52,6 +53,24 @@ describe('choosing a file to upload', () => {
     mockPick.mockRejectedValue({ code: 'OPERATION_CANCELED' });
     expect(await pickUploadFile()).toBeNull();
     expect(native.stageUpload).not.toHaveBeenCalled();
+  });
+});
+
+describe('asking what to do with a file of the same name', () => {
+  it.each([
+    ['취소', null],
+    ['이름 바꿔 저장', 'keepBoth'],
+    ['덮어쓰기', 'overwrite'],
+  ])('%s answers %s', async (label, answer) => {
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const asked = askUploadClash('a.txt');
+    const [title, name, buttons] = alert.mock.calls[0];
+    expect([title, name]).toEqual([
+      '같은 이름의 파일이 이미 존재합니다',
+      'a.txt',
+    ]);
+    buttons?.find(button => button.text === label)?.onPress?.();
+    await expect(asked).resolves.toBe(answer);
   });
 });
 

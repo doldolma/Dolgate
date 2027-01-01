@@ -2,9 +2,13 @@ import type { TerminalConnectionProgress } from "@shared";
 import {
   getConnectionFailureReason,
   type ConnectionFailureCode,
+  type ConnectionFailureLayer,
   type ConnectionFailureSignals,
 } from "@dolssh/shared-core";
 import { t } from '../../i18n';
+import { normalizeRemoteInvokeErrorMessage } from '../../../common/remote-invoke-error';
+
+export { normalizeRemoteInvokeErrorMessage };
 
 /**
  * ssh-core 가 실패 문구에 서버 배너를 붙일 때 앞에 두는 표식(`internal/sshconn/banner.go`).
@@ -14,13 +18,6 @@ import { t } from '../../i18n';
  * 잘못 안내한다.
  */
 const SERVER_NOTICE_MARKER = "서버가 보낸 안내:";
-
-export function normalizeRemoteInvokeErrorMessage(message: string): string {
-  return message
-    .replace(/^Error invoking remote method '[^']+':\s*/u, "")
-    .replace(/^Error:\s*/u, "")
-    .trim();
-}
 
 export function normalizeErrorMessage(
   error: unknown,
@@ -51,7 +48,7 @@ export interface ConnectionFailurePresentation {
    * 화면이 문구를 다시 뒤져 계층을 추측하면 같은 판단이 두 곳에 생긴다. 실패를 분류하는 자리는
    * 하나여야 한다 — 사용자에게 "Tailscale 때문인지 SSH 가 거절한 것인지" 를 말해 주는 근거다.
    */
-  layer?: "tailscale" | "hostKey" | "ssh";
+  layer?: ConnectionFailureLayer;
 }
 
 function extractDialTarget(message: string): string {
@@ -117,6 +114,23 @@ export function resolveConnectionFailurePresentation(
       title: "Connection Failed",
       message: t('connectFailure.ssmExit', { code: awsSsmExitCodeMatch[1] }),
     };
+  }
+  // tmux 가 세션을 열어 주지 않고 남긴 말(코어의 tmuxsession 이 그대로 올린다). 옛 버전은 콜론이 없다.
+  const tmuxRefusal = /^(duplicate session|can't find session):? (.+)$/i.exec(normalized);
+  if (tmuxRefusal) {
+    const exists = tmuxRefusal[1].toLowerCase() === "duplicate session";
+    return {
+      title: "Connection Failed",
+      layer: "tmux",
+      message: t(
+        exists ? 'connectFailure.tmuxSessionExists' : 'connectFailure.tmuxSessionMissing',
+        { name: tmuxRefusal[2] },
+      ),
+    };
+  }
+  // 원격에 tmux 가 없는 등, 제어 모드가 아예 시작되지 않은 것(코어의 failTmuxStart).
+  if (normalized.includes("tmux 제어 모드를 시작하지 못했습니다")) {
+    return { title: "Connection Failed", layer: "tmux", message: normalized };
   }
   if (/ssh-agent has no keys/i.test(normalized)) {
     return {

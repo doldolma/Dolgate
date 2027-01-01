@@ -119,4 +119,46 @@ describe('NumberInput', () => {
       expect(input.value).toBe('1501');
     });
   });
+
+  // 5000 을 20000 으로 고치다 지나가는 2000 이 쓰여 열린 터미널의 지난 출력이 잘렸다.
+  describe('applying only when the field is left', () => {
+    function open() {
+      const onValue = vi.fn();
+      render(
+        <NumberInput aria-label="Scrollback" min={1000} max={25000} fitToRange commitOnLeave value={5000} onValueChange={onValue} />,
+      );
+      const input = screen.getByLabelText('Scrollback') as HTMLInputElement;
+      const type = (...texts: string[]) => texts.forEach((value) => fireEvent.change(input, { target: { value } }));
+      return { input, onValue, type };
+    }
+
+    it('applies the finished number once, when the field is left', () => {
+      const { input, onValue, type } = open();
+      fireEvent.focus(input);
+      type('2', '20', '200', '2000', '20000');
+      expect(onValue).not.toHaveBeenCalled();
+      fireEvent.blur(input);
+      expect(onValue.mock.calls).toEqual([[20000]]);
+    });
+
+    it('applies it with Enter too, and not again when the field is left', () => {
+      const { input, onValue, type } = open();
+      type('30000');
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(onValue.mock.calls).toEqual([[25000]]);
+      expect(input.value).toBe('25000');
+      fireEvent.blur(input);
+      expect(onValue).toHaveBeenCalledTimes(1);
+    });
+
+    it('applies nothing when nothing was typed, or the field was left empty', () => {
+      const { input, onValue, type } = open();
+      fireEvent.focus(input);
+      fireEvent.blur(input);
+      type('');
+      fireEvent.blur(input);
+      expect(onValue).not.toHaveBeenCalled();
+      expect(input.value).toBe('5000');
+    });
+  });
 });

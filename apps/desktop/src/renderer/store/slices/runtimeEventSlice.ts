@@ -2629,8 +2629,9 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
               tab.sessionId === sessionId
                 ? (resolvedShellKind ?? tab.shellKind)
                 : tab.shellKind,
-            errorMessage: event.type === "error" ? errorMessage : undefined,
-            errorFailure: event.type === "error" ? errorFailure : undefined,
+            // 실패 뒤에 늦게 온 다른 알림(자동완성 등)이 실패 이유를 지우지 않게, 붙었을 때만 지운다.
+            ...(event.type === "error" && { errorMessage, errorFailure }),
+            ...(event.type === "connected" && { errorMessage: undefined, errorFailure: undefined }),
             connectionProgress: nextProgress,
             hasReceivedOutput: tab.hasReceivedOutput,
             lastEventAt: new Date().toISOString(),

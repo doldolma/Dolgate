@@ -203,6 +203,7 @@ export function createSessionServices(deps: SliceDeps) {
         progress,
       }),
       ...(mcpRequest ? { mcpRequestId: mcpRequest } : {}),
+      ...(tmux ? { tmuxRequest: { tmuxCommand, tmuxVersion } } : {}),
     };
 
     set((state) => {

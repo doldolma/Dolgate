@@ -1,5 +1,6 @@
 import type { KeyboardEvent, ReactNode, Ref } from "react";
 import { cn } from "../lib/cn";
+import { isComposingKey } from "../lib/composing-key";
 import { Button, Input } from "../ui";
 import { useTranslation } from "react-i18next";
 
@@ -149,6 +150,9 @@ export function LogLocalFindBar({
     hasQuery && matchCount > 0 ? `${activeMatchIndex + 1}/${matchCount}` : "0/0";
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (isComposingKey(event)) {
+      return;
+    }
     if (event.key === "Enter") {
       event.preventDefault();
       if (event.shiftKey) {

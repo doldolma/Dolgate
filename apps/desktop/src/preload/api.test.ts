@@ -16,6 +16,22 @@ describe("createDesktopApi", () => {
     electronMocks.getPathForFile.mockReset();
   });
 
+  // 오류를 보이는 자리마다 떼던 것을 빠뜨린 화면에 "Error invoking remote method 'groups:create': Error: …" 가 그대로 보였다.
+  it("hands errors from the main process over without the words Electron puts in front", async () => {
+    const { createDesktopApi } = await import("./api");
+    const ipcRenderer = {
+      invoke: vi.fn().mockRejectedValue(
+        new Error("Error invoking remote method 'groups:create': Error: 같은 이름의 그룹이 이미 있습니다."),
+      ),
+      on: vi.fn(),
+    } as any;
+
+    await expect(createDesktopApi(ipcRenderer).groups.create("Prod")).rejects.toThrow(
+      /^같은 이름의 그룹이 이미 있습니다\.$/,
+    );
+    expect(ipcRenderer.invoke).toHaveBeenCalledWith("groups:create", "Prod", undefined);
+  });
+
   it("maps the teams bridge to its IPC channels and passes teams:changed on to listeners", async () => {
     const { createDesktopApi } = await import("./api");
     const { registerPreloadEventBindings } = await import("./events/register");

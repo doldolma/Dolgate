@@ -30,6 +30,7 @@ import {
 import { DialogBackdrop } from './DialogBackdrop';
 import { RefreshCw, SquareTerminal } from '../ui/icons';
 import { useAppStore } from '../store/appStore';
+import { isComposingKey } from '../lib/composing-key';
 import { normalizeErrorMessage } from '../store/utils/errors-and-prompts';
 import {
   deriveTailnetLabel,
@@ -128,7 +129,7 @@ function LocalNodeNameField({ defaultName }: { defaultName: string | null }) {
         onChange={(event) => setValue(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
-          if (event.key === 'Enter') {
+          if (event.key === 'Enter' && !isComposingKey(event)) {
             commit();
           }
         }}

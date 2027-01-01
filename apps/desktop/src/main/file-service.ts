@@ -49,6 +49,18 @@ function isSkippableEntryError(error: unknown): boolean {
   return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES';
 }
 
+/**
+ * 탐색기가 거절하는 이름. Node 는 점으로 끝나는 이름과 장치 이름을 그대로 만들어 버려, 탐색기로 열지도 지우지도 못한다.
+ * 구분 글자(\ 와 /)가 들면 이름이 아니라 경로로 쓰여 다른 폴더로 옮겨진다.
+ */
+const WINDOWS_UNUSABLE_NAME = /[<>:"|?*\\/]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
+
+function assertUsableName(name: string): void {
+  if (process.platform === 'win32' && WINDOWS_UNUSABLE_NAME.test(name)) {
+    throw new Error(t('sftp.prompt.nameUnusable'));
+  }
+}
+
 export class LocalFileService {
   async getHomeDirectory(): Promise<string> {
     return app.getPath('home');
@@ -154,13 +166,23 @@ export class LocalFileService {
   }
 
   async mkdir(parentPath: string, name: string): Promise<void> {
+    assertUsableName(name);
     const targetPath = path.join(path.resolve(parentPath), name);
     await fs.mkdir(targetPath, { recursive: false });
   }
 
   async rename(targetPath: string, nextName: string): Promise<void> {
+    assertUsableName(nextName);
     const absolutePath = path.resolve(targetPath);
     const nextPath = path.join(path.dirname(absolutePath), nextName);
+    // fs.rename 은 그 자리에 있던 파일을 말없이 덮어쓴다. 이름의 대소문자만 바꾸는 것은 같은 파일이라 막지 않는다.
+    const [current, taken] = await Promise.all([
+      fs.lstat(absolutePath, { bigint: true }),
+      fs.lstat(nextPath, { bigint: true }).catch(() => null)
+    ]);
+    if (taken && (taken.dev !== current.dev || taken.ino !== current.ino)) {
+      throw new Error(t('sftp.prompt.nameTaken'));
+    }
     await fs.rename(absolutePath, nextPath);
   }
 

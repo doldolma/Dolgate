@@ -356,8 +356,12 @@
     "rename": "이름 변경",
     "chmod": "권한 변경",
     "namePlaceholder": "이름",
+    "nameHasSlash": "이름에 /를 쓸 수 없습니다.",
     "confirm": "확인",
-    "edit": "편집"
+    "edit": "편집",
+    "clashTitle": "같은 이름의 파일이 이미 존재합니다",
+    "clashKeepBoth": "이름 바꿔 저장",
+    "clashOverwrite": "덮어쓰기"
   },
   "hostForm": {
     "auth": {

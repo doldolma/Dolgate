@@ -129,7 +129,7 @@ export function registerImportIpcHandlers(ctx: MainIpcContext): void {
           warnings: exported.warnings,
         };
       }
-      const savedPath = ensureExtension(result.filePath, ".ssh-config");
+      const savedPath = ensureExtension(result.filePath, ".ssh-config", ".conf");
       await writeFileAtomically(savedPath, exported.content);
       ctx.activityLogs.append("info", "audit", logMessage("imports.opensshExported"), {
         exportedHostCount: exported.exportedRootCount,

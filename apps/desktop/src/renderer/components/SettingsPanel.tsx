@@ -405,7 +405,10 @@ export function SettingsPanel({
     }
   }
   const accountPasswordValidationMessage = nextAccountPassword
-    ? getAccountPasswordValidationMessage(nextAccountPassword)
+    ? (getAccountPasswordValidationMessage(nextAccountPassword) ??
+      (confirmAccountPassword && nextAccountPassword !== confirmAccountPassword
+        ? translate('vaultGate.mismatch')
+        : null))
     : null;
   // 동기화 암호 변경 다이얼로그 상태.
   const [vaultPassphraseOpen, setVaultPassphraseOpen] = useState(false);
@@ -416,7 +419,10 @@ export function SettingsPanel({
   const [vaultPassphraseError, setVaultPassphraseError] = useState<string | null>(null);
   const [vaultPassphraseNotice, setVaultPassphraseNotice] = useState<string | null>(null);
   const newVaultPassphraseValidationMessage = nextVaultPassphrase
-    ? getNewVaultPassphraseMessage(nextVaultPassphrase)
+    ? (getNewVaultPassphraseMessage(nextVaultPassphrase) ??
+      (confirmVaultPassphrase && nextVaultPassphrase !== confirmVaultPassphrase
+        ? translate('vaultGate.mismatch')
+        : null))
     : null;
   // 동기화 볼트 초기화(암호 분실) 확인 다이얼로그 상태.
   const [vaultResetOpen, setVaultResetOpen] = useState(false);
@@ -782,6 +788,7 @@ export function SettingsPanel({
                   max={25000}
                   step={100}
                   fitToRange
+                  commitOnLeave
                   value={settings.terminalScrollbackLines}
                   onValueChange={(value) => void handleChangeTerminalScrollbackLines(value)}
                 />
@@ -1345,6 +1352,7 @@ export function SettingsPanel({
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby="change-vault-passphrase-title"
+                onSubmit={() => void handleChangeVaultPassphrase()}
               >
                 <ModalHeader className="block">
                   <SectionLabel>Security</SectionLabel>
@@ -1395,6 +1403,7 @@ export function SettingsPanel({
                     {translate('common.cancel')}
                   </Button>
                   <Button
+                    type="submit"
                     variant="primary"
                     disabled={
                       vaultPassphraseBusy ||
@@ -1402,7 +1411,6 @@ export function SettingsPanel({
                       getNewVaultPassphraseMessage(nextVaultPassphrase) !== null ||
                       nextVaultPassphrase !== confirmVaultPassphrase
                     }
-                    onClick={() => void handleChangeVaultPassphrase()}
                   >
                     {translate(vaultPassphraseBusy ? 'settings.vault.changeDialog.submitting' : 'settings.vault.changeDialog.submit')}
                   </Button>
@@ -1423,6 +1431,7 @@ export function SettingsPanel({
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby="change-account-password-title"
+                onSubmit={() => void handleChangeAccountPassword()}
               >
                 <ModalHeader className="block">
                   <SectionLabel>Account</SectionLabel>
@@ -1485,6 +1494,7 @@ export function SettingsPanel({
                     {translate('common.cancel')}
                   </Button>
                   <Button
+                    type="submit"
                     variant="primary"
                     disabled={
                       accountPasswordBusy ||
@@ -1492,7 +1502,6 @@ export function SettingsPanel({
                       getAccountPasswordValidationMessage(nextAccountPassword) !== null ||
                       nextAccountPassword !== confirmAccountPassword
                     }
-                    onClick={() => void handleChangeAccountPassword()}
                   >
                     {accountPasswordBusy
                       ? translate('settings.accountPassword.saving')

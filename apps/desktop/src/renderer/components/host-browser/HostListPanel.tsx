@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { SavedWorkspaceRecord } from "@shared";
 import { cn } from "../../lib/cn";
+import { isComposingKey } from "../../lib/composing-key";
 import { listSavedWorkspaceLeaves } from "../../store/utils";
 import { CommandPalette, type CommandPaletteItem } from "../CommandPalette";
 import {
@@ -472,6 +473,9 @@ export function HostListPanel({
               setIsPaletteOpen(true);
             }}
             onKeyDown={(event) => {
+              if (isComposingKey(event)) {
+                return;
+              }
               if (!isPaletteOpen) {
                 if (event.key === "ArrowDown") {
                   setIsPaletteOpen(true);

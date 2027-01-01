@@ -656,7 +656,6 @@ function getSavedWorkspaceHostIds(workspace: SavedWorkspaceRecord): string[] {
 export function buildDolgateHostBundle(
   vault: VaultListing,
   requestedSelection: HostExportAssetSelection | string[],
-  options: { includeRdpAwsSsmProfiles?: boolean } = {},
 ): DolgateHostBundleV1 {
   const selection = normalizeExportSelection(requestedSelection);
   const rootHostIds = [...new Set(selection.hostIds)];
@@ -731,12 +730,8 @@ export function buildDolgateHostBundle(
         availableProfileIdsByHostId.set(host.id, host.awsProfileId);
       }
     }
-    if (
-      options.includeRdpAwsSsmProfiles &&
-      host.kind === "rdp" &&
-      host.awsSsm?.profileId &&
-      profilesById.has(host.awsSsm.profileId)
-    ) {
+    // AWS 를 거쳐 붙는 RDP. 프로필이 없으면 받는 쪽에서 터널을 열지 못한다.
+    if (host.kind === "rdp" && host.awsSsm?.profileId && profilesById.has(host.awsSsm.profileId)) {
       profileIds.add(host.awsSsm.profileId);
     }
     if (

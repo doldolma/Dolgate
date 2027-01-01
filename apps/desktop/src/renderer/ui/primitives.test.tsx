@@ -66,6 +66,28 @@ describe('renderer UI primitives', () => {
     expect(footer).toHaveClass('shrink-0');
   });
 
+  it('submits a modal shell once, without saving the form it was opened from', () => {
+    const [onSubmit, onSubmitOuter] = [vi.fn(), vi.fn()];
+    const shell = (disabled: boolean) => (
+      <div onSubmit={onSubmitOuter}>
+        <ModalShell role="dialog" onSubmit={onSubmit}>
+          <input aria-label="Name" />
+          <Button type="submit" disabled={disabled}>
+            Save
+          </Button>
+        </ModalShell>
+      </div>
+    );
+    const { rerender } = render(shell(true));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    rerender(shell(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmitOuter).not.toHaveBeenCalled();
+  });
+
   it('renders status badge and notice card variants', () => {
     render(
       <div>

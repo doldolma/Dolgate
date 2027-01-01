@@ -365,7 +365,11 @@ describe('SettingsPanel', () => {
   it('renders extended terminal controls and updates numeric settings', () => {
     const { onUpdateSettings } = renderSettingsPanel();
 
-    fireEvent.change(screen.getByLabelText('Scrollback'), { target: { value: '6400' } });
+    const scrollbackInput = screen.getByLabelText('Scrollback');
+    fireEvent.change(scrollbackInput, { target: { value: '6400' } });
+    // 지난 출력이 잘리지 않게, 다 친 수만 쓴다.
+    expect(onUpdateSettings).not.toHaveBeenCalled();
+    fireEvent.blur(scrollbackInput);
     fireEvent.change(screen.getByLabelText('Line Height'), { target: { value: '1.2' } });
     fireEvent.change(screen.getByLabelText('Letter Spacing'), { target: { value: '1' } });
     fireEvent.change(screen.getByLabelText('Minimum Contrast'), { target: { value: '3' } });
@@ -677,6 +681,29 @@ describe('SettingsPanel', () => {
       ),
     );
     expect(await screen.findByText('로그인 비밀번호를 변경했습니다.')).toBeInTheDocument();
+  });
+
+  // 단추가 꺼진 까닭이 어디에도 없어, 둘이 다르면 창이 먹통으로 보였다.
+  it('says why a new password cannot be saved when the two entries differ', () => {
+    renderSettingsPanel({
+      activeSection: 'account',
+      passwordState: 'set',
+      onChangeAccountPassword: vi.fn(),
+      vaultStatus: 'unlocked',
+      onChangeVaultPassphrase: vi.fn(),
+    });
+
+    for (const [open, name, field] of [
+      ['비밀번호 변경', '계정 비밀번호 변경', '새 계정 비밀번호'],
+      ['암호 변경', '동기화 암호 변경', '새 동기화 암호'],
+    ]) {
+      fireEvent.click(screen.getByRole('button', { name: open }));
+      const dialog = within(screen.getByRole('dialog', { name }));
+      fireEvent.change(dialog.getByLabelText(field), { target: { value: 'long-enough-1' } });
+      fireEvent.change(dialog.getByLabelText(`${field} 확인`), { target: { value: 'long-enough-2' } });
+      expect(dialog.getByText('두 입력이 일치하지 않습니다.')).toBeInTheDocument();
+      fireEvent.click(dialog.getByRole('button', { name: '취소' }));
+    }
   });
 
   it('sets an OIDC-only account password without asking for a current password', async () => {

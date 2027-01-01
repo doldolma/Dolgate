@@ -3,7 +3,11 @@ import renderer, { act } from 'react-test-renderer';
 import { Alert } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { describeTeamsLeftOnVaultReset } from '../src/lib/vault-reset-teams';
-import { VaultUnlockScreen } from '../src/screens/VaultGateScreen';
+import {
+  VaultMigrateScreen,
+  VaultSetupScreen,
+  VaultUnlockScreen,
+} from '../src/screens/VaultGateScreen';
 import { useMobileAppStore } from '../src/store/useMobileAppStore';
 
 // 동기화 암호를 초기화하면 서버가 그 사람을 모든 팀에서 빼고 혼자인 팀은 지운다 — 첫 확인 창이 그것을 알린다(2026-11-02 리뷰).
@@ -171,5 +175,55 @@ describe('VaultUnlockScreen reset', () => {
     jest.restoreAllMocks();
     const failingSpy = await pressForgot(jest.fn(async () => Promise.reject(new Error('offline'))));
     expect(failingSpy.mock.calls[0]![1]).toBe(RESET_BODY);
+  });
+});
+
+describe('first sync passphrase', () => {
+  // 다른 암호 창처럼 키보드의 완료 키로도 보낸다. 둘이 다르면 보내지 않는다.
+  it.each([
+    ['setupVault', VaultSetupScreen],
+    ['migrateVault', VaultMigrateScreen],
+  ] as const)('submits %s with the keyboard done key', async (action, Screen) => {
+    const submitted = jest.fn(async () => undefined);
+    const original = useMobileAppStore.getState()[action];
+    useMobileAppStore.setState({ [action]: submitted });
+    let tree: renderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = renderer.create(
+          <SafeAreaProvider
+            initialMetrics={{
+              frame: { x: 0, y: 0, width: 390, height: 844 },
+              insets: { top: 0, left: 0, right: 0, bottom: 0 },
+            }}
+          >
+            <Screen />
+          </SafeAreaProvider>,
+        );
+      });
+      const field = (placeholder: string) =>
+        tree!.root.findByProps({ placeholder });
+      const confirm = async (text: string) => {
+        await act(async () => {
+          field('동기화 암호 확인').props.onChangeText(text);
+        });
+        await act(async () => {
+          field('동기화 암호 확인').props.onSubmitEditing();
+        });
+      };
+      await act(async () => {
+        field('동기화 암호').props.onChangeText('new sync passphrase');
+      });
+
+      await confirm('new sync passphrasE');
+      expect(submitted).not.toHaveBeenCalled();
+      await confirm('new sync passphrase');
+      expect(submitted).toHaveBeenCalledWith('new sync passphrase');
+    } finally {
+      await act(async () => {
+        tree!.unmount();
+      });
+      useMobileAppStore.setState({ [action]: original });
+    }
   });
 });

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { WorkspaceTab } from '../../store/types';
 import { cn } from '../../lib/cn';
+import { isComposingKey } from '../../lib/composing-key';
+import { focusTerminalSession } from '../../lib/terminal-focus-registry';
 import { Columns2, Plus, Rows2, X } from '../../ui/icons';
 import { useTranslation } from 'react-i18next';
 
@@ -55,6 +57,14 @@ export function TmuxWindowBar({
     setRenamingId(null);
   };
 
+  // 이름 필드가 사라지면 커서가 갈 곳을 잃는다. 바로 이어 칠 수 있게 보고 있는 터미널로 돌려준다(rAF: 필드가 사라진 뒤).
+  const returnToTerminal = () => {
+    const active = windows.find((workspace) => workspace.id === activeWorkspaceId);
+    if (active) {
+      requestAnimationFrame(() => focusTerminalSession(active.activeSessionId));
+    }
+  };
+
   return (
     <div
       className="flex items-center gap-1 overflow-x-auto border-b border-[var(--border)] bg-[color-mix(in_srgb,var(--surface)_96%,transparent)] px-2 py-1"
@@ -77,12 +87,17 @@ export function TmuxWindowBar({
               onChange={(event) => setDraft(event.target.value)}
               onBlur={commitRename}
               onKeyDown={(event) => {
+                if (isComposingKey(event)) {
+                  return;
+                }
                 if (event.key === 'Enter') {
                   event.preventDefault();
                   commitRename();
+                  returnToTerminal();
                 } else if (event.key === 'Escape') {
                   event.preventDefault();
                   setRenamingId(null);
+                  returnToTerminal();
                 }
               }}
             />

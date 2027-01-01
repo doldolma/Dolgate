@@ -775,6 +775,14 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
                 sftpConflictPolicy: resolution,
               });
             }
+            if ("answer" in pending) {
+              set((state) => ({
+                settings: remember ? nextSettings : state.settings,
+                sftp: { ...state.sftp, pendingConflictDialog: null },
+              }));
+              pending.answer(resolution);
+              return;
+            }
             const job = await api.sftp.startTransfer({
               ...pending.input,
               conflictResolution: resolution,
@@ -793,13 +801,18 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
               },
             }));
           },
-    dismissSftpConflict: () =>
+    dismissSftpConflict: () => {
+            const pending = get().sftp.pendingConflictDialog;
             set((state) => ({
               sftp: {
                 ...state.sftp,
                 pendingConflictDialog: null,
               },
-            })),
+            }));
+            if (pending && "answer" in pending) {
+              pending.answer(null);
+            }
+          },
     pauseTransfer: async (jobId) => {
             const existing = get().sftp.transfers.find((job) => job.id === jobId);
             if (!existing || existing.status !== "running") {

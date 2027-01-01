@@ -41,6 +41,7 @@ import type {
 } from '../store/createAppStore';
 import { formatInteractiveHop, normalizeErrorMessage, PERSONAL_VAULT_ID } from '../store/utils';
 import { cn } from '../lib/cn';
+import { isComposingKey } from '../lib/composing-key';
 import { groupByVault, hasTeamVaults, isReadOnlyVault, teamOfVault, vaultIdOf, type VaultSection } from '../lib/vault-groups';
 import {
   portForwardFailureMessage,
@@ -619,6 +620,12 @@ function InteractiveAuthCard({ auth, title, onRespond, onReopenUrl, onCancel }: 
   // 점프 체인에서 누구의 코드를 묻는지. 없으면 베스천과 최종 대상을 구분할 수 없다.
   const hopLabel = formatInteractiveHop(auth.hop, hosts);
 
+  const respond = () =>
+    void onRespond(
+      auth.challengeId,
+      auth.prompts.map((_prompt, index) => responses[index] ?? '')
+    );
+
   return (
     <NoticeCard title={title} className="mt-4">
       {hopLabel ? (
@@ -686,12 +693,20 @@ function InteractiveAuthCard({ auth, title, onRespond, onReopenUrl, onCancel }: 
                 // 보내야 한다. 비밀번호는 그대로 가린다.
                 type={prompt.masked ? 'password' : 'text'}
                 value={responses[index] ?? ''}
+                autoFocus={index === 0}
                 onChange={(event) =>
                   setResponses((current) => ({
                     ...current,
                     [index]: event.target.value
                   }))
                 }
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !isComposingKey(event)) {
+                    // 규칙을 고치는 창 안에도 선다. 규칙이 저장되지 않게 답만 보낸다.
+                    event.preventDefault();
+                    respond();
+                  }
+                }}
               />
             </FieldGroup>
           ))}
@@ -699,16 +714,7 @@ function InteractiveAuthCard({ auth, title, onRespond, onReopenUrl, onCancel }: 
             <Button type="button" variant="secondary" onClick={() => onCancel()}>
               {translate('common.cancel')}
             </Button>
-            <Button
-              type="button"
-              variant="primary"
-              onClick={() =>
-                void onRespond(
-                  auth.challengeId,
-                  auth.prompts.map((_prompt, index) => responses[index] ?? '')
-                )
-              }
-            >
+            <Button type="button" variant="primary" onClick={respond}>
               {translate('portForward.warpgate.continue')}
             </Button>
           </div>
@@ -2070,14 +2076,16 @@ export function PortForwardingPanel({
       if (event.key !== 'Escape') {
         return;
       }
+      // 목록만 닫고, 규칙 창까지 닫히지 않게 한다.
+      event.preventDefault();
       setIsContainerPickerOpen(false);
     }
 
     document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [isContainerPickerOpen, isModalOpen]);
 
@@ -2175,6 +2183,7 @@ export function PortForwardingPanel({
             role="dialog"
             aria-modal="true"
             aria-labelledby="port-forward-title"
+            onSubmit={() => void handleSubmit()}
           >
             <ModalHeader>
               <div>
@@ -2928,9 +2937,8 @@ export function PortForwardingPanel({
                 {translate('common.cancel')}
               </Button>
               <Button
-                type="button"
+                type="submit"
                 variant="primary"
-                onClick={() => void handleSubmit()}
                 disabled={
                   isSubmitting ||
                   (isEcsTaskPortForwardDraft(draft) &&

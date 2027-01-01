@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import type { PendingInteractiveAuth } from '../../store/createAppStore';
 import { formatInteractiveHop } from '../../store/utils';
 import { useAppStore } from '../../store/appStore';
@@ -6,6 +7,8 @@ import { Trans, useTranslation } from 'react-i18next';
 
 interface TerminalInteractiveAuthOverlayProps {
   interactiveAuth: PendingInteractiveAuth;
+  /** 사용자가 쓰고 있는 화면의 카드인지. 나눠 놓은 다른 화면에서 치는 중이면 커서를 가져오지 않는다. */
+  active?: boolean;
   promptResponses: string[];
   /** 칸별로 "저장된 비밀번호를 쓴다" 표시. 값은 코어에만 있으므로 화면은 지목만 한다. */
   storedPasswordPrompts?: boolean[];
@@ -19,6 +22,7 @@ interface TerminalInteractiveAuthOverlayProps {
 
 export function TerminalInteractiveAuthOverlay({
   interactiveAuth,
+  active = true,
   promptResponses,
   storedPasswordPrompts,
   onPromptResponseChange,
@@ -31,6 +35,15 @@ export function TerminalInteractiveAuthOverlay({
   const { t: translate } = useTranslation();
   // 코어는 주소만 준다 — 사용자가 붙인 이름은 여기서 얹는다.
   const hosts = useAppStore((state) => state.hosts);
+  const formRef = useRef<HTMLFormElement | null>(null);
+
+  // 물음이 뜨면 바로 칠 수 있게 한다.
+  useEffect(() => {
+    if (active) {
+      formRef.current?.querySelector<HTMLInputElement>('input:enabled')?.focus();
+    }
+  }, [active, interactiveAuth.challengeId]);
+
   // 누가 물었는지. 점프 체인에서는 베스천과 최종 대상이 똑같은 "Verification code:" 를 내밀기
   // 때문에, 이 한 줄이 없으면 어느 쪽 OTP 를 넣어야 하는지 알 수 없다.
   const hopLabel = formatInteractiveHop(interactiveAuth.hop, hosts);
@@ -102,6 +115,7 @@ export function TerminalInteractiveAuthOverlay({
     // 가리는 편이 낫다.
     <div className="absolute top-[0.35rem] left-1/2 z-20 grid w-full max-w-[28rem] -translate-x-1/2 gap-4 rounded-[12px] border border-[color-mix(in_srgb,var(--accent-strong)_22%,var(--border)_78%)] bg-[color-mix(in_srgb,var(--surface-raised)_84%,var(--accent-strong)_16%)] px-5 py-5 text-[var(--text)] shadow-[var(--shadow-soft)]">
       <form
+        ref={formRef}
         className="grid gap-4"
         onSubmit={(event) => {
           event.preventDefault();

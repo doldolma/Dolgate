@@ -1,6 +1,7 @@
 import {
   Fragment,
   memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -43,7 +44,6 @@ import type {
   TransferJob,
 } from "@shared";
 import type {
-  PendingConflictDialog,
   PendingSftpInteractiveAuth,
   SftpEntrySelectionInput,
   SftpPaneState,
@@ -85,6 +85,7 @@ import { HostBadge } from "./host-browser/HostBadge";
 import { ConnectionHopSteps } from "./ConnectionHopSteps";
 import { ConnectionStatusOverlay } from "./ConnectionStatusOverlay";
 import { useAppStore } from "../store/appStore";
+import { normalizeErrorMessage } from "../store/utils/errors-and-prompts";
 import { resolveConnectionStages } from "./terminal-workspace/connectionStages";
 import { ArrowLeft, ArrowRight, ArrowUp, Folder } from "../ui/icons";
 import { VaultMark } from "./teams/VaultMark";
@@ -139,7 +140,7 @@ interface SftpWorkspaceProps {
   myUsernameByHostId?: Readonly<Record<string, string>>;
   sftp: Pick<
     SftpState,
-    "localHomePath" | "leftPane" | "rightPane" | "pendingConflictDialog"
+    "localHomePath" | "leftPane" | "rightPane"
   >;
   transfers: TransferJob[];
   settings: AppSettings;
@@ -208,11 +209,6 @@ interface SftpWorkspaceProps {
     sourcePaneId: SftpPaneId,
     targetPaneId: SftpPaneId,
   ) => Promise<void>;
-  onResolveConflict: (
-    resolution: "overwrite" | "skip" | "keepBoth",
-    remember?: boolean,
-  ) => Promise<void>;
-  onDismissConflict: () => void;
   onCancelTransfer: (jobId: string) => Promise<void>;
   onPauseTransfer: (jobId: string) => Promise<void>;
   onResumeTransfer: (jobId: string) => Promise<void>;
@@ -242,6 +238,7 @@ type ActionDialogState =
       submitLabel: string;
       value: string;
       isSubmitting: boolean;
+      errorMessage: string | null;
     }
   | {
       paneId: SftpPaneId;
@@ -251,6 +248,7 @@ type ActionDialogState =
       submitLabel: string;
       value: string;
       isSubmitting: boolean;
+      errorMessage: string | null;
     };
 
 type PermissionSection = "owner" | "group" | "other";
@@ -269,6 +267,7 @@ interface PermissionDialogState {
   selectedCount: number;
   matrix: PermissionMatrixState;
   isSubmitting: boolean;
+  errorMessage: string | null;
 }
 
 interface OwnerDialogState {
@@ -2206,9 +2205,17 @@ function HostPicker({
     () => filterHostsInGroupTree(scopeHosts, groupPath),
     [scopeHosts, groupPath],
   );
+  // 검색하면 그룹과 볼트도 이름이 맞는 것만 남긴다.
+  const matchesSearch = useCallback(
+    (name: string) => !pane.hostSearchQuery.trim() || matchesKeyboardLayoutQuery(name, pane.hostSearchQuery),
+    [pane.hostSearchQuery],
+  );
   const visibleGroups = useMemo(
-    () => (atVaultTop ? [] : buildVisibleGroups(scopeGroups, scopedHosts, groupPath)),
-    [atVaultTop, scopeGroups, groupPath, scopedHosts],
+    () =>
+      atVaultTop
+        ? []
+        : buildVisibleGroups(scopeGroups, scopedHosts, groupPath).filter((group) => matchesSearch(group.name)),
+    [atVaultTop, scopeGroups, groupPath, scopedHosts, matchesSearch],
   );
   const visibleHosts = useMemo(
     () => visibleHostPickerHosts(scopeHosts, groupPath, pane.hostSearchQuery),
@@ -2217,12 +2224,12 @@ function HostPicker({
   const vaultCards = useMemo(
     () =>
       atVaultTop
-        ? vaults.map((vault) => ({
+        ? vaults.filter((vault) => matchesSearch(vault.name)).map((vault) => ({
             vault,
             hostCount: hosts.filter((host) => vaultByHostId.get(host.id)?.id === vault.id).length,
           }))
         : [],
-    [atVaultTop, hosts, vaultByHostId, vaults],
+    [atVaultTop, hosts, matchesSearch, vaultByHostId, vaults],
   );
   const breadcrumbs = useMemo(() => {
     const crumbs: Array<{ label: string; path: string | null; vaultId?: string | null }> =
@@ -2276,7 +2283,10 @@ function HostPicker({
           diagnostic: pane.connectionDiagnostic,
         }
       : null;
-  const isEmpty = visibleGroups.length === 0 && visibleHosts.length === 0;
+  const isEmpty =
+    visibleGroups.length === 0 &&
+    visibleHosts.length === 0 &&
+    !(pane.hostSearchQuery.trim() && vaultCards.length > 0);
   const shouldShowConnectingOverlay =
     isConnecting &&
     !matchingInteractiveAuth &&
@@ -2994,64 +3004,6 @@ function TransferBar({
   );
 }
 
-function ConflictDialog({
-  pendingConflictDialog,
-  onResolveConflict,
-  onDismissConflict,
-}: {
-  pendingConflictDialog: PendingConflictDialog | null;
-  onResolveConflict: (
-    resolution: "overwrite" | "skip" | "keepBoth",
-    remember?: boolean,
-  ) => Promise<void>;
-  onDismissConflict: () => void;
-}) {
-  const { t: translate } = useTranslation();
-  const [rememberChoice, setRememberChoice] = useState(false);
-
-  if (!pendingConflictDialog) {
-    return null;
-  }
-
-  return (
-    <DialogBackdrop dismissOnBackdrop={false}>
-      <ModalShell size="md">
-        <ModalHeader>
-          <div>
-            <SectionLabel>Conflict</SectionLabel>
-            <h3 className="m-0">{translate("sftp.conflict.title")}</h3>
-          </div>
-        </ModalHeader>
-        <ModalBody>
-          <p>{pendingConflictDialog.names.join(", ")}</p>
-          <label className="mt-3 inline-flex items-center gap-2 text-[0.82rem] text-[var(--text-soft)]">
-            <input
-              type="checkbox"
-              checked={rememberChoice}
-              onChange={(event) => setRememberChoice(event.target.checked)}
-            />
-            {translate("sftp.conflict.remember")}
-          </label>
-        </ModalBody>
-        <ModalFooter>
-          <Button variant="secondary" onClick={onDismissConflict}>
-            {translate("common.cancel")}
-          </Button>
-          <Button variant="secondary" onClick={() => void onResolveConflict("skip", rememberChoice)}>
-            {translate("sftp.conflict.skip")}
-          </Button>
-          <Button variant="secondary" onClick={() => void onResolveConflict("keepBoth", rememberChoice)}>
-            {translate("sftp.conflict.rename")}
-          </Button>
-          <Button variant="primary" onClick={() => void onResolveConflict("overwrite", rememberChoice)}>
-            {translate("sftp.conflict.overwrite")}
-          </Button>
-        </ModalFooter>
-      </ModalShell>
-    </DialogBackdrop>
-  );
-}
-
 function ActionDialog({
   dialog,
   onChange,
@@ -3070,7 +3022,7 @@ function ActionDialog({
 
   return (
     <DialogBackdrop onDismiss={onClose} dismissDisabled={dialog.isSubmitting}>
-      <ModalShell size="md">
+      <ModalShell size="md" onSubmit={() => void onSubmit()}>
         <ModalHeader>
           <div>
             <SectionLabel>
@@ -3087,14 +3039,19 @@ function ActionDialog({
             autoFocus
             disabled={dialog.isSubmitting}
           />
+          {dialog.errorMessage ? (
+            <p role="alert" className="mt-3 break-words text-[0.9rem] text-[var(--danger-text)]">
+              {dialog.errorMessage}
+            </p>
+          ) : null}
         </ModalBody>
         <ModalFooter>
           <Button variant="secondary" onClick={onClose} disabled={dialog.isSubmitting}>
             {translate("common.cancel")}
           </Button>
           <Button
+            type="submit"
             variant="primary"
-            onClick={() => void onSubmit()}
             disabled={!dialog.value.trim() || dialog.isSubmitting}
           >
             {dialog.submitLabel}
@@ -3179,6 +3136,11 @@ function PermissionDialog({
           <div className="mt-[0.9rem] text-[0.9rem] text-[var(--text-soft)]">
             Mode {formatPermissionMode(mode)}
           </div>
+          {dialog.errorMessage ? (
+            <p role="alert" className="mt-3 break-words text-[0.9rem] text-[var(--danger-text)]">
+              {dialog.errorMessage}
+            </p>
+          ) : null}
         </ModalBody>
         <ModalFooter>
           <Button variant="secondary" onClick={onClose} disabled={dialog.isSubmitting}>
@@ -3332,6 +3294,11 @@ function OwnerDialog({
                 onChange={(event) =>
                   onChange({ sudoPassword: event.target.value })
                 }
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && dialog.sudoPassword) {
+                    void onSubmit();
+                  }
+                }}
                 placeholder="sudo password"
                 disabled={dialog.isSubmitting}
               />
@@ -3713,6 +3680,45 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
     }
   };
 
+  /** 새 폴더와 이름 변경. */
+  const handleConfirmName = async () => {
+    const name = actionDialog?.value.trim();
+    if (!actionDialog || !name || actionDialog.isSubmitting) {
+      return;
+    }
+    const { mode, paneId } = actionDialog;
+    const pane = panes.find((candidate) => candidate.id === paneId);
+    const renamed =
+      mode === "rename" ? pane?.entries.find((entry) => pane.selectedPaths.includes(entry.path)) : undefined;
+    if (renamed?.name === name) {
+      setActionDialog(null);
+      return;
+    }
+    // 이름이 아니라 경로로 쓰여, 파일이 말없이 다른 폴더로 옮겨진다.
+    if (name.includes("/")) {
+      setActionDialog({ ...actionDialog, errorMessage: translate("sftp.prompt.nameHasSlash") });
+      return;
+    }
+    // 여기서 막는다 — 서버는 까닭 없이 "Failure" 라고만 답한다.
+    if (pane?.entries.some((entry) => entry !== renamed && entry.name.normalize() === name.normalize())) {
+      setActionDialog({ ...actionDialog, errorMessage: translate("sftp.prompt.nameTaken") });
+      return;
+    }
+
+    setActionDialog({ ...actionDialog, isSubmitting: true, errorMessage: null });
+    try {
+      await (mode === "mkdir" ? onCreateDirectory(paneId, name) : onRenameSelection(paneId, name));
+      setActionDialog(null);
+    } catch (error) {
+      const failed = translate(mode === "mkdir" ? "sftp.prompt.newFolderFailed" : "sftp.prompt.renameFailed");
+      setActionDialog((current) =>
+        current
+          ? { ...current, isSubmitting: false, errorMessage: `${failed} ${normalizeErrorMessage(error, "")}`.trim() }
+          : current,
+      );
+    }
+  };
+
   const handleConfirmOwnerChange = async () => {
     if (!ownerDialog || ownerDialog.isSubmitting) {
       return;
@@ -3855,6 +3861,7 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
                       submitLabel: translate("sftp.prompt.newFolderSubmit"),
                       value: "",
                       isSubmitting: false,
+                      errorMessage: null,
                     });
                   }}
                   onOpenRenameDialog={() => {
@@ -3872,6 +3879,7 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
                       submitLabel: translate("sftp.prompt.renameSubmit"),
                       value: selected.name,
                       isSubmitting: false,
+                      errorMessage: null,
                     });
                   }}
                   onOpenPermissionsDialog={() => {
@@ -3888,6 +3896,7 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
                       selectedCount: pane.selectedPaths.length,
                       matrix: permissionMatrixFromString(selected.permissions),
                       isSubmitting: false,
+                      errorMessage: null,
                     });
                   }}
                   onOpenOwnerDialog={() => {
@@ -4025,7 +4034,7 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
         dialog={actionDialog}
         onChange={(value) => {
           setActionDialog((current) =>
-            current ? { ...current, value } : current,
+            current ? { ...current, value, errorMessage: null } : current,
           );
         }}
         onClose={() => {
@@ -4033,33 +4042,7 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
             current?.isSubmitting ? current : null,
           );
         }}
-        onSubmit={async () => {
-          if (!actionDialog?.value.trim() || actionDialog.isSubmitting) {
-            return;
-          }
-          setActionDialog((current) =>
-            current ? { ...current, isSubmitting: true } : current,
-          );
-          try {
-            if (actionDialog.mode === "mkdir") {
-              await onCreateDirectory(
-                actionDialog.paneId,
-                actionDialog.value.trim(),
-              );
-            } else {
-              await onRenameSelection(
-                actionDialog.paneId,
-                actionDialog.value.trim(),
-              );
-            }
-            setActionDialog(null);
-          } catch (error) {
-            setActionDialog((current) =>
-              current ? { ...current, isSubmitting: false } : current,
-            );
-            throw error;
-          }
-        }}
+        onSubmit={handleConfirmName}
       />
 
       <PermissionDialog
@@ -4090,7 +4073,7 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
             return;
           }
           setPermissionDialog((current) =>
-            current ? { ...current, isSubmitting: true } : current,
+            current ? { ...current, isSubmitting: true, errorMessage: null } : current,
           );
           try {
             await onChangeSelectionPermissions(
@@ -4100,9 +4083,14 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
             setPermissionDialog(null);
           } catch (error) {
             setPermissionDialog((current) =>
-              current ? { ...current, isSubmitting: false } : current,
+              current
+                ? {
+                    ...current,
+                    isSubmitting: false,
+                    errorMessage: `${translate("sftp.permissions.failed")} ${normalizeErrorMessage(error, "")}`.trim(),
+                  }
+                : current,
             );
-            throw error;
           }
         }}
       />
@@ -4138,8 +4126,6 @@ const SftpWorkspacePanes = memo(function SftpWorkspacePanes({
 
 export function SftpWorkspace({
   transfers,
-  onResolveConflict,
-  onDismissConflict,
   onCancelTransfer,
   onPauseTransfer,
   onResumeTransfer,
@@ -4161,11 +4147,6 @@ export function SftpWorkspace({
         onDismissTransfer={onDismissTransfer}
       />
 
-      <ConflictDialog
-        pendingConflictDialog={props.sftp.pendingConflictDialog}
-        onResolveConflict={onResolveConflict}
-        onDismissConflict={onDismissConflict}
-      />
     </div>
   );
 }

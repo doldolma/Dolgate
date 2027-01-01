@@ -148,6 +148,7 @@ export function HostBrowser({
   // 호스트 하나를 지우면 체크된 채, 둘 이상을 지우면 체크가 풀린 채 나와 고아 자격증명이 남았다.
   const [mixedRemoveUnusedSecrets, setMixedRemoveUnusedSecrets] = useState(true);
   const [isMixedDeleting, setIsMixedDeleting] = useState(false);
+  const [isSavingGroup, setIsSavingGroup] = useState(false);
   const hb = useHostBrowser({
     ...props,
     savedWorkspaces,
@@ -276,6 +277,58 @@ export function HostBrowser({
     );
   }
 
+  async function saveGroup(): Promise<void> {
+    if (!groupModalState) {
+      return;
+    }
+    setIsSavingGroup(true);
+    try {
+      if (groupModalState.mode === "create") {
+        // parentPath 미지정(루트 + 버튼)이면 store가 currentGroupPath를 쓰고,
+        // 그룹 우클릭 "하위 그룹 생성"이면 그 그룹 아래에 만든다.
+        await hb.createGroupIn(
+          hb.newGroupName,
+          groupModalState.parentPath,
+          groupModalState.vaultId,
+        );
+      } else {
+        const nextGroupPath = normalizeGroupPath(
+          getParentGroupPath(groupModalState.path)
+            ? `${getParentGroupPath(groupModalState.path)}/${hb.newGroupName.trim()}`
+            : hb.newGroupName.trim(),
+        );
+        await hb.renameGroupIn(
+          groupModalState.path,
+          hb.newGroupName,
+          groupModalState.vaultId,
+        );
+        if (nextGroupPath) {
+          hb.applyGroupPathUiMutation(
+            groupModalState.path,
+            nextGroupPath,
+            groupModalState.vaultId ?? PERSONAL_VAULT_ID,
+          );
+        }
+      }
+      hb.closeGroupModal();
+    } catch (error) {
+      hb.setGroupError(
+        error instanceof Error
+          ? error.message
+          : groupModalState.mode === "create"
+            ? translate("hostBrowser.error.groupCreateFailed")
+            : translate("hostBrowser.error.groupRenameFailed"),
+      );
+    } finally {
+      setIsSavingGroup(false);
+    }
+  }
+
+  function closeGroupDelete() {
+    hb.setGroupDeleteTarget(null);
+    hb.setGroupDeleteError(null);
+  }
+
   /**
    * 그룹들을 지운다. 실패하면 삭제 창에 무엇이 안 됐는지 띄운다 — 묻지 않고 지우던 길이었으면 그때 처음 창이 열려
    * 다시 시도하거나 그만둘 수 있다.
@@ -289,8 +342,7 @@ export function HostBrowser({
       hb.setSelectedGroupPaths((current) =>
         current.filter((path) => !target.paths.includes(path)),
       );
-      hb.setGroupDeleteTarget(null);
-      hb.setGroupDeleteError(null);
+      closeGroupDelete();
     } catch (error) {
       hb.setGroupDeleteTarget(target);
       hb.setGroupDeleteError(
@@ -884,6 +936,7 @@ export function HostBrowser({
                 ? "new-group-title"
                 : "rename-group-title"
             }
+            onSubmit={() => void saveGroup()}
           >
             <ModalHeader className="block">
               <SectionLabel>
@@ -922,47 +975,9 @@ export function HostBrowser({
                 Cancel
               </Button>
               <Button
+                type="submit"
                 variant="primary"
-                onClick={async () => {
-                  try {
-                    if (groupModalState.mode === "create") {
-                      // parentPath 미지정(루트 + 버튼)이면 store가 currentGroupPath를 쓰고,
-                      // 그룹 우클릭 "하위 그룹 생성"이면 그 그룹 아래에 만든다.
-                      await hb.createGroupIn(
-                        hb.newGroupName,
-                        groupModalState.parentPath,
-                        groupModalState.vaultId,
-                      );
-                    } else {
-                      const nextGroupPath = normalizeGroupPath(
-                        getParentGroupPath(groupModalState.path)
-                          ? `${getParentGroupPath(groupModalState.path)}/${hb.newGroupName.trim()}`
-                          : hb.newGroupName.trim(),
-                      );
-                      await hb.renameGroupIn(
-                        groupModalState.path,
-                        hb.newGroupName,
-                        groupModalState.vaultId,
-                      );
-                      if (nextGroupPath) {
-                        hb.applyGroupPathUiMutation(
-                          groupModalState.path,
-                          nextGroupPath,
-                          groupModalState.vaultId ?? PERSONAL_VAULT_ID,
-                        );
-                      }
-                    }
-                    hb.closeGroupModal();
-                  } catch (error) {
-                    hb.setGroupError(
-                      error instanceof Error
-                        ? error.message
-                        : groupModalState.mode === "create"
-                          ? translate("hostBrowser.error.groupCreateFailed")
-                          : translate("hostBrowser.error.groupRenameFailed"),
-                    );
-                  }
-                }}
+                disabled={isSavingGroup || !hb.newGroupName.trim()}
               >
                 {groupModalState.mode === "create"
                   ? "Create group"
@@ -1034,7 +1049,12 @@ export function HostBrowser({
       ) : null}
 
       {groupDeleteTarget ? (
-        <DialogBackdrop data-testid="host-browser-modal-backdrop">
+        <DialogBackdrop
+          data-testid="host-browser-modal-backdrop"
+          dismissOnBackdrop={false}
+          dismissDisabled={hb.isRemovingGroup}
+          onDismiss={closeGroupDelete}
+        >
           <ModalShell
             data-host-browser-modal="true"
             role="dialog"
@@ -1087,10 +1107,7 @@ export function HostBrowser({
                     ? "shrink-0 whitespace-nowrap"
                     : undefined
                 }
-                onClick={() => {
-                  hb.setGroupDeleteTarget(null);
-                  hb.setGroupDeleteError(null);
-                }}
+                onClick={closeGroupDelete}
                 disabled={hb.isRemovingGroup}
               >
                 {translate("common.cancel")}

@@ -155,7 +155,7 @@ export function RemoteFileEditorModal() {
                       placeholder={translate('fileEditor.sudoPlaceholder')}
                       autoFocus
                       onKeyDown={(event) => {
-                        if (event.key === "Enter" && sudoPassword) {
+                        if (event.key === "Enter" && sudoPassword && !isSaving) {
                           void saveEditor({ sudoPassword });
                         }
                       }}
@@ -175,6 +175,11 @@ export function RemoteFileEditorModal() {
                       {translate('common.cancel')}
                     </Button>
                   </div>
+                  {error ? (
+                    <p role="alert" className="mt-2 text-[0.9rem] text-[var(--danger-text)]">
+                      {/incorrect password|try again/i.test(error) ? translate('fileEditor.sudoWrongPassword') : error}
+                    </p>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -182,7 +187,15 @@ export function RemoteFileEditorModal() {
                 <p className="text-[0.9rem] text-[var(--danger-text)]">{error}</p>
               ) : null}
 
-              <div className="overflow-hidden rounded-[10px] border border-[var(--border)]">
+              <div
+                className="overflow-hidden rounded-[10px] border border-[var(--border)]"
+                // 글을 고치다 누른 Esc 는 편집기의 것이다(찾기 닫기 등). 창까지 닫지 않는다.
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.stopPropagation();
+                  }
+                }}
+              >
                 <Suspense
                   fallback={
                     <div className="p-4 text-[var(--text-soft)]">

@@ -50,7 +50,7 @@ export function SnippetVariablesDialog({
   const submit = () => onConfirm(values);
 
   return (
-    <DialogBackdrop dismissOnBackdrop={false}>
+    <DialogBackdrop dismissOnBackdrop={false} onDismiss={onCancel}>
       <ModalShell>
         <ModalHeader>
           <h3 className="text-[1rem] font-semibold text-[var(--text)]">

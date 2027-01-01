@@ -4,9 +4,6 @@ export function useSftpViewModel() {
   const localHomePath = useAppStore((state) => state.sftp.localHomePath);
   const leftPane = useAppStore((state) => state.sftp.leftPane);
   const rightPane = useAppStore((state) => state.sftp.rightPane);
-  const pendingConflictDialog = useAppStore(
-    (state) => state.sftp.pendingConflictDialog,
-  );
   const transfers = useAppStore((state) => state.sftp.transfers);
   const activateSftp = useAppStore((state) => state.activateSftp);
   const setSftpPaneSource = useAppStore((state) => state.setSftpPaneSource);
@@ -41,8 +38,6 @@ export function useSftpViewModel() {
   const transferSftpSelectionToPane = useAppStore(
     (state) => state.transferSftpSelectionToPane,
   );
-  const resolveSftpConflict = useAppStore((state) => state.resolveSftpConflict);
-  const dismissSftpConflict = useAppStore((state) => state.dismissSftpConflict);
   const cancelTransfer = useAppStore((state) => state.cancelTransfer);
   const pauseTransfer = useAppStore((state) => state.pauseTransfer);
   const resumeTransfer = useAppStore((state) => state.resumeTransfer);
@@ -58,7 +53,6 @@ export function useSftpViewModel() {
       localHomePath,
       leftPane,
       rightPane,
-      pendingConflictDialog,
     },
     transfers,
     activateSftp,
@@ -86,8 +80,6 @@ export function useSftpViewModel() {
     prepareSftpTransfer,
     prepareSftpExternalTransfer,
     transferSftpSelectionToPane,
-    resolveSftpConflict,
-    dismissSftpConflict,
     cancelTransfer,
     pauseTransfer,
     resumeTransfer,

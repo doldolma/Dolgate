@@ -1233,7 +1233,7 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
 
       {isRenameOpen && selectedDetails ? (
         <DialogBackdrop onDismiss={() => setIsRenameOpen(false)}>
-          <ModalShell size="md">
+          <ModalShell size="md" onSubmit={() => void handleRenameProfile()}>
             <ModalHeader>
               <div className="grid gap-1">
                 <strong>{translate('awsProfiles.rename.title')}</strong>
@@ -1276,13 +1276,7 @@ export function AwsProfilesPanel({ hosts }: AwsProfilesPanelProps) {
               <Button variant="secondary" disabled={isRenaming} onClick={() => setIsRenameOpen(false)}>
                 {translate('common.cancel')}
               </Button>
-              <Button
-                variant="primary"
-                disabled={isRenaming}
-                onClick={() => {
-                  void handleRenameProfile()
-                }}
-              >
+              <Button type="submit" variant="primary" disabled={isRenaming}>
                 {translate(isRenaming ? 'awsProfiles.rename.submitting' : 'awsProfiles.rename.submit')}
               </Button>
             </ModalFooter>

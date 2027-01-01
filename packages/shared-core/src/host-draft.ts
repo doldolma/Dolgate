@@ -1,4 +1,5 @@
 import type { AuthType, HostDraft, HostRecord } from './models';
+import { isPort } from './port-forward-draft';
 
 // 저장된 호스트와 수정용 입력(draft) 사이의 변환과 입력 검사. 화면(호스트 폼·복제·그룹 이동·AWS 새로고침)과 MCP 가
 // 같이 쓴다.
@@ -73,9 +74,6 @@ export function deriveDefaultHostLabel(draft: HostDraft): string {
   }
   return draft.label.trim();
 }
-
-const isPort = (value: unknown) =>
-  typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535;
 
 /** 호스트 폼이 저장을 허락하는 입력인가(자격증명 검사는 폼이 따로 한다). */
 export function isHostDraftValid(draft: HostDraft): boolean {

@@ -90,6 +90,10 @@ type controlHandle struct {
 	// 단독 접근 → 락 불필요.)
 	sawControl  bool
 	earlyOutput []byte
+	// attachError 는 세션에 붙기 전에 tmux 가 명령을 거절하며 남긴 말이다("duplicate session: work",
+	// "can't find session: work"). 바로 뒤에 %exit 가 와서, 버리면 이유 없이 탭만 사라진다.
+	// (stream 고루틴 단독 접근.)
+	attachError string
 	// 현재 attach 된 tmux 세션명(%session-changed 로 갱신). layout-change payload 에 실어
 	// renderer 가 세션 그룹 푸터를 호스트명 대신 세션명으로 그리게 한다(이벤트 순서 무관).
 	sessionName string
@@ -635,6 +639,9 @@ func (m *Manager) handleControlEvent(handle *controlHandle, ev ControlEvent) {
 			// 조용히 삼켜 2.6 같은 구버전에서 잘못된 문법(예: -H, WxH)이 실패해도 단서가
 			// 없었다. 디버그 로그(DOLGATE_TMUX_DEBUG=1)로 원문을 남겨 진단을 돕는다.
 			debugTmux("tmux %%error (control %s): %s", handle.id, strings.Join(ev.Args, " "))
+			if handle.currentSessionName() == "" {
+				handle.attachError = strings.TrimSpace(strings.Join(handle.collected, " "))
+			}
 		}
 		m.flushCollectedLayouts(handle)
 	case ControlOther:
@@ -726,6 +733,10 @@ func (m *Manager) handleControlEvent(handle *controlHandle, ev ControlEvent) {
 			m.scheduleQuietRedraw(handle, ev.PaneID)
 		}
 	case ControlExit:
+		if handle.attachError != "" && handle.currentSessionName() == "" {
+			m.failControl(handle.id, handle.attachError)
+			return
+		}
 		m.emit(coretypes.Event{
 			Type:      coretypes.EventTmuxExit,
 			SessionID: handle.id,
@@ -1287,17 +1298,22 @@ func (m *Manager) closeSession(controlID, message, reason string) {
 // 탭을 제거하지 않고 에러 상태로 유지하게 한다. 메시지는 자동 재연결 분류기에서
 // transient 로 잡히지 않으므로(=재연결 루프 없음) 사용자가 수동으로 다시 시도한다.
 func (m *Manager) failTmuxStart(handle *controlHandle) {
-	if m.detachControl(handle.id) == nil {
-		return
-	}
 	msg := "원격 호스트에서 tmux 제어 모드를 시작하지 못했습니다. tmux 가 설치되어 있는지 확인하세요."
 	if detail := strings.TrimSpace(string(handle.earlyOutput)); detail != "" {
 		msg += " (" + detail + ")"
 	}
+	m.failControl(handle.id, msg)
+}
+
+// failControl 은 붙지 못한 control 세션을 이유와 함께 끝낸다. 탭은 에러 상태로 남는다.
+func (m *Manager) failControl(controlID, message string) {
+	if m.detachControl(controlID) == nil {
+		return
+	}
 	m.emit(coretypes.Event{
 		Type:      coretypes.EventError,
-		SessionID: handle.id,
-		Payload:   coretypes.ErrorPayload{Message: msg},
+		SessionID: controlID,
+		Payload:   coretypes.ErrorPayload{Message: message},
 	})
 }
 

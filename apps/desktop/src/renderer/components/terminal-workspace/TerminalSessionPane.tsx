@@ -572,6 +572,9 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
             (message) => setUploadPending(message),
           );
           if (!result.ok) {
+            if (result.reason === 'cancelled') {
+              return;
+            }
             const awaitingHostTrust = result.reason === 'awaiting-host-trust';
             setUploadNotice({
               tone: awaitingHostTrust ? 'info' : 'danger',
@@ -791,6 +794,7 @@ export function TerminalSessionPane(props: TerminalSessionPaneProps) {
       {interactiveAuth ? (
         <TerminalInteractiveAuthOverlay
           interactiveAuth={interactiveAuth}
+          active={active && visible}
           promptResponses={controller.promptResponses}
           storedPasswordPrompts={controller.storedPasswordPrompts}
           onPromptResponseChange={controller.handleInteractiveAuthPromptChange}

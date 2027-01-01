@@ -47,7 +47,7 @@ describe("VncTunnelAuthOverlay", () => {
   });
 
   it("경유 터널이 물으면 이 판 위에 입력창을 띄우고 답을 보낸다", () => {
-    render(<VncTunnelAuthOverlay sessionId="vnc-1" />);
+    render(<VncTunnelAuthOverlay sessionId="vnc-1" active />);
 
     // 누구의 코드인지 카드가 말해야 한다 — 점프 체인에서는 이 한 줄이 유일한 단서다.
     expect(screen.getByText("ops@gate.example.com:22")).toBeTruthy();
@@ -63,7 +63,7 @@ describe("VncTunnelAuthOverlay", () => {
   });
 
   it("닫기는 이 연결을 그만둔다", () => {
-    render(<VncTunnelAuthOverlay sessionId="vnc-1" />);
+    render(<VncTunnelAuthOverlay sessionId="vnc-1" active />);
 
     fireEvent.click(screen.getByRole("button", { name: "닫기" }));
 
@@ -73,7 +73,7 @@ describe("VncTunnelAuthOverlay", () => {
   });
 
   it("다른 세션의 질문은 이 판에 그리지 않는다", () => {
-    render(<VncTunnelAuthOverlay sessionId="vnc-2" />);
+    render(<VncTunnelAuthOverlay sessionId="vnc-2" active />);
 
     expect(screen.queryByLabelText("Verification code:")).toBeNull();
   });
@@ -85,7 +85,7 @@ describe("VncTunnelAuthOverlay", () => {
       { ...tunnelAuth, source: "ssh", endpointId: undefined },
     ];
 
-    render(<VncTunnelAuthOverlay sessionId="vnc-1" />);
+    render(<VncTunnelAuthOverlay sessionId="vnc-1" active />);
 
     expect(screen.queryByLabelText("Verification code:")).toBeNull();
   });

@@ -171,9 +171,40 @@ export function HostExportDialog({
       (normalizedPasswordLength >= 4 && password === passwordConfirm)) &&
     (format !== 'openssh' || (preview?.opensshHostCount ?? 0) > 0);
 
+  const submitExport = async () => {
+    setError(null);
+    if (format === 'dolgate' && password !== passwordConfirm) {
+      setError(translate('hostTransfer.export.confirmMismatchError'));
+      return;
+    }
+    setIsExporting(true);
+    try {
+      const result = await exportHostSelection({
+        hostIds,
+        workspaceIds,
+        format,
+        password: format === 'dolgate' ? password : undefined,
+      });
+      if (!result.canceled) {
+        await onExported(result);
+        onClose();
+      }
+    } catch (exportError) {
+      setError(normalizeErrorMessage(exportError, translate('hostTransfer.export.exportFailed')));
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   return (
     <DialogBackdrop onDismiss={onClose} dismissDisabled={isExporting}>
-      <ModalShell role="dialog" aria-modal="true" aria-labelledby="host-export-title" size="lg">
+      <ModalShell
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="host-export-title"
+        size="lg"
+        onSubmit={() => void submitExport()}
+      >
         <ModalHeader>
           <div>
             <SectionLabel>Export</SectionLabel>
@@ -296,34 +327,7 @@ export function HostExportDialog({
 
         <ModalFooter>
           <Button variant="secondary" onClick={onClose} disabled={isExporting}>{translate('common.cancel')}</Button>
-          <Button
-            variant="primary"
-            disabled={!canExport}
-            onClick={async () => {
-              setError(null);
-              if (format === 'dolgate' && password !== passwordConfirm) {
-                setError(translate('hostTransfer.export.confirmMismatchError'));
-                return;
-              }
-              setIsExporting(true);
-              try {
-                const result = await exportHostSelection({
-                  hostIds,
-                  workspaceIds,
-                  format,
-                  password: format === 'dolgate' ? password : undefined,
-                });
-                if (!result.canceled) {
-                  await onExported(result);
-                  onClose();
-                }
-              } catch (exportError) {
-                setError(normalizeErrorMessage(exportError, translate('hostTransfer.export.exportFailed')));
-              } finally {
-                setIsExporting(false);
-              }
-            }}
-          >
+          <Button type="submit" variant="primary" disabled={!canExport}>
             {translate(isExporting ? 'hostTransfer.export.exporting' : 'hostTransfer.export.submit')}
           </Button>
         </ModalFooter>
@@ -376,9 +380,44 @@ export function DolgateImportDialog({ open, onClose, onImported }: DolgateImport
     onClose();
   };
 
+  const probeFile = async () => {
+    if (!file) {
+      return;
+    }
+    setIsWorking(true);
+    setError(null);
+    try {
+      setPreview(await probeDolgateImport(file.filePath, password));
+    } catch (probeError) {
+      setError(normalizeErrorMessage(probeError, translate('hostTransfer.import.probeFailed')));
+    } finally {
+      setIsWorking(false);
+    }
+  };
+
+  const importPreview = async ({ snapshotId }: DolgateImportPreview) => {
+    setIsWorking(true);
+    setError(null);
+    try {
+      const result = await commitDolgateImport(snapshotId);
+      await onImported(result);
+      onClose();
+    } catch (importError) {
+      setError(normalizeErrorMessage(importError, translate('hostTransfer.import.importFailed')));
+    } finally {
+      setIsWorking(false);
+    }
+  };
+
   return (
     <DialogBackdrop onDismiss={close} dismissDisabled={isWorking}>
-      <ModalShell role="dialog" aria-modal="true" aria-labelledby="dolgate-import-title" size="lg">
+      <ModalShell
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dolgate-import-title"
+        size="lg"
+        onSubmit={() => void (preview ? importPreview(preview) : probeFile())}
+      >
         <ModalHeader>
           <div>
             <SectionLabel>Import</SectionLabel>
@@ -463,44 +502,11 @@ export function DolgateImportDialog({ open, onClose, onImported }: DolgateImport
         <ModalFooter>
           <Button variant="secondary" onClick={close} disabled={isWorking}>{translate('common.cancel')}</Button>
           {!preview ? (
-            <Button
-              variant="primary"
-              disabled={!file || password.length === 0 || isWorking}
-              onClick={async () => {
-                if (!file) {
-                  return;
-                }
-                setIsWorking(true);
-                setError(null);
-                try {
-                  setPreview(await probeDolgateImport(file.filePath, password));
-                } catch (probeError) {
-                  setError(normalizeErrorMessage(probeError, translate('hostTransfer.import.probeFailed')));
-                } finally {
-                  setIsWorking(false);
-                }
-              }}
-            >
+            <Button type="submit" variant="primary" disabled={!file || password.length === 0 || isWorking}>
               {translate(isWorking ? 'hostTransfer.import.probing' : 'hostTransfer.import.probe')}
             </Button>
           ) : (
-            <Button
-              variant="primary"
-              disabled={isWorking}
-              onClick={async () => {
-                setIsWorking(true);
-                setError(null);
-                try {
-                  const result = await commitDolgateImport(preview.snapshotId);
-                  await onImported(result);
-                  onClose();
-                } catch (importError) {
-                  setError(normalizeErrorMessage(importError, translate('hostTransfer.import.importFailed')));
-                } finally {
-                  setIsWorking(false);
-                }
-              }}
-            >
+            <Button type="submit" variant="primary" disabled={isWorking}>
               {translate(isWorking ? 'hostTransfer.import.importing' : 'hostTransfer.import.submit')}
             </Button>
           )}

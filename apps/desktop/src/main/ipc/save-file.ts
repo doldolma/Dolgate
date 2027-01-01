@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { rename, rm, writeFile } from "node:fs/promises";
 
-/** 저장 창에서 확장자 없이 이름만 넣었으면 붙인다. */
-export function ensureExtension(filePath: string, extension: string): string {
-  return filePath.toLocaleLowerCase().endsWith(extension)
+/** 저장 창에서 확장자 없이 이름만 넣었으면 첫 확장자를 붙인다. 저장 창이 함께 내보인 다른 확장자면 그대로 둔다. */
+export function ensureExtension(filePath: string, extension: string, ...others: string[]): string {
+  const name = filePath.toLocaleLowerCase();
+  return [extension, ...others].some((candidate) => name.endsWith(candidate))
     ? filePath
     : `${filePath}${extension}`;
 }

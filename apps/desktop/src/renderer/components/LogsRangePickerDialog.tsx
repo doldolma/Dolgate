@@ -35,6 +35,7 @@ import {
   TabButton,
   Tabs,
 } from "../ui";
+import { DialogBackdrop } from "./DialogBackdrop";
 import { useTranslation } from "react-i18next";
 
 export function LogsRangePickerDialog({
@@ -136,22 +137,33 @@ export function LogsRangePickerDialog({
     return null;
   }
 
+  const apply = () => {
+    if (draftMode === "absolute" && !normalizedDraftAbsolute) {
+      setError(translate('logRange.dialog.absoluteError'));
+      return;
+    }
+    if (
+      draftMode === "recent" &&
+      !normalizeLogsRelativeRange(draftRelativeValue)
+    ) {
+      setError(translate('logRange.dialog.relativeError'));
+      return;
+    }
+    onApply(
+      draftMode,
+      draftMode === "absolute" ? draftAbsoluteValue : null,
+      draftMode === "recent" ? draftRelativeValue : null,
+    );
+  };
+
   return (
-    <div
-      className="fixed inset-0 z-[8] grid place-items-center bg-[rgba(12,20,32,0.32)]"
-      role="presentation"
-      onClick={() => {
-        onClose();
-      }}
-    >
+    <DialogBackdrop onDismiss={onClose}>
       <ModalShell
         size="lg"
         role="dialog"
         aria-modal="true"
         aria-label={translate('logRange.dialog.aria')}
-        onClick={(event) => {
-          event.stopPropagation();
-        }}
+        onSubmit={apply}
       >
         <ModalHeader>
           <Tabs role="tablist" aria-label={translate('logRange.dialog.modeAria')}>
@@ -417,31 +429,11 @@ export function LogsRangePickerDialog({
           >
             {translate('common.cancel')}
           </Button>
-          <Button
-            variant="primary"
-            onClick={() => {
-              if (draftMode === "absolute" && !normalizedDraftAbsolute) {
-                setError(translate('logRange.dialog.absoluteError'));
-                return;
-              }
-              if (
-                draftMode === "recent" &&
-                !normalizeLogsRelativeRange(draftRelativeValue)
-              ) {
-                setError(translate('logRange.dialog.relativeError'));
-                return;
-              }
-              onApply(
-                draftMode,
-                draftMode === "absolute" ? draftAbsoluteValue : null,
-                draftMode === "recent" ? draftRelativeValue : null,
-              );
-            }}
-          >
+          <Button type="submit" variant="primary">
             {translate('common.apply')}
           </Button>
         </ModalFooter>
       </ModalShell>
-    </div>
+    </DialogBackdrop>
   );
 }

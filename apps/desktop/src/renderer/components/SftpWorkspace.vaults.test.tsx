@@ -165,8 +165,6 @@ function renderPicker(
       onPrepareTransfer={noop}
       onPrepareExternalTransfer={noop}
       onTransferSelectionToPane={noop}
-      onResolveConflict={noop}
-      onDismissConflict={vi.fn()}
       onCancelTransfer={noop}
       onPauseTransfer={noop}
       onResumeTransfer={noop}

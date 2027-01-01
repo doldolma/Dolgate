@@ -80,6 +80,26 @@ describe("buildOpenSshConfig", () => {
     expect(result.content).not.toContain("secret:host-1");
   });
 
+  // "host-8f103570" 이 되어 어느 호스트인지 알 수 없었다.
+  it("keeps a host's own name, in any script, and only replaces what ssh reads differently", () => {
+    const hosts = [
+      sshHost("a", "한글 서버".normalize("NFD"), "a.test"),
+      sshHost("b", "한글 서버", "b.test", ["a"]),
+      sshHost("c", 'prod * "db", #1!', "c.test"),
+      sshHost("d1e2f3a4b5", "🔑", "d.test"),
+    ];
+
+    const { content } = buildOpenSshConfig(hosts, hosts.map((host) => host.id));
+
+    expect(content.match(/^Host .+$/gm)?.sort()).toEqual([
+      "Host host-d1e2f3a4",
+      "Host prod-db-1",
+      "Host 한글-서버",
+      "Host 한글-서버-b",
+    ]);
+    expect(content).toContain("ProxyJump 한글-서버\n");
+  });
+
   it("skips a target when its jump host is not OpenSSH-compatible", () => {
     const target = sshHost("host-1", "API", "api.internal", ["serial-1"]);
     const serial: HostRecord = {

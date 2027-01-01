@@ -156,7 +156,12 @@ export function SshKeyInstallDialog({
         }
       }}
     >
-      <ModalShell role="dialog" aria-modal="true" aria-labelledby="ssh-key-install-title">
+      <ModalShell
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ssh-key-install-title"
+        onSubmit={() => void installExistingKey()}
+      >
         <ModalHeader className="block">
           <SectionLabel>SSH Key</SectionLabel>
           <h3 id="ssh-key-install-title">{translate('sshKeyInstall.title')}</h3>
@@ -206,12 +211,12 @@ export function SshKeyInstallDialog({
                 ) : null}
                 <div className="flex justify-end">
                   <Button
+                    type="submit"
                     variant="secondary"
                     size="sm"
                     disabled={
                       busy || !selectedKey || (needsPassphrase && passphrase.trim().length === 0)
                     }
-                    onClick={installExistingKey}
                   >
                     {translate(busy ? 'sshKeyInstall.installing' : 'sshKeyInstall.install')}
                   </Button>

@@ -3,10 +3,12 @@
 // 셸이 이미 열린 뒤에 뜬다 — 명령은 프롬프트가 감지된 뒤에 타이핑되므로 값이 늦게 들어와도
 // 순서가 어긋나지 않는다. 취소하면 명령 없이 그대로 쓴다(접속을 되돌리지 않는다).
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -31,6 +33,8 @@ export function StartupVarsPromptModal({
   const palette = useMobilePalette();
   const { t: translate } = useTranslation();
   const [values, setValues] = useState<Record<string, string>>({});
+  const inputRefs = useRef<Array<TextInput | null>>([]);
+  const variables = prompt?.variables ?? [];
 
   useEffect(() => {
     // 기본값을 미리 채운다 — 그대로 확인하면 데스크톱과 같은 결과가 나온다.
@@ -48,7 +52,11 @@ export function StartupVarsPromptModal({
       visible={Boolean(prompt)}
       onRequestClose={onCancel}
     >
-      <View style={[styles.overlay, { backgroundColor: palette.overlay }]}>
+      {/* 시트가 아래에 붙어 있어 키보드가 올라오면 가려진다 — 키보드만큼 밀어 올린다. */}
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={[styles.overlay, { backgroundColor: palette.overlay }]}
+      >
         <View
           style={[
             styles.sheet,
@@ -75,12 +83,15 @@ export function StartupVarsPromptModal({
               {prompt?.command ?? ''}
             </Text>
 
-            {(prompt?.variables ?? []).map(variable => (
+            {variables.map((variable, index) => (
               <View key={variable.name} style={styles.fieldGroup}>
                 <Text style={[styles.fieldLabel, { color: palette.text }]}>
                   {variable.name}
                 </Text>
                 <TextInput
+                  ref={input => {
+                    inputRefs.current[index] = input;
+                  }}
                   value={values[variable.name] ?? ''}
                   onChangeText={text =>
                     setValues(current => ({
@@ -90,6 +101,15 @@ export function StartupVarsPromptModal({
                   }
                   autoCapitalize="none"
                   autoCorrect={false}
+                  returnKeyType={index === variables.length - 1 ? 'done' : 'next'}
+                  submitBehavior={index === variables.length - 1 ? 'blurAndSubmit' : 'submit'}
+                  onSubmitEditing={() => {
+                    if (index === variables.length - 1) {
+                      onSubmit(values);
+                    } else {
+                      inputRefs.current[index + 1]?.focus();
+                    }
+                  }}
                   placeholder={variable.defaultValue}
                   placeholderTextColor={palette.mutedText}
                   testID={`startup-var-${variable.name}`}
@@ -133,7 +153,7 @@ export function StartupVarsPromptModal({
             </View>
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -204,7 +224,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   primaryButtonText: {
-    color: '#04111A',
+    color: '#FFFFFF',
     fontSize: 15,
     fontWeight: '800',
   },

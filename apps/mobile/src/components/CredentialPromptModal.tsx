@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Alert,
@@ -67,6 +67,7 @@ export function CredentialPromptModal({
   const [certificateText, setCertificateText] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const passwordRef = useRef<TextInput | null>(null);
 
   useEffect(() => {
     setUsername(prompt?.initialUsername ?? "");
@@ -135,7 +136,7 @@ export function CredentialPromptModal({
       return;
     }
 
-    if (prompt.authType === "password" && !password.trim()) {
+    if (prompt.authType === "password" && !password) {
       setErrorMessage(translate("credentialPrompt.passwordRequired"));
       return;
     }
@@ -155,10 +156,11 @@ export function CredentialPromptModal({
 
     onSubmit({
       username: username.trim(),
-      password: password.trim() || undefined,
+      // 비밀번호와 키 암호는 친 그대로 보낸다 — 앞뒤 공백도 비밀번호의 일부다.
+      password: password || undefined,
       privateKeyPem: privateKeyPem.trim() || undefined,
       certificateText: certificateText.trim() || undefined,
-      passphrase: passphrase.trim() || undefined,
+      passphrase: passphrase || undefined,
     });
   };
 
@@ -223,6 +225,9 @@ export function CredentialPromptModal({
                 autoCorrect={false}
                 placeholder="root"
                 placeholderTextColor={palette.mutedText}
+                returnKeyType={prompt?.authType === "password" ? "next" : "default"}
+                submitBehavior={prompt?.authType === "password" ? "submit" : "blurAndSubmit"}
+                onSubmitEditing={() => passwordRef.current?.focus()}
                 style={[
                   styles.input,
                   {
@@ -240,6 +245,7 @@ export function CredentialPromptModal({
                   Password
                 </Text>
                 <TextInput
+                  ref={passwordRef}
                   value={password}
                   onChangeText={setPassword}
                   autoCapitalize="none"
@@ -247,6 +253,8 @@ export function CredentialPromptModal({
                   secureTextEntry
                   placeholder="SSH password"
                   placeholderTextColor={palette.mutedText}
+                  returnKeyType="go"
+                  onSubmitEditing={submit}
                   style={[
                     styles.input,
                     {
@@ -354,6 +362,8 @@ export function CredentialPromptModal({
                     secureTextEntry
                     placeholder="optional"
                     placeholderTextColor={palette.mutedText}
+                    returnKeyType="go"
+                    onSubmitEditing={submit}
                     style={[
                       styles.input,
                       {
@@ -495,7 +505,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   primaryButtonText: {
-    color: "#04111A",
+    color: "#FFFFFF",
     fontSize: 15,
     fontWeight: "800",
   },

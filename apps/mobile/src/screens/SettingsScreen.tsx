@@ -285,7 +285,11 @@ function SettingsContent({
   };
 
   const nextAccountPasswordValidationMessage = nextAccountPasswordDraft
-    ? getAccountPasswordValidationMessage(nextAccountPasswordDraft)
+    ? (getAccountPasswordValidationMessage(nextAccountPasswordDraft) ??
+      (confirmAccountPasswordDraft &&
+      nextAccountPasswordDraft !== confirmAccountPasswordDraft
+        ? translate("vaultGate.mismatch")
+        : null))
     : null;
   const canChangeAccountPassword =
     !changingAccountPassword &&
@@ -352,7 +356,10 @@ function SettingsContent({
     getNewVaultPassphraseMessage(nextPassphraseDraft) === null &&
     nextPassphraseDraft === confirmPassphraseDraft;
   const nextPassphraseValidationMessage = nextPassphraseDraft
-    ? getNewVaultPassphraseMessage(nextPassphraseDraft)
+    ? (getNewVaultPassphraseMessage(nextPassphraseDraft) ??
+      (confirmPassphraseDraft && nextPassphraseDraft !== confirmPassphraseDraft
+        ? translate("vaultGate.mismatch")
+        : null))
     : null;
 
   const handleChangePassphrase = async (): Promise<void> => {
@@ -597,6 +604,8 @@ function SettingsContent({
               ref={serverUrlInputRef}
               value={serverUrlDraft}
               onChangeText={setServerUrlDraft}
+              returnKeyType="done"
+              onSubmitEditing={() => void handleSaveServerUrl()}
               autoCapitalize="none"
               autoCorrect={false}
               placeholder="https://ssh.doldolma.com"
@@ -944,6 +953,8 @@ function SettingsContent({
                   <TextInput
                     value={confirmAccountPasswordDraft}
                     onChangeText={setConfirmAccountPasswordDraft}
+                    returnKeyType="done"
+                    onSubmitEditing={() => void handleChangeAccountPassword()}
                     placeholder={translate("settings.accountPassword.confirmPlaceholder")}
                     placeholderTextColor={palette.mutedText}
                     secureTextEntry
@@ -1088,6 +1099,8 @@ function SettingsContent({
                   <TextInput
                     value={confirmPassphraseDraft}
                     onChangeText={setConfirmPassphraseDraft}
+                    returnKeyType="done"
+                    onSubmitEditing={() => void handleChangePassphrase()}
                     placeholder={translate("settings.vault.confirmPlaceholder")}
                     placeholderTextColor={palette.mutedText}
                     secureTextEntry

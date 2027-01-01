@@ -19,7 +19,7 @@ export function KnownHostPromptDialog({ pending, onAccept, onCancel, onOpenSecur
   const isMismatch = pending.probe.status === 'mismatch';
 
   return (
-    <DialogBackdrop dismissOnBackdrop={false}>
+    <DialogBackdrop dismissOnBackdrop={false} onDismiss={onCancel}>
       <ModalShell role="dialog" aria-modal="true" aria-labelledby="known-host-title" size="lg">
         <ModalHeader>
           <div>

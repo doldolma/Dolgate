@@ -780,7 +780,7 @@ export function TerminalWorkspace({
           {visible ? <VncConnectionOverlay sessionId={tab.sessionId} /> : null}
           {/* 경유 SSH 터널이 OTP 를 물으면 그 입력창을 진행 카드 위에 띄운다. 이게 없으면 코드를
               넣을 곳이 없어 연결이 그냥 멈춰 있다(코어는 답을 기다린다). */}
-          {visible ? <VncTunnelAuthOverlay sessionId={tab.sessionId} /> : null}
+          {visible ? <VncTunnelAuthOverlay sessionId={tab.sessionId} active={watching} /> : null}
         </>
       ) : tab.paneKind === 'rdp' ? (
         // RDP 탭은 터미널이 아니다 — xterm 대신 원격 화면 캔버스를 띄운다.

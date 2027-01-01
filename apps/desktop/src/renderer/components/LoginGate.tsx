@@ -245,7 +245,13 @@ export function LoginGate({
           <div className="mb-4 text-[0.9rem] text-[var(--text-soft)]">{statusMessage}</div>
         ) : null}
         {isAdvancedOpen && !isPendingBrowserLogin ? (
-          <div className="mb-4 rounded-[12px] border border-[var(--border)] bg-[var(--surface-muted)] px-4 pb-4 pt-[0.9rem] shadow-none">
+          <form
+            className="mb-4 rounded-[12px] border border-[var(--border)] bg-[var(--surface-muted)] px-4 pb-4 pt-[0.9rem] shadow-none"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleSaveServerUrl();
+            }}
+          >
             <label className="flex flex-col gap-[0.4rem]">
               <span className="text-[0.82rem] text-[var(--text-soft)]">Login Server</span>
               <Input
@@ -290,8 +296,8 @@ export function LoginGate({
                   {translate('common.close')}
                 </Button>
                 <Button
+                  type="submit"
                   variant="primary"
-                  onClick={handleSaveServerUrl}
                   disabled={
                     isSubmitting ||
                     Boolean(validationMessage) ||
@@ -302,7 +308,7 @@ export function LoginGate({
                 </Button>
               </div>
             </div>
-          </div>
+          </form>
         ) : null}
         <Button
           variant="primary"

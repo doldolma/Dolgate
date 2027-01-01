@@ -42,6 +42,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     )
 
     VerticalStatusBar.applyToWholeApp()
+    PlainTyping.applyToWholeApp()
 
     let delegate = ReactNativeDelegate()
     let factory = RCTReactNativeFactory(delegate: delegate)
@@ -221,6 +222,49 @@ private enum VerticalStatusBar {
       return (isShort ? UIVerticalBarBehavior.automatic : .disabled).rawValue
     }
     method_setImplementation(getter, imp_implementationWithBlock(behavior))
+  }
+}
+
+/// 아이폰은 글을 치는 중에 `"1"--2` 를 `“1”—2` 로 바꾼다. 이 앱에 치는 글은 명령·비밀번호·설정 파일이라, 바뀐 채 저장하면
+/// 파일이 망가진다.
+///
+/// React Native 의 입력 칸에는 이를 끄는 설정이 없고, 앱 전체 모양(UIAppearance)으로 끄면 앱이 죽는다. 그래서 칸이 글을 받기
+/// 시작할 때마다 끈다.
+private enum PlainTyping {
+  static func applyToWholeApp() {
+    beforeTyping(in: UITextField.self) {
+      $0.smartQuotesType = .no
+      $0.smartDashesType = .no
+    }
+    beforeTyping(in: UITextView.self) {
+      $0.smartQuotesType = .no
+      $0.smartDashesType = .no
+    }
+  }
+
+  private static func beforeTyping<Field: UIView>(
+    in type: Field.Type,
+    _ prepare: @escaping (Field) -> Void
+  ) {
+    typealias Focus = @convention(c) (AnyObject, Selector) -> Bool
+    let focus = #selector(UIResponder.becomeFirstResponder)
+    guard let method = class_getInstanceMethod(type, focus) else {
+      return
+    }
+    let original = unsafeBitCast(method_getImplementation(method), to: Focus.self)
+    let behavior: @convention(block) (AnyObject) -> Bool = { field in
+      if let field = field as? Field {
+        prepare(field)
+      }
+      return original(field, focus)
+    }
+    // 다른 화면 요소가 함께 쓰는 구현을 건드리지 않게, 이 종류의 칸에만 얹는다.
+    class_replaceMethod(
+      type,
+      focus,
+      imp_implementationWithBlock(behavior),
+      method_getTypeEncoding(method)
+    )
   }
 }
 

@@ -556,6 +556,30 @@ describe("createAppStore tmux session grouping", () => {
     ).toBe(false);
   });
 
+  // 접속된 뒤 tmux 가 거절하면 시도 기록이 이미 지워져 있어, 다시 시도가 tmux 없이 일반 셸을 열었다.
+  it("tmux 가 거절한 탭을 다시 시도하면 같은 tmux 요청으로 붙는다", async () => {
+    const api = createMockApi();
+    const store = createAppStore(api);
+    store.setState({ hosts: [RECONNECT_HOST] });
+    const command = "tmux -CC new-session -s 'work'";
+    await store
+      .getState()
+      .connectHost("h1", 120, 32, undefined, true, command, undefined, undefined, "3.3a");
+    const sessionId = store.getState().tabs[0]!.sessionId;
+    for (const event of [
+      { type: "connected", sessionId, payload: { status: "connected" } },
+      { type: "error", sessionId, payload: { message: "duplicate session: work" } },
+    ]) {
+      store.getState().handleCoreEvent(event as CoreEvent<Record<string, unknown>>);
+    }
+
+    vi.mocked(api.ssh.connect).mockClear();
+    await store.getState().retrySessionConnection(sessionId);
+    expect(api.ssh.connect).toHaveBeenCalledWith(
+      expect.objectContaining({ tmux: true, tmuxCommand: command, tmuxVersion: "3.3a" }),
+    );
+  });
+
   // 대조군: 일반(비-재연결) 연결은 기존대로 standalone 세션 탭을 만든다(정상 동작 보존).
   it("still creates a standalone tab for a normal (non-reconnect) connect", async () => {
     const store = createAppStore(createMockApi());

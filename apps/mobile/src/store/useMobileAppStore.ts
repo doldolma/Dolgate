@@ -212,6 +212,7 @@ import {
   discardDownload,
   pickDownloadFile,
   pickDownloadFolder,
+  askUploadClash,
   pickUploadFile,
   saveDownload,
   type DownloadPlace,
@@ -606,12 +607,14 @@ function getMobileCredentialPromptAuthType(
   return 'password';
 }
 
+/** 비밀번호와 키 암호는 저장된 그대로 쓴다 — 앞뒤 빈칸도 값의 일부다(데스크톱과 같다). */
 function buildEngineCredential(
   host: SshHostRecord,
   credentials: HostSecretInput,
 ): EngineCredentialInput | null {
+  const passphrase = credentials.passphrase || undefined;
   if (host.authType === 'password') {
-    const password = optionalCredentialText(credentials.password);
+    const password = credentials.password;
     return password ? { type: 'password', password } : null;
   }
 
@@ -621,7 +624,7 @@ function buildEngineCredential(
       ? {
           type: 'key',
           privateKey,
-          passphrase: optionalCredentialText(credentials.passphrase),
+          passphrase,
         }
       : null;
   }
@@ -634,7 +637,7 @@ function buildEngineCredential(
           type: 'certificate',
           privateKey,
           certificate,
-          passphrase: optionalCredentialText(credentials.passphrase),
+          passphrase,
         }
       : null;
   }
@@ -10075,10 +10078,20 @@ export const useMobileAppStore = create<MobileAppState>()(
             return;
           }
           try {
+            // 보던 목록은 파일을 고르는 동안 낡았을 수 있어 다시 읽는다.
+            const listing = await runtime.connection
+              .listDirectory(session.currentPath)
+              .catch(() => session.listing);
             // 예전에 자모로 풀린 이름으로 올린 것이 있으면 그 파일이다. 똑같아 보이는 파일을 하나 더 만들지 않는다.
-            const existing = session.listing?.entries.find(
+            const existing = listing?.entries.find(
               entry => entry.name.normalize('NFC') === picked.name,
             );
+            const choice = existing
+              ? await askUploadClash(picked.name)
+              : 'overwrite';
+            if (!choice) {
+              return;
+            }
             const remotePath = joinRemotePath(
               session.currentPath,
               existing?.name ?? picked.name,
@@ -10092,7 +10105,12 @@ export const useMobileAppStore = create<MobileAppState>()(
                 localName: picked.name,
                 totalBytes: picked.size,
               },
-              { kind: 'upload', localPath: picked.path, remotePath },
+              {
+                kind: 'upload',
+                localPath: picked.path,
+                remotePath,
+                keepBoth: choice === 'keepBoth',
+              },
               t('store.uploadFailed'),
             );
             if (moved) {

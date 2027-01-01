@@ -4,6 +4,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '../../lib/cn';
+import { isComposingKey } from '../../lib/composing-key';
 import type { TerminalCommandBlockState } from '../../lib/terminal-command-blocks';
 import { formatBlockDuration, formatBlockRelativeTime } from './blockFormat';
 import { formatCommandExitLabel } from '@shared';
@@ -78,6 +79,9 @@ export function TerminalCommandPalette({
   }, [selectedIndex]);
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (isComposingKey(event)) {
+      return;
+    }
     if (event.key === 'Escape') {
       event.preventDefault();
       onClose();

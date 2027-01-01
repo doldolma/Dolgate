@@ -35,12 +35,14 @@ export function InfoHint({ label, children, widthClassName = 'w-[24rem]' }: Info
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        // 말풍선만 닫고, 그 아래 창까지 닫히지 않게 한다.
+        event.preventDefault();
         setOpen(false);
         buttonRef.current?.blur();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [open]);
 
   return (

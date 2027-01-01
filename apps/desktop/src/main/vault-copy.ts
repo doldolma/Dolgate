@@ -210,7 +210,7 @@ export function planVaultCopy(
   }
   const bundle =
     rootHostIds.length > 0
-      ? buildDolgateHostBundle(source, rootHostIds, { includeRdpAwsSsmProfiles: true })
+      ? buildDolgateHostBundle(source, rootHostIds)
       : null;
   const sourceHosts = bundle?.hosts ?? [];
 

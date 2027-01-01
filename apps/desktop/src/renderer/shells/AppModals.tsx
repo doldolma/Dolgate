@@ -10,6 +10,7 @@ import {
   SecretEditDialog,
   type SecretEditDialogRequest,
 } from '../components/SecretEditDialog';
+import { TransferConflictDialog } from '../components/TransferConflictDialog';
 import { UpdateInstallConfirmDialog } from '../components/UpdateInstallConfirmDialog';
 import { JoinTeamDialogHost } from '../components/teams/JoinTeamDialogHost';
 import type { useAppModalViewModel, useAppSettingsViewModel } from '../view-models/appViewModels';
@@ -92,6 +93,7 @@ export function AppModals({
     <>
       {/* 포트 포워딩 편집기. 포트 화면과 세션 패널이 같은 한 벌을 여기서 나눠 쓴다. */}
       <PortForwardEditorHost />
+      <TransferConflictDialog />
       <KnownHostPromptDialog
         pending={modalViewModel.unownedHostKeyPrompt}
         onAccept={modalViewModel.acceptPendingHostKeyPrompt}

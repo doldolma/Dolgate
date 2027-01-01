@@ -1471,6 +1471,20 @@ describe("ContainersWorkspace", () => {
     });
   });
 
+  it.each(["99999", "1.5"])("explains a local port that cannot be used (%s) instead of trying it", (port) => {
+    containersApi.startTunnel.mockClear();
+    render(
+      <ContainersWorkspace {...createProps({ ...createTab(), activePanel: "tunnel" })} host={createHost()} />,
+    );
+
+    fireEvent.click(screen.getByRole("switch", { name: "Auto (random)" }));
+    fireEvent.change(screen.getByRole("spinbutton"), { target: { value: port } });
+    fireEvent.click(screen.getByRole("button", { name: "Start tunnel" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("로컬 포트는 1~65535 사이의 숫자여야 합니다.");
+    expect(containersApi.startTunnel).not.toHaveBeenCalled();
+  });
+
   it("restores the persisted ephemeral tunnel runtime for the selected container", () => {
     const props = createProps({
       ...createTab(),

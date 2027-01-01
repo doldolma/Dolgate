@@ -60,8 +60,12 @@ func (p *ControlParser) Feed(chunk []byte) []ControlEvent {
 	return events
 }
 
+// controlModeIntro 는 tmux -CC 가 첫 줄 앞에 붙이는 표시다(터미널에 control mode 시작을 알린다).
+const controlModeIntro = "\x1bP1000p"
+
 // ParseControlLine은 control mode 한 줄을 ControlEvent로 파싱한다.
 func ParseControlLine(line string) ControlEvent {
+	line = strings.TrimPrefix(line, controlModeIntro)
 	if !strings.HasPrefix(line, "%") {
 		return ControlEvent{Kind: ControlOther, Args: []string{line}}
 	}

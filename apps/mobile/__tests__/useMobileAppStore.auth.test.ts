@@ -3290,6 +3290,76 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(engineNative.startShell).toHaveBeenCalledTimes(1);
   });
 
+  // 앞뒤 빈칸도 비밀번호의 일부다. 지우고 보내면 데스크톱에서는 붙는 호스트가 폰에서만 거절당한다.
+  it.each([
+    ["password" as const, { password: " pw " }],
+    ["privateKey" as const, { privateKeyPem: "PRIVATE KEY", passphrase: " pp " }],
+  ])("sends a saved %s credential with its spaces", async (authType, credential) => {
+    const host: SshHostRecord = {
+      id: "host-spaces",
+      kind: "ssh",
+      label: "Spaces",
+      hostname: "host.example.com",
+      port: 22,
+      username: "deploy",
+      authType,
+      secretRef: "secret-spaces",
+      privateKeyPath: null,
+      certificatePath: null,
+      createdAt: "2027-01-01T00:00:00.000Z",
+      updatedAt: "2027-01-01T00:00:00.000Z",
+    };
+    const knownHost = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(),
+        hosts: [host],
+        knownHosts: [knownHost],
+        secretsByRef: {
+          "secret-spaces": {
+            secretRef: "secret-spaces",
+            label: "Spaces",
+            ...credential,
+            updatedAt: "2027-01-01T00:00:00.000Z",
+          },
+        },
+      });
+    });
+
+    await act(async () => {
+      await useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+
+    expect(lastConnectRequest()).toEqual(
+      expect.objectContaining({ authType, ...credential }),
+    );
+  });
+
+  it("sends and keeps a typed password with its spaces", async () => {
+    const host = teamSshHost({ secretRef: null });
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({ auth: createAuthenticatedState(), hosts: [host], knownHosts: [known] });
+    });
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    await act(async () => {
+      await useMobileAppStore
+        .getState()
+        .submitCredentialPrompt({ username: "ops", password: " typed " });
+      await flushAsyncWorkDeep();
+    });
+
+    expect(lastConnectRequest()).toEqual(
+      expect.objectContaining({ password: " typed " }),
+    );
+    const saved = vaults.personal.hosts.getById(host.id) as SshHostRecord;
+    expect(personalSecrets()[saved.secretRef!]).toMatchObject({ password: " typed " });
+  });
+
   // 데스크톱에서 agent 인증으로 설정한 호스트. 모바일에는 ssh-agent 가 없어 연결할 수 없다.
   // 예전에는 "이 인증 방식은 지원하지 않습니다"만 떠서 무엇을 바꿔야 하는지 알 수 없었다.
   it("explains why an ssh-agent host cannot connect from mobile", async () => {

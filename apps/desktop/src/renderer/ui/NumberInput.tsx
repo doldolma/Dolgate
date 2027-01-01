@@ -13,6 +13,11 @@ type NumberInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'va
    * 저장하는 쪽이 범위에 맞춘 값을 돌려주므로, 치는 도중의 수(8000 의 8)를 올리면 1000 이 되돌아와 친 글자를 덮는다.
    */
   fitToRange?: boolean;
+  /**
+   * 칸을 떠나거나 Enter 를 눌렀을 때만 올린다. 치는 도중의 수가 바로 쓰이면 안 되는 값에 쓴다 — 지난 출력 줄 수를 5000 에서
+   * 20000 으로 고치다 2000 이 쓰이면 열린 터미널의 지난 출력이 잘린다.
+   */
+  commitOnLeave?: boolean;
 };
 
 /**
@@ -23,11 +28,20 @@ type NumberInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'va
  * 때만 값을 올리고, 비운 채 칸을 떠나면 마지막 값으로 되돌린다.
  */
 export const NumberInput = forwardRef<HTMLInputElement, NumberInputProps>(function NumberInput(
-  { value, min = -Infinity, max = Infinity, onValueChange, fitToRange = false, onFocus, onBlur, ...props },
+  { value, min = -Infinity, max = Infinity, onValueChange, fitToRange = false, commitOnLeave = false, onFocus, onBlur, onKeyDown, ...props },
   ref,
 ) {
   const [text, setText] = useState(() => String(value));
   const typing = useRef(false);
+  // commitOnLeave 에서 쳤지만 아직 올리지 않았는지.
+  const uncommitted = useRef(false);
+
+  const commitFitted = () => {
+    uncommitted.current = false;
+    const fitted = Math.min(max, Math.max(min, Number(text)));
+    setText(String(fitted));
+    onValueChange(fitted);
+  };
 
   // 밖에서 값이 바뀌면(다른 호스트를 고름 등) 따라간다. 친 글자가 이미 그 수면 그대로 둔다.
   useEffect(() => {
@@ -53,16 +67,22 @@ export const NumberInput = forwardRef<HTMLInputElement, NumberInputProps>(functi
       onChange={(event) => {
         const next = event.target.value;
         setText(next);
-        if (isNumberText(next) && (!fitToRange || isWithin(Number(next), min, max))) {
+        if (commitOnLeave) {
+          uncommitted.current = true;
+        } else if (isNumberText(next) && (!fitToRange || isWithin(Number(next), min, max))) {
           onValueChange(Number(next));
         }
       }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' && uncommitted.current && isNumberText(text)) {
+          commitFitted();
+        }
+        onKeyDown?.(event);
+      }}
       onBlur={(event) => {
         typing.current = false;
-        if (fitToRange && isNumberText(text) && !isWithin(Number(text), min, max)) {
-          const fitted = Math.min(max, Math.max(min, Number(text)));
-          setText(String(fitted));
-          onValueChange(fitted);
+        if (isNumberText(text) && (uncommitted.current || (fitToRange && !isWithin(Number(text), min, max)))) {
+          commitFitted();
         } else if (!isNumberText(text) || (fitToRange && Number(text) !== value)) {
           // 저장하는 쪽이 반올림한 값 등, 치는 동안 덮지 않고 둔 것을 이제 보인다.
           setText(String(value));

@@ -16,7 +16,14 @@ export function handleSave<Args extends unknown[]>(
       return await asOneSave(() => handler(event, ...(args as Args)));
     } catch (error) {
       // 화면이 길을 닫지 못한 곳의 마지막 관문이다.
-      throw error instanceof VaultReadOnlyError ? new Error(t("teams.readOnly")) : error;
+      if (error instanceof VaultReadOnlyError) {
+        throw new Error(t("teams.readOnly"));
+      }
+      // 규칙이 던지는 영어 문구는 MCP 가 보고 가르므로, 화면으로 가는 여기서만 바꾼다.
+      if (error instanceof Error && error.message === "Group already exists") {
+        throw new Error(t("hostsIpc.groupExists"));
+      }
+      throw error;
     }
   });
 }

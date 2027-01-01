@@ -20,6 +20,7 @@ import {
 } from '../lib/terminal-runtime';
 import { createTerminalResizeScheduler } from '../components/terminal-resize';
 import { consumeKey, isAppShortcut } from '../lib/app-shortcut';
+import { isComposingKey } from '../lib/composing-key';
 import { getSessionCapabilities } from '../lib/session-capabilities';
 import {
   loadScrollbackFromSession,
@@ -628,6 +629,12 @@ export function useTerminalSessionViewController({
     setPromptResponses(interactiveAuth.prompts.map(() => ''));
     setStoredPasswordPrompts(interactiveAuth.prompts.map(() => false));
   }, [interactiveAuth, sessionId]);
+
+  // 인증을 묻는 동안 커서는 그 카드의 것이다.
+  const isAnsweringAuthRef = useRef(false);
+  useEffect(() => {
+    isAnsweringAuthRef.current = Boolean(interactiveAuth?.prompts.length);
+  }, [interactiveAuth]);
 
   useEffect(() => {
     setTerminalInitError(null);
@@ -1823,12 +1830,18 @@ export function useTerminalSessionViewController({
     requestAnimationFrame(() => {
       refreshViewport();
     });
-  }, [refreshViewport, tab?.status]);
+    // 인증 카드가 닫히면 커서가 갈 곳을 잃는다. 바로 칠 수 있게 터미널에 둔다.
+    if (active && visible && document.activeElement === document.body) {
+      runtimeRef.current?.focus();
+    }
+  }, [active, refreshViewport, tab?.status, visible]);
 
   useEffect(() => {
     if (active && visible) {
       runtimeRef.current?.syncDisplayMetrics();
-      runtimeRef.current?.focus();
+      if (!isAnsweringAuthRef.current) {
+        runtimeRef.current?.focus();
+      }
       resizeSchedulerRef.current?.request();
       requestAnimationFrame(() => {
         refreshViewport();
@@ -1935,6 +1948,9 @@ export function useTerminalSessionViewController({
 
   const handleSearchInputKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLInputElement>) => {
+      if (isComposingKey(event)) {
+        return;
+      }
       if (event.key === 'Enter') {
         event.preventDefault();
         if (event.shiftKey) {

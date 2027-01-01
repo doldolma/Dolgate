@@ -351,7 +351,8 @@
     },
     "permissions": {
       "titleMultiple": "Permissions for {{count}} selected items",
-      "titleSingle": "Permissions for {{name}}"
+      "titleSingle": "Permissions for {{name}}",
+      "failed": "Could not change the permissions."
     },
     "principal": {
       "searchPlaceholder": "Search {{label}}",
@@ -381,7 +382,12 @@
       "newFolderSubmit": "Create",
       "renameTitle": "Rename",
       "renamePlaceholder": "New name",
-      "renameSubmit": "Rename"
+      "renameSubmit": "Rename",
+      "nameTaken": "An item with this name already exists.",
+      "nameUnusable": "Windows does not allow this name.",
+      "nameHasSlash": "A name can't contain /.",
+      "newFolderFailed": "Could not create the folder.",
+      "renameFailed": "Could not rename the item."
     }
   },
   "portForward": {
@@ -751,7 +757,7 @@
       "runningOnly": "A tunnel can only be started for a running container.",
       "networkRequired": "Choose a network.",
       "portRequired": "Choose a port.",
-      "localPortInvalid": "Check the local port.",
+      "localPortInvalid": "The local port must be a number between 1 and 65535.",
       "startFailed": "Could not start the container tunnel.",
       "stopFailed": "Could not stop the container tunnel."
     },
@@ -1297,7 +1303,7 @@
       "actionContextFailed": "Could not load the service action information.",
       "logsFailed": "Could not load the ECS service logs.",
       "portRequired": "Choose a port.",
-      "localPortInvalid": "Check the local port.",
+      "localPortInvalid": "The local port must be a number between 1 and 65535.",
       "tunnelStartFailed": "Could not start the ECS tunnel.",
       "tunnelStopFailed": "Could not stop the ECS tunnel.",
       "shellStartFailed": "Could not start the ECS shell connection."
@@ -2755,6 +2761,7 @@
     "sudoRequired": "Saving this file needs sudo.",
     "sudoPlaceholder": "sudo password",
     "saveWithSudo": "Save with sudo",
+    "sudoWrongPassword": "The sudo password is incorrect.",
     "editorLoading": "Loading the editor…",
     "revert": "Revert",
     "saving": "Saving…"
@@ -2839,6 +2846,8 @@
     "targetHost": "the target host",
     "viaJump": " · via jump {{target}}",
     "ssmExit": "The AWS SSM session ended. (code {{code}})",
+    "tmuxSessionExists": "A tmux session with this name already exists: {{name}}",
+    "tmuxSessionMissing": "Could not find the tmux session: {{name}}",
     "agentNoKeys": "The SSH agent has no keys. Add a key to the agent and connect again.",
     "agentUnreachable": "Could not reach the SSH agent. Check that it is running.",
     "hostKeyUntrusted": "This host's SSH host key is not trusted yet. Trust the host key and try again.",
@@ -3412,7 +3421,8 @@
     "groupCreated": "Created a group.",
     "groupDeleted": "Deleted a group.",
     "groupMoved": "Moved a group.",
-    "groupRenamed": "Renamed a group."
+    "groupRenamed": "Renamed a group.",
+    "groupExists": "A group with this name already exists."
   },
   "awsIpc": {
     "ecsOnly": "This feature is available only for ECS hosts.",
@@ -4098,6 +4108,7 @@
     "hostKey": "Host key check",
     "hostKeyPromptDetail": "Confirm whether to trust this host.",
     "ssh": "SSH connection",
+    "tmux": "Opening the tmux session",
     "ssm": "SSM session",
     "rdp": "RDP connection",
     "vnc": "VNC connection",

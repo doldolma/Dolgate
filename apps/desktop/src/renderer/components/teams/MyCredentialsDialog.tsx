@@ -113,6 +113,7 @@ export function MyCredentialsDialog({ host, summary, onSave, onClear, onClose }:
       }
       busy={busy}
       onClose={onClose}
+      onSubmit={save}
       footer={
         <>
           {summary ? (
@@ -123,7 +124,7 @@ export function MyCredentialsDialog({ host, summary, onSave, onClear, onClose }:
           <Button variant="secondary" onClick={onClose} disabled={busy}>
             {translate('common.cancel')}
           </Button>
-          <Button variant="primary" onClick={save} disabled={busy}>
+          <Button type="submit" variant="primary" disabled={busy}>
             {translate('common.save')}
           </Button>
         </>

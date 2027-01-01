@@ -488,6 +488,23 @@ describe("resolveConnectionFailurePresentation", () => {
     ).toBe("183.99.29.89:2731 연결이 중간에 끊겼습니다.");
   });
 
+  it("tells why tmux did not open the session", () => {
+    const messageOf = (text: string) =>
+      resolveConnectionFailurePresentation(text).message;
+    expect(messageOf("duplicate session: 작업 1")).toBe(
+      "같은 이름의 tmux 세션이 이미 있습니다: 작업 1",
+    );
+    for (const text of ["can't find session: 작업 1", "can't find session 작업 1"]) {
+      expect(messageOf(text)).toBe("tmux 세션을 찾을 수 없습니다: 작업 1");
+    }
+    // SSH 는 붙었다. 실패를 그 단계에 그리면 접속부터 의심하게 된다.
+    const notStarted =
+      "원격 호스트에서 tmux 제어 모드를 시작하지 못했습니다. tmux 가 설치되어 있는지 확인하세요.";
+    for (const text of ["duplicate session: 작업 1", notStarted]) {
+      expect(resolveConnectionFailurePresentation(text).layer).toBe("tmux");
+    }
+  });
+
   it("presents an empty ssh-agent as actionable guidance", () => {
     expect(
       resolveConnectionFailurePresentation(

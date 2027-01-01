@@ -57,7 +57,7 @@ export function AwsSftpConfigRetryDialog({ request, onClose, onSubmit }: AwsSftp
   };
 
   return (
-    <DialogBackdrop dismissOnBackdrop={false}>
+    <DialogBackdrop dismissOnBackdrop={false} dismissDisabled={submitting} onDismiss={onClose}>
       <ModalShell role="dialog" aria-modal="true" aria-labelledby="aws-sftp-config-retry-title">
         <ModalHeader>
           <div>

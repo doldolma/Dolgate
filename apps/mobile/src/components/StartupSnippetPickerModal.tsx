@@ -5,7 +5,9 @@
 import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -59,7 +61,11 @@ export function StartupSnippetPickerModal({
       visible={visible}
       onRequestClose={onClose}
     >
-      <View style={[styles.overlay, { backgroundColor: palette.overlay }]}>
+      {/* 시트가 아래에 붙어 있어 키보드가 올라오면 통째로 가려진다 — 키보드만큼 밀어 올린다. */}
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={[styles.overlay, { backgroundColor: palette.overlay }]}
+      >
         <View
           style={[
             styles.sheet,
@@ -149,7 +155,7 @@ export function StartupSnippetPickerModal({
             </Text>
           </Pressable>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }

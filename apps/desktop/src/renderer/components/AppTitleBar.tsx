@@ -2088,9 +2088,12 @@ export function AppTitleBar({
       onPointerLeave={titleBar.onPointerLeave}
       onDoubleClick={handleChromeDoubleClick}
       className={cn(
+        // 창(DialogBackdrop)의 막보다 위에 둔다. 윈도우·리눅스는 창 단추를 여기 그리므로, 덮이면 창이 떠 있는 동안 앱을
+        // 내리거나 닫을 수 없다.
+        //
         // 상단바 chrome 배경 전체를 창 드래그 영역으로 둔다(macOS·Windows 공통). 실제 탭/버튼처럼
         // 조작 가능한 요소만 no-drag 로 좁혀, 같은 배경처럼 보이는 빈 영역은 일관되게 창을 움직인다.
-        "fixed inset-x-0 top-0 z-[7] [zoom:calc(1/var(--app-zoom))] flex min-h-[2.95rem] select-none items-stretch gap-4 bg-[linear-gradient(180deg,color-mix(in_srgb,var(--chrome-bg)_94%,white_6%),color-mix(in_srgb,var(--chrome-bg)_98%,black_2%))] px-[0.9rem] pt-[0.42rem] pb-0 text-[#f3f7fb]",
+        "fixed inset-x-0 top-0 z-[9] [zoom:calc(1/var(--app-zoom))] flex min-h-[2.95rem] select-none items-stretch gap-4 bg-[linear-gradient(180deg,color-mix(in_srgb,var(--chrome-bg)_94%,white_6%),color-mix(in_srgb,var(--chrome-bg)_98%,black_2%))] px-[0.9rem] pt-[0.42rem] pb-0 text-[#f3f7fb]",
         chromeDragRegion,
         // 신호등 자리는 창 모드에서만 비워둔다. macOS 전체화면에서는 신호등이 OS 오버레이로
         // 올라가 우리 바에 없다 — 그대로 두면 왼쪽이 이유 없이 5.7rem 비어 보인다.
@@ -2938,17 +2941,20 @@ export function AppTitleBar({
           )
         : null}
 
-      {monitorPicker ? (
-        <RdpMonitorPicker
-          selected={resolveRdpMonitors(monitorPicker)}
-          onCancel={() => setMonitorPicker(null)}
-          onApply={(monitors) => {
-            const sessionId = monitorPicker;
-            setMonitorPicker(null);
-            onSetRdpMonitors(sessionId, monitors);
-          }}
-        />
-      ) : null}
+      {monitorPicker
+        ? createPortal(
+            <RdpMonitorPicker
+              selected={resolveRdpMonitors(monitorPicker)}
+              onCancel={() => setMonitorPicker(null)}
+              onApply={(monitors) => {
+                const sessionId = monitorPicker;
+                setMonitorPicker(null);
+                onSetRdpMonitors(sessionId, monitors);
+              }}
+            />,
+            document.body,
+          )
+        : null}
 
       {tabMenu
         ? createPortal(
@@ -3054,6 +3060,7 @@ export function AppTitleBar({
                 aria-modal="true"
                 aria-labelledby="save-workspace-title"
                 onClick={(event) => event.stopPropagation()}
+                onSubmit={() => void submitSaveWorkspace()}
               >
                 <ModalHeader className="block px-5 pb-3 pt-4">
                   <h3
@@ -3076,12 +3083,6 @@ export function AppTitleBar({
                       onChange={(event) =>
                         setSaveWorkspaceName(event.target.value)
                       }
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") {
-                          event.preventDefault();
-                          void submitSaveWorkspace();
-                        }
-                      }}
                     />
                   </label>
                   {saveWorkspaceError ? (
@@ -3099,9 +3100,9 @@ export function AppTitleBar({
                     {translate("common.cancel")}
                   </Button>
                   <Button
+                    type="submit"
                     variant="primary"
                     disabled={isSavingWorkspace || !saveWorkspaceName.trim()}
-                    onClick={() => void submitSaveWorkspace()}
                   >
                     {translate("savedWorkspace.saveAction")}
                   </Button>

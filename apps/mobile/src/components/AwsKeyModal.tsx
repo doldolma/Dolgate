@@ -150,6 +150,8 @@ export function AwsKeyModal({
                 editable={!busy}
                 placeholder="AWS secret access key"
                 placeholderTextColor={palette.mutedText}
+                returnKeyType="done"
+                onSubmitEditing={() => void save()}
                 style={[
                   styles.input,
                   {
@@ -200,7 +202,7 @@ export function AwsKeyModal({
                 ]}
               >
                 {busy ? (
-                  <ActivityIndicator color="#04111A" />
+                  <ActivityIndicator color="#FFFFFF" />
                 ) : (
                   <Text style={styles.primaryButtonText}>
                     {translate("awsKey.save")}
@@ -286,7 +288,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   primaryButtonText: {
-    color: "#04111A",
+    color: "#FFFFFF",
     fontSize: 15,
     fontWeight: "800",
   },

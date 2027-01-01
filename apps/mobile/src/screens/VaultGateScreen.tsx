@@ -161,6 +161,8 @@ export function VaultSetupScreen(): React.JSX.Element {
       <TextInput
         value={confirmPassphrase}
         onChangeText={setConfirmPassphrase}
+        returnKeyType="done"
+        onSubmitEditing={() => void handleSubmit()}
         placeholder={translate("vaultGate.confirmPlaceholder")}
         placeholderTextColor={palette.mutedText}
         secureTextEntry
@@ -554,6 +556,8 @@ export function VaultMigrateScreen(): React.JSX.Element {
       <TextInput
         value={confirmPassphrase}
         onChangeText={setConfirmPassphrase}
+        returnKeyType="done"
+        onSubmitEditing={() => void handleSubmit()}
         placeholder={translate("vaultGate.confirmPlaceholder")}
         placeholderTextColor={palette.mutedText}
         secureTextEntry

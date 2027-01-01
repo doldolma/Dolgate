@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { getHostBadgeLabel, isAwsEc2HostRecord, isAwsEcsHostRecord } from "@shared";
+import { getHostBadgeLabel, isAwsEc2HostRecord, isAwsEcsHostRecord, isPort } from "@shared";
 import type { HostContainerDetails, HostRecord } from "@shared";
 import { cn } from "../lib/cn";
 import { resolveHostTailnetId } from "../lib/host-tailnet";
@@ -26,8 +26,9 @@ import type {
   LogsRelativeRangeValue,
   PendingContainersInteractiveAuth,
 } from "../store/createAppStore";
-import { resolveConnectionFailurePresentation } from "../store/utils";
+import { connectFailureCopy, resolveConnectionFailurePresentation } from "../store/utils";
 import { useContainersWorkspaceController } from "../controllers/useContainersWorkspaceController";
+import { DialogBackdrop } from "./DialogBackdrop";
 import {
   Button,
   Card,
@@ -2115,7 +2116,7 @@ export function ContainersWorkspace({
       }));
       return;
     }
-    if (!tunnelState.autoLocalPort && (!Number.isFinite(bindPort) || bindPort <= 0)) {
+    if (!currentTunnelState.autoLocalPort && !isPort(bindPort)) {
       setTunnelState((previous) => ({
         ...previous,
         error: translate("containers.tunnel.localPortInvalid"),
@@ -2158,10 +2159,7 @@ export function ContainersWorkspace({
           ? {
               ...previous,
               loading: false,
-              error:
-                error instanceof Error
-                  ? error.message
-                  : translate("containers.tunnel.startFailed"),
+              error: connectFailureCopy(error) || translate("containers.tunnel.startFailed"),
             }
           : previous,
       );
@@ -2927,7 +2925,11 @@ export function ContainersWorkspace({
       ) : null}
 
       {pendingConfirmAction && selectedContainer ? (
-        <div className="modal-backdrop" role="presentation">
+        <DialogBackdrop
+          dismissOnBackdrop={false}
+          dismissDisabled={!!tab.pendingAction}
+          onDismiss={() => setPendingConfirmAction(null)}
+        >
           <ModalShell
             role="dialog"
             aria-modal="true"
@@ -2972,7 +2974,7 @@ export function ContainersWorkspace({
               </Button>
             </ModalFooter>
           </ModalShell>
-        </div>
+        </DialogBackdrop>
       ) : null}
     </div>
   );

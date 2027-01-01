@@ -125,7 +125,25 @@ export function SshKeyGenerateDialog({
 
   return (
     <DialogBackdrop onDismiss={onDismiss}>
-      <ModalShell role="dialog" aria-modal="true" aria-labelledby="generate-ssh-key-title" size="lg">
+      <ModalShell
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="generate-ssh-key-title"
+        size="lg"
+        onSubmit={() =>
+          void onSubmit({
+            label,
+            comment,
+            algorithm,
+            curve: algorithm === 'ecdsa' ? curve : undefined,
+            rsaBits: algorithm === 'rsa' ? bits : undefined,
+            privateKeyCipher: hasPassphrase ? privateKeyCipher : undefined,
+            kdfRounds: hasPassphrase ? normalizeKdfRounds(kdfRounds) : undefined,
+            passphrase: normalizedPassphrase || undefined,
+            savePassphrase: Boolean(hasPassphrase && savePassphrase),
+          })
+        }
+      >
         <ModalHeader className="block">
           <SectionLabel>{sectionLabel}</SectionLabel>
           <h3 id="generate-ssh-key-title">{title}</h3>
@@ -232,23 +250,7 @@ export function SshKeyGenerateDialog({
           <Button variant="secondary" disabled={busy} onClick={onDismiss}>
             Cancel
           </Button>
-          <Button
-            variant="primary"
-            disabled={busy || label.trim().length === 0}
-            onClick={() =>
-              void onSubmit({
-                label,
-                comment,
-                algorithm,
-                curve: algorithm === 'ecdsa' ? curve : undefined,
-                rsaBits: algorithm === 'rsa' ? bits : undefined,
-                privateKeyCipher: hasPassphrase ? privateKeyCipher : undefined,
-                kdfRounds: hasPassphrase ? normalizeKdfRounds(kdfRounds) : undefined,
-                passphrase: normalizedPassphrase || undefined,
-                savePassphrase: Boolean(hasPassphrase && savePassphrase),
-              })
-            }
-          >
+          <Button type="submit" variant="primary" disabled={busy || label.trim().length === 0}>
             {busy ? translate('misc.generating') : submitLabel}
           </Button>
         </ModalFooter>

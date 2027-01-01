@@ -572,6 +572,8 @@ describe('App integration', () => {
         expect(api.sync.bootstrap).toHaveBeenCalledTimes(1);
         expect(mocks.storeState.refreshSyncedWorkspaceData).toHaveBeenCalledTimes(1);
       });
+      // 화면이 열려야 처음 맞추기가 끝난 것이다. 그 전에 깨우면 앱은 넘긴다.
+      await screen.findByTestId('terminal-workspace');
     }
 
     // 잠든 사이 끊긴 연결을 바로 다시 붙게 한다.

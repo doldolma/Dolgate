@@ -55,7 +55,7 @@ export type ConnectionFailureCode =
   | "unknown";
 
 /** 실패가 어느 계층에서 났는지. 화면이 연결 단계에 실패를 붙일 때 쓴다. */
-export type ConnectionFailureLayer = "hostKey" | "ssh" | "tailscale";
+export type ConnectionFailureLayer = "hostKey" | "ssh" | "tailscale" | "tmux";
 
 export interface ConnectionFailureReason {
   code: ConnectionFailureCode;

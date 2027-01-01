@@ -26,3 +26,11 @@ const typingWindows = readdirSync(COMPONENTS)
 it.each(typingWindows)('%s: 키보드가 열려 있어도 한 번에 눌린다', (_name, source) => {
   expect(count(source, 'keyboardShouldPersistTaps="handled"')).toBe(count(source, '<ScrollView'));
 });
+
+// 아이폰은 키보드가 창을 덮는다(안드로이드는 창이 줄어든다). 아래에 붙은 창에서 인증 번호를 치면 필드도 버튼도 보이지 않았다.
+it.each(typingWindows.filter(([, source]) => /overlay: \{\s*flex: 1,\s*justifyContent: ['"]flex-end['"]/.test(source)))(
+  '%s: 키보드만큼 올라간다',
+  (_name, source) => {
+    expect(source).toContain('<KeyboardAvoidingView');
+  },
+);

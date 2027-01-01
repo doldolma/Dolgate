@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { cn } from '../lib/cn';
+import { isComposingKey } from '../lib/composing-key';
 import { Badge } from './Badge';
 import { ChevronDown } from './icons';
 import { Input } from './Input';
@@ -69,7 +70,7 @@ function OptionLabel({ option }: { option: SearchableSelectOption }) {
  * A button-triggered dropdown with an inline search box — the searchable host
  * picker pattern shared by the port-forwarding host selector and the host form's
  * jump-host field. Selection is controlled (value/onChange); the search query
- * and open state are managed internally.
+ * and open state are managed internally. ↑↓ moves the highlight and Enter picks it.
  */
 export function SearchableSelect({
   ariaLabel,
@@ -87,8 +88,12 @@ export function SearchableSelect({
   const { t: translate } = useTranslation();
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const listboxId = useId();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const optionId = (index: number) => `${listboxId}-${index}`;
 
   const selected = options.find((option) => option.value === value);
 
@@ -111,15 +116,18 @@ export function SearchableSelect({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !isComposingKey(event)) {
+        // Close the list only — not the dialog it sits in.
+        event.preventDefault();
         setIsOpen(false);
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [isOpen]);
 
@@ -132,22 +140,61 @@ export function SearchableSelect({
     }
   }, [isOpen]);
 
+  const open = () => {
+    setActiveIndex(Math.max(0, options.findIndex((option) => option.value === value)));
+    setIsOpen(true);
+  };
+
   const choose = (next: string) => {
     onChange(next);
     setIsOpen(false);
   };
 
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (disabled || isComposingKey(event)) {
+      return;
+    }
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    if (!isOpen) {
+      if (step !== 0) {
+        event.preventDefault();
+        open();
+      }
+      return;
+    }
+    if (step !== 0) {
+      event.preventDefault();
+      const next = Math.max(0, Math.min(visibleOptions.length - 1, activeIndex + step));
+      setActiveIndex(next);
+      document.getElementById(optionId(next))?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
+    // The trigger keeps the focus when there is no search box, and there Space picks too.
+    if (event.key === 'Enter' || (event.key === ' ' && !searchable)) {
+      // Also keeps Enter in the search box from submitting the form around it.
+      event.preventDefault();
+      const active = visibleOptions[activeIndex];
+      if (active) {
+        choose(active.value);
+        triggerRef.current?.focus();
+      }
+    }
+  };
+
   return (
-    <div ref={rootRef} className={cn('relative', className)}>
+    <div ref={rootRef} className={cn('relative', className)} onKeyDown={handleKeyDown}>
       <button
+        ref={triggerRef}
         type="button"
         aria-haspopup="listbox"
         aria-expanded={isOpen}
         aria-label={ariaLabel}
         disabled={disabled}
         onClick={() => {
-          if (!disabled) {
-            setIsOpen((current) => !current);
+          if (isOpen) {
+            setIsOpen(false);
+          } else if (!disabled) {
+            open();
           }
         }}
         className={cn(
@@ -183,14 +230,19 @@ export function SearchableSelect({
               aria-label={searchAriaLabel ?? translate('select.searchAria', { label: ariaLabel })}
               placeholder={searchPlaceholder ?? translate('select.search')}
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              aria-activedescendant={visibleOptions.length > 0 ? optionId(activeIndex) : undefined}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setActiveIndex(0);
+              }}
               className="min-h-9 rounded-[10px] px-[0.7rem] py-[0.55rem] text-[0.9rem]"
             />
           ) : null}
           {visibleOptions.length > 0 ? (
-            visibleOptions.map((option) => (
+            visibleOptions.map((option, index) => (
               <button
                 key={option.value || '__none__'}
+                id={optionId(index)}
                 type="button"
                 role="option"
                 aria-selected={option.value === value}
@@ -199,9 +251,19 @@ export function SearchableSelect({
                   choose(option.value);
                 }}
                 onClick={() => choose(option.value)}
+                onFocus={() => setActiveIndex(index)}
+                // Arrowing scrolls the list under a resting pointer; only a real move takes the highlight back.
+                onMouseMove={(event) => {
+                  if (event.movementX !== 0 || event.movementY !== 0) {
+                    setActiveIndex(index);
+                  }
+                }}
                 className={cn(
-                  'flex w-full items-center justify-between gap-[0.9rem] rounded-[10px] border border-[var(--border)] bg-[color-mix(in_srgb,var(--dialog-surface-muted)_88%,transparent_12%)] px-[0.9rem] py-[0.55rem] text-left transition-[border-color,background] duration-150 hover:border-[color-mix(in_srgb,var(--accent-strong)_30%,var(--border))] hover:bg-[color-mix(in_srgb,var(--dialog-surface)_84%,var(--accent-strong)_16%)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[color-mix(in_srgb,var(--accent-strong)_45%,white_55%)] focus-visible:outline-offset-2',
+                  'flex w-full items-center justify-between gap-[0.9rem] rounded-[10px] border border-[var(--border)] bg-[color-mix(in_srgb,var(--dialog-surface-muted)_88%,transparent_12%)] px-[0.9rem] py-[0.55rem] text-left transition-[border-color,background] duration-150 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[color-mix(in_srgb,var(--accent-strong)_45%,white_55%)] focus-visible:outline-offset-2',
                   option.value === value &&
+                    'border-[color-mix(in_srgb,var(--accent-strong)_30%,var(--border))] bg-[color-mix(in_srgb,var(--dialog-surface)_84%,var(--accent-strong)_16%)]',
+                  // What Enter picks stands out the most, even next to the current choice.
+                  index === activeIndex &&
                     'border-[color-mix(in_srgb,var(--accent-strong)_38%,var(--border))] bg-[color-mix(in_srgb,var(--dialog-surface)_76%,var(--accent-strong)_24%)]',
                 )}
               >

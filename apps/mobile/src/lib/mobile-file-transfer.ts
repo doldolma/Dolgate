@@ -1,4 +1,4 @@
-import { NativeModules } from 'react-native';
+import { Alert, NativeModules } from 'react-native';
 import { t } from '../i18n';
 import { documentPickerTypes, pickDocument } from './document-picker';
 
@@ -66,6 +66,27 @@ export async function pickUploadFile(): Promise<StagedUpload | null> {
     // 아이폰은 한글 이름을 자모로 풀어서 준다. 그대로 올리면 서버와 윈도우에서 "ㅅㅏㅈㅣㄴ" 으로 보인다.
     name: picked.name.normalize('NFC'),
   };
+}
+
+/** 올릴 자리에 같은 이름의 파일이 있을 때 어떻게 할지 묻는다. 그만두면 null. */
+export function askUploadClash(
+  name: string,
+): Promise<'overwrite' | 'keepBoth' | null> {
+  return new Promise(resolve => {
+    Alert.alert(t('sftp.clashTitle'), name, [
+      {
+        text: t('common.cancel'),
+        style: 'cancel',
+        onPress: () => resolve(null),
+      },
+      { text: t('sftp.clashKeepBoth'), onPress: () => resolve('keepBoth') },
+      {
+        text: t('sftp.clashOverwrite'),
+        style: 'destructive',
+        onPress: () => resolve('overwrite'),
+      },
+    ]);
+  });
 }
 
 export async function createTransferFolder(): Promise<string> {

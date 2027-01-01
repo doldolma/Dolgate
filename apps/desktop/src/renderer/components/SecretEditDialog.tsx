@@ -7,6 +7,7 @@ import { useHostFormController } from '../controllers/useHostFormController';
 import { Pencil } from 'lucide-react';
 import { cn } from '../lib/cn';
 import { describeCertificateInfo } from '../lib/certificate-info';
+import { isComposingKey } from '../lib/composing-key';
 import { loadSavedCredential } from '../services/desktop/settings';
 import { DialogBackdrop } from './DialogBackdrop';
 import {
@@ -300,9 +301,43 @@ export function SecretEditDialog({
     setSubmitError(null);
   }
 
+  async function submit(): Promise<void> {
+    if (validationError) {
+      setSubmitError(validationError);
+      return;
+    }
+
+    setIsSubmitting(true);
+    setSubmitError(null);
+    try {
+      await onSubmit({
+        mode,
+        label: label.trim() || activeRequest.label,
+        secretRef: activeRequest.secretRef,
+        hostId: mode === 'clone-for-host' ? activeRequest.initialHostId ?? targetHostId : null,
+        secrets: replacementSecrets,
+      });
+      onClose();
+    } catch (error) {
+      setSubmitError(
+        error instanceof Error
+          ? error.message
+          : translate('secretEdit.saveFailed'),
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
   return (
     <DialogBackdrop onDismiss={onClose} dismissDisabled={isSubmitting}>
-      <ModalShell role="dialog" aria-modal="true" aria-labelledby="secret-edit-title" size="lg">
+      <ModalShell
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="secret-edit-title"
+        size="lg"
+        onSubmit={() => void submit()}
+      >
         <ModalHeader>
           <div>
             <SectionLabel>Saved Credentials</SectionLabel>
@@ -316,6 +351,9 @@ export function SecretEditDialog({
                 placeholder={activeRequest.label}
                 onChange={(event) => setLabel(event.target.value)}
                 onKeyDown={(event) => {
+                  if (isComposingKey(event)) {
+                    return;
+                  }
                   if (event.key === 'Enter') {
                     event.preventDefault();
                     setLabelEditing(false);
@@ -595,36 +633,9 @@ export function SecretEditDialog({
             {translate('common.cancel')}
           </Button>
           <Button
+            type="submit"
             variant="primary"
             disabled={loading || Boolean(loadError) || isSubmitting || Boolean(validationError)}
-            onClick={async () => {
-              const nextValidationError = validateSecrets();
-              if (nextValidationError) {
-                setSubmitError(nextValidationError);
-                return;
-              }
-
-              setIsSubmitting(true);
-              setSubmitError(null);
-              try {
-                await onSubmit({
-                  mode,
-                  label: label.trim() || activeRequest.label,
-                  secretRef: activeRequest.secretRef,
-                  hostId: mode === 'clone-for-host' ? activeRequest.initialHostId ?? targetHostId : null,
-                  secrets: replacementSecrets,
-                });
-                onClose();
-              } catch (error) {
-                setSubmitError(
-                  error instanceof Error
-                    ? error.message
-                    : translate('secretEdit.saveFailed'),
-                );
-              } finally {
-                setIsSubmitting(false);
-              }
-            }}
           >
             {mode === 'clone-for-host'
               ? translate('secretEdit.submitDetach')

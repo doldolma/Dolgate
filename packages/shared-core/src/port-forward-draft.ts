@@ -24,7 +24,7 @@ export type PortForwardDraftProblem =
   | 'targetHostPortInvalid';
 
 const MAX_PORT = 65535;
-const isPort = (value: unknown) =>
+export const isPort = (value: unknown) =>
   typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= MAX_PORT;
 /** 0 은 '빈 포트 아무거나'(ECS·컨테이너). */
 const isPortOrAuto = (value: unknown) => value === 0 || isPort(value);

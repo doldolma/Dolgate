@@ -34,6 +34,7 @@ import { Input } from "../ui";
 import { Columns2, Plus, SquareTerminal } from "../ui/icons";
 import { listSavedWorkspaceLeaves } from "../store/utils";
 import { cn } from "../lib/cn";
+import { isComposingKey } from "../lib/composing-key";
 import { teamOfVault, vaultIdOf } from "../lib/vault-groups";
 
 /** 말풍선에 담는 호스트 수. 더 담으면 목록이 길어져 "빠르게 하나" 라는 성격을 잃는다. */
@@ -340,6 +341,9 @@ export function NewTabButton({
                     setActiveIndex(0);
                   }}
                   onKeyDown={(event) => {
+                    if (isComposingKey(event)) {
+                      return;
+                    }
                     if (event.key === "Escape") {
                       setOpen(false);
                       return;

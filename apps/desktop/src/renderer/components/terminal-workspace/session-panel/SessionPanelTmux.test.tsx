@@ -115,6 +115,17 @@ describe('감지만 된 상태', () => {
     expect(connectHost.mock.calls[0][5]).toBe("tmux -CC new-session -s 'it'\\''s'");
   });
 
+  // 맥은 한글을 조합하다 누른 Enter 를 두 번 보낸다. 둘 다 받으면 '작업' 과 마지막 글자 '업' 이 따로 만들어졌다.
+  it('한글 이름을 치고 Enter 를 누르면 세션 하나만 만든다', () => {
+    render(<SessionPanelTmux sessionId="session-1" />);
+    const input = screen.getByPlaceholderText('새 세션 이름');
+    fireEvent.change(input, { target: { value: '작업' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(connectHost).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(connectHost.mock.calls.map((call) => call[5])).toEqual(["tmux -CC new-session -s '작업'"]);
+  });
+
   it('세션 종료는 attach 없이 이 세션을 통해 보낸다', () => {
     render(<SessionPanelTmux sessionId="session-1" />);
     fireEvent.click(screen.getAllByRole('button', { name: '세션 종료' })[0]);

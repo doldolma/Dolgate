@@ -196,6 +196,30 @@ describe("SettingsScreen server save navigation", () => {
     });
   });
 
+  it("saves the address with the keyboard's done key", async () => {
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<AuthSettingsScreen />);
+    });
+    await act(async () => {
+      tree!.root
+        .findByType(TextInput)
+        .props.onChangeText("https://ssh.example.com");
+    });
+    await act(async () => {
+      tree!.root.findByType(TextInput).props.onSubmitEditing();
+      await Promise.resolve();
+    });
+
+    expect(useMobileAppStore.getState().settings.serverUrl).toBe(
+      "https://ssh.example.com",
+    );
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
   // RN 기본값은 첫 번째 누름을 키보드 닫기에 쓴다 — 주소를 치고 나서 "저장" 을 두 번 눌러야 했다.
   it("takes the first tap while the keyboard is up, and puts the keyboard away unless the address is tapped", async () => {
     let tree: renderer.ReactTestRenderer;
@@ -820,11 +844,26 @@ describe("SettingsScreen server save navigation", () => {
         .props.onChangeText("next-passphrase");
       modal
         .findByProps({ placeholder: "새 동기화 암호 확인" })
-        .props.onChangeText("next-passphrase");
+        .props.onChangeText("next-passphrasE");
     });
     modal = tree!.root.findByType(Modal);
+    // 둘이 다르면 단추만 꺼져 있고 까닭이 없었다.
+    expect(
+      modal.findAllByProps({ children: "두 입력이 일치하지 않습니다." }),
+    ).not.toHaveLength(0);
+
+    const confirmInput = modal.findByProps({
+      placeholder: "새 동기화 암호 확인",
+    });
     await act(async () => {
-      findPressableByText(modal, "암호 변경").props.onPress();
+      confirmInput.props.onChangeText("next-passphrase");
+    });
+    modal = tree!.root.findByType(Modal);
+    // 키보드의 완료 키로도 바꾼다.
+    await act(async () => {
+      modal
+        .findByProps({ placeholder: "새 동기화 암호 확인" })
+        .props.onSubmitEditing();
       await Promise.resolve();
     });
 

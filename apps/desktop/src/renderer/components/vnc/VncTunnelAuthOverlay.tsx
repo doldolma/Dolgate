@@ -5,6 +5,8 @@ import { TerminalInteractiveAuthOverlay } from '../terminal-workspace/TerminalIn
 
 interface VncTunnelAuthOverlayProps {
   sessionId: string;
+  /** 사용자가 쓰고 있는 화면인지. */
+  active: boolean;
 }
 
 /**
@@ -18,7 +20,7 @@ interface VncTunnelAuthOverlayProps {
  * 연결 진행 카드(`VncConnectionOverlay`, z-[3])보다 위에 그려야 한다. 카드 자체가 z-20 이라 이
  * 컴포넌트를 그 뒤에 두면 위에 올라온다 — 아래로 깔리면 사용자는 입력창을 볼 수 없다.
  */
-export function VncTunnelAuthOverlay({ sessionId }: VncTunnelAuthOverlayProps) {
+export function VncTunnelAuthOverlay({ sessionId, active }: VncTunnelAuthOverlayProps) {
   const interactiveAuth = useAppStore(
     (state) =>
       state.pendingInteractiveAuths.find(
@@ -54,6 +56,7 @@ export function VncTunnelAuthOverlay({ sessionId }: VncTunnelAuthOverlayProps) {
   return (
     <TerminalInteractiveAuthOverlay
       interactiveAuth={interactiveAuth}
+      active={active}
       promptResponses={promptResponses}
       // 저장된 비밀번호 지목은 넘기지 않는다 — 그 대입은 세션 경로에서만 코어가 처리한다.
       onPromptResponseChange={(index, value) => {

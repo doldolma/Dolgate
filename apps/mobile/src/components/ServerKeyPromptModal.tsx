@@ -212,6 +212,6 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   primaryButtonText: {
-    color: "#04111A",
+    color: "#FFFFFF",
   },
 });

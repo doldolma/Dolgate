@@ -75,7 +75,7 @@ export function MissingUsernameDialog({
   };
 
   return (
-    <DialogBackdrop dismissOnBackdrop={false}>
+    <DialogBackdrop dismissOnBackdrop={false} dismissDisabled={submitting} onDismiss={onClose}>
       <ModalShell
         role="dialog"
         aria-modal="true"

@@ -1,4 +1,5 @@
 import type {
+  ConflictResolution,
   DirectoryListing,
   FileEntry,
   HostSecretInput,
@@ -23,6 +24,7 @@ import { createTrustAuthServices } from "./trust-auth";
 import {
   basenameFromPath,
   connectFailureCopy,
+  detectRendererPlatform,
   getAwsEc2HostSshPort,
   getPane,
   hasProvidedSecrets,
@@ -70,6 +72,8 @@ type TerminalUploadInput = {
   // connection_lost 자동 복구 시 true — 캐시/열린 pane 엔드포인트를 재사용하지 않고
   // 반드시 새 엔드포인트(새 SSM 세션)를 맺는다.
   forceReconnect?: boolean;
+  /** 겹치는 파일을 어떻게 할지 이미 정해진 것(끊겨서 다시 올리기). 없으면 설정을 따른다. */
+  conflictResolution?: ConflictResolution;
 };
 
 export { upsertTransferJob } from "../utils";
@@ -327,11 +331,15 @@ export function createSftpServices(deps: SliceDeps) {
             path: input.targetPath,
           });
 
+    // 맥과 윈도우의 디스크는 대소문자를 가리지 않는다(맥은 자모가 풀린 한글도 같은 이름이다). 다른 이름으로 보면 b.txt 가 있는
+    // 폴더에 B.TXT 를 받을 때 묻지도 않고 덮어쓴다.
+    const ignoresCase =
+      input.targetPane.sourceKind === "local" && detectRendererPlatform() !== "linux";
+    const onDisk = (name: string) => (ignoresCase ? name.normalize().toLowerCase() : name);
+    const taken = new Set(destinationListing.entries.map((entry) => onDisk(entry.name)));
     const conflicts = input.items
-      .filter((item) =>
-        destinationListing.entries.some((entry) => entry.name === item.name),
-      )
-      .map((item) => item.name);
+      .map((item) => item.name)
+      .filter((name) => taken.has(onDisk(name)));
     const settings = get().settings;
     const conflictPolicy = settings.sftpConflictPolicy ?? "ask";
     const conflictResolution =
@@ -781,8 +789,32 @@ export function createSftpServices(deps: SliceDeps) {
     terminalUploadIdleTimers.set(hostId, timer);
   };
 
+  /** 올릴 자리에 같은 이름이 있으면 어떻게 할지. SFTP 화면과 같은 설정을 따르고, "물어보기"면 겹칠 때만 묻는다. 그만두면 null. */
+  const chooseUploadConflict = async (
+    set: StoreSetter,
+    target: { endpointId: string; path: string },
+    names: string[],
+  ): Promise<ConflictResolution | null> => {
+    const policy = get().settings.sftpConflictPolicy ?? "ask";
+    if (policy !== "ask") {
+      return policy;
+    }
+    // 목록을 못 읽는 폴더면 견줄 것이 없다. 올려 보고, 안 되면 그 까닭이 전송에 남는다.
+    const listing = await api.sftp.list(target).catch(() => null);
+    const taken = new Set(listing?.entries.map((entry) => entry.name));
+    const clashes = names.filter((name) => taken.has(name));
+    if (clashes.length === 0) {
+      return "overwrite";
+    }
+    return new Promise((answer) => {
+      set((state) => ({
+        sftp: { ...state.sftp, pendingConflictDialog: { names: clashes, answer } },
+      }));
+    });
+  };
+
   // 터미널 패널에 드롭한 로컬 파일을 호스트의 targetPath(없으면 홈)로 SFTP 업로드한다.
-  // SFTP 패널/워크스페이스로 전환하지 않고 전송 잡만 등록한다(충돌은 대화상자 없이 정책 적용).
+  // SFTP 패널/워크스페이스로 전환하지 않고 전송 잡만 등록한다.
   const uploadFilesToHostPath = async (
     set: StoreSetter,
     get: StoreGetter,
@@ -860,11 +892,18 @@ export function createSftpServices(deps: SliceDeps) {
       };
     }
 
-    const settings = get().settings;
-    const conflictPolicy = settings.sftpConflictPolicy ?? "ask";
     const conflictResolution =
-      conflictPolicy !== "ask" ? conflictPolicy : "overwrite";
+      input.conflictResolution ??
+      (await chooseUploadConflict(
+        set,
+        { endpointId: endpoint.id, path: targetPath },
+        items.map((item) => item.name),
+      ));
+    if (!conflictResolution) {
+      return { ok: false, reason: "cancelled" };
+    }
 
+    const settings = get().settings;
     const transferInput: TransferStartInput = {
       source: { kind: "local", path: "" },
       target: { kind: "remote", endpointId: endpoint.id, path: targetPath },
@@ -959,6 +998,7 @@ export function createSftpServices(deps: SliceDeps) {
       localPaths: failedLocalPaths,
       skipHostTrustPrompt: true,
       forceReconnect: true,
+      conflictResolution: request?.conflictResolution,
     });
     if (result.ok) {
       markAutoRecoveredTransferJob(result.job.id);

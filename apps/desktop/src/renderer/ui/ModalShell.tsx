@@ -3,9 +3,15 @@ import { cn } from '../lib/cn';
 
 type ModalSize = 'sm' | 'md' | 'lg' | 'xl';
 
-interface ModalShellProps extends HTMLAttributes<HTMLDivElement> {
+interface ModalShellProps extends Omit<HTMLAttributes<HTMLDivElement>, 'onSubmit'> {
   children: ReactNode;
   size?: ModalSize;
+  /**
+   * 글자 필드에서 Enter 를 누르거나 창 안의 `type="submit"` 버튼을 눌렀을 때 하는 일. 그 버튼이 꺼져 있으면 Enter 도 듣지 않는다.
+   *
+   * 키를 직접 받지 않고 브라우저의 폼에 맡긴다 — 한글을 조합하던 Enter 로 두 번 불리는 일이 없다.
+   */
+  onSubmit?: () => void;
 }
 
 const sizeClasses: Record<ModalSize, string> = {
@@ -19,6 +25,7 @@ export function ModalShell({
   children,
   className,
   size = 'md',
+  onSubmit,
   ...props
 }: ModalShellProps) {
   return (
@@ -30,7 +37,22 @@ export function ModalShell({
       )}
       {...props}
     >
-      {children}
+      {onSubmit ? (
+        <form
+          className="contents"
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            // 창은 다른 폼(호스트 편집) 안에서도 열린다. 바깥 폼까지 저장되면 안 된다.
+            event.stopPropagation();
+            onSubmit();
+          }}
+        >
+          {children}
+        </form>
+      ) : (
+        children
+      )}
     </div>
   );
 }

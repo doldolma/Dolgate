@@ -116,8 +116,6 @@ export function SftpShell({
           onPrepareTransfer={sftpViewModel.prepareSftpTransfer}
           onPrepareExternalTransfer={sftpViewModel.prepareSftpExternalTransfer}
           onTransferSelectionToPane={sftpViewModel.transferSftpSelectionToPane}
-          onResolveConflict={sftpViewModel.resolveSftpConflict}
-          onDismissConflict={sftpViewModel.dismissSftpConflict}
           onCancelTransfer={sftpViewModel.cancelTransfer}
           onPauseTransfer={sftpViewModel.pauseTransfer}
           onResumeTransfer={sftpViewModel.resumeTransfer}

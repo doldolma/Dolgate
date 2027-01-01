@@ -101,6 +101,28 @@ describe("SFTP terminal upload auto-recovery on connection_lost", () => {
     expect(startArg.target.endpointId).not.toBe("dead-endpoint");
   });
 
+  // 다시 묻지도, "이름 바꿔 저장"을 고른 것을 덮어쓰기로 바꾸지도 않는다.
+  it("re-uploads the way the person already chose, without asking again", async () => {
+    const { api, store } = await setupStore(true);
+    const job = failedConnectionLostJob("failed-job-kept");
+    job.request!.conflictResolution = "keepBoth";
+    registerTerminalUploadJob("aws-host-1", job.id);
+    markTerminalUploadJob(job.id);
+    (api.sftp.startTransfer as Mock).mockClear();
+    (api.sftp.list as Mock).mockResolvedValue({
+      path: "/home/ubuntu",
+      entries: job.request!.items,
+    });
+
+    store.getState().handleTransferEvent({ job } as never);
+    await settle();
+
+    expect(store.getState().sftp.pendingConflictDialog).toBeNull();
+    expect(api.sftp.startTransfer).toHaveBeenCalledWith(
+      expect.objectContaining({ conflictResolution: "keepBoth" }),
+    );
+  });
+
   it("does nothing when auto-reconnect is disabled", async () => {
     const { api, store } = await setupStore(false);
     const jobId = "failed-job-disabled";

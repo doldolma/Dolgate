@@ -356,8 +356,12 @@
     "rename": "Rename",
     "chmod": "Change permissions",
     "namePlaceholder": "Name",
+    "nameHasSlash": "A name can't contain /.",
     "confirm": "OK",
-    "edit": "Edit"
+    "edit": "Edit",
+    "clashTitle": "A file with the same name already exists",
+    "clashKeepBoth": "Save as a new name",
+    "clashOverwrite": "Overwrite"
   },
   "hostForm": {
     "auth": {

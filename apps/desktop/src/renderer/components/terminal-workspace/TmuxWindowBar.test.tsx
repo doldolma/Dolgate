@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { registerTerminalFocus, unregisterTerminalFocus } from '../../lib/terminal-focus-registry';
 import type { WorkspaceTab } from '../../store/types';
 import { TmuxWindowBar } from './TmuxWindowBar';
 
@@ -69,5 +70,27 @@ describe('TmuxWindowBar', () => {
 
     expect(props.onSelect).toHaveBeenCalledWith('ws-1');
     expect(props.onClose).not.toHaveBeenCalled();
+  });
+
+  // 이름 필드가 사라지며 커서가 없어져, 바로 이어 친 글자가 아무 데도 가지 않았다.
+  it.each([
+    ['Enter', [['ws-0', 'build']]],
+    ['Escape', []],
+  ])('이름을 고치다 %s 를 누르면 커서가 보고 있는 터미널로 간다', async (key, renamed) => {
+    const focus = vi.fn();
+    registerTerminalFocus('tmux:ctl:0', focus);
+    try {
+      const onRename = vi.fn();
+      renderBar({ onRename });
+      fireEvent.doubleClick(screen.getByText('0:vi'));
+      const input = screen.getByDisplayValue('vi');
+      fireEvent.change(input, { target: { value: 'build' } });
+      fireEvent.keyDown(input, { key });
+
+      expect(onRename.mock.calls).toEqual(renamed);
+      await vi.waitFor(() => expect(focus).toHaveBeenCalledTimes(1));
+    } finally {
+      unregisterTerminalFocus('tmux:ctl:0');
+    }
   });
 });

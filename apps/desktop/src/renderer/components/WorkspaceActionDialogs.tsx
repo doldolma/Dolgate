@@ -99,6 +99,7 @@ export function WorkspaceActionDialogs({
           aria-modal="true"
           aria-labelledby="saved-workspace-rename-title"
           onClick={(event) => event.stopPropagation()}
+          onSubmit={() => void submitRename()}
         >
           <ModalHeader className="block">
             <SectionLabel>{t("savedWorkspace.section")}</SectionLabel>
@@ -120,12 +121,6 @@ export function WorkspaceActionDialogs({
                 value={renameName}
                 maxLength={80}
                 onChange={(event) => setRenameName(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    void submitRename();
-                  }
-                }}
               />
             </label>
             {error ? (
@@ -139,8 +134,8 @@ export function WorkspaceActionDialogs({
               {t("common.cancel")}
             </Button>
             <Button
+              type="submit"
               variant="primary"
-              onClick={() => void submitRename()}
               disabled={busy || !renameName.trim()}
             >
               {t("common.save")}

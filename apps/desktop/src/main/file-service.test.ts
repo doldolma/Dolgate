@@ -58,6 +58,40 @@ describe('LocalFileService', () => {
     expect(listing.warnings).toBeUndefined();
   });
 
+  // fs.rename 은 있던 파일을 덮어쓴다. 맥과 윈도우의 디스크는 대소문자를 가리지 않아 'B.TXT' 도 b.txt 를 지웠다.
+  it('refuses to rename over another file but allows changing only the case', async () => {
+    const write = (name: string, text: string) => fs.writeFile(path.join(tempDir, name), text);
+    const read = (name: string) => fs.readFile(path.join(tempDir, name), 'utf8');
+    await write('a.txt', 'A');
+    await write('b.txt', 'B');
+    const ignoresCase = await read('B.TXT').then(() => true, () => false);
+
+    for (const taken of ignoresCase ? ['b.txt', 'B.TXT'] : ['b.txt']) {
+      await expect(service.rename(path.join(tempDir, 'a.txt'), taken)).rejects.toThrow('같은 이름의 항목이 이미 있습니다.');
+    }
+    expect(await read('a.txt')).toBe('A');
+    expect(await read('b.txt')).toBe('B');
+
+    await service.rename(path.join(tempDir, 'a.txt'), 'A.txt');
+    expect((await fs.readdir(tempDir)).sort()).toEqual(['A.txt', 'b.txt']);
+  });
+
+  // Node 는 만들어 버리지만 탐색기로는 열지도 지우지도 못한다.
+  it('refuses names that Windows cannot use', async () => {
+    const setPlatform = (value: string) => Object.defineProperty(process, 'platform', { value });
+    await fs.writeFile(path.join(tempDir, 'a.txt'), 'A');
+
+    setPlatform('win32');
+    for (const name of ['v1.', 'CON', 'nul.txt', 'a:b', 'what?', '..\\moved.txt', 'docs/a.txt']) {
+      await expect(service.mkdir(tempDir, name), name).rejects.toThrow('Windows에서 쓸 수 없는 이름입니다.');
+      await expect(service.rename(path.join(tempDir, 'a.txt'), name), name).rejects.toThrow('Windows에서 쓸 수 없는 이름입니다.');
+    }
+    for (const name of ['v1.2', '.config', 'console', 'com']) {
+      await service.mkdir(tempDir, name);
+    }
+    expect((await fs.readdir(tempDir)).sort()).toEqual(['.config', 'a.txt', 'com', 'console', 'v1.2']);
+  });
+
   it('supports home lookup, mkdir, rename, parent lookup, and delete', async () => {
     mockedHomeDirectory = '/Users/smoke';
 

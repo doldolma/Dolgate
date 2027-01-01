@@ -13,7 +13,13 @@ import {
 
 /** 옮길 것 하나. 폴더면 그 안의 것까지 통째로다. localPath 는 앱 안의 임시 폴더에 있다(mobile-file-transfer). */
 export type SftpTransferRequest =
-  | { kind: 'upload'; localPath: string; remotePath: string }
+  | {
+      kind: 'upload';
+      localPath: string;
+      remotePath: string;
+      /** 같은 이름의 파일을 두고 옆에 다른 이름으로 올린다. 없으면 덮어쓴다. */
+      keepBoth?: boolean;
+    }
   | {
       kind: 'download';
       remotePath: string;
@@ -169,8 +175,9 @@ function toEngineRequest(
         size: 0,
       },
     ],
-    // 폰은 같은 이름의 파일을 묻지 않고 덮어쓴다. 받기와 복사는 이미 겹치지 않는 자리를 골랐다.
-    conflictResolution: request.kind === 'upload' ? 'overwrite' : 'keepBoth',
+    // 올리기는 겹치면 먼저 물었다(askUploadClash). 받기와 복사는 이미 겹치지 않는 자리를 골랐다.
+    conflictResolution:
+      request.kind === 'upload' && !request.keepBoth ? 'overwrite' : 'keepBoth',
     preserveMetadata: { mtime: false },
   };
 }

@@ -49,4 +49,11 @@ describe("handleSave", () => {
     handleSave("save", () => Promise.reject(new Error("그대로")));
     await expect(call()).rejects.toThrow("그대로");
   });
+
+  it("이름이 겹친 그룹은 화면에 보일 말로 알린다", async () => {
+    const { personal } = vaultsWith();
+    handleSave("save", (_event, id: string) => personal.groups.create(id, "Prod", null));
+    await call("g1");
+    await expect(call("g2")).rejects.toThrow("같은 이름의 그룹이 이미 있습니다.");
+  });
 });

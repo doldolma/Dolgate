@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { getHostBadgeLabel, getHostSubtitle, isAwsEcsHostRecord } from "@shared";
+import { getHostBadgeLabel, getHostSubtitle, isAwsEcsHostRecord, isPort } from "@shared";
 import { cn } from "../lib/cn";
 import type {
   AwsEcsServiceActionContainerSummary,
@@ -31,6 +31,7 @@ import type {
   LogsRelativeRangeValue,
 } from "../store/createAppStore";
 import { useAwsEcsWorkspaceController } from "../controllers/useAwsEcsWorkspaceController";
+import { DialogBackdrop } from "./DialogBackdrop";
 import {
   Badge,
   Button,
@@ -76,6 +77,7 @@ import {
 } from "../lib/log-range";
 import { formatConnectionProgressStageLabel } from "../lib/connection-progress";
 import {
+  connectFailureCopy,
   isAwsSsoAuthenticationErrorMessage,
   normalizeErrorMessage,
 } from "../store/utils";
@@ -1747,7 +1749,7 @@ export function AwsEcsWorkspace({
       }));
       return;
     }
-    if (!tunnelState.autoLocalPort && (!Number.isFinite(bindPort) || bindPort <= 0)) {
+    if (!tunnelState.autoLocalPort && !isPort(bindPort)) {
       setTunnelState((previous) => ({
         ...previous,
         error: translate("ecs.error.localPortInvalid"),
@@ -1780,10 +1782,7 @@ export function AwsEcsWorkspace({
       setTunnelState((previous) => ({
         ...previous,
         loading: false,
-        error:
-          error instanceof Error
-            ? error.message
-            : translate("ecs.error.tunnelStartFailed"),
+        error: connectFailureCopy(error) || translate("ecs.error.tunnelStartFailed"),
       }));
     }
   }, [host.id, selectedService, tunnelState]);
@@ -2991,9 +2990,9 @@ export function AwsEcsWorkspace({
           />
 
           {shellPickerState.open ? (
-            <div
-              className="fixed inset-0 z-[8] grid place-items-center bg-[rgba(12,20,32,0.32)]"
-              role="presentation"
+            <DialogBackdrop
+              dismissOnBackdrop={false}
+              onDismiss={() => setShellPickerState(createEmptyShellPickerState())}
             >
               <ModalShell
                 size="md"
@@ -3100,7 +3099,7 @@ export function AwsEcsWorkspace({
                   </Button>
                 </ModalFooter>
               </ModalShell>
-            </div>
+            </DialogBackdrop>
           ) : null}
         </div>
       ) : null}

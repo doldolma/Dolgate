@@ -4057,6 +4057,8 @@ export interface TerminalTab {
   rdpCameraProblem?: 'denied' | 'noDevice' | 'failed' | 'serverRefused' | null;
   /** control mode(tmux -CC) pane일 때만 채워진다. 평시엔 null/undefined. */
   tmux?: TerminalTmuxPaneState | null;
+  /** tmux 로 붙으려고 연 탭이면 그 명령과 버전. 실패한 뒤 다시 시도하면 같은 tmux 로 붙는다. */
+  tmuxRequest?: { tmuxCommand?: string; tmuxVersion?: string };
   /** SSH 접속 후 감지한 원격 tmux 정보(하단바 표시용). 미감지면 null/undefined. */
   tmuxAvailable?: TerminalTmuxAvailable | null;
   lastEventAt: string;

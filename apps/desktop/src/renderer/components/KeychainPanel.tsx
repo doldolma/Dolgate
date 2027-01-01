@@ -315,6 +315,37 @@ export function KeychainPanel({
     setGenerateError(null);
   };
 
+  const needsInstallPassphrase = Boolean(
+    installTarget?.privateKeyEncrypted && !installTarget.passphraseSaved,
+  );
+  const canInstall =
+    !installBusy &&
+    selectedInstallHostIds.length > 0 &&
+    (!needsInstallPassphrase || installPassphrase.trim().length > 0);
+
+  const installToHosts = async (key: SecretMetadataRecord) => {
+    setInstallingHostIds(selectedInstallHostIds);
+    setInstallError(null);
+    setInstallResult(null);
+    try {
+      const result = await onInstallSshPublicKey({
+        secretRef: key.secretRef,
+        hostIds: selectedInstallHostIds,
+        mode: installMode,
+        passphraseOverride: needsInstallPassphrase ? installPassphrase : undefined,
+      });
+      setInstallResult(result);
+    } catch (error) {
+      setInstallError(
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : translate('keychain.install.failed'),
+      );
+    } finally {
+      setInstallingHostIds([]);
+    }
+  };
+
   const closeInstallDialog = () => {
     if (installBusy) {
       return;
@@ -559,13 +590,18 @@ export function KeychainPanel({
                   <option value="installAndUse">Install and use this key</option>
                 </SelectField>
               </label>
-              {installTarget.privateKeyEncrypted && !installTarget.passphraseSaved ? (
+              {needsInstallPassphrase ? (
                 <label className="grid gap-2">
                   <span className="text-sm font-semibold">Key passphrase</span>
                   <Input
                     type="password"
                     value={installPassphrase}
                     onChange={(event) => setInstallPassphrase(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' && canInstall) {
+                        void installToHosts(installTarget);
+                      }
+                    }}
                     placeholder="Required for encrypted private key"
                   />
                 </label>
@@ -697,38 +733,8 @@ export function KeychainPanel({
               </Button>
               <Button
                 variant="primary"
-                disabled={
-                  installBusy ||
-                  selectedInstallHostIds.length === 0 ||
-                  (installTarget.privateKeyEncrypted &&
-                    !installTarget.passphraseSaved &&
-                    installPassphrase.trim().length === 0)
-                }
-                onClick={async () => {
-                  setInstallingHostIds(selectedInstallHostIds);
-                  setInstallError(null);
-                  setInstallResult(null);
-                  try {
-                    const result = await onInstallSshPublicKey({
-                      secretRef: installTarget.secretRef,
-                      hostIds: selectedInstallHostIds,
-                      mode: installMode,
-                      passphraseOverride:
-                        installTarget.privateKeyEncrypted && !installTarget.passphraseSaved
-                          ? installPassphrase
-                          : undefined,
-                    });
-                    setInstallResult(result);
-                  } catch (error) {
-                    setInstallError(
-                      error instanceof Error && error.message.trim()
-                        ? error.message
-                        : translate('keychain.install.failed'),
-                    );
-                  } finally {
-                    setInstallingHostIds([]);
-                  }
-                }}
+                disabled={!canInstall}
+                onClick={() => void installToHosts(installTarget)}
               >
                 {installBusy ? translate('keychain.install.busy') : 'Install'}
               </Button>

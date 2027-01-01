@@ -51,6 +51,36 @@ describe('TerminalInteractiveAuthOverlay', () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
+  // 물음이 떠도 커서가 터미널에 남아, 누르지 않고 친 코드가 사라졌다.
+  it('takes the cursor for each question, but not from another pane', () => {
+    const view = (challengeId: string, active: boolean) => (
+      <>
+        <textarea aria-label="Terminal" />
+        <TerminalInteractiveAuthOverlay
+          interactiveAuth={{ ...genericAuth, challengeId }}
+          active={active}
+          promptResponses={['']}
+          onPromptResponseChange={vi.fn()}
+          onSubmit={vi.fn()}
+          onCopyApprovalUrl={vi.fn()}
+          onReopenApprovalUrl={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </>
+    );
+    const { rerender } = render(view('first', false));
+    const terminal = screen.getByLabelText('Terminal');
+    terminal.focus();
+    expect(terminal).toHaveFocus();
+
+    rerender(view('first', true));
+    expect(screen.getByLabelText('Code')).toHaveFocus();
+
+    terminal.focus();
+    rerender(view('second', true));
+    expect(screen.getByLabelText('Code')).toHaveFocus();
+  });
+
   it('offers the saved password per prompt, and only when one exists', () => {
     // 어느 칸이 비밀번호인지 우리가 라벨로 판정하지 않는다 — 사용자가 지목한다. 잘못 채워 보내면
     // 인증 기회가 한 번뿐이라(x/crypto 는 한 방식을 한 번만 시도) 그걸로 연결이 끝난다.

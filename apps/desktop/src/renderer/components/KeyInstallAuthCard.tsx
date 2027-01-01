@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAppStore } from '../store/appStore';
+import { isComposingKey } from '../lib/composing-key';
 import type { PendingKeyInstallInteractiveAuth } from '../store/types';
 import { formatInteractiveHop } from '../store/utils';
 import { Button, Input, SectionLabel } from '../ui';
@@ -79,7 +80,7 @@ export function KeyInstallAuthCard({ hostId }: { hostId: string }) {
               setResponses((current) => ({ ...current, [index]: event.target.value }))
             }
             onKeyDown={(event) => {
-              if (event.key === 'Enter') {
+              if (event.key === 'Enter' && !isComposingKey(event)) {
                 event.preventDefault();
                 void submit();
               }

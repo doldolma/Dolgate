@@ -48,8 +48,31 @@ import { buildRdpBridge } from "./bridges/rdp";
 import { buildVncBridge } from "./bridges/vnc";
 import { buildTeamsBridge } from "./bridges/teams";
 import { buildVaultHistoryBridge } from "./bridges/vault-history";
+import { normalizeRemoteInvokeErrorMessage } from "../common/remote-invoke-error";
 
-export function createDesktopApi(ipcRenderer: IpcRenderer): DesktopApi {
+/**
+ * 메인이 던진 오류를 화면에 그대로 보여도 되는 문구로 넘긴다.
+ *
+ * 화면이 오류를 보이는 자리마다 일렉트론의 앞머리를 떼면, 빠뜨린 자리에서 그것이 그대로 보인다. 메인을 부르는 길은 모두 여기를
+ * 지난다.
+ */
+function withReadableErrors(ipcRenderer: IpcRenderer): IpcRenderer {
+  const invoke: IpcRenderer["invoke"] = async (channel, ...args) => {
+    try {
+      return await ipcRenderer.invoke(channel, ...args);
+    } catch (error) {
+      throw error instanceof Error
+        ? new Error(normalizeRemoteInvokeErrorMessage(error.message))
+        : error;
+    }
+  };
+  return new Proxy(ipcRenderer, {
+    get: (target, key) => (key === "invoke" ? invoke : Reflect.get(target, key)),
+  });
+}
+
+export function createDesktopApi(rawIpcRenderer: IpcRenderer): DesktopApi {
+  const ipcRenderer = withReadableErrors(rawIpcRenderer);
   return {
     auth: buildAuthBridge(ipcRenderer),
     sync: buildSyncBridge(ipcRenderer),

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { RdpLocalMonitor, RdpMonitorSelection } from "@shared";
 import { Button } from "../../ui";
+import { DialogBackdrop } from "../DialogBackdrop";
 import { listRdpMonitors } from "../../services/desktop/rdp";
 import {
   describeSelectionProblem,
@@ -110,84 +111,91 @@ export function RdpMonitorPicker({
   };
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-[rgba(4,8,15,0.55)] p-6 [-webkit-app-region:no-drag]">
-      <div className="w-full max-w-[38rem] rounded-[0.9rem] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_20px_46px_rgba(0,0,0,0.34)]">
-        <h3 className="text-[1.02rem] font-semibold text-[var(--text)]">
-          {translate("rdpMonitors.title")}
-        </h3>
-        <p className="mt-1 text-[0.8rem] leading-[1.5] text-[var(--text-soft)]">
-          {translate("rdpMonitors.description")}
-        </p>
+    <DialogBackdrop
+      className="bg-[rgba(4,8,15,0.55)] p-6"
+      dismissOnBackdrop={false}
+      onDismiss={onCancel}
+    >
+      <div className="flex max-h-[calc(100vh-7rem)] w-full max-w-[38rem] flex-col rounded-[0.9rem] border border-[var(--border)] bg-[var(--dialog-surface)] p-6 shadow-[0_20px_46px_rgba(0,0,0,0.34)]">
+        {/* 배율을 키우거나 앱 창이 작으면 여기만 굴린다. 아래 단추는 늘 보인다. */}
+        <div className="min-h-0 overflow-y-auto">
+          <h3 className="text-[1.02rem] font-semibold text-[var(--text)]">
+            {translate("rdpMonitors.title")}
+          </h3>
+          <p className="mt-1 text-[0.8rem] leading-[1.5] text-[var(--text-soft)]">
+            {translate("rdpMonitors.description")}
+          </p>
 
-        {loadError ? (
-          <p className="mt-4 text-[0.82rem] text-[var(--danger,#ef4444)]">
-            {translate("rdpMonitors.loadFailed", { error: loadError })}
-          </p>
-        ) : monitors === null ? (
-          <p className="mt-4 text-[0.82rem] text-[var(--text-soft)]">
-            {translate("rdpMonitors.loading")}
-          </p>
-        ) : (
-          <>
-            {/* 실제 배치 그대로 그린다. 전체를 기준으로 잡아서 체크를 켜고 꺼도 그림이 움직이지
-                않는다 — 움직이면 어디를 눌렀는지 따라가기 어렵다. */}
-            <div className="relative mt-4 aspect-[16/9] w-full rounded-[0.6rem] border border-[var(--border)] bg-[color-mix(in_srgb,var(--surface)_70%,black_30%)]">
-              {rects.map((rect) => {
-                const monitor = monitors.find((item) => item.id === rect.id);
-                if (!monitor) {
-                  return null;
-                }
-                const on = chosen.has(rect.id);
-                return (
-                  <button
-                    key={rect.id}
-                    type="button"
-                    aria-pressed={on}
-                    aria-label={`${monitor.label} ${monitor.width}×${monitor.height}`}
-                    onClick={() => toggle(rect.id)}
-                    className={[
-                      "absolute flex flex-col items-center justify-center gap-[0.15rem] rounded-[0.35rem] border-2 p-1 text-center transition-colors",
-                      on
-                        ? "border-[var(--accent-strong)] bg-[color-mix(in_srgb,var(--accent-strong)_26%,transparent)] text-[var(--text)]"
-                        : "border-[var(--border)] bg-[color-mix(in_srgb,var(--surface)_86%,black_14%)] text-[var(--text-soft)]",
-                    ].join(" ")}
-                    style={{
-                      left: `${rect.left}%`,
-                      top: `${rect.top}%`,
-                      width: `${rect.width}%`,
-                      height: `${rect.height}%`,
-                    }}
-                  >
-                    <span className="truncate text-[0.7rem] font-medium leading-tight">
-                      {monitor.label}
-                    </span>
-                    <span className="text-[0.65rem] leading-tight opacity-80">
-                      {monitor.width}×{monitor.height}
-                    </span>
-                    {on && rect.id === primaryId ? (
-                      <span className="rounded-full bg-[var(--accent-strong)] px-[0.35rem] text-[0.6rem] leading-[1.3] text-white">
-                        {translate("rdpMonitors.primary")}
+          {loadError ? (
+            <p className="mt-4 text-[0.82rem] text-[var(--danger,#ef4444)]">
+              {translate("rdpMonitors.loadFailed", { error: loadError })}
+            </p>
+          ) : monitors === null ? (
+            <p className="mt-4 text-[0.82rem] text-[var(--text-soft)]">
+              {translate("rdpMonitors.loading")}
+            </p>
+          ) : (
+            <>
+              {/* 실제 배치 그대로 그린다. 전체를 기준으로 잡아서 체크를 켜고 꺼도 그림이 움직이지
+                  않는다 — 움직이면 어디를 눌렀는지 따라가기 어렵다. */}
+              <div className="relative mt-4 aspect-[16/9] w-full rounded-[0.6rem] border border-[var(--border)] bg-[color-mix(in_srgb,var(--surface)_70%,black_30%)]">
+                {rects.map((rect) => {
+                  const monitor = monitors.find((item) => item.id === rect.id);
+                  if (!monitor) {
+                    return null;
+                  }
+                  const on = chosen.has(rect.id);
+                  return (
+                    <button
+                      key={rect.id}
+                      type="button"
+                      aria-pressed={on}
+                      aria-label={`${monitor.label} ${monitor.width}×${monitor.height}`}
+                      onClick={() => toggle(rect.id)}
+                      className={[
+                        "absolute flex flex-col items-center justify-center gap-[0.15rem] rounded-[0.35rem] border-2 p-1 text-center transition-colors",
+                        on
+                          ? "border-[var(--accent-strong)] bg-[color-mix(in_srgb,var(--accent-strong)_26%,transparent)] text-[var(--text)]"
+                          : "border-[var(--border)] bg-[color-mix(in_srgb,var(--surface)_86%,black_14%)] text-[var(--text-soft)]",
+                      ].join(" ")}
+                      style={{
+                        left: `${rect.left}%`,
+                        top: `${rect.top}%`,
+                        width: `${rect.width}%`,
+                        height: `${rect.height}%`,
+                      }}
+                    >
+                      <span className="truncate text-[0.7rem] font-medium leading-tight">
+                        {monitor.label}
                       </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
+                      <span className="text-[0.65rem] leading-tight opacity-80">
+                        {monitor.width}×{monitor.height}
+                      </span>
+                      {on && rect.id === primaryId ? (
+                        <span className="rounded-full bg-[var(--accent-strong)] px-[0.35rem] text-[0.6rem] leading-[1.3] text-white">
+                          {translate("rdpMonitors.primary")}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
 
-            <div className="mt-3 min-h-[2.6rem] text-[0.78rem] leading-[1.5]">
-              {problem ? (
-                <p className="text-[var(--danger,#ef4444)]">{problem}</p>
-              ) : (
-                <p className="text-[var(--text-soft)]">
-                  {translate(
-                    gaps ? "rdpMonitors.desktopSizeGaps" : "rdpMonitors.desktopSize",
-                    { width: box.width, height: box.height },
-                  )}
-                </p>
-              )}
-            </div>
-          </>
-        )}
+              <div className="mt-3 min-h-[2.6rem] text-[0.78rem] leading-[1.5]">
+                {problem ? (
+                  <p className="text-[var(--danger,#ef4444)]">{problem}</p>
+                ) : (
+                  <p className="text-[var(--text-soft)]">
+                    {translate(
+                      gaps ? "rdpMonitors.desktopSizeGaps" : "rdpMonitors.desktopSize",
+                      { width: box.width, height: box.height },
+                    )}
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </div>
 
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="ghost" size="sm" onClick={onCancel}>
@@ -212,6 +220,6 @@ export function RdpMonitorPicker({
           </Button>
         </div>
       </div>
-    </div>
+    </DialogBackdrop>
   );
 }

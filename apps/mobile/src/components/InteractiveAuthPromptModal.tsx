@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -48,6 +50,7 @@ export function InteractiveAuthPromptModal({
   const { t: translate } = useTranslation();
   const [responses, setResponses] = useState<string[]>([]);
   const [storedPasswordPrompts, setStoredPasswordPrompts] = useState<boolean[]>([]);
+  const inputRefs = useRef<Array<TextInput | null>>([]);
 
   // 챌린지 ID 로 초기화한다 — 같은 연결의 다음 라운드는 빈 칸으로 시작해야 한다. 앞 라운드의
   // 입력이 남으면 비밀번호가 코드 칸의 답으로 들어간다.
@@ -74,6 +77,10 @@ export function InteractiveAuthPromptModal({
     });
   };
 
+  /** 직접 넣을 다음 칸. 저장된 비밀번호로 채우는 칸은 건너뛴다. 없으면 -1 — 지금이 마지막 칸이다. */
+  const nextInputIndex = (index: number) =>
+    storedPasswordPrompts.findIndex((uses, position) => position > index && !uses);
+
   return (
     <Modal
       animationType="slide"
@@ -81,7 +88,11 @@ export function InteractiveAuthPromptModal({
       visible={Boolean(challenge)}
       onRequestClose={onCancel}
     >
-      <View style={[styles.overlay, { backgroundColor: palette.overlay }]}>
+      {/* 시트가 아래에 붙어 있어 키보드가 올라오면 가려진다 — 키보드만큼 밀어 올린다. */}
+      <KeyboardAvoidingView
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        style={[styles.overlay, { backgroundColor: palette.overlay }]}
+      >
         <View
           style={[
             styles.sheet,
@@ -142,6 +153,9 @@ export function InteractiveAuthPromptModal({
                     {prompt.label || `Prompt ${index + 1}`}
                   </Text>
                   <TextInput
+                    ref={input => {
+                      inputRefs.current[index] = input;
+                    }}
                     value={responses[index] ?? ""}
                     onChangeText={value => {
                       setResponses(current =>
@@ -153,6 +167,16 @@ export function InteractiveAuthPromptModal({
                     editable={!usesStoredPassword}
                     autoCapitalize="none"
                     autoCorrect={false}
+                    returnKeyType={nextInputIndex(index) < 0 ? "send" : "next"}
+                    submitBehavior={nextInputIndex(index) < 0 ? "blurAndSubmit" : "submit"}
+                    onSubmitEditing={() => {
+                      const next = nextInputIndex(index);
+                      if (next < 0) {
+                        submit();
+                      } else {
+                        inputRefs.current[next]?.focus();
+                      }
+                    }}
                     // 가릴지는 코어의 프롬프트별 판정을 따른다(서버의 echo 가 아니다). 일회용
                     // 코드는 일부러 보여준다 — 다른 기기에서 옮겨 적는 여섯 자리를 가리면
                     // 막으려던 오타가 오히려 난다.
@@ -232,7 +256,7 @@ export function InteractiveAuthPromptModal({
             </View>
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -319,7 +343,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   primaryButtonText: {
-    color: "#04111A",
+    color: "#FFFFFF",
     fontSize: 15,
     fontWeight: "800",
   },

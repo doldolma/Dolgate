@@ -351,7 +351,8 @@
     },
     "permissions": {
       "titleMultiple": "선택한 {{count}}개 항목 권한 수정",
-      "titleSingle": "{{name}} 권한 수정"
+      "titleSingle": "{{name}} 권한 수정",
+      "failed": "권한을 바꾸지 못했습니다."
     },
     "principal": {
       "searchPlaceholder": "{{label}} 검색",
@@ -381,7 +382,12 @@
       "newFolderSubmit": "생성",
       "renameTitle": "이름 변경",
       "renamePlaceholder": "새 이름",
-      "renameSubmit": "변경"
+      "renameSubmit": "변경",
+      "nameTaken": "같은 이름의 항목이 이미 있습니다.",
+      "nameUnusable": "Windows에서 쓸 수 없는 이름입니다.",
+      "nameHasSlash": "이름에 /를 쓸 수 없습니다.",
+      "newFolderFailed": "폴더를 만들지 못했습니다.",
+      "renameFailed": "이름을 바꾸지 못했습니다."
     }
   },
   "portForward": {
@@ -751,7 +757,7 @@
       "runningOnly": "실행 중인 컨테이너에서만 터널을 시작할 수 있습니다.",
       "networkRequired": "네트워크를 선택해 주세요.",
       "portRequired": "포트를 선택해 주세요.",
-      "localPortInvalid": "로컬 포트를 확인해 주세요.",
+      "localPortInvalid": "로컬 포트는 1~65535 사이의 숫자여야 합니다.",
       "startFailed": "컨테이너 터널을 시작하지 못했습니다.",
       "stopFailed": "컨테이너 터널을 중지하지 못했습니다."
     },
@@ -1297,7 +1303,7 @@
       "actionContextFailed": "서비스 액션 정보를 불러오지 못했습니다.",
       "logsFailed": "ECS 서비스 로그를 불러오지 못했습니다.",
       "portRequired": "포트를 선택해 주세요.",
-      "localPortInvalid": "로컬 포트를 확인해 주세요.",
+      "localPortInvalid": "로컬 포트는 1~65535 사이의 숫자여야 합니다.",
       "tunnelStartFailed": "ECS 터널을 시작하지 못했습니다.",
       "tunnelStopFailed": "ECS 터널을 중지하지 못했습니다.",
       "shellStartFailed": "ECS 셸 연결을 시작하지 못했습니다."
@@ -2755,6 +2761,7 @@
     "sudoRequired": "이 파일을 저장하려면 sudo 권한이 필요합니다.",
     "sudoPlaceholder": "sudo 비밀번호",
     "saveWithSudo": "sudo로 저장",
+    "sudoWrongPassword": "sudo 비밀번호가 맞지 않습니다.",
     "editorLoading": "편집기를 불러오는 중…",
     "revert": "되돌리기",
     "saving": "저장 중…"
@@ -2839,6 +2846,8 @@
     "targetHost": "대상 호스트",
     "viaJump": " · 점프 경유 {{target}}",
     "ssmExit": "AWS SSM 세션이 종료되었습니다. (code {{code}})",
+    "tmuxSessionExists": "같은 이름의 tmux 세션이 이미 있습니다: {{name}}",
+    "tmuxSessionMissing": "tmux 세션을 찾을 수 없습니다: {{name}}",
     "agentNoKeys": "SSH 에이전트에 등록된 키가 없습니다. 에이전트에 키를 추가한 뒤 다시 연결해 주세요.",
     "agentUnreachable": "SSH 에이전트에 연결하지 못했습니다. 에이전트가 실행 중인지 확인해 주세요.",
     "hostKeyUntrusted": "이 호스트의 SSH 호스트 키를 아직 신뢰하지 않았습니다. 호스트 키를 신뢰한 뒤 다시 시도해 주세요.",
@@ -3412,7 +3421,8 @@
     "groupCreated": "그룹을 생성했습니다.",
     "groupDeleted": "그룹을 삭제했습니다.",
     "groupMoved": "그룹을 이동했습니다.",
-    "groupRenamed": "그룹 이름을 변경했습니다."
+    "groupRenamed": "그룹 이름을 변경했습니다.",
+    "groupExists": "같은 이름의 그룹이 이미 있습니다."
   },
   "awsIpc": {
     "ecsOnly": "이 기능은 ECS host에서만 사용할 수 있습니다.",
@@ -4098,6 +4108,7 @@
     "hostKey": "호스트 키 확인",
     "hostKeyPromptDetail": "이 호스트를 신뢰할지 확인해 주세요.",
     "ssh": "SSH 연결",
+    "tmux": "tmux 세션 열기",
     "ssm": "SSM 연결",
     "rdp": "RDP 연결",
     "vnc": "VNC 연결",

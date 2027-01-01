@@ -12,6 +12,12 @@ import (
 // runStreamUntilEvent 는 stream 에 feed 를 흘려보낸 뒤 EOF 를 주고, 첫 emit 이벤트를 받는다.
 func runStreamUntilEvent(t *testing.T, feed string) coretypes.Event {
 	t.Helper()
+	return runStreamUntil(t, feed, "")
+}
+
+// runStreamUntil 은 want 이벤트가 나올 때까지 기다린다(빈 값이면 아무거나). 오류 이벤트가 먼저 나오면 그것을 돌려준다.
+func runStreamUntil(t *testing.T, feed string, want coretypes.EventType) coretypes.Event {
+	t.Helper()
 	events := make(chan coretypes.Event, 8)
 	m := NewManager(
 		func(e coretypes.Event) { events <- e },
@@ -29,12 +35,17 @@ func runStreamUntilEvent(t *testing.T, feed string) coretypes.Event {
 		_ = pw.Close() // EOF
 	}()
 
-	select {
-	case ev := <-events:
-		return ev
-	case <-time.After(2 * time.Second):
-		t.Fatal("no event emitted")
-		return coretypes.Event{}
+	timeout := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if want == "" || ev.Type == want || ev.Type == coretypes.EventError {
+				return ev
+			}
+		case <-timeout:
+			t.Fatal("no event emitted")
+			return coretypes.Event{}
+		}
 	}
 }
 
@@ -56,6 +67,25 @@ func TestStreamReportsErrorWhenTmuxNeverStarts(t *testing.T) {
 	// 캡처한 셸 출력이 메시지에 포함돼야 진단이 쉽다.
 	if !strings.Contains(payload.Message, "command not found") {
 		t.Fatalf("message should include captured shell output: %q", payload.Message)
+	}
+}
+
+// 이미 있는 이름으로 새 세션을 만들거나 없는 세션에 붙으면 tmux 는 이유를 남기고 바로 나간다. 그 이유가 버려지면 탭이
+// 잠깐 떴다가 말없이 사라진다.
+func TestStreamReportsWhyTmuxRefusedToAttach(t *testing.T) {
+	for _, reason := range []string{"duplicate session: 서버", "can't find session: 없음"} {
+		ev := runStreamUntilEvent(t, "\x1bP1000p%begin 1 2 0\r\n"+reason+"\r\n%error 1 2 0\r\n%exit\r\n\x1b\\")
+		if payload, ok := ev.Payload.(coretypes.ErrorPayload); !ok || ev.Type != coretypes.EventError || payload.Message != reason {
+			t.Fatalf("want EventError %q, got %s %+v", reason, ev.Type, ev.Payload)
+		}
+	}
+}
+
+// 붙은 뒤에 거절된 명령(구버전이 모르는 문법 등)은 정상 종료를 오류로 바꾸지 않는다.
+func TestStreamExitsNormallyAfterARejectedCommand(t *testing.T) {
+	feed := "%begin 1 0 0\n%end 1 0 0\n%session-changed $0 work\n%begin 2 1 1\nunknown command: x\n%error 2 1 1\n%exit\n"
+	if ev := runStreamUntil(t, feed, coretypes.EventClosed); ev.Payload.(coretypes.ClosedPayload).Reason != "remote-exit" {
+		t.Fatalf("want remote-exit, got %+v", ev.Payload)
 	}
 }
 

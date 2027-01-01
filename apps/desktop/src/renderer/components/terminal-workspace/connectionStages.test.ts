@@ -191,6 +191,21 @@ describe('resolveConnectionStages', () => {
     expect(stateOf(stages, 'ssh')).toBe('pending');
   });
 
+  it('tmux 가 거절했으면 SSH 는 붙은 것이고, 실패는 tmux 단계에 있다', () => {
+    const stages = resolveConnectionStages({
+      subject: stageSubjectFromTab(createTab({ status: 'error' })),
+      hasTailscale: false,
+      failureLayer: 'tmux',
+      failureMessage: '같은 이름의 tmux 세션이 이미 있습니다: work',
+    });
+    expect(stages.map((stage) => [stage.id, stage.state])).toEqual([
+      ['host-key', 'done'],
+      ['ssh', 'done'],
+      ['tmux', 'failed'],
+    ]);
+    expect(detailOf(stages[2])).toBe('같은 이름의 tmux 세션이 이미 있습니다: work');
+  });
+
   // 실패한 연결의 진행 단계는 어디서 멈췄든 "connecting" 으로 남는다. 그것만 보고 키 확인까지 갔다고 하면 안 되지만,
   // Tailscale 을 통과한 뒤의 실패라면 갔던 것이 맞다.
   it('Tailscale 을 통과한 뒤 실패했으면 호스트 키는 확인한 것이다', () => {

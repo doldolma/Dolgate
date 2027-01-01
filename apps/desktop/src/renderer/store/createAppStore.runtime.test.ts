@@ -278,6 +278,29 @@ describe("createAppStore runtime, workspaces, and sharing", () => {
     expect(api.ssh.respondKeyboardInteractive).not.toHaveBeenCalled();
   });
 
+  // tmux 가 거절하고 나간 뒤에도 자동완성 준비의 답이 늦게 온다. 그 답이 실패 이유를 지우면 원문(영어)만 남는다.
+  it("keeps the failure reason when a late notice arrives, and drops it once connected", async () => {
+    const store = createAppStore(createMockApi());
+    const event = (type: string, payload: Record<string, unknown>) =>
+      store.getState().handleCoreEvent({
+        type,
+        sessionId: "session-1",
+        payload,
+      } as Parameters<ReturnType<typeof store.getState>["handleCoreEvent"]>[0]);
+    await store.getState().bootstrap();
+    await store.getState().connectHost("host-1", 120, 32);
+
+    event("error", { message: "duplicate session: work" });
+    event("terminalAutocompleteCapability", { status: "unsupported", sources: [] });
+    expect(store.getState().tabs[0]).toMatchObject({
+      status: "error",
+      errorMessage: "duplicate session: work",
+    });
+
+    event("connected", { status: "connected" });
+    expect(store.getState().tabs[0]?.errorMessage).toBeUndefined();
+  });
+
   it("surfaces keyboard-interactive challenges for regular SSH sessions", async () => {
     const store = createAppStore(createMockApi());
 

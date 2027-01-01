@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS } from "@shared";
 import type {
@@ -348,8 +348,6 @@ function renderWorkspace(
       onPrepareTransfer={vi.fn().mockResolvedValue(undefined)}
       onPrepareExternalTransfer={onPrepareExternalTransfer}
       onTransferSelectionToPane={vi.fn().mockResolvedValue(undefined)}
-      onResolveConflict={vi.fn().mockResolvedValue(undefined)}
-      onDismissConflict={vi.fn()}
       onCancelTransfer={vi.fn().mockResolvedValue(undefined)}
       onPauseTransfer={vi.fn().mockResolvedValue(undefined)}
       onResumeTransfer={vi.fn().mockResolvedValue(undefined)}
@@ -634,8 +632,6 @@ describe("SftpWorkspace column resizing", () => {
         onPrepareTransfer={vi.fn().mockResolvedValue(undefined)}
         onPrepareExternalTransfer={vi.fn().mockResolvedValue(undefined)}
         onTransferSelectionToPane={vi.fn().mockResolvedValue(undefined)}
-        onResolveConflict={vi.fn().mockResolvedValue(undefined)}
-        onDismissConflict={vi.fn()}
         onCancelTransfer={vi.fn().mockResolvedValue(undefined)}
         onPauseTransfer={vi.fn().mockResolvedValue(undefined)}
         onResumeTransfer={vi.fn().mockResolvedValue(undefined)}
@@ -927,6 +923,23 @@ describe("SftpWorkspace column resizing", () => {
     expect(within(groupCard as HTMLElement).getByText("Group")).toBeTruthy();
     expect(results.querySelector('[data-host-grid="true"]')).toBeTruthy();
     expect(results.contains(screen.getByLabelText("Search hosts"))).toBe(false);
+  });
+
+  it("leaves only the matching groups while searching, and says when nothing matches", () => {
+    const sftp = createSftpState();
+    const show = (hostSearchQuery: string) => {
+      sftp.rightPane = { ...createHostPickerPane(), hostSearchQuery };
+      renderWorkspace({ hosts: connectableHosts, groups: hostGroups, sftp });
+      const results = screen.getByLabelText("Available hosts for right pane");
+      const groups = results.querySelectorAll('[data-group-card="true"]').length;
+      const empty = within(results).queryByText("검색 결과가 없습니다.") !== null;
+      cleanup();
+      return { groups, empty };
+    };
+
+    expect(show("").groups).toBeGreaterThan(0);
+    expect(show(hostGroups[0]!.name).groups).toBe(1);
+    expect(show("zzzz")).toEqual({ groups: 0, empty: true });
   });
 
   // 감지한 OS 는 홈 목록에만 나오고 이 화면에는 안 나왔다 — 뱃지를 각 화면이 따로 그린 탓이다.
@@ -1695,6 +1708,71 @@ describe("SftpWorkspace column resizing", () => {
     expect(onDismissTransfer).not.toHaveBeenCalled();
   });
 
+  // 실패해도 창에 아무 말이 없어 단추가 먹통으로 보였다.
+  describe("new folder and rename", () => {
+    function openRename(props: Partial<Parameters<typeof SftpWorkspace>[0]>) {
+      const sftp = createSftpState();
+      sftp.leftPane.entries = [
+        { ...sftp.leftPane.entries[0]!, name: "a.txt", path: "/left/a.txt" },
+        { ...sftp.leftPane.entries[0]!, name: "한글.txt".normalize("NFD"), path: "/left/한글.txt" },
+      ];
+      sftp.leftPane.selectedPaths = ["/left/a.txt"];
+      sftp.rightPane = createHostPickerPane();
+      renderWorkspace({ sftp, ...props });
+      fireEvent.click(
+        within(openEntryContextMenu("a.txt")).getByRole("button", { name: "이름 변경" }),
+      );
+      return (value: string) => {
+        fireEvent.change(screen.getByPlaceholderText("새 이름"), { target: { value } });
+        fireEvent.click(screen.getByRole("button", { name: "변경" }));
+      };
+    }
+
+    it("refuses a name that is taken, even when it is spelled with separate letters", () => {
+      const onRenameSelection = vi.fn();
+      const rename = openRename({ onRenameSelection });
+
+      rename("한글.txt");
+
+      expect(screen.getByRole("alert")).toHaveTextContent("같은 이름의 항목이 이미 있습니다.");
+      expect(onRenameSelection).not.toHaveBeenCalled();
+    });
+
+    // 이름이 아니라 경로로 쓰여, 파일이 말없이 docs 폴더로 옮겨졌다.
+    it("refuses a name with a slash", () => {
+      const onRenameSelection = vi.fn();
+      const rename = openRename({ onRenameSelection });
+
+      rename("docs/a.txt");
+
+      expect(screen.getByRole("alert")).toHaveTextContent("이름에 /를 쓸 수 없습니다.");
+      expect(onRenameSelection).not.toHaveBeenCalled();
+    });
+
+    it("closes without doing anything when the name was not changed", () => {
+      const onRenameSelection = vi.fn();
+      const rename = openRename({ onRenameSelection });
+
+      rename("a.txt");
+
+      expect(screen.queryByPlaceholderText("새 이름")).toBeNull();
+      expect(onRenameSelection).not.toHaveBeenCalled();
+    });
+
+    it("keeps the window open with the reason when the server refuses", async () => {
+      const onRenameSelection = vi.fn().mockRejectedValue(new Error("permission denied"));
+      const rename = openRename({ onRenameSelection });
+
+      rename("b.txt");
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "이름을 바꾸지 못했습니다. permission denied",
+      );
+      expect(screen.getByPlaceholderText("새 이름")).toHaveValue("b.txt");
+      expect(screen.getByRole("button", { name: "변경" })).toBeEnabled();
+    });
+  });
+
   it("shows the permissions dialog preview and applies the updated mode", async () => {
     const sftp = createSftpState();
     sftp.leftPane.selectedPaths = ["/left/left-alpha.txt"];
@@ -1913,26 +1991,6 @@ describe("SftpWorkspace column resizing", () => {
 
     await screen.findByText("Delete failed");
     expect(screen.getByLabelText("SFTP delete confirmation")).toBeTruthy();
-  });
-
-  it("does not dismiss the conflict dialog on backdrop clicks", () => {
-    const sftp = createSftpState();
-    sftp.pendingConflictDialog = {
-      input: {} as never,
-      names: ["dup.txt"],
-    };
-    const onDismissConflict = vi.fn();
-    const { container } = renderWorkspace({
-      sftp,
-      onDismissConflict,
-    });
-
-    const backdrop = container.querySelector(".modal-backdrop") as HTMLElement;
-    fireEvent.pointerDown(backdrop);
-    fireEvent.click(backdrop);
-
-    expect(onDismissConflict).not.toHaveBeenCalled();
-    expect(screen.getByText("dup.txt")).toBeTruthy();
   });
 });
 

@@ -54,14 +54,15 @@ export function AwsKeyDialog({ missing, onClose, onSaved }: AwsKeyDialogProps) {
       }
       busy={busy}
       onClose={onClose}
+      onSubmit={() => void save()}
       footer={
         <>
           <Button variant="secondary" onClick={onClose} disabled={busy}>
             {translate('common.cancel')}
           </Button>
           <Button
+            type="submit"
             variant="primary"
-            onClick={() => void save()}
             disabled={busy || !accessKeyId.trim() || !secretAccessKey.trim()}
           >
             {translate('common.save')}

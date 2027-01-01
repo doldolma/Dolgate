@@ -14,6 +14,7 @@ import { supportsTmuxControlMode } from '../../../lib/tmux-version';
 import { findOpenTmuxSession } from '../../../lib/tmux-open-session';
 import { refreshTmuxSessions } from '../../../services/desktop/terminal';
 import { cn } from '../../../lib/cn';
+import { isComposingKey } from '../../../lib/composing-key';
 import { Button, Input, Tooltip } from '../../../ui';
 import { LogOut, RefreshCw, X } from '../../../ui/icons';
 import { listWorkspaceSessionIds } from '../terminalWorkspaceLayout';
@@ -246,7 +247,7 @@ export function SessionPanelTmux({ sessionId }: SessionPanelTmuxProps) {
           aria-label={translate('sessionPanel.tmux.namePlaceholder')}
           className="min-h-9 min-w-0 flex-1 rounded-[9px] px-2.5 py-1.5 text-[0.78rem]"
           onKeyDown={(event) => {
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' && !isComposingKey(event)) {
               event.preventDefault();
               create();
             }

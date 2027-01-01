@@ -93,6 +93,24 @@ describe("CredentialPromptModal", () => {
     });
   });
 
+  it("비밀번호를 친 그대로 보낸다 — 앞뒤 공백도 비밀번호의 일부다", async () => {
+    const onSubmit = jest.fn();
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(
+        <CredentialPromptModal prompt={request} onSubmit={onSubmit} onCancel={jest.fn()} />,
+      );
+    });
+    const password = () => tree!.root.findAllByType(TextInput)[1];
+
+    await act(async () => password().props.onChangeText(" pw "));
+    // 키보드의 완료 키로도 보낸다.
+    await act(async () => password().props.onSubmitEditing());
+
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ password: " pw " }));
+    await act(async () => tree!.unmount());
+  });
+
   it("재시도 창은 사용자명을 채워 주고 비밀 칸은 비워 둔다", async () => {
     // 방금 실패한 비밀을 채워 두면 그대로 다시 보내기 쉽고, 무엇을 고쳐야 하는지도 가려진다.
     const onSubmit = jest.fn();

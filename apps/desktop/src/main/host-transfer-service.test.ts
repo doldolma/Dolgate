@@ -664,6 +664,34 @@ describe("rdp transfer", () => {
     });
   });
 
+  // 프로필이 빠진 채 옮겨져, 받은 컴퓨터에서는 터널을 열지 못했다.
+  it("carries the AWS profile an RDP host tunnels through", () => {
+    const state = stateWithRdpHost();
+    const [rdp] = state.hosts;
+    state.hosts = [
+      {
+        ...rdp,
+        awsSsm: { profileId: "profile-1", profileName: "prod", region: "ap-northeast-2", instanceId: "i-1" },
+      } as HostRecord,
+    ];
+    state.awsProfiles = [
+      {
+        id: "profile-1",
+        name: "prod",
+        kind: "static",
+        accessKeyId: "AKIATEST",
+        secretAccessKey: "test",
+        updatedAt: timestamp,
+      } as ManagedAwsProfilePayload,
+    ];
+
+    const file = JSON.parse(JSON.stringify(buildDolgateHostBundle(state, ["host-rdp"])));
+    const plan = buildHostTransferImportPlan(parseDolgateBundle(file).bundle, vaultWithHosts([]));
+
+    expect(plan.awsProfiles.map((profile) => [profile.id, profile.name])).toEqual([["profile-1", "prod"]]);
+    expect(plan.hosts[0]).toMatchObject({ awsSsm: { profileId: "profile-1" } });
+  });
+
   it("rejects a bundle whose RDP host lost its credential", () => {
     const orphan = rdpHost("host-rdp", "Work PC");
     expect(() => parseDolgateBundle(JSON.parse(JSON.stringify(bundleWithHosts([orphan]))))).toThrow();

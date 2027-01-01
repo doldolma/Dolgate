@@ -181,6 +181,11 @@ export function SftpBrowserView({
     if (!value) {
       return;
     }
+    // 이름이 아니라 경로로 쓰여, 파일이 말없이 다른 폴더로 옮겨진다.
+    if (prompt.kind !== 'chmod' && value.includes('/')) {
+      Alert.alert(translate('sftp.nameHasSlash'));
+      return;
+    }
     setPrompt(null);
     if (prompt.kind === 'mkdir') {
       await runAction('mkdir', () => onMkdir(value));
@@ -798,6 +803,8 @@ function PromptModal({
             placeholderTextColor={palette.mutedText}
             autoCapitalize="none"
             autoCorrect={false}
+            returnKeyType="done"
+            onSubmitEditing={onSubmit}
             style={[
               styles.promptInput,
               {

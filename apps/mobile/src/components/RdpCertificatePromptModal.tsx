@@ -201,5 +201,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   buttonText: { fontSize: 15, fontWeight: '800' },
-  primaryButtonText: { color: '#04111A' },
+  primaryButtonText: { color: '#FFFFFF' },
 });

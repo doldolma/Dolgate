@@ -14,11 +14,11 @@ export interface OpenSshExportBuild {
   warnings: string[];
 }
 
+/** ssh 에서 부를 이름. 한글 등 어느 글자든 그대로 두고, 빈칸과 ssh 가 달리 읽는 기호(* ? ! , # 따옴표)만 - 로 바꾼다. */
 function sanitizeAlias(label: string, id: string): string {
   const sanitized = label
-    .trim()
-    .replace(/\s+/g, "-")
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .normalize("NFC")
+    .replace(/[^\p{L}\p{M}\p{N}._-]+/gu, "-")
     .replace(/-+/g, "-")
     .replace(/^[.-]+|[.-]+$/g, "");
   return sanitized || `host-${id.replace(/-/g, "").slice(0, 8)}`;
