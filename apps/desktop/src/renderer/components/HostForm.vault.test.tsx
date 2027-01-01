@@ -290,10 +290,9 @@ describe('HostForm vault switch while creating', () => {
     fireEvent.change(tailnetSelect, { target: { value: 'net-mine' } });
 
     moveTo({ createKind: 'rdp', vaultId: 'team-1', defaultGroupPath: null, ...teamLists });
-    // 고른 자격 증명이 풀렸으니 새로 적는다(RDP 계정은 자격 증명에 든다).
-    fireEvent.change(screen.getByLabelText('사용자 이름'), { target: { value: 'Administrator' } });
-
-    const [draft] = await submit();
+    // 고른 자격 증명이 풀렸다. 새로 적지 않으면 자격 증명 없이 저장하고 접속할 때 묻는다.
+    const [draft, secrets] = await submit();
+    expect(secrets).toBeUndefined();
     expect(draft).toMatchObject({ kind: 'rdp', hostname: 'win.internal', groupName: '', secretRef: null, tailnetId: null });
   });
 

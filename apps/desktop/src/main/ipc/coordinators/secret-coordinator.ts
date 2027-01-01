@@ -1,10 +1,8 @@
-import { getHostSecretRef, hasCredentialSecret, isSshHostDraft, newId, PERSONAL_VAULT_ID } from "@shared";
+import { hasCredentialSecret, mergeCredential, PERSONAL_VAULT_ID, teamSshLogin } from "@shared";
 import type {
-  HostDraft,
   HostSecretInput,
   SshCertificateInfo,
   TeamHostCredentials,
-  VaultScope,
   VaultSet,
 } from "@shared";
 import type { ActivityLogRepository } from "../../activity-log-repository";
@@ -62,7 +60,6 @@ export interface SecretCoordinator {
   persistSecret: (
     label: string,
     secrets?: HostSecretInput,
-    target?: Pick<VaultScope, "credentials">,
   ) => Promise<string | null>;
   persistImportedSecret: (
     label: string,
@@ -82,17 +79,6 @@ export interface SecretCoordinator {
   /** RDP·VNC 처럼 비밀값만 읽는 접속. 팀 호스트는 내 자격 증명이 먼저다. */
   loadHostSecrets: (host: { id: string; secretRef?: string | null }) => Promise<HostSecretInput>;
   hasSecretValue: (secrets: HostSecretInput) => boolean;
-  mergeSecrets: (
-    current: HostSecretInput,
-    patch: HostSecretInput,
-  ) => HostSecretInput;
-  resolveRuntimeSshSecrets: (
-    host: SshHostRecord,
-    secrets?: HostSecretInput,
-  ) => Promise<{
-    secrets: HostSecretInput;
-    shouldPersistHostSecret: boolean;
-  }>;
   /**
    * SSH 로 붙을 자격 증명 — 사용자 이름·인증 방식·비밀값을 한 곳에서 정한다. SSH 계열 접속 경로는 모두
    * 이것을 거친다. includeRuntimeCache 를 끄면 이 실행 중 요청 창에 넣었던 값을 쓰지 않는다(키 설치).
@@ -102,16 +88,6 @@ export interface SecretCoordinator {
     secrets?: HostSecretInput,
     options?: { includeRuntimeCache?: boolean },
   ) => Promise<ResolvedSshAuth>;
-  resolveManagedPrivateKeyPem: (
-    draft: HostDraft,
-    nextSecrets: HostSecretInput | undefined,
-    currentSecretRef: string | null,
-  ) => Promise<string | undefined>;
-  resolveManagedCertificateText: (
-    draft: HostDraft,
-    nextSecrets: HostSecretInput | undefined,
-    currentSecretRef: string | null,
-  ) => Promise<string | undefined>;
   inspectCertificate: (certificateText: string) => Promise<SshCertificateInfo>;
   inspectStoredCertificate: (input: {
     secretRef?: string | null;
@@ -155,69 +131,12 @@ export function createSecretCoordinator(deps: {
         secrets.certificateText,
     );
 
-  const mergeSecrets = (
-    current: HostSecretInput,
-    patch: HostSecretInput,
-  ): HostSecretInput => ({
-    kind: patch.kind !== undefined ? patch.kind : current.kind,
-    username: patch.username !== undefined ? patch.username : current.username,
-    domain: patch.domain !== undefined ? patch.domain : current.domain,
-    password: patch.password !== undefined ? patch.password : current.password,
-    passphrase:
-      patch.passphrase !== undefined ? patch.passphrase : current.passphrase,
-    privateKeyPem:
-      patch.privateKeyPem !== undefined
-        ? patch.privateKeyPem
-        : current.privateKeyPem,
-    certificateText:
-      patch.certificateText !== undefined
-        ? patch.certificateText
-        : current.certificateText,
-    publicKey: patch.publicKey !== undefined ? patch.publicKey : current.publicKey,
-    publicKeyFingerprintSha256:
-      patch.publicKeyFingerprintSha256 !== undefined
-        ? patch.publicKeyFingerprintSha256
-        : current.publicKeyFingerprintSha256,
-    keyAlgorithm:
-      patch.keyAlgorithm !== undefined ? patch.keyAlgorithm : current.keyAlgorithm,
-    privateKeyEncrypted:
-      patch.privateKeyEncrypted !== undefined
-        ? patch.privateKeyEncrypted
-        : current.privateKeyEncrypted,
-    keyCurve: patch.keyCurve !== undefined ? patch.keyCurve : current.keyCurve,
-    keyBits: patch.keyBits !== undefined ? patch.keyBits : current.keyBits,
-    privateKeyCipher:
-      patch.privateKeyCipher !== undefined
-        ? patch.privateKeyCipher
-        : current.privateKeyCipher,
-    privateKeyKdfRounds:
-      patch.privateKeyKdfRounds !== undefined
-        ? patch.privateKeyKdfRounds
-        : current.privateKeyKdfRounds,
-    passphraseSaved:
-      patch.passphraseSaved !== undefined
-        ? patch.passphraseSaved
-        : current.passphraseSaved,
-    generatedByApp:
-      patch.generatedByApp !== undefined
-        ? patch.generatedByApp
-        : current.generatedByApp,
-  });
-
-  // target 이 없으면 개인 볼트다. 팀 호스트의 비밀값은 그 팀 볼트에 둔다 — 개인에 두면 팀원이 못 쓰고
-  // 내 개인 동기화로 올라간다.
+  /** 개인 볼트에 새로 둔다. 팀 호스트의 비밀값은 그 팀 볼트에 둔다(hosts-groups.ts). */
   const persistSecret = async (
     label: string,
     secrets?: HostSecretInput,
-    target: Pick<VaultScope, "credentials"> = vaults.personal,
-  ): Promise<string | null> => {
-    if (!secrets || !hasSecretValue(secrets)) {
-      return null;
-    }
-    const secretRef = `secret:${newId()}`;
-    target.credentials.save({ ...secrets, secretRef, label });
-    return secretRef;
-  };
+  ): Promise<string | null> =>
+    secrets && hasSecretValue(secrets) ? vaults.personal.credentials.create(label, secrets) : null;
 
   const loadSecrets = async (secretRef?: string | null): Promise<HostSecretInput> =>
     (secretRef && vaults.getCredential(secretRef)) || {};
@@ -292,7 +211,7 @@ export function createSecretCoordinator(deps: {
   ): Promise<string | null> => {
     const hasSecret = hasSecretValue(secrets);
     if (hasSecret) {
-      // 붙은 값만 이 실행 동안 재연결에 다시 쓴다(위 resolveRuntimeSshSecrets).
+      // 붙은 값만 이 실행 동안 재연결에 다시 쓴다(아래 withRuntimeCache).
       writeRuntimeSecretCache(hostId, { password: secrets.password, passphrase: secrets.passphrase });
     }
     // 사용자 이름을 먼저 둔다 — 화면은 "붙었다"를 받자마자 호스트 목록을 다시 읽는다.
@@ -310,24 +229,12 @@ export function createSecretCoordinator(deps: {
       return null;
     }
 
-    // 이 호스트만 쓰던 인증 정보면 그것을 고친다 — 새로 만들면 안 쓰는 옛것이 목록에 남는다. 다른 호스트도 쓰거나 다른 개인 키를
-    // 넣었으면 새로 만든다(옛 키를 덮으면 되찾을 수 없다).
     const { credentials, hosts } = vaults.personal;
     const host = hosts.getById(hostId);
-    const saved = credentials.getById((host && getHostSecretRef(host)) ?? "");
-    const reuse =
-      saved !== null &&
-      saved.privateKeyPem === secrets.privateKeyPem &&
-      credentials.getMetadata(saved.secretRef)?.linkedHostCount === 1;
-    if (reuse) {
-      credentials.save({ ...secrets, secretRef: saved.secretRef, label: saved.label });
-    }
-    const secretRef = reuse ? saved.secretRef : await persistSecret(label, secrets);
+    const secretRef = credentials.saveForHost(hostId, secrets, { label, authType: host?.kind === "ssh" ? host.authType : null });
     if (!secretRef) {
       return null;
     }
-
-    hosts.setSecretRef(hostId, secretRef);
     activityLogs.append(
       "info",
       "audit",
@@ -340,69 +247,40 @@ export function createSecretCoordinator(deps: {
     return secretRef;
   };
 
-  const resolveRuntimeSshSecrets = async (
-    host: SshHostRecord,
-    secrets?: HostSecretInput,
-  ) => {
-    const provided = secrets ?? {};
-    let resolvedSecrets = mergeSecrets(
-      await loadSecrets(host.secretRef),
-      provided,
-    );
-    const shouldPersistHostSecret = Boolean(secrets && hasSecretValue(secrets));
-
-    // 자동 재연결: 요청 창에 넣어 **붙은** 비밀번호/패스프레이즈를 호스트 단위로 메모리에 캐시한다
-    // (persistHostSpecificSecret 가 붙은 뒤에 쓴다). keychain·입력 어디에도 비밀번호가 없을 때만 폴백으로
-    // 쓴다. 붙기 전에 쓰면, 그 시도가 다른 까닭(점프 홉 등)으로 실패했을 때 다음 접속이 이 값으로 붙고도
-    // 저장은 하지 않아 앱을 다시 켜면 또 묻는다.
-    if (!resolvedSecrets.password && !resolvedSecrets.passphrase) {
-      const cached = readRuntimeSecretCache(host.id);
-      if (cached) {
-        resolvedSecrets = mergeSecrets(resolvedSecrets, {
-          password: cached.password,
-          passphrase: cached.passphrase,
-        });
-      }
-    }
-
-    return {
-      secrets: resolvedSecrets,
-      shouldPersistHostSecret,
-    };
+  /**
+   * 자동 재연결: 요청 창에 넣어 **붙은** 비밀번호/패스프레이즈를 호스트 단위로 메모리에 캐시한다(persistHostSpecificSecret 가 붙은
+   * 뒤에 쓴다). keychain·입력 어디에도 비밀번호가 없을 때만 폴백으로 쓴다. 붙기 전에 쓰면, 그 시도가 다른 까닭(점프 홉 등)으로
+   * 실패했을 때 다음 접속이 이 값으로 붙고도 저장은 하지 않아 앱을 다시 켜면 또 묻는다.
+   */
+  const withRuntimeCache = (hostId: string, secrets: HostSecretInput): HostSecretInput => {
+    const cached = secrets.password || secrets.passphrase ? null : readRuntimeSecretCache(hostId);
+    return cached ? mergeCredential(secrets, { password: cached.password, passphrase: cached.passphrase }) : secrets;
   };
 
   const resolveSshAuth = async (
     host: SshHostRecord,
-    provided?: HostSecretInput,
+    provided: HostSecretInput = {},
     options: { includeRuntimeCache?: boolean } = {},
   ): Promise<ResolvedSshAuth> => {
     // 팀 호스트는 내 자격 증명이 먼저다(내 것 → 팀 것 → 요청 창). 비운 칸은 호스트 것을 쓴다. 요청 창에 넣은
     // 사용자 이름은 이번 시도의 것이고, 붙으면 저장된다(persistHostSpecificSecret).
     const mine = myCredentials(host.id);
-    const typedUsername = provided?.username?.trim() || null;
+    const typedUsername = provided.username?.trim() || null;
     const username = (typedUsername ?? mine?.username ?? host.username).trim();
     if (!username) {
       throw new Error(t("hostIpc.usernameRequired"));
     }
-    const authType = mine?.authType ?? host.authType;
-    const persistTyped = (hasTypedSecret: boolean) => hasTypedSecret || typedUsername !== null;
-    if (mine && hasCredentialSecret(mine)) {
-      return {
-        username,
-        authType,
-        secrets: mergeSecrets(toHostSecretInput(mine), provided ?? {}),
-        shouldPersistHostSecret: persistTyped(Boolean(provided && hasSecretValue(provided))),
-        typedUsername,
-      };
-    }
-    const { secrets, shouldPersistHostSecret } =
-      options.includeRuntimeCache === false
-        ? {
-            secrets: mergeSecrets(await loadSecrets(host.secretRef), provided ?? {}),
-            shouldPersistHostSecret: Boolean(provided && hasSecretValue(provided)),
-          }
-        : await resolveRuntimeSshSecrets(host, provided);
-    return { username, authType, secrets, shouldPersistHostSecret: persistTyped(shouldPersistHostSecret), typedUsername };
+    const shared = await loadSecrets(host.secretRef);
+    const { authType, secrets } = mine
+      ? teamSshLogin(host, shared, { ...mergeCredential(toHostSecretInput(mine), provided), username, authType: mine.authType })
+      : { authType: host.authType, secrets: mergeCredential(shared, provided) };
+    return {
+      username,
+      authType,
+      secrets: options.includeRuntimeCache === false ? secrets : withRuntimeCache(host.id, secrets),
+      shouldPersistHostSecret: typedUsername !== null || hasSecretValue(provided),
+      typedUsername,
+    };
   };
 
   const loadHostSecrets = async (host: { id: string; secretRef?: string | null }): Promise<HostSecretInput> => {
@@ -412,56 +290,7 @@ export function createSecretCoordinator(deps: {
     }
     const shared = await loadSecrets(host.secretRef);
     // 계정 이름·도메인만 내 것으로 둔 경우(비밀번호는 팀 것).
-    return mine ? mergeSecrets(shared, { username: mine.username, domain: mine.domain }) : shared;
-  };
-
-  const resolveManagedPrivateKeyPem = async (
-    draft: HostDraft,
-    nextSecrets: HostSecretInput | undefined,
-    currentSecretRef: string | null,
-  ): Promise<string | undefined> => {
-    if (
-      !isSshHostDraft(draft) ||
-      (draft.authType !== "privateKey" && draft.authType !== "certificate")
-    ) {
-      return undefined;
-    }
-
-    if (nextSecrets?.privateKeyPem) {
-      return nextSecrets.privateKeyPem;
-    }
-
-    if (currentSecretRef) {
-      const currentSecrets = await loadSecrets(currentSecretRef);
-      if (currentSecrets.privateKeyPem) {
-        return currentSecrets.privateKeyPem;
-      }
-    }
-
-    return undefined;
-  };
-
-  const resolveManagedCertificateText = async (
-    draft: HostDraft,
-    nextSecrets: HostSecretInput | undefined,
-    currentSecretRef: string | null,
-  ): Promise<string | undefined> => {
-    if (!isSshHostDraft(draft) || draft.authType !== "certificate") {
-      return undefined;
-    }
-
-    if (nextSecrets?.certificateText) {
-      return nextSecrets.certificateText;
-    }
-
-    if (currentSecretRef) {
-      const currentSecrets = await loadSecrets(currentSecretRef);
-      if (currentSecrets.certificateText) {
-        return currentSecrets.certificateText;
-      }
-    }
-
-    return undefined;
+    return mine ? mergeCredential(shared, { username: mine.username, domain: mine.domain }) : shared;
   };
 
   const inspectStoredCertificate = async (input: {
@@ -548,11 +377,7 @@ export function createSecretCoordinator(deps: {
     loadSecrets,
     loadHostSecrets,
     hasSecretValue,
-    mergeSecrets,
-    resolveRuntimeSshSecrets,
     resolveSshAuth,
-    resolveManagedPrivateKeyPem,
-    resolveManagedCertificateText,
     inspectCertificate,
     inspectStoredCertificate,
     ensureCertificateAuthReady,

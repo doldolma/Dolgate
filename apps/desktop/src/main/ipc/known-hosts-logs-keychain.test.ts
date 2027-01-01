@@ -44,7 +44,6 @@ function createContext(records: Record<string, object[]> = {}, teams?: Record<st
     resolveWindowFromSender: vi.fn(),
     inspectCertificate: vi.fn(),
     assertSshHost: vi.fn(),
-    persistSecret: vi.fn(),
     describeHostLabel: vi.fn(({ label }: { label: string }) => label),
   } as any;
 }
@@ -167,22 +166,33 @@ describe('registerKnownHostsLogsKeychainIpcHandlers', () => {
     );
   });
 
+  const contentOf = (ctx: any, hostId: string) => {
+    const { secretRef, createdAt, updatedAt, ...content } = ctx.vaults.getCredential(ctx.vaults.getHost(hostId).secretRef);
+    return content;
+  };
+
+  // 비밀번호로 붙던 호스트가 개인키를 쓰게 됐는데 방식을 그대로 두면, 없는 비밀번호로 붙으려다 실패한다.
+  it('changes how every linked host signs in when the credential changes its method', async () => {
+    const ctx = createContext({
+      hosts: [sshHost('host-1', { secretRef: 'secret:1' }), sshHost('host-2', { secretRef: 'secret:1' }), sshHost('other', { secretRef: 'secret:2' })],
+      secrets: [secret('secret:1', { password: 'old' }), secret('secret:2', { password: 'p' })],
+    });
+    registerKnownHostsLogsKeychainIpcHandlers(ctx);
+    await invoke(ipcChannels.keychain.update, { secretRef: 'secret:1', secrets: { privateKeyPem: 'KEY' } });
+    const written = ['host-1', 'host-2', 'other'].map((id) => ctx.vaults.personal.vault.get('hosts', id).authType);
+    expect(written).toEqual(['privateKey', 'privateKey', 'password']);
+  });
+
   it("creates host-specific clones from the replacement payload only, in the host's vault", async () => {
-    const ctx = createContext({}, { 'team-1': { hosts: [sshHost('host-1', { label: 'Prod', secretRef: 'secret:1' })], secrets: [secret('secret:1', { password: 'shared' })] } });
-    ctx.persistSecret.mockResolvedValue('secret:2');
+    const ctx = createContext({}, { 'team-1': { hosts: [sshHost('host-1', { label: 'Prod', secretRef: 'secret:1' }), sshHost('host-2', { secretRef: 'secret:1' })], secrets: [secret('secret:1', { password: 'shared' })] } });
     registerKnownHostsLogsKeychainIpcHandlers(ctx);
 
-    await invoke(ipcChannels.keychain.cloneForHost, {
-      hostId: 'host-1',
-      sourceSecretRef: 'secret:1',
-      secrets: { certificateText: 'ssh-ed25519-cert-v01@openssh.com AAA', privateKeyPem: 'PRIVATE KEY' },
-    });
-    expect(ctx.persistSecret).toHaveBeenCalledWith(
-      'Prod',
-      { password: undefined, passphrase: undefined, privateKeyPem: 'PRIVATE KEY', certificateText: 'ssh-ed25519-cert-v01@openssh.com AAA' },
-      ctx.vaults.getScope('team-1'),
-    );
-    expect(ctx.vaults.getHost('host-1')).toMatchObject({ secretRef: 'secret:2' });
+    const secrets = { certificateText: 'ssh-ed25519-cert-v01@openssh.com AAA', privateKeyPem: 'PRIVATE KEY' };
+    await invoke(ipcChannels.keychain.cloneForHost, { hostId: 'host-1', sourceSecretRef: 'secret:1', secrets });
+    expect(contentOf(ctx, 'host-1')).toEqual({ label: 'Prod', ...secrets });
+    expect(ctx.vaults.getHost('host-1')).toMatchObject({ authType: 'certificate' });
+    expect(ctx.vaults.getHost('host-2')).toMatchObject({ authType: 'password', secretRef: 'secret:1' });
+    expect(ctx.vaults.getScope('team-1').credentials.list()).toHaveLength(2);
   });
 
   it.each([
@@ -190,15 +200,27 @@ describe('registerKnownHostsLogsKeychainIpcHandlers', () => {
     ['VNC', vncHost, { kind: 'vnc', password: 'old' }, { kind: 'vnc', username: 'alice', password: 'new' }],
   ])('gives a host its own %s credential, with its kind and account', async (_name, remoteHost, saved, secrets) => {
     const ctx = createContext({ hosts: [remoteHost('host-1', { secretRef: 'secret:1' }), remoteHost('host-2', { secretRef: 'secret:1' })], secrets: [secret('secret:1', saved)] });
-    ctx.persistSecret.mockResolvedValue('secret:2');
     registerKnownHostsLogsKeychainIpcHandlers(ctx);
 
     await invoke(ipcChannels.keychain.cloneForHost, { hostId: 'host-1', sourceSecretRef: 'secret:1', secrets, label: 'Mine' });
-    expect(ctx.persistSecret).toHaveBeenCalledWith('Mine', expect.objectContaining(secrets), ctx.vaults.personal);
-    expect(ctx.vaults.getHost('host-1')).toMatchObject({ secretRef: 'secret:2' });
+    expect(contentOf(ctx, 'host-1')).toEqual({ label: 'Mine', ...secrets });
     // 함께 쓰던 호스트와 원래 것은 그대로다.
     expect(ctx.vaults.getHost('host-2')).toMatchObject({ secretRef: 'secret:1' });
     expect(ctx.vaults.getCredential('secret:1')).toMatchObject(saved);
+  });
+
+  it.each([
+    ['a certificate without its key', {}, { certificateText: 'CERT' }, '개인키 내용을'],
+    ['a passphrase without its key', {}, { passphrase: 'pp' }, '개인키 내용을'],
+    ['nothing', {}, {}, '비밀번호를'],
+    ['an RDP account without a password', { kind: 'rdp' }, { username: 'admin' }, '계정|비밀번호를'],
+    ['an RDP password without an account', { kind: 'rdp' }, { password: 'pw' }, '계정을'],
+  ])('refuses to save %s', async (_name, saved, secrets, reason) => {
+    const ctx = createContext({ hosts: [sshHost('host-1', { secretRef: 'secret:1' })], secrets: [secret('secret:1', { password: 'old', ...saved })] });
+    registerKnownHostsLogsKeychainIpcHandlers(ctx);
+    await expect(invoke(ipcChannels.keychain.update, { secretRef: 'secret:1', secrets })).rejects.toThrow(new RegExp(reason));
+    await expect(invoke(ipcChannels.keychain.cloneForHost, { hostId: 'host-1', sourceSecretRef: 'secret:1', secrets })).rejects.toThrow(new RegExp(reason));
+    expect(ctx.vaults.personal.vault.pending()).toEqual([]);
   });
 
   it('refuses to split a credential the host does not use', async () => {
@@ -207,7 +229,7 @@ describe('registerKnownHostsLogsKeychainIpcHandlers', () => {
     for (const hostId of ['host-1', 'host-2', 'gone']) {
       await expect(invoke(ipcChannels.keychain.cloneForHost, { hostId, sourceSecretRef: 'secret:1', secrets: { password: 'new' } })).rejects.toThrow();
     }
-    expect(ctx.persistSecret).not.toHaveBeenCalled();
+    expect(ctx.vaults.personal.credentials.list()).toHaveLength(1);
   });
 });
 

@@ -11,9 +11,11 @@ import {
   type AuthType,
   type HostDraft,
   type HostRecord,
+  type SshHostRecord,
   type TerminalThemeId,
 } from "../../models";
 import { normalizeNotes, type NotesRecord } from "../../notes";
+import { authTypeFor, usesCredential, type CredentialAuthType } from "../../saved-credentials";
 import { compareText } from "../../text-compare";
 import type { JsonObject } from "../json-merge";
 import type { Vault } from "../vault";
@@ -145,9 +147,16 @@ export class Hosts extends RecordList<HostRecord> {
     );
   }
 
-  /** 호스트에 적힌 AWS 프로필 이름은 고를 때의 것이다. 이름은 바뀌므로 지금 이름을 보인다. */
+  /**
+   * 다른 기록에서 온 값은 그 기록의 지금 것으로 보인다. AWS 프로필의 이름은 바뀔 수 있고, SSH 의 인증 방식은 자격 증명에 든 것과
+   * 맞아야 붙는다 — 예전 앱은 자격 증명만 고쳐서 둘이 어긋난 호스트가 있다.
+   */
   protected present(record: JsonObject): HostRecord | null {
     const host = super.present(record);
+    if (host?.kind === "ssh" && host.secretRef) {
+      const authType = authTypeFor(host.authType, this.vault.get("secrets", host.secretRef) ?? {});
+      return authType === host.authType ? host : { ...host, authType };
+    }
     if (!host || !("awsProfileId" in host) || !host.awsProfileId) {
       return host;
     }
@@ -210,14 +219,26 @@ export class Hosts extends RecordList<HostRecord> {
       : host;
   }
 
-  setSecretRef(id: string, secretRef: string | null): HostRecord | null {
+  /**
+   * 이 호스트가 쓸 자격 증명과 SSH 인증 방식. 하나만 바꾸면 붙지 못하므로 함께 받는다. authType 이 null 이면 방식은 그대로다(RDP·VNC
+   * 에는 없다).
+   */
+  setCredential(id: string, secretRef: string | null, authType: AuthType | null): HostRecord | null {
     const host = this.getById(id);
-    return host?.kind === "ssh" || host?.kind === "rdp" || host?.kind === "vnc" ? this.patch(id, secretFields(host, secretRef)) : host;
+    if (host?.kind !== "ssh" && host?.kind !== "rdp" && host?.kind !== "vnc") {
+      return host;
+    }
+    const fields = secretFields(host, secretRef);
+    // 보이는 방식(present)이 아니라 적힌 방식과 견준다. 적힌 것이 어긋나 있으면 이때 바로잡힌다.
+    return this.edit(id, this.vault.get("hosts", id)!, host.kind === "ssh" && authType ? { ...fields, authType } : fields);
   }
 
-  setSshKey(id: string, authType: Extract<AuthType, "privateKey" | "certificate">, secretRef: string | null): HostRecord | null {
-    const host = this.getById(id);
-    return host?.kind === "ssh" ? this.patch(id, { authType, ...secretFields(host, secretRef) }) : host;
+  /** 이 자격 증명으로 붙는 SSH 호스트에 적힌 인증 방식을 맞춘다. 지금 방식을 받아 맞는 방식을 돌려준다. */
+  matchAuthType(secretRef: string, match: (authType: CredentialAuthType) => AuthType): void {
+    this.forEach(
+      (host) => host.kind === "ssh" && host.secretRef === secretRef && usesCredential(host.authType),
+      (host) => ({ authType: match((host as SshHostRecord).authType as CredentialAuthType) }),
+    );
   }
 
   /** 지운 자격 증명을 쓰던 호스트에서 뺀다. */

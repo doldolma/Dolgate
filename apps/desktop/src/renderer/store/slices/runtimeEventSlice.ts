@@ -170,8 +170,7 @@ import {
   updateConnectionView,
   upsertConnectionHop,
   clearConnectionView,
-  myUsernameOf,
-  credentialRetryAuthType,
+  retryLoginOf,
 } from "../utils";
 import {
   forgetConnectAttemptSecrets,
@@ -2662,14 +2661,10 @@ export function createRuntimeEventSlice(deps: SliceDeps): RuntimeEventSlice {
                   hostId: currentSshHost.id,
                   ...(failedJumpHost ? { promptHostId: failedJumpHost.id } : {}),
                   source: "ssh",
-                  authType: credentialRetryAuthType(credentialHost.authType),
+                  ...retryLoginOf(state.vaultIndex, credentialHost),
                   message: errorMessage,
-                  initialUsername: failedJumpHost
-                    ? (myUsernameOf(state.vaultIndex, failedJumpHost.id) ??
-                      failedJumpHost.username)
-                    : (matchingRetryAttempt?.attemptedUsername ??
-                      myUsernameOf(state.vaultIndex, currentSshHost.id) ??
-                      currentSshHost.username),
+                  // 방금 창에서 고쳐 넣은 이름이면 그것을 다시 보인다.
+                  ...(matchingRetryAttempt && !failedJumpHost && { initialUsername: matchingRetryAttempt.attemptedUsername }),
                   ...(attemptSecrets ? { carried: attemptSecrets } : {}),
                 }
               : event.type === "connected" &&

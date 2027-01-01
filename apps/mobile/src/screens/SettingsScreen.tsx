@@ -121,6 +121,7 @@ function SettingsContent({
   const terminalAutocompleteEnabled =
     settings.terminalAutocompleteEnabled !== false;
 
+  const serverUrlInputRef = useRef<TextInput | null>(null);
   const [serverUrlDraft, setServerUrlDraft] = useState(settings.serverUrl);
   const [savingServerUrl, setSavingServerUrl] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
@@ -454,6 +455,14 @@ function SettingsContent({
   return (
     <ScrollView
       ref={scrollRef}
+      // 키보드가 열려 있어도 "저장" 이 한 번에 눌리게 한다 — RN 기본값은 첫 번째 누름을 키보드 닫기에 쓴다. 키보드는
+      // 주소 칸이 아닌 곳에 손이 닿는 대로 닫는다.
+      keyboardShouldPersistTaps="handled"
+      onTouchStart={({ target }) => {
+        if (target !== serverUrlInputRef.current) {
+          serverUrlInputRef.current?.blur();
+        }
+      }}
       style={[
         styles.screen,
         {
@@ -585,6 +594,7 @@ function SettingsContent({
         ) : (
           <SettingsRow icon="cloud-outline">
             <TextInput
+              ref={serverUrlInputRef}
               value={serverUrlDraft}
               onChangeText={setServerUrlDraft}
               autoCapitalize="none"

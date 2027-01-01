@@ -31,7 +31,7 @@ describe("이 앱이 모르는 칸은 무엇을 고쳐도 남는다", () => {
     hosts.setTerminalTheme(host.id, "night-owl");
     hosts.setDetectedOs(host.id, { id: "alpine" });
     hosts.updateNotes(host.id, () => ({ text: "메모" }));
-    hosts.setSecretRef(host.id, "secret:새것");
+    hosts.setCredential(host.id, "secret:새것", "privateKey");
     hosts.clearSecretRefs(["secret:새것"]);
     hosts.renameAwsProfile("profile-1", "새 이름");
     hosts.clearAwsProfile("profile-1");
@@ -235,7 +235,7 @@ describe("호스트", () => {
   it("없는 호스트를 고치면 — 폼 저장은 던지고, 좁은 저장은 아무 일도 없다", () => {
     const { hosts, vault } = personalScope();
     expect(() => hosts.update("없음", ssh("가"))).toThrow("Host not found");
-    expect([hosts.setFavorite("없음", true), hosts.updateNotes("없음", () => null), hosts.setSecretRef("없음", "s")]).toEqual([null, null, null]);
+    expect([hosts.setFavorite("없음", true), hosts.updateNotes("없음", () => null), hosts.setCredential("없음", "s", null)]).toEqual([null, null, null]);
     expect(vault.pending()).toEqual([]);
   });
 

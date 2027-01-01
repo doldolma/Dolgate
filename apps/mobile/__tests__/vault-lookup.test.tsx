@@ -105,6 +105,20 @@ describe('볼트에서 찾기', () => {
     expect(vaults.getTeam('team-1')!.vault.get('hosts', 'app')).toMatchObject({ username: 'team', authType: 'password' });
   });
 
+  it('접속하며 넣은 내 비밀번호는, 팀이 키로 바꾼 뒤에도 내 계정이면 그것으로 붙는다', () => {
+    const team = {
+      ...TEAM,
+      hosts: [ssh('app', { secretRef: 'secret:app', authType: 'privateKey' }), ssh('bastion', { secretRef: 'secret:app', authType: 'privateKey' })],
+      secretsByRef: { 'secret:app': { secretRef: 'secret:app', label: 'key', privateKeyPem: 'TEAM-KEY', updatedAt: AT } },
+    };
+    putTeamVault({ ...team, hostCredentials: { app: { username: 'me', password: 'mine' }, bastion: { password: 'mine' } } });
+    expect(findHost('app')).toMatchObject({ username: 'me', authType: 'password' });
+    expect(secretToConnect(findHost('app')!)?.password).toBe('mine');
+    // 팀 계정으로 붙으면 팀이 바꾼 키를 쓴다.
+    expect(findHost('bastion')).toMatchObject({ username: 'team', authType: 'privateKey' });
+    expect(secretToConnect(findHost('bastion')!)?.privateKeyPem).toBe('TEAM-KEY');
+  });
+
   it('붙을 때는 내 자격 증명이 먼저고, 비운 칸은 팀 것이다', () => {
     putTeamVault({ ...TEAM, hostCredentials: { app: { username: 'me', password: 'mine' }, bastion: { password: '나만' } } });
     expect(secretToConnect(findHost('app')!)).toMatchObject({ username: 'me', password: 'mine' });

@@ -3,6 +3,7 @@ import {
   isRdpHostRecord,
   isSshHostRecord,
   PERSONAL_VAULT_ID,
+  teamSshLogin,
   type GroupRecord,
   type HostRecord,
   type ManagedAwsProfilePayload,
@@ -48,17 +49,22 @@ function hostsOf(scope: VaultScope): HostRecord[] {
 
 const logins = new WeakMap<HostRecord, HostRecord>();
 
-/** 팀 호스트에는 내 자격 증명의 사용자 이름과 인증 방식을 얹는다. 비운 칸은 팀 것이다. */
-function withMyLogin({ mine }: VaultScope, host: HostRecord): HostRecord {
-  const { username, authType } = mine?.credentials(host.id) ?? {};
-  if (!isSshHostRecord(host) || (!username && !authType)) {
+/** 팀 호스트에는 내 자격 증명의 사용자 이름과, 그것으로 붙을 때의 인증 방식을 얹는다. 비운 칸은 팀 것이다. */
+function withMyLogin({ mine, credentials }: VaultScope, host: HostRecord): HostRecord {
+  const own = mine?.credentials(host.id);
+  if (!own || !isSshHostRecord(host)) {
+    return host;
+  }
+  const username = own.username ?? host.username;
+  const { authType } = teamSshLogin(host, host.secretRef ? credentials.getById(host.secretRef) : null, own);
+  if (username === host.username && authType === host.authType) {
     return host;
   }
   const last = logins.get(host);
-  if (last && isSshHostRecord(last) && last.username === (username ?? host.username) && last.authType === (authType ?? host.authType)) {
+  if (last && isSshHostRecord(last) && last.username === username && last.authType === authType) {
     return last;
   }
-  const view = { ...host, username: username ?? host.username, authType: authType ?? host.authType };
+  const view = { ...host, username, authType };
   logins.set(host, view);
   return view;
 }

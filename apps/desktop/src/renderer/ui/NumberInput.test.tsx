@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { NumberInput } from './NumberInput';
@@ -58,5 +58,65 @@ describe('NumberInput', () => {
     fireEvent.click(screen.getByRole('button', { name: 'outside' }));
 
     expect(input.value).toBe('5432');
+  });
+
+  // 설정은 치는 대로 저장하고, 저장하는 쪽이 범위에 맞춘 값을 조금 늦게 돌려준다. 그 값이 친 글자를 덮어 8000 이 25000 이 됐다.
+  describe('saving as typed, with the saved value coming back later', () => {
+    function open(initial: number, min: number, max: number) {
+      const saved: number[] = [];
+      let apply = (_value: number) => {};
+      function Setting() {
+        const [value, setValue] = useState(initial);
+        apply = setValue;
+        return <NumberInput aria-label="Scrollback" min={min} max={max} fitToRange value={value} onValueChange={(next) => saved.push(next)} />;
+      }
+      render(<Setting />);
+      const input = screen.getByLabelText('Scrollback') as HTMLInputElement;
+      return {
+        input,
+        saved,
+        /** 저장하는 쪽: 범위에 맞추고 반올림해 돌려준다. */
+        comeBack: () => act(() => apply(Math.min(max, Math.max(min, Math.round(saved.at(-1)!))))),
+        type: (text: string) => fireEvent.change(input, { target: { value: text } }),
+      };
+    }
+
+    it('saves only numbers within the range, and what was typed stays', () => {
+      const { input, saved, type } = open(5000, 1000, 25000);
+      fireEvent.focus(input);
+      for (const text of ['', '8', '80', '800', '8000']) {
+        type(text);
+        expect(input.value).toBe(text);
+      }
+      expect(saved).toEqual([8000]);
+    });
+
+    it('is not overwritten by an earlier value that comes back while typing', () => {
+      const { input, saved, type, comeBack } = open(30, 1, 86400);
+      fireEvent.focus(input);
+      type('4');
+      type('45');
+      act(() => undefined);
+      saved.length = 1;
+      comeBack();
+      expect(input.value).toBe('45');
+    });
+
+    it('fits a number out of the range, and shows the rounded value, when the field is left', () => {
+      const { input, saved, type, comeBack } = open(5000, 1000, 25000);
+      fireEvent.focus(input);
+      type('80');
+      expect(saved).toEqual([]);
+      fireEvent.blur(input);
+      expect(input.value).toBe('1000');
+      expect(saved).toEqual([1000]);
+      comeBack();
+
+      fireEvent.focus(input);
+      type('1500.6');
+      comeBack();
+      fireEvent.blur(input);
+      expect(input.value).toBe('1501');
+    });
   });
 });

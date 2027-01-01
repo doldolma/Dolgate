@@ -196,6 +196,30 @@ describe("SettingsScreen server save navigation", () => {
     });
   });
 
+  // RN 기본값은 첫 번째 누름을 키보드 닫기에 쓴다 — 주소를 치고 나서 "저장" 을 두 번 눌러야 했다.
+  it("takes the first tap while the keyboard is up, and puts the keyboard away unless the address is tapped", async () => {
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<AuthSettingsScreen />);
+    });
+
+    const { keyboardShouldPersistTaps, onTouchStart } =
+      tree!.root.findByType(ScrollView).props;
+    expect(keyboardShouldPersistTaps).toBe("handled");
+
+    const address = tree!.root.findByType(TextInput)
+      .instance as unknown as { blur: jest.Mock };
+    address.blur.mockClear();
+    onTouchStart({ target: address });
+    expect(address.blur).not.toHaveBeenCalled();
+    onTouchStart({ target: {} });
+    expect(address.blur).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
   it("does not navigate when saving from the full settings tab", async () => {
     let tree: renderer.ReactTestRenderer;
     await act(async () => {

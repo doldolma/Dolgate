@@ -12,6 +12,7 @@ import {
   HOST_AUTH_TYPES,
   MAX_HOST_ENV_VARS,
   MAX_HOST_STARTUP_COMMAND_LENGTH,
+  isHostEnvName,
   isTerminalThemeId,
   type HostKind,
   type HostSecretInput,
@@ -109,7 +110,7 @@ const env: Reader = (value, field) => {
     if (!isObject(entry) || typeof entry.key !== "string" || typeof entry.value !== "string")
       return badField(at, "must have a string key and a string value.");
     const key = entry.key.trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+    if (!isHostEnvName(key))
       return badField(`${at}.key`, "must be a variable name (letters, digits and _, not starting with a digit).");
     if (/[\r\n]/.test(entry.value)) return badField(`${at}.value`, "must be a single line.");
     return { key, value: entry.value };

@@ -1776,7 +1776,18 @@ describe('SessionScreen', () => {
     });
   });
 
-  it('lets go of the iOS keyboard while the host key dialog is open', async () => {
+  // 터미널은 준비되는 대로 포커스를 가져간다. 그때 묻는 창이 떠 있으면 버튼이 키보드에 덮이고, 치던 비밀번호가 터미널로 들어간다.
+  it.each([
+    [
+      'host key',
+      { pendingServerKeyPrompt: { hostId: 'host-2', hostLabel: 'New host', status: 'untrusted', info: {} as never } },
+      { pendingServerKeyPrompt: null },
+    ],
+    ['password', { pendingCredentialPrompt: {} as never }, { pendingCredentialPrompt: null }],
+    ['retry', { pendingCredentialRetry: {} as never }, { pendingCredentialRetry: null }],
+    ['one-time code', { pendingInteractiveAuthPrompt: {} as never }, { pendingInteractiveAuthPrompt: null }],
+    ['startup command', { pendingStartupCommandPrompt: {} as never }, { pendingStartupCommandPrompt: null }],
+  ])('lets go of the iOS keyboard while the %s dialog is open', async (_name, open, closed) => {
     let tree: renderer.ReactTestRenderer;
     await act(async () => {
       tree = renderer.create(<SessionScreen />);
@@ -1790,14 +1801,7 @@ describe('SessionScreen', () => {
     expect(isInputFocused()).toBe(true);
 
     await act(async () => {
-      useMobileAppStore.setState({
-        pendingServerKeyPrompt: {
-          hostId: 'host-2',
-          hostLabel: 'New host',
-          status: 'untrusted',
-          info: {} as never,
-        },
-      });
+      useMobileAppStore.setState(open as never);
     });
     expect(isInputFocused()).toBe(false);
 
@@ -1812,7 +1816,7 @@ describe('SessionScreen', () => {
     expect(mockNativeTerminalInputHandle!.focus).not.toHaveBeenCalled();
 
     await act(async () => {
-      useMobileAppStore.setState({ pendingServerKeyPrompt: null });
+      useMobileAppStore.setState(closed as never);
     });
     expect(isInputFocused()).toBe(true);
 

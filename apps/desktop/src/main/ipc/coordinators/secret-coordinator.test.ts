@@ -23,14 +23,9 @@ describe("secret coordinator", () => {
     expect(personal.credentials.list()).toEqual([]);
   });
 
-  it("saves a team host's secret in that team's vault, not the personal one", async () => {
-    const { vaults, personal, coordinator } = createCoordinator(vaultsWith({}, { "team-1": {} }));
-    const team = vaults.getScope("team-1")!;
-    const secretRef = await coordinator.persistSecret("Prod", { password: "pw" }, team);
-    expect(secretRef).toMatch(/^secret:/);
-    expect(team.credentials.getById(secretRef!)).toMatchObject({ label: "Prod", password: "pw" });
-    expect(personal.credentials.list()).toEqual([]);
-    // 어느 볼트에 있든 읽는다.
+  it("reads a secret from whichever vault holds it", async () => {
+    const { vaults, coordinator } = createCoordinator(vaultsWith({}, { "team-1": {} }));
+    const secretRef = vaults.getScope("team-1")!.credentials.create("Prod", { password: "pw" });
     await expect(coordinator.loadSecrets(secretRef)).resolves.toMatchObject({ password: "pw" });
     await expect(coordinator.loadSecrets("secret:gone")).resolves.toEqual({});
     await expect(coordinator.loadSecrets(null)).resolves.toEqual({});
@@ -43,22 +38,6 @@ describe("secret coordinator", () => {
     const secretRef = await coordinator.persistSecret("Win admin", { ...account, password: "pw" });
     await expect(coordinator.loadSecrets(secretRef)).resolves.toMatchObject({ ...account, password: "pw" });
     expect(personal.credentials.listMetadata()).toEqual([expect.objectContaining({ ...account, hasPassword: true })]);
-  });
-
-  it("merges runtime secret patches without erasing omitted values", () => {
-    const { coordinator } = createCoordinator();
-
-    expect(
-      coordinator.mergeSecrets(
-        { password: "old", passphrase: "keep", privateKeyPem: "key" },
-        { password: "new" },
-      ),
-    ).toEqual({
-      password: "new",
-      passphrase: "keep",
-      privateKeyPem: "key",
-      certificateText: undefined,
-    });
   });
 
   it("rejects missing and invalid certificate auth before connecting", async () => {
@@ -82,16 +61,6 @@ describe("secret coordinator", () => {
         certificateText: "cert",
       }),
     ).rejects.toThrow("SSH 인증서가 만료되었습니다.");
-  });
-
-  it("keeps the account when merging runtime secret patches", () => {
-    const { coordinator } = createCoordinator();
-    expect(
-      coordinator.mergeSecrets(
-        { username: "Administrator", domain: "CORP", password: "pw" },
-        { password: "new" },
-      ),
-    ).toMatchObject({ username: "Administrator", domain: "CORP", password: "new" });
   });
 });
 
@@ -157,6 +126,30 @@ describe("login to connect with", () => {
       undefined,
       undefined,
     ]);
+  });
+
+  // 접속하며 넣은 것에는 인증 방식이 없다. 그 뒤로 팀이 비밀번호를 키로 바꿔도 내 계정은 내 비밀번호로 붙는다. 어느 것으로 붙는지는
+  // teamSshLogin 이 정한다(시험은 거기). 여기서는 이번에 넣은 것까지 얹히는지 본다.
+  it("connects with my own password after the team moved to a key, or with the key typed now", async () => {
+    const { coordinator } = createTeamCoordinator({ username: "alice", password: "mine" });
+
+    const auth = await coordinator.resolveSshAuth(teamHost);
+    expect(auth).toMatchObject({ username: "alice", authType: "password", secrets: { password: "mine" } });
+    expect(auth.secrets.privateKeyPem).toBeUndefined();
+    await expect(coordinator.resolveSshAuth(teamHost, { privateKeyPem: "TYPED" })).resolves.toMatchObject({
+      authType: "privateKey",
+      secrets: { privateKeyPem: "TYPED", password: "mine" },
+    });
+  });
+
+  it("puts my passphrase on the team's key", async () => {
+    const { coordinator } = createTeamCoordinator(null);
+    await coordinator.persistHostSpecificSecret("team-host", "Shared", { privateKeyPem: "TEAM-PEM", passphrase: "mine" });
+
+    await expect(coordinator.resolveSshAuth(teamHost)).resolves.toMatchObject({
+      authType: "privateKey",
+      secrets: { privateKeyPem: "TEAM-PEM", passphrase: "mine" },
+    });
   });
 
   it("lets what was typed into the prompt win over mine, and marks it to be kept", async () => {

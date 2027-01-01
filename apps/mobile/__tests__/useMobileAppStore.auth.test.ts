@@ -4520,6 +4520,37 @@ describe("useMobileAppStore auth and sync flows", () => {
     expect(Date.parse(saved.updatedAt)).toBeGreaterThan(Date.parse(future));
   });
 
+  it("keeps a password asked for on a personal host for that host only when others share its credential", async () => {
+    const host = teamSshHost({ id: "host-a", secretRef: "secret-shared" });
+    const other = teamSshHost({ id: "host-b", secretRef: "secret-shared" });
+    const known = await trustedHostKey(host.hostname, host.port);
+    await act(async () => {
+      resetStore({
+        auth: createAuthenticatedState(),
+        hosts: [host, other],
+        knownHosts: [known],
+        // 비밀번호가 없어 묻는다.
+        secretsByRef: { "secret-shared": { secretRef: "secret-shared", label: "Shared", passphrase: "pp", updatedAt: "2026-10-27T00:00:00.000Z" } },
+      });
+    });
+    await act(async () => {
+      void useMobileAppStore.getState().connectToHost(host.id);
+      await flushAsyncWorkDeep();
+    });
+    await act(async () => {
+      // 사용자 이름은 호스트에 두는 것이라 자격 증명에 섞이지 않는다.
+      await useMobileAppStore.getState().submitCredentialPrompt({ username: "ops", password: "typed", passphrase: "pp" });
+      await flushAsyncWorkDeep();
+    });
+
+    const refOf = (id: string) => (vaults.personal.hosts.getById(id) as SshHostRecord).secretRef!;
+    expect(refOf("host-b")).toBe("secret-shared");
+    expect(personalSecrets()["secret-shared"]?.password).toBeUndefined();
+    expect(refOf("host-a")).not.toBe("secret-shared");
+    expect(personalSecrets()[refOf("host-a")]).toMatchObject({ password: "typed", passphrase: "pp" });
+    expect(personalSecrets()[refOf("host-a")]).not.toHaveProperty("username");
+  });
+
   it("keeps only what I typed as my credentials, not the team values the prompt was filled with", async () => {
     const host = teamSshHost();
     const known = await trustedHostKey(host.hostname, host.port);

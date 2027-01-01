@@ -1,5 +1,6 @@
 import { ipcMain } from "electron";
 import type {
+  AuthType,
   MyHostCredentialsInput,
   MyHostCredentialsSummary,
   TeamActivityItem,
@@ -11,7 +12,7 @@ import type {
   VaultCopyRequest,
   VaultIndex,
 } from "@shared";
-import { PERSONAL_VAULT_ID, type VaultKindName } from "@shared";
+import { PERSONAL_VAULT_ID, teamSshLogin, type VaultKindName } from "@shared";
 import { ipcChannels } from "../../common/ipc-channels";
 import { logMessage } from "../activity-log-message";
 import { getTeamInviteInbox } from "../team-invite-inbox";
@@ -135,10 +136,23 @@ function buildVaultIndex({ teams, vaults }: Pick<MainIpcContext, "teams" | "vaul
     return Object.fromEntries([...owners].filter(([, vaultId]) => vaultId !== PERSONAL_VAULT_ID));
   };
   const teamIdByHostId = teamOf("hosts");
-  const myUsernames = Object.entries(teamIdByHostId).flatMap(([hostId, teamId]) => {
-    const username = vaults.getScope(teamId)?.mine?.credentials(hostId)?.username?.trim();
-    return username ? [[hostId, username]] : [];
-  });
+  const myUsernameByHostId: Record<string, string> = {};
+  const myAuthTypeByHostId: Record<string, AuthType> = {};
+  for (const [hostId, teamId] of Object.entries(teamIdByHostId)) {
+    const scope = vaults.getScope(teamId);
+    const mine = scope?.mine?.credentials(hostId);
+    if (!scope || !mine) {
+      continue;
+    }
+    const username = mine.username?.trim();
+    if (username) {
+      myUsernameByHostId[hostId] = username;
+    }
+    const host = scope.hosts.getById(hostId);
+    if (host?.kind === "ssh") {
+      myAuthTypeByHostId[hostId] = teamSshLogin(host, scope.credentials.getById(host.secretRef ?? ""), mine).authType;
+    }
+  }
   return {
     teams: teams.list().map((team) => ({ ...team, groups: vaults.getScope(team.id)?.groups.list() ?? [] })),
     teamIdByHostId,
@@ -146,7 +160,8 @@ function buildVaultIndex({ teams, vaults }: Pick<MainIpcContext, "teams" | "vaul
     teamIdByPortForwardId: teamOf("portForwards"),
     teamIdByDnsOverrideId: teamOf("dnsOverrides"),
     teamIdBySnippetId: teamOf("snippets"),
-    myUsernameByHostId: Object.fromEntries(myUsernames) as Record<string, string>,
+    myUsernameByHostId,
+    myAuthTypeByHostId,
   };
 }
 

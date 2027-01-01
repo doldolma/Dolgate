@@ -1524,16 +1524,19 @@ describe('PortForwardingPanel dialog', () => {
     openContainerDialog();
 
     const autoToggle = screen.getByRole('switch', { name: '자동 (임의 포트)' });
-    const localPortInput = screen.getByPlaceholderText('자동 할당') as HTMLInputElement;
 
     expect(autoToggle).toHaveAttribute('aria-checked', 'true');
-    expect(localPortInput).toBeDisabled();
+    expect(screen.getByPlaceholderText('자동 할당')).toBeDisabled();
 
     fireEvent.click(autoToggle);
 
     expect(autoToggle).toHaveAttribute('aria-checked', 'false');
+    const localPortInput = screen.getByPlaceholderText('9000') as HTMLInputElement;
     expect(localPortInput).toBeEnabled();
-    expect(localPortInput).toHaveAttribute('placeholder', '9000');
+    // 지우고 치면 앞에 0 이 붙어 08080 으로 보였다.
+    fireEvent.change(localPortInput, { target: { value: '' } });
+    fireEvent.change(localPortInput, { target: { value: '8080' } });
+    expect(localPortInput.value).toBe('8080');
   });
 
   it('shows discovery interactive auth at the panel level when starting a saved container tunnel', () => {

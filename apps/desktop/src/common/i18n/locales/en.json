@@ -1625,6 +1625,7 @@
     },
     "auth": {
       "agentHint": "Authenticates with this computer's SSH agent — no key file or password. Keys registered through 1Password or ssh-add are used automatically.",
+      "accountNeedsPassword": "An account needs a password as well.",
       "newCredential": "Save new credential",
       "edit": "Edit"
     },
@@ -1689,7 +1690,6 @@
       },
       "account": "Account (optional)",
       "accountHint": "Only needed when the server uses account-based auth (VeNCrypt Plain). Usually left blank.",
-      "accountNeedsPassword": "An account needs a password as well.",
       "quality": {
         "label": "Image quality",
         "lossless": "Lossless (default)",
@@ -1727,7 +1727,8 @@
       "add": "Add"
     },
     "placeholder": {
-      "keepBlank": "Leave blank to keep"
+      "keepBlank": "Leave blank to keep",
+      "askOnConnect": "Leave blank to be asked when you connect"
     },
     "field": {
       "awsProfile": "AWS Profile",
@@ -2878,9 +2879,6 @@
     "logonDenied": "This account isn't allowed to sign in to this computer remotely. Ask your administrator to check its Remote Desktop permission and sign-in restrictions."
   },
   "knownHostsIpc": {
-    "noSecrets": "There is no credential to save.",
-    "certificateNeedsKey": "Saving an SSH certificate requires the private key too.",
-    "passphraseNeedsKey": "A passphrase can only be saved together with a private key.",
     "connectFailed": "Connecting to the host failed.",
     "hostKeyTrusted": "Saved the new host key to the trust list.",
     "hostKeyReplaced": "Replaced the host key.",
@@ -2889,7 +2887,6 @@
     "noStoredPassword": "This credential has no stored password.",
     "secretRemoved": "Removed the host secret.",
     "sharedSecretUpdated": "Updated the shared secret.",
-    "secretCreateFailed": "Could not create the new secret.",
     "hostSecretCreated": "Created a new host-only secret."
   },
   "logsExport": {
@@ -3691,6 +3688,7 @@
     "importFailed": "Could not import the Termius data."
   },
   "envEditor": {
+    "invalidName": "Names can use letters, digits and underscores, and cannot start with a digit.",
     "nameAria": "Environment variable name",
     "valueAria": "Environment variable value",
     "deleteAria": "Delete environment variable",

@@ -265,8 +265,6 @@
     "vaultCacheMismatch": "The local vault cache does not match the server key. Refresh the session and try again.",
     "serverChangedSignIn": "The server address changed — sign in again.",
     "hostToEditNotFound": "The host to edit was not found.",
-    "authChangeNeedsCredential": "Changing the authentication method requires new credentials or unlinking.",
-    "replaceOrUnlink": "Enter replacement credentials, or choose to unlink.",
     "sessionHostNotFound": "The host for this session was not found.",
     "sessionDropped": "The connection dropped. Tap to reconnect.",
     "downloadFailed": "The file download failed.",
@@ -290,7 +288,8 @@
     "ssmPathDirectShell": "SSM shell · direct from this device",
     "ssmPathServerProxy": "SSM shell · through the server",
     "ssmPathServerProxySsh": "SSH over SSM · through the server",
-    "ssmBothFailed": "SSH: {{ssh}} · SSM shell: {{shell}}"
+    "ssmBothFailed": "SSH: {{ssh}} · SSM shell: {{shell}}",
+    "credentialToEditNotFound": "Could not load the saved credential."
   },
   "vaultGate": {
     "switchAccount": "Sign in with a different account (sign out)",
@@ -376,7 +375,8 @@
       "username": "Enter a username.",
       "certificatePair": "Certificate auth needs both the private key and the certificate.",
       "startupCommandTooLong": "The startup command is too long.",
-      "password": "Enter a password."
+      "password": "Enter a password.",
+      "privateKey": "Enter a private key."
     },
     "editFailedTitle": "Could not update the host",
     "addFailedTitle": "Could not add the host",
@@ -388,11 +388,13 @@
     "portPlaceholder": "22",
     "usernamePlaceholder": "ubuntu",
     "credential": {
-      "preserve": "Keep existing",
-      "replace": "Replace",
-      "remove": "Unlink",
-      "preserveHint": "Leaves the saved credential unchanged.",
-      "removeHint": "Unlinks it from this host only — the saved credential is not deleted."
+      "new": "Save new credential",
+      "edit": "Edit",
+      "search": "Search credentials",
+      "detail": "{{what}} · {{count}} hosts",
+      "askOnConnect": "Leave blank to be asked when you connect",
+      "account": "Account",
+      "accountHint": "An account is only needed when the server uses account-based auth. Usually left blank."
     },
     "passwordPlaceholder": "Leave empty to skip saving",
     "privateKeyPlaceholder": "-----BEGIN OPENSSH PRIVATE KEY-----",
@@ -497,8 +499,6 @@
       "domain": "Domain",
       "domainPlaceholder": "e.g. CORP",
       "awsSsm": "Via SSM",
-      "credentialKeepHint": "Leave blank to keep the saved credential.",
-      "passwordKeepPlaceholder": "Leave blank to keep",
       "vncOptions": "Display",
       "vncOptionsHint": "View only sends no input. Shared mode does not disconnect others.",
       "viewOnly": "View only",
@@ -521,6 +521,21 @@
       "sessionHint": "An admin session uses no license and connects even when sessions are full."
     },
     "kindSection": "Kind"
+  },
+  "credentialEdit": {
+    "scope": "Scope",
+    "thisHost": "Detach only this host to a new credential",
+    "thisHostHint": "Creates a new credential for this host only; the others keep theirs.",
+    "everyHost": "Change every linked host",
+    "everyHostHint": "Applies to all {{count}} hosts using this credential.",
+    "noHostHint": "Edits this credential in place.",
+    "moreHosts": "+{{count}} more",
+    "passwordPlaceholder": "Enter a password",
+    "save": "Save",
+    "saveThisHost": "Save as separate",
+    "saveEveryHost": "Save for {{count}} hosts",
+    "saveFailed": "An error occurred while updating the saved credential.",
+    "saveFailedTitle": "Could not update the credential"
   },
   "home": {
     "favorites": "Favorites",
@@ -765,7 +780,8 @@
   "nav": {
     "authSettings": "Server settings",
     "hostEdit": "Edit host",
-    "hostAdd": "Add host"
+    "hostAdd": "Add host",
+    "credentialEdit": "Edit saved credential"
   },
   "appRoot": {
     "preparing": "Preparing the app."

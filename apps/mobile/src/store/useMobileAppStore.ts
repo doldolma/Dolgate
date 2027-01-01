@@ -16,6 +16,7 @@ import type {
   AuthSession,
   AuthState,
   AuthType,
+  CredentialUse,
   DirectoryListing,
   FileEntry,
   GroupRemoveMode,
@@ -47,11 +48,15 @@ import {
   buildQuickSshHostLabel,
   findExistingQuickSshHost,
   hostRecordToDraft,
+  mergeCredential,
+  missingCredentialField,
   newId,
   PERSONAL_VAULT_ID,
+  sshAuthTypeOf,
 } from '@dolssh/shared-core';
 import { readServerInfo, serverInfoReader } from '../lib/server-info';
 import { isMobileDeveloperModeOn } from '../lib/developer-mode';
+import { enteredCredential, MISSING_FIELD_MESSAGES, type EditedCredential } from '../lib/host-credential';
 import { keepFormerState } from './former-vaults';
 import {
   findHost,
@@ -126,7 +131,6 @@ import {
   loadStoredVaultDek,
   type StoredVaultDek,
   logoutRemoteSession,
-  mergePromptedSecrets,
   MobileServerPublicKeyInfo,
   postVaultReset,
   postVaultResetWithKey,
@@ -840,13 +844,10 @@ export interface MobileHostDraftInput {
   // 그대로 되돌려 보내야 하고, 좁히면 password 로 덮어써 데스크톱에서도 호스트가 깨진다.
   authType: AuthType;
   groupName?: string | null;
-  credentialMode?: 'preserve' | 'replace' | 'remove';
-  credentials?: {
-    password?: string;
-    privateKeyPem?: string;
-    passphrase?: string;
-    certificateText?: string;
-  } | null;
+  /** 걸어 둘 저장된 인증 정보. 생략하면 있던 것 그대로고, null 이면 걸지 않는다 — 접속할 때 묻는다. */
+  secretRef?: string | null;
+  /** 새로 넣은 것. 이 호스트만 쓰는 인증 정보를 새로 만들어 건다. */
+  credentials?: HostSecretInput | null;
   /**
    * 세 가지 상태를 구분한다 — 값이면 설정, `null` 이면 해제, **생략(`undefined`)이면 보존**.
    * 보존이 기본값이어야 한다: 이 필드를 모르는 화면이 호스트를 저장할 때 데스크톱에서 넣은
@@ -870,8 +871,7 @@ export interface MobileHostDraftInput {
 /**
  * RDP·VNC 호스트 편집 입력.
  *
- * SSH 와 같은 보존 규약이다 — 값이면 설정, `null` 이면 해제, 생략이면 보존. RDP 는 계정이
- * 자격증명에 딸리므로(도메인도) 사용자명이 여기 있다.
+ * SSH 와 같은 보존 규약이다 — 값이면 설정, `null` 이면 해제, 생략이면 보존.
  */
 export interface MobileRemoteDesktopDraftInput {
   hostId?: string;
@@ -882,12 +882,9 @@ export interface MobileRemoteDesktopDraftInput {
   groupName?: string | null;
   tags?: string[];
   tailnetId?: string | null;
-  credentialMode?: 'preserve' | 'replace' | 'remove';
-  credentials?: {
-    username?: string;
-    domain?: string;
-    password?: string;
-  } | null;
+  /** 아래 둘은 SSH 와 같다. RDP 는 계정이 인증 정보에 딸린다. */
+  secretRef?: string | null;
+  credentials?: HostSecretInput | null;
   /** VNC 전용. */
   shared?: boolean | null;
   viewOnly?: boolean | null;
@@ -905,6 +902,17 @@ export interface MobileRemoteDesktopDraftInput {
   clipboardEnabled?: boolean | null;
   microphoneEnabled?: boolean | null;
   cameraEnabled?: boolean | null;
+}
+
+/** 편집 화면이 고친 저장된 인증 정보. */
+export interface MobileCredentialEditInput {
+  secretRef: string;
+  /** 이 호스트만 새로 만들어 건다. null 이면 쓰는 호스트 모두에게 바뀐다. */
+  hostId: string | null;
+  label: string;
+  use: CredentialUse;
+  /** 화면에 있던 필드 전부. 비운 것은 비운다. */
+  credentials: HostSecretInput;
 }
 
 interface MobileAppState {
@@ -999,6 +1007,8 @@ interface MobileAppState {
     input: MobileRemoteDesktopDraftInput,
     opened?: HostRecord,
   ) => Promise<void>;
+  /** 저장된 인증 정보를 고친다. 바로 적용되고, 고친 뒤 쓸 것을 돌려준다. */
+  saveCredential: (input: MobileCredentialEditInput) => Promise<EditedCredential>;
   /**
    * EC2 호스트의 서버 프록시 설정을 바꾼다.
    *
@@ -2451,6 +2461,23 @@ function getKnownHostStatus(
     return { status: 'untrusted', existing: null };
   }
   return { status: existing.publicKeyBase64 === keyBase64 ? 'trusted' : 'mismatch', existing };
+}
+
+/** 이것만으로 붙기에 모자라면 까닭을 알린다. 화면이 먼저 막지만, 여기를 지나면 넣은 것이 말없이 못 쓰는 것이 된다. */
+function requireComplete(use: CredentialUse, content: HostSecretInput): void {
+  const missing = missingCredentialField(use, content);
+  if (missing) {
+    throw new Error(t(MISSING_FIELD_MESSAGES[missing]));
+  }
+}
+
+/** 호스트 폼에 새로 넣은 것. 넣은 것이 없으면 null 이다. */
+function newCredential(use: CredentialUse, input: HostSecretInput | null | undefined): HostSecretInput | null {
+  const entered = input ? enteredCredential(use, input) : null;
+  if (entered) {
+    requireComplete(use, entered);
+  }
+  return entered;
 }
 
 /**
@@ -4395,8 +4422,8 @@ export const useMobileAppStore = create<MobileAppState>()(
       /**
        * 연결에 성공했으니 방금 쓴 자격증명을 저장한다.
        *
-       * `secretRef` 가 없으면 여기서 만든다 — 그래야 다음에 붙을 때 묻지 않는다. 호스트
-       * 레코드가 바뀌므로 아웃박스에 실어 보낸다(오프라인이면 큐에 남는다).
+       * `secretRef` 가 없으면 여기서 만든다 — 그래야 다음에 붙을 때 묻지 않는다. 다른 호스트와 같이
+       * 쓰던 것이면 이 호스트 것만 새로 만든다(saveForHost).
        */
       const commitPromptedSecret = (hostId: string): void => {
         const prompted = promptedSecretsByHostId.get(hostId);
@@ -4405,25 +4432,22 @@ export const useMobileAppStore = create<MobileAppState>()(
         }
         promptedSecretsByHostId.delete(hostId);
 
-        const { mine, credentials, hosts, vault } = vaults.scopeOfHost(hostId);
+        const { mine, credentials } = vaults.scopeOfHost(hostId);
         const host = findHost(hostId);
         if (!host || !isSshHostRecord(host)) {
           return;
         }
         const saved = host.secretRef ? credentials.getById(host.secretRef) : null;
-        // 팀 호스트에서 물어서 넣은 것은 내 자격 증명으로 둔다. 팀 비밀값은 팀 모두의 것이라 고치지 않는다.
-        if (mine) {
-          const typed = typedSecretFields(prompted, saved);
-          if (Object.keys(typed).length > 0) {
-            mine.setCredentials(hostId, { ...mine.credentials(hostId), ...typed });
-          }
+        const typed = typedSecretFields(prompted, saved);
+        if (Object.keys(typed).length === 0) {
           return;
         }
-        const secretRef = host.secretRef ?? `secret:${newId()}`;
-        vault.batch(() => {
-          credentials.save(mergePromptedSecrets(saved, secretRef, host.label, prompted));
-          hosts.setSecretRef(hostId, secretRef);
-        });
+        // 팀 호스트에서 물어서 넣은 것은 내 자격 증명으로 둔다. 팀 비밀값은 팀 모두의 것이라 고치지 않는다.
+        if (mine) {
+          mine.setCredentials(hostId, { ...mine.credentials(hostId), ...typed });
+          return;
+        }
+        credentials.saveForHost(hostId, mergeCredential(saved, typed), { label: host.label, authType: host.authType });
       };
 
       /**
@@ -9069,52 +9093,7 @@ export const useMobileAppStore = create<MobileAppState>()(
           const existingSsh =
             existing && isSshHostRecord(existing) ? existing : undefined;
 
-          const rawPassword = input.credentials?.password;
-          const password = rawPassword?.length ? rawPassword : undefined;
-          const privateKeyPem =
-            input.credentials?.privateKeyPem?.trim() || undefined;
-          const passphrase = input.credentials?.passphrase || undefined;
-          const certificateText =
-            input.credentials?.certificateText?.trim() || undefined;
-          // 인증서 인증은 개인 키와 인증서가 한 쌍으로 있어야 성립한다 — 한쪽만으로
-          // 시크릿을 만들면 연결 시점에 자격 증명이 없는 것과 같다.
-          const hasReplacementCredential =
-            input.authType === 'certificate'
-              ? Boolean(privateKeyPem && certificateText)
-              : Boolean(password || privateKeyPem);
-          const credentialMode =
-            input.credentialMode ??
-            (existingSsh?.secretRef ? 'preserve' : 'replace');
-          if (
-            credentialMode === 'preserve' &&
-            (!existingSsh?.secretRef || existingSsh.authType !== input.authType)
-          ) {
-            throw new Error(t('store.authChangeNeedsCredential'));
-          }
-          if (
-            existingSsh?.secretRef &&
-            credentialMode === 'replace' &&
-            !hasReplacementCredential
-          ) {
-            throw new Error(t('store.replaceOrUnlink'));
-          }
-          // 자격증명을 **적다 만 것**은 거절한다. 인증서 방식인데 개인키만 있으면 연결이
-          // 반드시 실패하는 호스트가 하나 생길 뿐이다. 아무것도 안 준 경우(접속할 때 묻는다)
-          // 와 구분해야 하므로 "뭔가는 줬는데 모자란" 때만 막는다.
-          if (
-            credentialMode === 'replace' &&
-            !hasReplacementCredential &&
-            (password || privateKeyPem || certificateText)
-          ) {
-            throw new Error(t('store.replaceOrUnlink'));
-          }
-          const newSecret = credentialMode === 'replace' && hasReplacementCredential;
-          // undefined 는 있던 것 그대로, null 은 연결을 끊는 것이다.
-          const secretRef = newSecret
-            ? (existingSsh?.secretRef ?? `secret:${newId()}`)
-            : credentialMode === 'remove'
-              ? null
-              : undefined;
+          const entered = newCredential({ kind: 'ssh', authType: input.authType }, input.credentials);
           // 폼을 열었을 때의 값에 폼의 칸을 얹는다. 폼에 없는 칸(생략한 것)은 그대로다.
           const seen = existingSsh && hostRecordToDraft(opened ?? existingSsh);
           const draft = {
@@ -9127,7 +9106,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             authType: input.authType,
             groupName: input.groupName?.trim() || null,
             ...givenFields({
-              secretRef,
+              secretRef: input.secretRef,
               startupCommand: input.startupCommand,
               tags: input.tags,
               env: input.env,
@@ -9140,21 +9119,11 @@ export const useMobileAppStore = create<MobileAppState>()(
             }),
           } as HostDraft;
           vault.batch(() => {
-            if (newSecret) {
-              credentials.save({
-                secretRef: secretRef!,
-                label: credentials.getById(secretRef!)?.label ?? `${draft.label} credentials`,
-                ...(input.authType === 'password'
-                  ? { password }
-                  : input.authType === 'certificate'
-                    ? { privateKeyPem, passphrase, certificateText }
-                    : { privateKeyPem, passphrase }),
-              });
-            }
+            const secretRef = entered ? credentials.create(draft.label, entered) : undefined;
             if (existingSsh) {
-              hosts.update(existingSsh.id, draft, undefined, seen);
+              hosts.update(existingSsh.id, draft, secretRef, seen);
             } else {
-              hosts.create(newId(), draft);
+              hosts.create(newId(), draft, secretRef);
             }
           });
         },
@@ -9176,36 +9145,7 @@ export const useMobileAppStore = create<MobileAppState>()(
               ? existing
               : undefined;
 
-          const password = input.credentials?.password?.length
-            ? input.credentials.password
-            : undefined;
-          const username = input.credentials?.username?.trim() || undefined;
-          // **비운 것과 안 보낸 것을 구분한다.** 둘 다 undefined 로 뭉개면 아래 병합이 옛
-          // 값을 되살려, 도메인을 지우고 저장해도 그대로 남는다(폼은 저장됐다고 말한다).
-          // null = 지움, undefined = 손대지 않음.
-          const domain =
-            input.credentials?.domain === undefined
-              ? undefined
-              : input.credentials.domain.trim() || null;
-          const credentialMode =
-            input.credentialMode ??
-            (previous?.secretRef ? 'preserve' : 'replace');
-          const previousSecret = previous?.secretRef
-            ? credentials.getById(previous.secretRef)
-            : null;
-          // RDP 는 계정이 자격증명에 딸린다 — 저장된 것이 없으면 비밀번호 없이는 만들 것이
-          // 없다. 반대로 이미 있으면 계정만 바꾸는 것도 교체다(비밀번호는 아래에서 잇는다).
-          const hasReplacement = Boolean(
-            password || (previousSecret && (username || domain !== undefined)),
-          );
-          const replaces = credentialMode === 'replace' && hasReplacement;
-          // undefined 는 있던 것 그대로, null 은 연결을 끊는 것이다. 끊는 것은 'remove' 뿐이다 — 계정을 비우고 저장하면 값이 하나도
-          // 없는 'replace' 가 온다.
-          const secretRef = replaces
-            ? (previous?.secretRef ?? `secret:${newId()}`)
-            : credentialMode === 'remove'
-              ? null
-              : undefined;
+          const entered = newCredential({ kind: input.kind }, input.credentials);
           const seen = previous && hostRecordToDraft(opened ?? previous);
           const draft = {
             ...seen,
@@ -9215,7 +9155,7 @@ export const useMobileAppStore = create<MobileAppState>()(
             port: input.port,
             groupName: input.groupName?.trim() || null,
             ...givenFields({
-              secretRef,
+              secretRef: input.secretRef,
               tags: input.tags,
               tailnetId: input.tailnetId,
               ...(input.kind === 'vnc'
@@ -9236,25 +9176,34 @@ export const useMobileAppStore = create<MobileAppState>()(
             }),
           } as HostDraft;
           vault.batch(() => {
-            if (replaces) {
-              // 이번에 넘어오지 않은 것은 저장된 것을 잇는다 — RDP 는 계정이 자격 증명에만 있어, 비밀번호만 바꿨는데 계정이 사라지면 다음
-              // 접속이 막힌다. 비운 도메인(null)은 비운다.
-              credentials.save({
-                ...previousSecret,
-                secretRef: secretRef!,
-                label: previousSecret?.label ?? `${draft.label} credentials`,
-                kind: input.kind,
-                username: username ?? previousSecret?.username,
-                domain: domain === undefined ? previousSecret?.domain : (domain ?? undefined),
-                password: password ?? previousSecret?.password,
-              });
-            }
+            const secretRef = entered ? credentials.create(draft.label, entered) : undefined;
             if (previous) {
-              hosts.update(previous.id, draft, undefined, seen);
+              hosts.update(previous.id, draft, secretRef, seen);
             } else {
-              hosts.create(newId(), draft);
+              hosts.create(newId(), draft, secretRef);
             }
           });
+        },
+        saveCredential: async ({ secretRef, hostId, label, use, credentials: input }) => {
+          if (!get().secureStateReady) {
+            throw new Error(getSecureStateLoadingMessage());
+          }
+          const { credentials } = vaults.personal;
+          const saved = credentials.getById(secretRef);
+          if (!saved) {
+            throw new Error(t('store.credentialToEditNotFound'));
+          }
+          const edited = enteredCredential(use, input) ?? {};
+          requireComplete(use, edited);
+          const authType = use.kind === 'ssh' ? sshAuthTypeOf(edited) : null;
+          if (hostId === null) {
+            credentials.replace(secretRef, label, edited);
+            return { secretRef, authType };
+          }
+          return {
+            secretRef: credentials.createForHost(hostId, edited, { label: label.trim() || saved.label, authType }),
+            authType,
+          };
         },
         saveTeamAwsKey: async (hostId, key) => {
           const slot = teamAwsKeyToEnter(get().teamAwsKeyRejections, hostId);

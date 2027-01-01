@@ -34,3 +34,10 @@ it("기록을 통째로 놓는 곳은 옮겨 오기·가져오기·복사·이�
     "vault-history-service.ts",
   ]);
 });
+
+it("쓰는 자격 증명을 그 자리에서 덮는 곳은 설정의 '연결된 호스트 전체 변경' 뿐이다", () => {
+  // 한 호스트의 것을 바꾸는 화면은 saveForHost·createForHost 를 쓴다 — 같이 쓰는 다른 호스트와 인증 방식까지 거기서 챙긴다.
+  expect(filesWith(/credentials\s*\.save\(/)).toEqual([]);
+  expect(filesWith(/credentials\s*\.replace\(/)).toEqual(["ipc/known-hosts-logs-keychain.ts"]);
+  expect(filesWith(/\.setCredential\(/)).toEqual(["ipc/coordinators/ssh-key-coordinator.ts"]);
+});

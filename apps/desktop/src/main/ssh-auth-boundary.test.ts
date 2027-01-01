@@ -56,9 +56,6 @@ function findAll(content: string, pattern: RegExp): Array<{ line: number; text: 
   }));
 }
 
-// 옛 두 함수는 코디네이터 안에서만 남는다(resolveSshAuth 가 쓴다).
-const findOldResolvers = (content: string) =>
-  findAll(content, /(?<![\w$])(?:requireConfiguredSshUsername|resolveRuntimeSshSecrets)\s*\(/g);
 const findAuthTypeReads = (content: string) => findAll(content, /(?<![\w$])\w*[Hh]ost\s*\.\s*authType(?![\w$])/g);
 const findHostSecretReads = (content: string) =>
   findAll(content, /(?<![\w$])loadSecrets\s*\(\s*\w*[Hh]ost\s*\.\s*secretRef/g);
@@ -66,8 +63,6 @@ const findHostSecretReads = (content: string) =>
 describe("ssh auth boundary", () => {
   it("recognizes direct reads of a host's login, but not the resolved one", () => {
     const sample = [
-      "const username = ctx.requireConfiguredSshUsername(sshHost);",
-      "const { secrets } = await ctx.resolveRuntimeSshSecrets(sshHost, input.secrets);",
       "authType: sshHost.authType,",
       "if (jumpHost.authType === 'agent') {}",
       "const secrets = await ctx.loadSecrets(host.secretRef);",
@@ -77,9 +72,8 @@ describe("ssh auth boundary", () => {
       "const secrets = await ctx.loadHostSecrets(host);",
     ].join("\n");
 
-    expect(findOldResolvers(sample).map((found) => found.line)).toEqual([1, 2]);
-    expect(findAuthTypeReads(sample).map((found) => found.line)).toEqual([3, 4]);
-    expect(findHostSecretReads(sample).map((found) => found.line)).toEqual([5]);
+    expect(findAuthTypeReads(sample).map((found) => found.line)).toEqual([1, 2]);
+    expect(findHostSecretReads(sample).map((found) => found.line)).toEqual([3]);
   });
 
   it("decides the login to connect with only in the secret coordinator", () => {
@@ -88,7 +82,7 @@ describe("ssh auth boundary", () => {
       const relativePath = path.relative(mainDir, file);
       const content = fs.readFileSync(file, "utf8");
       if (relativePath !== RESOLVER) {
-        for (const found of [...findOldResolvers(content), ...findHostSecretReads(content)]) {
+        for (const found of findHostSecretReads(content)) {
           offenders.push(`${relativePath}:${found.line} ${found.text}`);
         }
       }

@@ -1,5 +1,7 @@
+import type { HostSecretInput } from "./client-api";
 import type { AuthType, HostRecord, KnownHostRecord } from "./models";
 import { isHostAuthType } from "./host-draft";
+import { authTypeFor, mergeCredential, missingCredentialField } from "./saved-credentials";
 
 /*
  * 팀 볼트에서 사람마다 다른 값 — 멤버 개인 칸의 모양과, 팀 레코드에서 그 값을 빼는 규칙.
@@ -60,6 +62,31 @@ export function hasCredentialSecret(credentials: TeamHostCredentials): boolean {
   return Boolean(
     credentials.password || credentials.passphrase || credentials.privateKeyPem || credentials.certificateText,
   );
+}
+
+/**
+ * 팀 SSH 호스트에 붙을 때의 인증 방식과 비밀값. 내 것만으로 붙을 수 있으면 내 것만 쓰고, 모자라면(키 암호나 인증서만 내 것) 팀 것에
+ * 얹는다.
+ *
+ * 접속하며 넣은 내 것에는 방식이 적혀 있지 않고, 그 뒤로 팀이 방식을 바꿀 수 있다. 팀의 계정으로 붙으면 팀이 바꾼 것을 쓴다. 내 계정이
+ * 따로 있으면 내 것에 든 것으로 붙는다 — 팀의 키는 내 계정에 맞지 않는다.
+ */
+export function teamSshLogin(
+  team: { username: string; authType: AuthType },
+  teamSecrets: HostSecretInput | null,
+  mine: TeamHostCredentials,
+): { authType: AuthType; secrets: HostSecretInput } {
+  const { password, passphrase, privateKeyPem, certificateText } = mine;
+  const own = { password, passphrase, privateKeyPem, certificateText };
+  if (hasCredentialSecret(mine)) {
+    const isMyAccount = Boolean(mine.username) && mine.username !== team.username;
+    const authType = mine.authType ?? (isMyAccount ? authTypeFor(team.authType, own) : team.authType);
+    if (!missingCredentialField({ kind: "ssh", authType }, own)) {
+      return { authType, secrets: own };
+    }
+  }
+  const secrets = mergeCredential(teamSecrets, own);
+  return { authType: mine.authType ?? authTypeFor(team.authType, secrets), secrets };
 }
 
 /**

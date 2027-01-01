@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { HostSecretInput, LinkedHostSummary, SshCertificateInfo } from '@shared';
+import { missingCredentialField, sshAuthTypeOf, typedCredential } from '@shared';
+import type { CredentialAuthType, HostSecretInput, LinkedHostSummary, SshCertificateInfo } from '@shared';
+import { MISSING_FIELD_MESSAGES } from '../../common/credential-messages';
 import { useHostFormController } from '../controllers/useHostFormController';
 import { Pencil } from 'lucide-react';
 import { cn } from '../lib/cn';
@@ -51,28 +53,9 @@ interface SecretEditDialogProps {
   }) => Promise<void>;
 }
 
-type SecretAuthType = 'password' | 'privateKey' | 'certificate';
-
 /** RDP·VNC 호스트에는 계정이 없다 — 주소만 보인다. */
 function addressOf({ username, hostname }: LinkedHostSummary): string {
   return username ? `${username}@${hostname}` : hostname;
-}
-
-function hasNonWhitespaceText(value: string): boolean {
-  return value.trim().length > 0;
-}
-
-function deriveSecretAuthType(input: {
-  privateKeyPem?: string;
-  certificateText?: string;
-}): SecretAuthType {
-  if (hasNonWhitespaceText(input.certificateText ?? '')) {
-    return 'certificate';
-  }
-  if (hasNonWhitespaceText(input.privateKeyPem ?? '')) {
-    return 'privateKey';
-  }
-  return 'password';
 }
 
 export function SecretEditDialog({
@@ -92,7 +75,7 @@ export function SecretEditDialog({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [authType, setAuthType] = useState<SecretAuthType>('password');
+  const [authType, setAuthType] = useState<CredentialAuthType>('password');
   /**
    * 이 자격증명이 어느 프로토콜용인가.
    *
@@ -162,12 +145,7 @@ export function SecretEditDialog({
         const nextPrivateKey = loaded.privateKeyPem ?? '';
         const nextCertificate = loaded.certificateText ?? '';
 
-        setAuthType(
-          deriveSecretAuthType({
-            privateKeyPem: nextPrivateKey,
-            certificateText: nextCertificate,
-          }),
-        );
+        setAuthType(sshAuthTypeOf(loaded) ?? 'password');
         setSecretKind(
           loaded.kind === 'rdp' || loaded.kind === 'vnc' || loaded.kind === 'ssh'
             ? loaded.kind
@@ -279,54 +257,24 @@ export function SecretEditDialog({
    */
   const isRemoteScreenSecret = secretKind === 'rdp' || secretKind === 'vnc';
 
-  const replacementSecrets: HostSecretInput = isRemoteScreenSecret
-    ? {
-        // 종류·계정을 **그대로 되돌려 보낸다.** 빠뜨리면 저장하는 순간 SSH 로 강등된다.
-        kind: secretKind ?? undefined,
-        username: username.trim() || undefined,
-        // 도메인은 RDP 만 쓴다(VNC 에는 개념이 없다).
-        domain: secretKind === 'rdp' ? domain.trim() || undefined : undefined,
-        password,
-      }
-    : {
-        kind: secretKind ?? undefined,
-        password: authType === 'password' ? password : undefined,
-        passphrase:
-          authType === 'privateKey' || authType === 'certificate'
-            ? passphrase || undefined
-            : undefined,
-        privateKeyPem:
-          authType === 'privateKey' || authType === 'certificate'
-            ? privateKey || undefined
-            : undefined,
-        certificateText:
-          authType === 'certificate' ? certificate || undefined : undefined,
-      };
+  const use = { kind: isRemoteScreenSecret ? secretKind : ('ssh' as const), authType };
+  // 보이는 필드만 보낸다. 종류와 계정까지 실어야 한다 — 빠뜨리면 저장하는 순간 SSH 용으로 바뀌고 계정이 지워진다.
+  const replacementSecrets: HostSecretInput =
+    typedCredential(use, {
+      username: username.trim(),
+      domain: domain.trim(),
+      password,
+      passphrase,
+      privateKeyPem: privateKey,
+      certificateText: certificate,
+    }) ?? {};
 
   function validateSecrets(): string | null {
     if (mode === 'clone-for-host' && activeRequest.source === 'keychain' && !targetHostId) {
       return translate('secretEdit.validation.detachHost');
     }
-    if (isRemoteScreenSecret) {
-      // 비밀번호 없는 자격증명은 인증에 쓸 수 없다. RDP 는 계정도 있어야 한다.
-      if (!password) {
-        return translate('secretEdit.validation.password');
-      }
-      if (secretKind === 'rdp' && !username.trim()) {
-        return translate('secretEdit.validation.account');
-      }
-      return null;
-    }
-    if (authType === 'password' && !password) {
-      return translate('secretEdit.validation.password');
-    }
-    if ((authType === 'privateKey' || authType === 'certificate') && !hasNonWhitespaceText(privateKey)) {
-      return translate('secretEdit.validation.privateKey');
-    }
-    if (authType === 'certificate' && !hasNonWhitespaceText(certificate)) {
-      return translate('secretEdit.validation.certificate');
-    }
-    return null;
+    const missing = missingCredentialField(use, replacementSecrets);
+    return missing && translate(MISSING_FIELD_MESSAGES[missing]);
   }
 
   const validationError = validateSecrets();

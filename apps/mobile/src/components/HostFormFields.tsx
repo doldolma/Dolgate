@@ -64,6 +64,64 @@ export function FieldRow({
   );
 }
 
+/** 한 줄에 들어가지 않는 것(키·인증서·시작 명령) — 라벨을 위로 올리고 아래를 붙여넣기 영역으로 쓴다. */
+export function PasteField({
+  label,
+  value,
+  placeholder,
+  onChangeText,
+}: Pick<FieldRowProps, 'label' | 'value' | 'placeholder' | 'onChangeText'>): React.JSX.Element {
+  const palette = useMobilePalette();
+  return (
+    <View style={styles.pasteField}>
+      <Text style={[styles.pasteLabel, { color: palette.text }]}>{label}</Text>
+      <TextInput
+        accessibilityLabel={label}
+        value={value}
+        onChangeText={onChangeText}
+        placeholder={placeholder}
+        placeholderTextColor={palette.tabInactive}
+        multiline
+        autoCapitalize="none"
+        autoCorrect={false}
+        style={[
+          styles.pasteInput,
+          {
+            color: palette.text,
+            backgroundColor: palette.input,
+            borderColor: palette.border,
+          },
+        ]}
+      />
+    </View>
+  );
+}
+
+/** 폼 맨 아래의 저장 버튼. */
+export function FormSaveButton({
+  label,
+  disabled,
+  onPress,
+}: {
+  label: string;
+  disabled: boolean;
+  onPress: () => void;
+}): React.JSX.Element {
+  const palette = useMobilePalette();
+  return (
+    <Pressable
+      disabled={disabled}
+      onPress={onPress}
+      style={[
+        styles.saveButton,
+        { backgroundColor: palette.accent, opacity: disabled ? 0.55 : 1 },
+      ]}
+    >
+      <Text style={styles.saveText}>{label}</Text>
+    </Pressable>
+  );
+}
+
 /** 라벨 하나에 항목이 여러 개 달리는 칸 — 태그·환경 변수·점프 호스트. */
 const HOST_FORM_KINDS = ['ssh', 'rdp', 'vnc'] as const;
 
@@ -311,6 +369,20 @@ export function Segmented<T extends string>({
   );
 }
 
+/** 구획 이름이 붙은 고르기 — 호스트 종류와 인증 방식. */
+export function SegmentedField<T extends string>({
+  label,
+  ...segmented
+}: SegmentedProps<T> & { label: string }): React.JSX.Element {
+  const palette = useMobilePalette();
+  return (
+    <View style={styles.segmentedField}>
+      <Text style={[styles.segmentedLabel, { color: palette.text }]}>{label}</Text>
+      <Segmented {...segmented} />
+    </View>
+  );
+}
+
 /**
  * 호스트 종류 칸. **새로 만들 때만** 보인다 — 이미 있는 호스트의 종류를 바꾸는 것은
  * 접속 방식과 자격 증명이 통째로 달라지는 일이라, 같은 레코드를 고치는 것으로 다룰 수 없다.
@@ -326,17 +398,14 @@ export function HostKindField({
   onChange: (next: HostFormKind) => void;
   label: string;
 }): React.JSX.Element {
-  const palette = useMobilePalette();
   return (
-    <View style={styles.kindField}>
-      <Text style={[styles.kindLabel, { color: palette.text }]}>{label}</Text>
-      <Segmented
-        // 프로토콜 이름이라 번역하지 않는다(데스크톱과 같은 취급).
-        options={HOST_FORM_KINDS.map(value => ({ value, label: value.toUpperCase() }))}
-        selected={kind}
-        onSelect={onChange}
-      />
-    </View>
+    <SegmentedField
+      label={label}
+      // 프로토콜 이름이라 번역하지 않는다(데스크톱과 같은 취급).
+      options={HOST_FORM_KINDS.map(value => ({ value, label: value.toUpperCase() }))}
+      selected={kind}
+      onSelect={onChange}
+    />
   );
 }
 
@@ -434,8 +503,42 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     letterSpacing: -0.2,
   },
-  kindField: { gap: 6 },
-  kindLabel: {
+  pasteField: {
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  pasteLabel: {
+    fontSize: 15,
+    fontWeight: '600',
+    letterSpacing: -0.2,
+  },
+  // 붙여넣기 영역은 배경과 테두리를 갖는다 — 라이트 모드에서 input 색은 카드와 거의 같아
+  // 배경만으로는 여기가 입력 대상이라는 게 드러나지 않는다.
+  pasteInput: {
+    minHeight: 96,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    lineHeight: 20,
+    textAlignVertical: 'top',
+  },
+  saveButton: {
+    minHeight: 50,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  saveText: {
+    fontSize: 16,
+    fontWeight: '700',
+    letterSpacing: -0.2,
+    color: '#F8FBFF',
+  },
+  segmentedField: { gap: 6 },
+  segmentedLabel: {
     fontSize: 13,
     fontWeight: '600',
     letterSpacing: -0.1,

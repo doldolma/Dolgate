@@ -18,6 +18,7 @@ import type {
 import {
   DEFAULT_AUTO_RECONNECT_SETTINGS,
   DEFAULT_COMMAND_NOTIFICATION_SETTINGS,
+  DEFAULT_EDITOR_MAX_FILE_SIZE_MB,
   DEFAULT_HOST_METRICS_SETTINGS,
   DEFAULT_SESSION_REPLAY_RETENTION_COUNT,
   DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS,
@@ -28,6 +29,7 @@ import {
   clampAutoReconnectDelayMs,
   clampAutoReconnectMaxAttempts,
   clampCommandNotificationThresholdSeconds,
+  clampEditorMaxFileSizeMB,
   isTerminalThemeId,
   normalizeAiBaseUrl,
   normalizeAiTokenLimit,
@@ -64,6 +66,7 @@ export interface DesktopStateFile {
     sftpConflictPolicy: SftpConflictPolicy;
     sftpPreserveMtime: boolean;
     sftpPreservePermissions: boolean;
+    editorMaxFileSizeMB: number;
     sessionReplayRetentionCount: number;
     commandNotificationsEnabled: boolean;
     commandNotificationThresholdSeconds: number;
@@ -307,6 +310,7 @@ function createDefaultStateFile(): DesktopStateFile {
       sftpConflictPolicy: 'ask',
       sftpPreserveMtime: true,
       sftpPreservePermissions: false,
+      editorMaxFileSizeMB: DEFAULT_EDITOR_MAX_FILE_SIZE_MB,
       sessionReplayRetentionCount: DEFAULT_SESSION_REPLAY_RETENTION_COUNT,
       commandNotificationsEnabled: DEFAULT_COMMAND_NOTIFICATION_SETTINGS.commandNotificationsEnabled,
       commandNotificationThresholdSeconds:
@@ -532,6 +536,10 @@ function normalizeStateFile(value: unknown): DesktopStateFile {
         typeof settings.sftpPreserveMtime === 'boolean' ? settings.sftpPreserveMtime : true,
       sftpPreservePermissions:
         typeof settings.sftpPreservePermissions === 'boolean' ? settings.sftpPreservePermissions : false,
+      editorMaxFileSizeMB:
+        typeof settings.editorMaxFileSizeMB === 'number'
+          ? clampEditorMaxFileSizeMB(settings.editorMaxFileSizeMB)
+          : DEFAULT_EDITOR_MAX_FILE_SIZE_MB,
       sessionReplayRetentionCount: normalizeSessionReplayRetentionCount(settings.sessionReplayRetentionCount),
       commandNotificationsEnabled:
         typeof settings.commandNotificationsEnabled === 'boolean'

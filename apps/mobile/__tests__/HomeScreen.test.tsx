@@ -1326,6 +1326,25 @@ describe("HomeScreen group browsing", () => {
     });
   });
 
+  // RN 기본값은 첫 번째 누름을 키보드 닫기에 쓴다 — 검색하고 나서 결과를 두 번 눌러야 했다.
+  it("takes the first tap while the keyboard is up, and puts the keyboard away as the list is touched", async () => {
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderHome();
+    });
+
+    const list = tree!.root.findByType(FlatList);
+    expect(list.props.keyboardShouldPersistTaps).toBe("handled");
+
+    const search = tree!.root.findByType(TextInput);
+    const { blur } = search.instance as unknown as { blur: jest.Mock };
+    blur.mockClear();
+    list.props.onTouchStart();
+    expect(blur).toHaveBeenCalledTimes(1);
+    // 자동 고침이 켜져 있으면 키보드가 닫히며 검색어가 바뀌어, 누르던 결과가 사라진다.
+    expect(search.props.autoCorrect).toBe(false);
+  });
+
   it("offers an instant SSH connection when the query reads as an address", async () => {
     const quickConnectMock = jest.fn(async () => "session:quick");
     useMobileAppStore.setState({ quickConnectSsh: quickConnectMock });

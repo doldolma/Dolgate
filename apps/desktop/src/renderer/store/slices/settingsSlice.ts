@@ -147,10 +147,7 @@ export function createSettingsSlice(deps: SliceDeps): SettingsSlice {
   const { api, set, get } = deps;
   const services = createBootstrapSyncServices(deps);
 
-  const {
-    syncOperationalData,
-    refreshHostAndKeychainState,
-  } = services;
+  const { refreshHostAndKeychainState } = services;
 
   return {
     settings: defaultSettings,
@@ -199,7 +196,8 @@ export function createSettingsSlice(deps: SliceDeps): SettingsSlice {
           },
     updateKeychainSecret: async (secretRef, secrets, label) => {
             await api.keychain.update({ secretRef, secrets, label });
-            await syncOperationalData(set);
+            // 붙는 방식이 바뀌면 쓰는 호스트에 적힌 방식도 바뀐다.
+            await refreshHostAndKeychainState(set);
           },
     cloneKeychainSecretForHost: async (hostId, sourceSecretRef, secrets, label) => {
             await api.keychain.cloneForHost({

@@ -1052,6 +1052,9 @@ export function HomeScreen(): React.JSX.Element {
             ref={searchInputRef}
             value={query}
             onChangeText={setQuery}
+            autoCapitalize="none"
+            // 켜 두면 iOS 가 키보드를 닫으면서 검색어를 고쳐(Vn → Van) 누르던 결과가 사라진다.
+            autoCorrect={false}
             placeholder={translate("home.searchPlaceholder")}
             placeholderTextColor={palette.mutedText}
             style={[
@@ -1152,6 +1155,10 @@ export function HomeScreen(): React.JSX.Element {
           // 목록을 넘기기 시작하면 열린 줄을 닫는다. 스크롤 중에 열린 줄이 따라다니면 다른
           // 호스트의 삭제를 누르게 된다.
           onScrollBeginDrag={closeOpenSwipeableRow}
+          // 키보드가 열려 있어도 한 번에 눌리게 한다 — RN 기본값은 첫 번째 누름을 키보드 닫기에 쓴다. 키보드는 목록에
+          // 손이 닿는 대로 닫는다. 남겨 두면 아래쪽 결과가 가려지고, 길게 눌러 띄운 시트를 닫을 때 다시 올라온다(iOS).
+          keyboardShouldPersistTaps="handled"
+          onTouchStart={() => searchInputRef.current?.blur()}
           initialNumToRender={12}
           maxToRenderPerBatch={12}
           windowSize={5}

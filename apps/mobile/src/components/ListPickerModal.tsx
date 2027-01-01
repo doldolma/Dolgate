@@ -42,6 +42,8 @@ interface ListPickerModalProps {
   emptyText: string;
   /** "없음" 을 고를 수 있게 한다 — Tailnet 처럼 해제가 뜻이 있는 경우. */
   noneLabel?: string;
+  /** 맨 위의 그 행이 '없음' 이 아니라 할 일이면(새로 만들기) 강조색으로 보인다. */
+  noneTone?: 'muted' | 'accent';
   /**
    * 더 고를 수 없을 때의 이유. 상한에 걸리면 누를 수 없게 하고 이 문구를 위에 띄운다 —
    * 눌러도 아무 일이 없는 목록은 고장으로 읽힌다.
@@ -82,6 +84,7 @@ export function ListPickerModal({
   searchPlaceholder,
   emptyText,
   noneLabel,
+  noneTone = 'muted',
   limitNotice,
   actionLabel,
   actionIcon = 'add-outline',
@@ -142,7 +145,11 @@ export function ListPickerModal({
           </Pressable>
         </View>
 
-        <ScrollView contentContainerStyle={styles.list}>
+        <ScrollView
+          contentContainerStyle={styles.list}
+          // 검색하느라 키보드가 열려 있어도 한 번에 골라진다.
+          keyboardShouldPersistTaps="handled"
+        >
           {items.length >= SEARCH_THRESHOLD ? (
             <TextInput
               value={query}
@@ -178,7 +185,7 @@ export function ListPickerModal({
               {noneLabel ? (
                 <SettingsRow
                   label={noneLabel}
-                  tone="muted"
+                  tone={noneTone}
                   check={selectedIds.length === 0}
                   accessibilityLabel={noneLabel}
                   onPress={() => onSelect(null)}

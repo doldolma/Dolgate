@@ -41,6 +41,12 @@ describe('볼트에 닿는 길', () => {
     expect(filesWith(/[/}]events[`'?]/)).toEqual([]);
   });
 
+  it('호스트의 자격 증명은 saveForHost 로만 바꾼다', () => {
+    // 있던 것을 바로 덮으면 같이 쓰는 다른 호스트의 비밀번호까지 바뀐다.
+    expect(filesWith(/credentials\s*\.save\(/)).toEqual([]);
+    expect(filesWith(/\.setCredential\(/)).toEqual([]);
+  });
+
   it('옛 앱이 두던 자리는 옮기는 파일만 안다', () => {
     expect(filesWith(/dolgate-mobile-(?:team-vault|former-state)/)).toEqual(['store/former-vaults.ts']);
     expect(filesWith(/dolgate\.mobile\.(?:managed-|team-secrets)/)).toEqual(['lib/mobile.ts']);

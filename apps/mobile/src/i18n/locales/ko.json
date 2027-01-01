@@ -265,8 +265,6 @@
     "vaultCacheMismatch": "로컬 볼트 캐시와 서버 키가 일치하지 않습니다. 세션을 새로고침한 뒤 다시 시도해 주세요.",
     "serverChangedSignIn": "서버 주소가 변경되어 다시 로그인해 주세요.",
     "hostToEditNotFound": "수정할 호스트를 찾을 수 없습니다.",
-    "authChangeNeedsCredential": "인증 방식을 변경할 때는 새 자격 증명을 입력하거나 연결을 해제해야 합니다.",
-    "replaceOrUnlink": "교체할 자격 증명을 입력하거나 연결 해제를 선택해 주세요.",
     "sessionHostNotFound": "이 세션의 호스트 정보를 찾을 수 없습니다.",
     "sessionDropped": "연결이 끊겼습니다. 다시 연결하려면 탭하세요.",
     "downloadFailed": "파일 다운로드에 실패했습니다.",
@@ -290,7 +288,8 @@
     "ssmPathDirectShell": "SSM 셸 · 기기에서 직접",
     "ssmPathServerProxy": "SSM 셸 · 서버 경유",
     "ssmPathServerProxySsh": "SSH over SSM · 서버 경유",
-    "ssmBothFailed": "SSH: {{ssh}} · SSM 셸: {{shell}}"
+    "ssmBothFailed": "SSH: {{ssh}} · SSM 셸: {{shell}}",
+    "credentialToEditNotFound": "저장된 인증 정보를 불러오지 못했습니다."
   },
   "vaultGate": {
     "switchAccount": "다른 계정으로 로그인 (로그아웃)",
@@ -376,7 +375,8 @@
       "username": "사용자 이름을 입력해 주세요.",
       "certificatePair": "인증서 인증은 개인 키와 인증서를 함께 입력해야 합니다.",
       "startupCommandTooLong": "Startup command가 너무 깁니다.",
-      "password": "비밀번호를 입력해 주세요."
+      "password": "비밀번호를 입력해 주세요.",
+      "privateKey": "개인 키를 입력해 주세요."
     },
     "editFailedTitle": "호스트 수정 실패",
     "addFailedTitle": "호스트 추가 실패",
@@ -388,17 +388,19 @@
     "portPlaceholder": "22",
     "usernamePlaceholder": "ubuntu",
     "credential": {
-      "preserve": "기존 유지",
-      "replace": "교체",
-      "remove": "연결 해제",
-      "preserveHint": "저장된 자격 증명을 변경하지 않습니다.",
-      "removeHint": "이 호스트와의 연결만 해제하며 저장된 자격 증명은 삭제하지 않습니다."
+      "new": "새 인증 정보 저장",
+      "edit": "편집",
+      "search": "인증 정보 검색",
+      "detail": "{{what}} · {{count}}개 호스트",
+      "askOnConnect": "비워 두면 접속할 때 묻습니다",
+      "account": "계정",
+      "accountHint": "계정은 서버가 계정 기반 인증을 쓸 때만 필요합니다. 대부분은 비워 둡니다."
     },
     "passwordPlaceholder": "비워두면 저장하지 않음",
     "privateKeyPlaceholder": "-----BEGIN OPENSSH PRIVATE KEY-----",
     "certificatePlaceholder": "ssh-ed25519-cert-v01@openssh.com AAAA...",
     "passphrasePlaceholder": "선택 사항",
-    "syncHint": "입력한 자격 증명은 암호화되어 다른 기기와 동기화됩니다.",
+    "syncHint": "입력한 인증 정보는 암호화되어 다른 기기와 동기화됩니다.",
     "saving": "저장 중...",
     "saveChanges": "변경 사항 저장",
     "addHost": "호스트 추가",
@@ -414,7 +416,7 @@
       "passphrase": "키 암호"
     },
     "groupHint": "선택 사항입니다. 없는 그룹은 고르는 화면에서 만듭니다.",
-    "credentialSection": "저장된 자격 증명",
+    "credentialSection": "저장된 인증 정보",
     "discardTitle": "변경 사항을 버릴까요?",
     "discardBody": "저장하지 않은 내용이 있습니다.",
     "discardConfirm": "버리기",
@@ -497,8 +499,6 @@
       "domain": "도메인",
       "domainPlaceholder": "예: CORP",
       "awsSsm": "SSM 경유",
-      "credentialKeepHint": "비워 두면 저장된 자격증명을 그대로 씁니다.",
-      "passwordKeepPlaceholder": "그대로 두려면 비워 둡니다",
       "vncOptions": "화면",
       "vncOptionsHint": "보기 전용이면 입력을 보내지 않습니다. 공유는 다른 사람의 세션을 끊지 않습니다.",
       "viewOnly": "보기 전용",
@@ -521,6 +521,21 @@
       "sessionHint": "관리 세션은 라이선스를 쓰지 않고, 세션이 꽉 찼을 때도 붙습니다."
     },
     "kindSection": "종류"
+  },
+  "credentialEdit": {
+    "scope": "적용 범위",
+    "thisHost": "이 호스트만 새 인증 정보로 분리",
+    "thisHostHint": "이 호스트만 새로 만들고, 다른 호스트는 그대로 둡니다.",
+    "everyHost": "연결된 호스트 전체 변경",
+    "everyHostHint": "이 인증 정보를 쓰는 {{count}}개 호스트에 함께 적용됩니다.",
+    "noHostHint": "이 인증 정보를 그대로 수정합니다.",
+    "moreHosts": "외 {{count}}개",
+    "passwordPlaceholder": "비밀번호를 입력하세요",
+    "save": "저장",
+    "saveThisHost": "분리해서 저장",
+    "saveEveryHost": "{{count}}개 호스트에 저장",
+    "saveFailed": "저장된 인증 정보를 수정하는 중 오류가 발생했습니다.",
+    "saveFailedTitle": "인증 정보 수정 실패"
   },
   "home": {
     "favorites": "즐겨찾기",
@@ -765,7 +780,8 @@
   "nav": {
     "authSettings": "서버 설정",
     "hostEdit": "호스트 수정",
-    "hostAdd": "호스트 추가"
+    "hostAdd": "호스트 추가",
+    "credentialEdit": "저장된 인증 정보 편집"
   },
   "appRoot": {
     "preparing": "앱을 준비하고 있습니다."

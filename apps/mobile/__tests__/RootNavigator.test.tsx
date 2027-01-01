@@ -132,6 +132,18 @@ describe("RootNavigator auth gating", () => {
       tree!.root.findAll((node) => String(node.type) === "Ionicons"),
     ).toHaveLength(1);
 
+    // iOS 의 뒤로 버튼 이름. 주지 않으면 앞 화면의 경로 이름(AuthLanding)이 보인다.
+    await act(async () => {
+      tree!.root
+        .findByProps({ accessibilityLabel: "로그인 서버 설정 열기" })
+        .props.onPress();
+    });
+    expect(
+      tree!.root
+        .findAll((node) => node.props.title === "서버 설정")
+        .some((node) => node.props.backTitle === "로그인"),
+    ).toBe(true);
+
     await act(async () => {
       tree!.unmount();
     });

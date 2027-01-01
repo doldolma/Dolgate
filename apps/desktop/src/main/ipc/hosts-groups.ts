@@ -12,12 +12,12 @@ import type {
 } from "@shared";
 import {
   editNotes,
+  getHostSecretRef,
+  isBlankCredential,
   isRdpHostDraft,
-  isRdpHostRecord,
   isSshHostDraft,
-  isSshHostRecord,
   isVncHostDraft,
-  isVncHostRecord,
+  missingCredentialField,
   newId,
   PERSONAL_VAULT_ID,
 } from "@shared";
@@ -26,31 +26,50 @@ import { ipcChannels } from "../../common/ipc-channels";
 import type { MainIpcContext } from "./context";
 import { handleSave } from "./handle-save";
 import { t } from '../i18n';
+import { MISSING_FIELD_MESSAGES } from "../../common/credential-messages";
 import { findCrossVaultReference } from "../vault-references";
 import { logMessage } from "../activity-log-message";
 import { asOneRestore } from "../vault-history";
 
 /**
- * 비밀번호로 붙는 종류(RDP·VNC)의 자격증명으로 저장할 값.
+ * 호스트와 함께 넣은 것으로 새로 만들 자격증명. 넣은 것이 없으면 null 이다 — 접속할 때 묻는다.
  *
- * 필드를 하나하나 나열해 넘기던 자리였는데, 그러다 계정(`username`/`domain`)과 종류(`kind`)를
- * 빠뜨려서 **저장해도 목록에 안 나오는** 상태가 됐다(kind 가 없으면 목록 필터에 안 걸린다).
- * 한 곳으로 모아 다시 빠뜨리지 않게 한다.
- *
- * `kind` 는 호출부가 넘긴다 — 종류마다 자격증명 목록이 갈리므로 여기서 'rdp' 로 굳히면 VNC
- * 자격증명이 RDP 목록에 섞인다. VNC 는 계정이 없는 경우가 많지만(VncAuth 는 비밀번호만) 폼이
- * 넘긴 값은 그대로 실어 보낸다 — VeNCrypt 의 Plain 계열은 계정을 쓴다.
+ * 모자라면 던진다. 비밀번호 없이 넣은 계정은 둘 곳이 없어 말없이 사라졌고, 쓰던 자격증명까지 떨어졌다. 화면은 저장하기 전에 같은
+ * 규칙으로 막고 까닭을 보인다.
  */
-function passwordSecrets(
-  kind: 'rdp' | 'vnc',
-  secrets: HostSecretInput,
-): HostSecretInput {
-  return {
-    kind,
-    username: secrets.username,
-    domain: secrets.domain,
-    password: secrets.password,
-  };
+function newCredential(draft: HostDraft, secrets: HostSecretInput | undefined): HostSecretInput | null {
+  const content = secrets && credentialContent(draft, secrets);
+  if (!content || isBlankCredential(content)) {
+    return null;
+  }
+  const missing = missingCredentialField(draft, content);
+  if (missing) {
+    throw new Error(t(MISSING_FIELD_MESSAGES[missing]));
+  }
+  return content;
+}
+
+/**
+ * 이 호스트가 쓰는 것만. RDP·VNC 는 종류도 담는다 — 없으면 그 종류의 목록에 나오지 않는다. 키로 붙는 SSH 에 비밀번호를 함께 두면,
+ * 서버가 키 다음에 비밀번호를 물을 때 쓴다.
+ */
+function credentialContent(draft: HostDraft, secrets: HostSecretInput): HostSecretInput | null {
+  if (isRdpHostDraft(draft) || isVncHostDraft(draft)) {
+    const { username, domain, password } = secrets;
+    return { kind: draft.kind, username, domain, password };
+  }
+  if (!isSshHostDraft(draft)) {
+    return null;
+  }
+  const { password, certificateText, kind: _kind, ...key } = secrets;
+  switch (draft.authType) {
+    case "certificate":
+      return { password, certificateText, ...key };
+    case "privateKey":
+      return { password, ...key };
+    default:
+      return { password };
+  }
 }
 
 function normalizeSshDraftForPersistence(
@@ -102,6 +121,17 @@ export function hostGroupActions(ctx: MainIpcContext) {
     savedWorkspaces: workspaces.list(),
   });
 
+  /**
+   * 새로 넣은 것이 없을 때 쓸 자격증명 — 고른 것, 고르지 않았으면 쓰던 것(kept). 인증 방식을 바꿔 붙는 데 못 쓰게 된 것은 뗀다.
+   * 그대로 두면 호스트는 비밀번호로 붙으려는데 걸린 것은 키가 된다.
+   */
+  const usableSecretRef = (scope: VaultScope, draft: HostDraft, kept: string | null): string | null => {
+    const chosen = "secretRef" in draft ? draft.secretRef : undefined;
+    const secretRef = chosen === undefined ? kept : chosen;
+    const saved = secretRef ? scope.credentials.getById(secretRef) : null;
+    return isSshHostDraft(draft) && saved && missingCredentialField(draft, saved) ? null : secretRef;
+  };
+
   const createHost = async (
     draft: HostDraft,
     secrets?: HostSecretInput,
@@ -110,37 +140,11 @@ export function hostGroupActions(ctx: MainIpcContext) {
   ) => {
     const scope = scopeOf(vaultId);
     assertSameVault(scope, draft);
-    const persist = (label: string, value: HostSecretInput) => ctx.persistSecret(label, value, scope);
+    const credential = newCredential(draft, secrets);
     const hostId = newId();
-    // RDP 도 비밀번호를 시크릿 저장소에 둔다. SSH 처럼 키/인증서까지 다루지는 않으므로
-    // 관리형 키 해석 없이 비밀번호만 넣는다.
-    // RDP·VNC 는 비밀번호를 자격증명으로 저장한다. 한쪽만 보면 다른 쪽 비밀번호가 조용히
-    // 사라진다(RDP 에서 한 번 겪었고, VNC 를 추가할 때 같은 자리에서 또 새어 나왔다).
-    // boolean 별칭을 따로 둔다 — 종류 문자열로는 draft 유니온이 좁혀지지 않아서 아래에서
-    // draft.secretRef 를 읽을 수 없다(TS 의 aliased condition 은 boolean 에만 적용된다).
-    const isRdpDraft = isRdpHostDraft(draft);
-    const isVncDraft = isVncHostDraft(draft);
-    const passwordKind = isRdpDraft ? ('rdp' as const) : isVncDraft ? ('vnc' as const) : null;
-    const existingSecretRef =
-      isSshHostDraft(draft) || isRdpDraft || isVncDraft
-        ? (draft.secretRef ?? null)
-        : null;
-    const resolvedSecrets: HostSecretInput = isSshHostDraft(draft)
-      ? {
-          ...secrets,
-          privateKeyPem: await ctx.resolveManagedPrivateKeyPem(draft, secrets, null),
-          certificateText: await ctx.resolveManagedCertificateText(draft, secrets, null),
-        }
-      : {};
-    const createdSecretRef = isSshHostDraft(draft)
-      ? await persist(ctx.describeHostLabel(draft), resolvedSecrets)
-      : passwordKind && secrets?.password
-        ? await persist(
-            ctx.describeHostLabel(draft),
-            passwordSecrets(passwordKind, secrets),
-          )
-        : null;
-    const secretRef = createdSecretRef ?? existingSecretRef;
+    const secretRef = credential
+      ? scope.credentials.create(ctx.describeHostLabel(draft), credential)
+      : usableSecretRef(scope, draft, null);
     if (secretRef) {
       // 이름도 남긴다 — 호스트를 지운 뒤에도 최근 로그가 id 대신 이름을 보인다.
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretSaved'), {
@@ -175,68 +179,11 @@ export function hostGroupActions(ctx: MainIpcContext) {
     }
     const scope = ctx.vaults.scopeOfHost(id);
     assertSameVault(scope, draft, current);
-    const persist = (label: string, value: HostSecretInput) => ctx.persistSecret(label, value, scope);
-    const isRdpUpdate = isRdpHostDraft(draft) && isRdpHostRecord(current);
-    const isVncUpdate = isVncHostDraft(draft) && isVncHostRecord(current);
-    const passwordUpdateKind = isRdpUpdate
-      ? ('rdp' as const)
-      : isVncUpdate
-        ? ('vnc' as const)
-        : null;
-    let secretRef =
-      (isSshHostDraft(draft) && isSshHostRecord(current)) || isRdpUpdate || isVncUpdate
-        ? draft.secretRef !== undefined
-          ? draft.secretRef
-          : (current.secretRef ?? null)
-        : null;
-    const shouldReuseCurrentSecretMaterial =
-      Boolean(
-        secrets &&
-          (secrets.password !== undefined ||
-            secrets.passphrase !== undefined ||
-            secrets.privateKeyPem !== undefined ||
-            secrets.certificateText !== undefined),
-      );
-    const resolvedSecrets: HostSecretInput = isSshHostDraft(draft)
-      ? {
-          ...secrets,
-          privateKeyPem: await ctx.resolveManagedPrivateKeyPem(
-            draft,
-            secrets,
-            shouldReuseCurrentSecretMaterial && isSshHostRecord(current)
-              ? (current.secretRef ?? null)
-              : null,
-          ),
-          certificateText: await ctx.resolveManagedCertificateText(
-            draft,
-            secrets,
-            shouldReuseCurrentSecretMaterial && isSshHostRecord(current)
-              ? (current.secretRef ?? null)
-              : null,
-          ),
-        }
-      : {};
-    if (
-      isSshHostDraft(draft) &&
-      (resolvedSecrets.password ||
-        resolvedSecrets.passphrase ||
-        resolvedSecrets.privateKeyPem ||
-        resolvedSecrets.certificateText)
-    ) {
-      secretRef = await persist(ctx.describeHostLabel(draft), resolvedSecrets);
-      ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretUpdated'), {
-        hostId: id,
-        label: draft.label,
-        secretRef,
-      });
-    } else if (isSshHostDraft(draft) && secrets) {
-      secretRef = isSshHostRecord(current) ? (current.secretRef ?? null) : null;
-    } else if (passwordUpdateKind && secrets?.password) {
-      // 새 비밀번호를 받은 경우에만 다시 저장한다. 비워 두면 기존 ref 를 그대로 유지한다.
-      secretRef = await persist(
-        ctx.describeHostLabel(draft),
-        passwordSecrets(passwordUpdateKind, secrets),
-      );
+    const credential = newCredential(draft, secrets);
+    const secretRef = credential
+      ? scope.credentials.create(ctx.describeHostLabel(draft), credential)
+      : usableSecretRef(scope, draft, current.kind === draft.kind ? getHostSecretRef(current) : null);
+    if (credential) {
       ctx.activityLogs.append("info", "audit", logMessage('hostsIpc.secretUpdated'), {
         hostId: id,
         label: draft.label,

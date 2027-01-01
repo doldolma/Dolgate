@@ -14,6 +14,8 @@ import {
   getUnusedSavedCredentialsAfterHostDeletion,
   hostRecordToDraft,
   isHostDraftValid,
+  mergeCredential,
+  missingCredentialField,
   normalizeGroupPath,
   PERSONAL_VAULT_ID,
   showHost,
@@ -32,6 +34,7 @@ import {
   type PortForwardDraftProblem,
   type PortForwardRuleRecord,
   type PortForwardRuntimeRecord,
+  type SshHostDraft,
   type VaultScope,
 } from "@shared";
 import type { MainIpcContext } from "../ipc/context";
@@ -738,33 +741,32 @@ export class DataTools {
       const secretRef = current && "secretRef" in current ? current.secretRef : null;
       saved = secretRef ? scope?.credentials.getMetadata(secretRef) : null;
     }
-    // 키·인증서 인증은 그 내용이 있어야 한다(호스트 폼과 같다).
-    if (draft.kind === "ssh" && (draft.authType === "privateKey" || draft.authType === "certificate")) {
-      if (!secrets.privateKeyPem && !saved?.hasManagedPrivateKey)
-        badField(
-          "host.privateKey",
-          `(the PEM text) is needed for authType ${draft.authType}, or a saved one in host.credentialId.`,
-        );
-      if (draft.authType === "certificate" && !secrets.certificateText && !saved?.hasCertificate)
-        badField("host.certificate", "is needed for authType certificate, or a saved one in host.credentialId.");
-    }
     // RDP·VNC 의 계정은 비밀번호와 한 자격증명으로 저장한다 — 비밀번호 없이 준 계정은 저장할 곳이 없어 말없이 사라진다.
     if ((kind === "rdp" || kind === "vnc") && secrets.password === undefined && Object.keys(secrets).length > 0)
       badField(
         secrets.username !== undefined ? "host.username" : "host.domain",
         `is saved with the password for ${kind} hosts. Give host.password too, or leave it out: Dolgate asks for the account when the user connects.`,
       );
-    // RDP·VNC 의 새 비밀번호만 받았으면 계정은 지금 자격증명의 것을 그대로 쓴다(빠뜨리면 계정 없는 자격증명이 된다).
-    if ((kind === "rdp" || kind === "vnc") && secrets.password !== undefined) {
-      secrets.username ??= saved?.username ?? undefined;
-      secrets.domain ??= saved?.domain ?? undefined;
-    }
+    // 준 것만 바꾸고 나머지는 지금 자격증명의 것을 잇는다 — 비밀번호만 주면 계정이, 키 암호만 주면 키가 빠진 자격증명이 된다.
     const given = Object.keys(secrets).length > 0;
+    const savedContent = saved ? (scope?.credentials.getById(saved.secretRef) ?? null) : null;
+    const credential = given ? mergeCredential(savedContent, secrets) : undefined;
+    // 키·인증서 인증은 그 내용이 있어야 한다(호스트 폼과 같다).
+    const missing = missingCredentialField(draft, credential ?? savedContent ?? {});
+    if (missing === "privateKeyPem")
+      badField(
+        "host.privateKey",
+        `(the PEM text) is needed for authType ${(draft as SshHostDraft).authType}, or a saved one in host.credentialId.`,
+      );
+    if (missing === "certificateText")
+      badField("host.certificate", "is needed for authType certificate, or a saved one in host.credentialId.");
+    if (missing === "username" && given)
+      badField("host.username", "is needed with the password for rdp hosts. Give it too.");
     const currentRef = current && "secretRef" in current ? current.secretRef : null;
     const currentCredential = currentRef ? scope?.credentials.getMetadata(currentRef) : null;
     const record = current
-      ? await this.saving.updateHost(current.id, draft, given ? secrets : undefined)
-      : await this.saving.createHost(draft, secrets, this.vaultFor(a.vaultId));
+      ? await this.saving.updateHost(current.id, draft, credential)
+      : await this.saving.createHost(draft, credential, this.vaultFor(a.vaultId));
     // 무엇을 바꿨는지: 에이전트가 준 칸 중 달라진 것, 고른 자격증명, 새로 준 비밀값(값은 적지 않는다).
     const keys = current ? Object.keys(input) : ["kind", ...Object.keys(input).filter((key) => key !== "kind")];
     const changes: McpChange[] = changesOf(

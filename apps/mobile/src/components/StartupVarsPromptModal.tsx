@@ -58,7 +58,11 @@ export function StartupVarsPromptModal({
             },
           ]}
         >
-          <ScrollView contentContainerStyle={styles.content}>
+          <ScrollView
+            contentContainerStyle={styles.content}
+            // 키보드가 열려 있어도 버튼이 한 번에 눌린다.
+            keyboardShouldPersistTaps="handled"
+          >
             <Text style={[styles.title, { color: palette.text }]}>
               {translate('startupVars.title')}
             </Text>

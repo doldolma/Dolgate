@@ -1,4 +1,4 @@
-import React, { useEffect, useCallback, useMemo, useRef, useState } from "react";
+import React, { useEffect, useCallback, useMemo, useState } from "react";
 import {
   Alert,
   Pressable,
@@ -6,7 +6,6 @@ import {
   StyleSheet,
   Switch,
   Text,
-  TextInput,
   View,
 } from "react-native";
 import { useNavigation, useRoute } from "@react-navigation/native";
@@ -20,10 +19,12 @@ import {
   isVncHostRecord,
   normalizeGroupPath,
   normalizeJumpHostIds,
+  usesCredential,
 } from "@dolssh/shared-core";
 import type {
   AuthType,
   AwsEc2HostRecord,
+  CredentialAuthType,
   HostEnvVar,
   HostStartupCommand,
 } from "@dolssh/shared-core";
@@ -34,10 +35,20 @@ import Ionicons from "react-native-vector-icons/Ionicons";
 import {
   ChipField,
   FieldRow,
+  FormSaveButton,
   HostKindField,
+  PasteField,
   Segmented,
   type HostFormKind,
 } from "../components/HostFormFields";
+import { AuthTypeField } from "../components/CredentialFields";
+import { CredentialSection } from "../components/CredentialSection";
+import {
+  MISSING_FIELD_MESSAGES,
+  useHostCredential,
+  withLinkedCredential,
+} from "../lib/host-credential";
+import { useDiscardGuard } from "../lib/use-discard-guard";
 import { useVaults, vaults } from "../store/vaults";
 import { GroupNamePromptModal } from "../components/GroupNamePromptModal";
 import { ListPickerModal } from "../components/ListPickerModal";
@@ -51,11 +62,6 @@ import {
 } from "../store/useMobileAppStore";
 import { useMobilePalette } from "../theme";
 import { useTranslation } from "react-i18next";
-
-// 폼에서 직접 고를 수 있는 방식. 데스크톱의 'agent' 는 빠져 있다 — 서명을 로컬 ssh-agent
-// 소켓에 위임하는 방식이라 그 프로세스가 없는 iOS·Android 에서는 성립하지 않는다.
-type HostAuthType = "password" | "privateKey" | "certificate";
-type CredentialMode = "preserve" | "replace" | "remove";
 
 type StartupMode = "none" | "command" | "snippet";
 
@@ -86,84 +92,13 @@ function buildStartupCommandPayload(input: {
   return null;
 }
 
-const AUTH_TYPE_OPTIONS: Array<{ value: HostAuthType; labelKey: string }> = [
-  { value: "password", labelKey: "hostForm.auth.password" },
-  { value: "privateKey", labelKey: "hostForm.auth.privateKey" },
-  { value: "certificate", labelKey: "hostForm.auth.certificate" },
-];
-
-const CREDENTIAL_MODE_OPTIONS: Array<{
-  value: CredentialMode;
-  labelKey: string;
-}> = [
-  { value: "preserve", labelKey: "hostForm.credential.preserve" },
-  { value: "replace", labelKey: "hostForm.credential.replace" },
-  { value: "remove", labelKey: "hostForm.credential.remove" },
-];
-
-// 개인 키를 받는 방식들 — 인증서 인증도 서명은 개인 키로 하고 인증서를 함께 제시한다.
-function usesPrivateKey(authType: HostAuthType): boolean {
-  return authType === "privateKey" || authType === "certificate";
-}
-
-function isFormAuthType(authType: AuthType): authType is HostAuthType {
-  return (
-    authType === "password" ||
-    authType === "privateKey" ||
-    authType === "certificate"
-  );
-}
-
 // 폼이 다루지 않는 방식의 라벨. 값을 바꾸진 않지만 무엇으로 설정돼 있는지는 보여 줘야 한다 —
 // 안 보여 주면 사용자가 비밀번호로 되어 있다고 오해한다.
 const LOCKED_AUTH_LABEL_KEYS = {
   agent: "hostForm.auth.agent",
   keyboardInteractive: "hostForm.auth.keyboardInteractive",
-} as const satisfies Record<Exclude<AuthType, HostAuthType>, string>;
+} as const satisfies Record<Exclude<AuthType, CredentialAuthType>, string>;
 
-
-interface PasteFieldProps {
-  label: string;
-  value: string;
-  placeholder: string;
-  onChangeText: (next: string) => void;
-}
-
-// 키·인증서는 한 줄에 들어가지 않는다 — 라벨을 위로 올리고 아래를 붙여넣기 영역으로 쓴다.
-function PasteField({
-  label,
-  value,
-  placeholder,
-  onChangeText,
-}: PasteFieldProps): React.JSX.Element {
-  const palette = useMobilePalette();
-  return (
-    <View style={styles.pasteField}>
-      <Text style={[styles.pasteLabel, { color: palette.text }]}>{label}</Text>
-      <TextInput
-        accessibilityLabel={label}
-        value={value}
-        onChangeText={onChangeText}
-        placeholder={placeholder}
-        placeholderTextColor={palette.tabInactive}
-        multiline
-        autoCapitalize="none"
-        autoCorrect={false}
-        style={[
-          styles.pasteInput,
-          {
-            color: palette.text,
-            backgroundColor: palette.input,
-            borderColor: palette.border,
-          },
-        ]}
-      />
-    </View>
-  );
-}
-
-// SSH 호스트 생성·수정 폼. 데스크톱 전용 고급 필드(jump host·환경변수·시작 명령 등)는
-// 다루지 않는다 — 수정 시 스토어(saveHost)가 기존 값을 그대로 보존한다.
 /**
  * EC2 호스트 화면. 편집할 수 있는 것은 **서버 프록시 하나**다.
  *
@@ -261,7 +196,8 @@ export function HostFormScreen(): React.JSX.Element {
   const createGroup = useMobileAppStore((state) => state.createGroup);
 
   // 폼을 열었을 때의 호스트. 열어 둔 사이 다른 기기가 고쳐도 바뀌지 않는다 — 저장할 때 이것과 다른 칸만 고친 것으로 본다.
-  const [existing] = useState(() => {
+  // 인증 정보만은 편집 화면이 바로 저장하므로, 돌아올 때 함께 옮긴다.
+  const [existing, setExisting] = useState(() => {
     const found = hosts.find((host) => host.id === hostId);
     return found && isSshHostRecord(found) ? found : null;
   });
@@ -294,32 +230,22 @@ export function HostFormScreen(): React.JSX.Element {
   // 데스크톱에서만 설정할 수 있는 방식은 잠근다. 이걸 password 로 떨어뜨리면 이름만 고쳐
   // 저장해도 authType 이 password 로 덮어써져 데스크톱에서도 그 호스트가 깨진다.
   const lockedAuthType =
-    existing && !isFormAuthType(existing.authType) ? existing.authType : null;
-  const initialAuthType: HostAuthType =
-    existing?.authType === "privateKey" || existing?.authType === "certificate"
-      ? existing.authType
-      : "password";
+    existing && !usesCredential(existing.authType) ? existing.authType : null;
+  const initialAuthType: CredentialAuthType =
+    existing && usesCredential(existing.authType) ? existing.authType : "password";
 
   const [label, setLabel] = useState(existing?.label ?? "");
   const [hostname, setHostname] = useState(existing?.hostname ?? "");
   const [portDraft, setPortDraft] = useState(String(existing?.port ?? 22));
   const [username, setUsername] = useState(existing?.username ?? "");
-  const [authType, setAuthType] = useState<HostAuthType>(initialAuthType);
+  const [authType, setAuthType] = useState<CredentialAuthType>(initialAuthType);
+  const credentialUse = { kind: "ssh", authType: lockedAuthType ?? authType } as const;
+  const credential = useHostCredential(existing?.secretRef, credentialUse);
   // 채워 넣은 기본 그룹은 **사용자가 고친 것이 아니다.** 변경 판정 기준선도 이 값이어야
   // 한다 — 아니면 아무것도 안 건드리고 나가려 할 때 "변경 사항을 버릴까요?" 가 뜬다.
   const initialGroupName =
     existing?.groupName ?? route.params?.defaultGroupPath ?? "";
   const [groupName, setGroupName] = useState(initialGroupName);
-  const [password, setPassword] = useState("");
-  const [privateKeyPem, setPrivateKeyPem] = useState("");
-  const [certificateText, setCertificateText] = useState("");
-  const [passphrase, setPassphrase] = useState("");
-  const initialCredentialMode: CredentialMode =
-    existing?.secretRef && existing.authType === initialAuthType
-      ? "preserve"
-      : "replace";
-  const [credentialMode, setCredentialMode] =
-    useState<CredentialMode>(initialCredentialMode);
   const [saving, setSaving] = useState(false);
 
   const initialStartup = existing?.startupCommand ?? null;
@@ -386,9 +312,19 @@ export function HostFormScreen(): React.JSX.Element {
     selectedSnippet && hasSnippetVariables(selectedSnippet.command),
   );
 
-  // 저장에 성공해 스스로 닫는 경우와 사용자가 도중에 나가는 경우를 구분한다 — 구분하지 않으면
-  // 저장 직후에도 "변경 사항을 버릴까요?"가 뜬다.
-  const savedRef = useRef(false);
+  // 편집 화면에서 저장하고 돌아왔다.
+  const { editedCredential } = route.params ?? {};
+  useEffect(() => {
+    if (!editedCredential) {
+      return;
+    }
+    setExisting((opened) => opened && withLinkedCredential(opened));
+    setAuthType((current) => editedCredential.authType ?? current);
+    credential.select(editedCredential.secretRef);
+    // 고르는 함수는 그릴 때마다 새것이라, 돌아온 것이 바뀔 때만 본다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editedCredential]);
+
   const isDirty =
     label !== (existing?.label ?? "") ||
     hostname !== (existing?.hostname ?? "") ||
@@ -403,58 +339,20 @@ export function HostFormScreen(): React.JSX.Element {
     jumpHostIds.join('\u0000') !== initialJumpHostIds.join('\u0000') ||
     tailnetId !== initialTailnetId ||
     authType !== initialAuthType ||
-    credentialMode !== initialCredentialMode ||
+    credential.isDirty ||
     // startup 항목을 빠뜨리면 그것만 고치고 나갈 때 확인 없이 입력이 사라진다.
     startupMode !== initialStartupMode ||
     startupCommand !==
       (initialStartup?.type === "command" ? initialStartup.command : "") ||
     startupSnippetId !==
-      (initialStartup?.type === "snippet" ? initialStartup.snippetId : null) ||
-    Boolean(password || privateKeyPem || certificateText || passphrase);
+      (initialStartup?.type === "snippet" ? initialStartup.snippetId : null);
 
-  // 헤더의 취소와 아래로 스와이프하는 모달 제스처가 같은 곳을 지나게 한다 — 한쪽만 확인을
-  // 받으면 어느 쪽으로 나갔는지에 따라 입력이 조용히 사라진다.
-  useEffect(() => {
-    const unsubscribe = navigation.addListener("beforeRemove", (event) => {
-      // **RDP·VNC 화면을 그리는 중이면 그쪽 가드에 맡긴다.** 이 화면은 같은 라우트 안에서
-      // 자식으로 그려지므로 이 리스너가 그대로 살아 있는데, savedRef 는 아래 SSH 저장만
-      // 세운다 — 자식이 저장한 뒤의 goBack 을 여기서 막으면 이미 저장된 것을 두고 "버릴까요?"
-      // 가 뜨고, 계속 편집을 누른 뒤 다시 저장하면 호스트와 시크릿이 하나 더 만들어졌다.
-      if (editingRemoteDesktop || creatingRemoteDesktop) {
-        return;
-      }
-      if (savedRef.current || !isDirty) {
-        return;
-      }
-      event.preventDefault();
-      Alert.alert(
-        translate("hostForm.discardTitle"),
-        translate("hostForm.discardBody"),
-        [
-          { text: translate("hostForm.keepEditing"), style: "cancel" },
-          {
-            text: translate("hostForm.discardConfirm"),
-            style: "destructive",
-            onPress: () => navigation.dispatch(event.data.action),
-          },
-        ],
-      );
-    });
-    return unsubscribe;
-  }, [
-    creatingRemoteDesktop,
-    editingRemoteDesktop,
-    isDirty,
-    navigation,
-    translate,
-  ]);
-
-  // 저장된 자격 증명이 있고 방식도 그대로일 때만 "기존 유지/교체/연결 해제"를 고를 수 있다.
-  const canChooseCredentialMode = Boolean(
-    !lockedAuthType && existing?.secretRef && existing.authType === authType,
+  // **RDP·VNC 화면을 그리는 중이면 그쪽 가드에 맡긴다.** 이 화면은 같은 라우트 안에서 자식으로 그려지므로 이 가드가 그대로 살아
+  // 있는데, 저장했다고 알리는 것은 자식뿐이다 — 자식이 저장한 뒤의 goBack 을 여기서 막으면 이미 저장된 것을 두고 "버릴까요?"
+  // 가 뜨고, 계속 편집을 누른 뒤 다시 저장하면 호스트와 시크릿이 하나 더 만들어졌다.
+  const leaveSaved = useDiscardGuard(
+    isDirty && !editingRemoteDesktop && !creatingRemoteDesktop,
   );
-  const showsCredentialFields =
-    !lockedAuthType && (!canChooseCredentialMode || credentialMode === "replace");
 
   const port = Number.parseInt(portDraft, 10);
   const validationMessage = (() => {
@@ -470,24 +368,16 @@ export function HostFormScreen(): React.JSX.Element {
     if (!username.trim()) {
       return translate("hostForm.validation.username");
     }
-    // 인증서 인증은 둘이 한 쌍이다. 한쪽만 채우면 저장은 되는데 시크릿이 만들어지지 않아
-    // 조용히 버려지므로 여기서 막는다.
-    if (
-      showsCredentialFields &&
-      authType === "certificate" &&
-      Boolean(privateKeyPem.trim()) !== Boolean(certificateText.trim())
-    ) {
-      return translate("hostForm.validation.certificatePair");
-    }
-    return null;
+    // 인증서는 키와 한 쌍인 것처럼, 일부만 채우면 그것으로는 붙지 못한다. 모두 비우면 접속할 때 묻는다.
+    return credential.missingField && !lockedAuthType
+      ? translate(MISSING_FIELD_MESSAGES[credential.missingField])
+      : null;
   })();
   const canSave = !saving && !validationMessage;
 
-  const selectAuthType = (next: HostAuthType): void => {
+  const selectAuthType = (next: CredentialAuthType): void => {
     setAuthType(next);
-    setCredentialMode(
-      existing?.secretRef && existing.authType === next ? "preserve" : "replace",
-    );
+    credential.selectFor({ kind: "ssh", authType: next });
   };
 
   const selectedTailnet = tailnets.find(item => item.id === tailnetId) ?? null;
@@ -555,20 +445,7 @@ export function HostFormScreen(): React.JSX.Element {
         username,
         authType: lockedAuthType ?? authType,
         groupName: groupName.trim() ? groupName : null,
-        // 잠긴 방식은 자격 증명을 건드리지 않는다. 모드 판단은 스토어 기본값에 맡긴다 —
-        // preserve 를 직접 넘기면 시크릿이 없는 호스트(agent 가 그렇다)에서 거부된다.
-        credentialMode: lockedAuthType ? undefined : credentialMode,
-        credentials: lockedAuthType
-          ? null
-          : {
-              password: authType === "password" ? password : undefined,
-              privateKeyPem: usesPrivateKey(authType)
-                ? privateKeyPem
-                : undefined,
-              passphrase: usesPrivateKey(authType) ? passphrase : undefined,
-              certificateText:
-                authType === "certificate" ? certificateText : undefined,
-            },
+        ...credential.changes,
         tags,
         // 빈 배열은 "전부 지워라" 다 — 값이 없으면 null 로 보내 해제한다.
         env: envVars.length > 0 ? envVars : null,
@@ -583,7 +460,7 @@ export function HostFormScreen(): React.JSX.Element {
           snippetId: startupSnippetId,
         }),
       }, existing ?? undefined);
-      savedRef.current = true;
+      leaveSaved();
       navigation.goBack();
     } catch (error) {
       Alert.alert(
@@ -596,19 +473,6 @@ export function HostFormScreen(): React.JSX.Element {
       setSaving(false);
     }
   };
-
-  const credentialFooter = (() => {
-    if (!canChooseCredentialMode) {
-      return undefined;
-    }
-    if (credentialMode === "preserve") {
-      return translate("hostForm.credential.preserveHint");
-    }
-    if (credentialMode === "remove") {
-      return translate("hostForm.credential.removeHint");
-    }
-    return undefined;
-  })();
 
   if (editingEc2Host) {
     return (
@@ -698,76 +562,16 @@ export function HostFormScreen(): React.JSX.Element {
             />
           </SettingsGroup>
         ) : (
-          <View style={styles.authSection}>
-            <Text style={[styles.sectionHeader, { color: palette.text }]}>
-              {translate("hostForm.authSection")}
-            </Text>
-            <Segmented
-              options={AUTH_TYPE_OPTIONS.map((option) => ({
-                value: option.value,
-                label: translate(option.labelKey),
-              }))}
-              selected={authType}
-              onSelect={selectAuthType}
+          <>
+            <AuthTypeField authType={authType} onSelect={selectAuthType} />
+            <CredentialSection
+              use={credentialUse}
+              credential={credential}
+              hostId={hostId}
+              passwordPlaceholder={translate("hostForm.credential.askOnConnect")}
             />
-          </View>
+          </>
         )}
-
-        {canChooseCredentialMode ? (
-          <SettingsGroup
-            header={translate("hostForm.credentialSection")}
-            footer={credentialFooter}
-          >
-            {CREDENTIAL_MODE_OPTIONS.map((option) => (
-              <SettingsRow
-                key={option.value}
-                label={translate(option.labelKey)}
-                tone={option.value === "remove" ? "danger" : "default"}
-                check={credentialMode === option.value}
-                onPress={() => setCredentialMode(option.value)}
-              />
-            ))}
-          </SettingsGroup>
-        ) : null}
-
-        {showsCredentialFields ? (
-          <SettingsGroup footer={translate("hostForm.syncHint")}>
-            {authType === "password" ? (
-              <FieldRow
-                label={translate("hostForm.fields.password")}
-                value={password}
-                placeholder={translate("hostForm.passwordPlaceholder")}
-                onChangeText={setPassword}
-                secureTextEntry
-              />
-            ) : null}
-            {usesPrivateKey(authType) ? (
-              <PasteField
-                label={translate("hostForm.fields.privateKey")}
-                value={privateKeyPem}
-                placeholder={translate("hostForm.privateKeyPlaceholder")}
-                onChangeText={setPrivateKeyPem}
-              />
-            ) : null}
-            {authType === "certificate" ? (
-              <PasteField
-                label={translate("hostForm.fields.certificate")}
-                value={certificateText}
-                placeholder={translate("hostForm.certificatePlaceholder")}
-                onChangeText={setCertificateText}
-              />
-            ) : null}
-            {usesPrivateKey(authType) ? (
-              <FieldRow
-                label={translate("hostForm.fields.passphrase")}
-                value={passphrase}
-                placeholder={translate("hostForm.passphrasePlaceholder")}
-                onChangeText={setPassphrase}
-                secureTextEntry
-              />
-            ) : null}
-          </SettingsGroup>
-        ) : null}
 
         {validationMessage && (label || hostname || username) ? (
           <Text style={[styles.errorText, { color: palette.warning }]}>
@@ -998,25 +802,17 @@ export function HostFormScreen(): React.JSX.Element {
           </>
         ) : null}
 
-        <Pressable
+        <FormSaveButton
+          label={
+            saving
+              ? translate("hostForm.saving")
+              : hostId
+                ? translate("hostForm.saveChanges")
+                : translate("hostForm.addHost")
+          }
           disabled={!canSave}
           onPress={() => void handleSave()}
-          style={[
-            styles.saveButton,
-            {
-              backgroundColor: palette.accent,
-              opacity: canSave ? 1 : 0.55,
-            },
-          ]}
-        >
-          <Text style={styles.saveText}>
-            {saving
-            ? translate("hostForm.saving")
-            : hostId
-              ? translate("hostForm.saveChanges")
-              : translate("hostForm.addHost")}
-          </Text>
-        </Pressable>
+        />
       </FormScrollView>
       <ListPickerModal
         visible={picker === "group"}
@@ -1218,43 +1014,9 @@ const styles = StyleSheet.create({
     letterSpacing: -0.2,
     paddingVertical: 0,
   },
-  pasteField: {
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
-  },
-  pasteLabel: {
-    fontSize: 15,
-    fontWeight: "600",
-    letterSpacing: -0.2,
-  },
-  // 붙여넣기 영역은 배경과 테두리를 갖는다 — 라이트 모드에서 input 색은 카드와 거의 같아
-  // 배경만으로는 여기가 입력 대상이라는 게 드러나지 않는다.
-  pasteInput: {
-    minHeight: 96,
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 14,
-    lineHeight: 20,
-    textAlignVertical: "top",
-  },
   errorText: {
     fontSize: 13,
     fontWeight: "700",
     paddingHorizontal: 4,
-  },
-  saveButton: {
-    minHeight: 50,
-    borderRadius: 14,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  saveText: {
-    fontSize: 16,
-    fontWeight: "700",
-    letterSpacing: -0.2,
-    color: "#F8FBFF",
   },
 });

@@ -2,7 +2,7 @@ import React from "react";
 import renderer, { act } from "react-test-renderer";
 import { Alert, Switch, Text, TextInput } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
-import type { HostRecord, SshHostRecord } from "@dolssh/shared-core";
+import type { HostRecord, ManagedSecretPayload, SshHostRecord } from "@dolssh/shared-core";
 import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
@@ -13,12 +13,14 @@ import { GroupNamePromptModal } from "../src/components/GroupNamePromptModal";
 import { ListPickerModal } from "../src/components/ListPickerModal";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
 import { vaults } from "../src/store/vaults";
+import type { EditedCredential } from "../src/lib/host-credential";
 import { setAppState } from "../test-support/app-vaults";
 
 const mockGoBack = jest.fn();
+const mockNavigate = jest.fn();
 const mockDispatch = jest.fn();
 let mockRouteParams:
-  | { hostId?: string; defaultGroupPath?: string }
+  | { hostId?: string; defaultGroupPath?: string; editedCredential?: EditedCredential }
   | undefined;
 // 화면이 beforeRemove 로 나가기를 가로챈다 — 등록된 콜백을 잡아 두고 테스트에서 직접 부른다.
 let beforeRemoveListener: ((event: unknown) => void) | null = null;
@@ -26,7 +28,7 @@ let beforeRemoveListener: ((event: unknown) => void) | null = null;
 jest.mock("@react-navigation/native", () => ({
   useNavigation: () => ({
     goBack: mockGoBack,
-    navigate: jest.fn(),
+    navigate: mockNavigate,
     dispatch: mockDispatch,
     addListener: (name: string, listener: (event: unknown) => void) => {
       if (name === "beforeRemove") {
@@ -93,7 +95,17 @@ afterEach(() => {
 
 const { saveHost } = useMobileAppStore.getState();
 
-function resetStore(hosts: HostRecord[] = []): void {
+/** 저장된 인증 정보. 이름표는 secret-1, secret-2 … 다. */
+function secrets(...saved: Array<Partial<ManagedSecretPayload>>): Record<string, ManagedSecretPayload> {
+  return Object.fromEntries(
+    saved.map((content, index) => {
+      const secretRef = `secret-${index + 1}`;
+      return [secretRef, { secretRef, label: secretRef, updatedAt: "2026-07-01T00:00:00.000Z", ...content }];
+    }),
+  );
+}
+
+function resetStore(hosts: HostRecord[] = [], secretsByRef: Record<string, ManagedSecretPayload> = {}): void {
   setAppState({
     saveHost,
     hydrated: true,
@@ -109,7 +121,7 @@ function resetStore(hosts: HostRecord[] = []): void {
     knownHosts: [],
     sessions: [],
     activeSessionTabId: null,
-    secretsByRef: {},
+    secretsByRef,
     pendingBrowserLoginState: null,
     pendingServerKeyPrompt: null,
     pendingCredentialPrompt: null,
@@ -213,9 +225,17 @@ function findSegmentByLabel(
   return match;
 }
 
+/** 인증 정보를 손대지 않았으면 아무것도 보내지 않는다 — 걸려 있던 것 그대로다. */
+function expectCredentialUntouched(save: { mock: { calls: unknown[][] } }): void {
+  const [input] = save.mock.calls.at(-1)!;
+  expect(input).not.toHaveProperty("secretRef");
+  expect(input).not.toHaveProperty("credentials");
+}
+
 describe("HostFormScreen", () => {
   beforeEach(async () => {
     mockGoBack.mockReset();
+    mockNavigate.mockReset();
     mockDispatch.mockReset();
     beforeRemoveListener = null;
     mockRouteParams = undefined;
@@ -320,13 +340,7 @@ describe("HostFormScreen", () => {
       username: "deploy",
       authType: "password",
       groupName: "work/aws",
-      credentialMode: "replace",
-      credentials: {
-        password: "hunter2",
-        privateKeyPem: undefined,
-        passphrase: undefined,
-        certificateText: undefined,
-      },
+      credentials: { password: "hunter2" },
       // 고급 항목은 손대지 않았으므로 빈 값이 그대로 실린다. 목록은 빈 배열과 null 이
       // 다른 뜻이라(빈 배열=전부 지움, 생략=보존) 여기서 어느 쪽인지 못 박아 둔다.
       tags: [],
@@ -391,9 +405,7 @@ describe("HostFormScreen", () => {
       expect.objectContaining({
         authType: "certificate",
         credentials: {
-          password: undefined,
           privateKeyPem: "-----BEGIN OPENSSH PRIVATE KEY-----",
-          passphrase: "",
           certificateText: "ssh-ed25519-cert-v01@openssh.com AAAA",
         },
       }),
@@ -442,11 +454,11 @@ describe("HostFormScreen", () => {
       expect.objectContaining({
         label: "Renamed",
         authType: "agent",
-        credentialMode: undefined,
-        credentials: null,
       }),
       expect.objectContaining({ id: "host-1" }),
     );
+    expectCredentialUntouched(saveHostMock);
+    expect(hasText(tree!.root, "저장된 인증 정보")).toBe(false);
 
     await act(async () => {
       tree!.unmount();
@@ -566,7 +578,7 @@ describe("HostFormScreen", () => {
   it("prefills the form when editing an existing host", async () => {
     const host = createExistingHost();
     await act(async () => {
-      resetStore([host]);
+      resetStore([host], secrets({ label: "내 키", privateKeyPem: "KEY" }));
     });
     mockRouteParams = { hostId: host.id };
     const saveHostMock = jest.fn(async () => undefined);
@@ -591,7 +603,8 @@ describe("HostFormScreen", () => {
     expect(findInput(tree!.root, "사용자").props.value).toBe(
       host.username,
     );
-    expect(findActionByLabel(tree!.root, "기존 유지")).toBeTruthy();
+    expect(hasText(tree!.root, "내 키")).toBe(true);
+    expect(hasText(tree!.root, "개인 키 · 1개 호스트")).toBe(true);
     expect(hasInput(tree!.root, "개인 키")).toBe(false);
 
     const saveButton = findSaveButton(tree!.root, "변경 사항 저장");
@@ -603,10 +616,10 @@ describe("HostFormScreen", () => {
         hostId: host.id,
         label: host.label,
         authType: "privateKey",
-        credentialMode: "preserve",
       }),
       expect.objectContaining({ id: "host-1" }),
     );
+    expectCredentialUntouched(saveHostMock);
 
     await act(async () => {
       tree!.unmount();
@@ -648,83 +661,141 @@ describe("HostFormScreen", () => {
       label: "Renamed here",
       port: 2222,
       fromNewerApp: { color: "red" },
+      // 가리키는 인증 정보가 이 폰에 없어도, 손대지 않았으면 떼지 않는다.
+      secretRef: "secret-1",
     });
   });
 
-  it("offers explicit replace and unlink actions for an existing credential", async () => {
-    const host = createExistingHost();
-    await act(async () => {
-      resetStore([host]);
-    });
-    mockRouteParams = { hostId: host.id };
-    const saveHostMock = jest.fn(async () => undefined);
-    await act(async () => {
-      useMobileAppStore.setState({ saveHost: saveHostMock });
+  // 데스크톱의 호스트 폼과 같다 — 저장된 것을 고르거나, 새로 넣거나, 편집한다.
+  describe("인증 정보", () => {
+    const password = { label: "운영 비밀번호", password: "pw" };
+    const key = { label: "운영 키", privateKeyPem: "KEY" };
+    const other = { label: "개발 비밀번호", password: "dev" };
+
+    async function edit(host: Partial<SshHostRecord>, ...saved: Array<Partial<ManagedSecretPayload>>) {
+      const save = jest.fn(async () => undefined);
+      await act(async () => {
+        resetStore([{ ...createExistingHost(), ...host }], secrets(...saved));
+        useMobileAppStore.setState({ saveHost: save });
+      });
+      mockRouteParams = { hostId: "host-1" };
+      let tree!: renderer.ReactTestRenderer;
+      await act(async () => {
+        tree = renderForm();
+      });
+      const { root } = tree;
+      const picker = () => root.findAllByType(ListPickerModal).find((node) => node.props.title === "저장된 인증 정보")!;
+      return {
+        root,
+        press: (label: string) => act(async () => findActionByLabel(root, label).props.onPress()),
+        type: (label: string, text: string) => act(async () => findInput(root, label).props.onChangeText(text)),
+        choices: () => (picker().props.items as Array<{ label: string; detail: string }>).map(({ label, detail }) => `${label} | ${detail}`),
+        pick: async (secretRef: string | null) => {
+          await act(async () => findPressableByText(root, "저장된 인증 정보").props.onPress());
+          expect(picker().props.visible).toBe(true);
+          await act(async () => picker().props.onSelect(secretRef));
+          expect(picker().props.visible).toBe(false);
+        },
+        save: async () => {
+          await act(async () => findSaveButton(root, "변경 사항 저장").props.onPress());
+          return (save.mock.calls as unknown as Array<[Record<string, unknown>]>).at(-1)![0];
+        },
+      };
+    }
+
+    it("이 방식에 쓸 수 있는 것만 목록에 나오고, 고른 것을 건다", async () => {
+      const form = await edit({ authType: "password" }, password, key, other, { label: "윈도우", kind: "rdp", username: "a", password: "p" });
+      expect(form.choices()).toEqual(["개발 비밀번호 | 비밀번호 · 0개 호스트", "운영 비밀번호 | 비밀번호 · 1개 호스트"]);
+      await form.pick("secret-3");
+      expect(hasText(form.root, "개발 비밀번호")).toBe(true);
+      expect(hasInput(form.root, "비밀번호")).toBe(false);
+      const saved = await form.save();
+      expect(saved).toMatchObject({ secretRef: "secret-3" });
+      expect(saved).not.toHaveProperty("credentials");
     });
 
-    let tree: renderer.ReactTestRenderer;
-    await act(async () => {
-      tree = renderForm();
-    });
-    await act(async () => {
-      findActionByLabel(tree!.root, "교체").props.onPress();
-    });
-    expect(hasInput(tree!.root, "개인 키")).toBe(true);
-
-    await act(async () => {
-      findActionByLabel(tree!.root, "연결 해제").props.onPress();
-    });
-    await act(async () => {
-      findSaveButton(tree!.root, "변경 사항 저장").props.onPress();
-    });
-    expect(saveHostMock).toHaveBeenCalledWith(
-      expect.objectContaining({ credentialMode: "remove" }),
-      expect.objectContaining({ id: "host-1" }),
-    );
-  });
-
-  it("restores preserve mode after changing the auth type away and back", async () => {
-    const host = createExistingHost();
-    await act(async () => {
-      resetStore([host]);
-    });
-    mockRouteParams = { hostId: host.id };
-    const saveHostMock = jest.fn(async () => undefined);
-    await act(async () => {
-      useMobileAppStore.setState({ saveHost: saveHostMock });
+    it("새로 넣으면 새 인증 정보로 보내고, 비워 두면 걸린 것을 뗀다", async () => {
+      const form = await edit({ authType: "password" }, password);
+      await form.pick(null);
+      expect(findInput(form.root, "비밀번호").props.placeholder).toBe("비워 두면 접속할 때 묻습니다");
+      expect(await form.save()).toMatchObject({ secretRef: null });
+      await form.type("비밀번호", " new ");
+      expect(await form.save()).toMatchObject({ credentials: { password: " new " } });
     });
 
-    let tree: renderer.ReactTestRenderer;
-    await act(async () => {
-      tree = renderForm();
+    it("방식을 바꾸면 맞는 것이 없을 때 새로 넣고, 되돌리면 쓰던 것으로 돌아온다", async () => {
+      const form = await edit({ authType: "password" }, password);
+      await form.press("개인 키");
+      expect(hasInput(form.root, "개인 키")).toBe(true);
+      // 키 암호만으로는 붙지 못한다. 까닭을 보이고 막는다.
+      await form.type("키 암호", "pp");
+      expect(hasText(form.root, "개인 키를 입력해 주세요.")).toBe(true);
+      expect(findSaveButton(form.root, "변경 사항 저장").props.disabled).toBe(true);
+      await form.press("비밀번호");
+      expect(hasText(form.root, "운영 비밀번호")).toBe(true);
+      expectCredentialUntouched({ mock: { calls: [[await form.save()]] } });
     });
-    await act(async () => {
-      findActionByLabel(tree!.root, "비밀번호").props.onPress();
-    });
-    expect(
-      tree!.root.findAll(
-        (node) => node.props?.children === "기존 유지",
-      ),
-    ).toHaveLength(0);
-    expect(findInput(tree!.root, "비밀번호")).toBeTruthy();
 
-    await act(async () => {
-      findActionByLabel(tree!.root, "개인 키").props.onPress();
+    it("편집은 고른 것을 연다. 새로 넣는 중에는 나오지 않는다", async () => {
+      const form = await edit({ authType: "password" }, password, key, other);
+      await form.press("편집");
+      expect(mockNavigate).toHaveBeenLastCalledWith("CredentialEdit", { hostId: "host-1", secretRef: "secret-1" });
+      await form.pick("secret-3");
+      await form.press("편집");
+      expect(mockNavigate).toHaveBeenLastCalledWith("CredentialEdit", { hostId: "host-1", secretRef: "secret-3" });
+      await form.pick(null);
+      expect(hasText(form.root, "편집")).toBe(false);
     });
-    expect(findActionByLabel(tree!.root, "기존 유지")).toBeTruthy();
-    expect(hasInput(tree!.root, "개인 키")).toBe(false);
 
-    await act(async () => {
-      findSaveButton(tree!.root, "변경 사항 저장").props.onPress();
-    });
-    expect(saveHostMock).toHaveBeenCalledWith(
-      expect.objectContaining({
+    // 편집 화면은 폼을 저장하기 전에 바로 저장한다. 폼이 연 때의 것을 들고 있으면, 저장할 때 앞의 것으로 되돌린다.
+    it("편집하고 돌아오면 바뀐 것을 보이고, 폼을 저장해도 되돌리지 않는다", async () => {
+      await act(async () => {
+        resetStore([{ ...createExistingHost(), authType: "password" }], secrets(password));
+      });
+      mockRouteParams = { hostId: "host-1" };
+      let tree!: renderer.ReactTestRenderer;
+      await act(async () => {
+        tree = renderForm();
+      });
+      await act(async () => {
+        const secretRef = vaults.personal.credentials.createForHost("host-1", { privateKeyPem: "KEY" }, { label: "이 호스트 것", authType: "privateKey" });
+        mockRouteParams = { hostId: "host-1", editedCredential: { secretRef, authType: "privateKey" } };
+        tree.update(
+          <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+            <HostFormScreen />
+          </SafeAreaProvider>,
+        );
+      });
+      expect(hasText(tree.root, "이 호스트 것")).toBe(true);
+      const leaving = { preventDefault: jest.fn(), data: { action: { type: "POP" } } };
+      act(() => beforeRemoveListener?.(leaving));
+      expect(leaving.preventDefault).not.toHaveBeenCalled();
+
+      await act(async () => findInput(tree.root, "이름").props.onChangeText("Renamed"));
+      await act(async () => findSaveButton(tree.root, "변경 사항 저장").props.onPress());
+      expect(vaults.personal.vault.get("hosts", "host-1")).toMatchObject({
+        label: "Renamed",
         authType: "privateKey",
-        credentialMode: "preserve",
-      }),
-      expect.objectContaining({ id: "host-1" }),
-    );
+        secretRef: mockRouteParams!.editedCredential!.secretRef,
+      });
+    });
+
+    it("새 호스트에도 저장된 것을 고를 수 있고, 편집은 나오지 않는다", async () => {
+      const form = await edit({ authType: "password" }, password);
+      act(() => mountedTrees.pop()!.unmount());
+      mockRouteParams = {};
+      let tree!: renderer.ReactTestRenderer;
+      await act(async () => {
+        tree = renderForm();
+      });
+      expect(form.root).not.toBe(tree.root);
+      const picker = tree.root.findAllByType(ListPickerModal).find((node) => node.props.title === "저장된 인증 정보")!;
+      await act(async () => picker.props.onSelect("secret-1"));
+      expect(hasText(tree.root, "운영 비밀번호")).toBe(true);
+      expect(hasText(tree.root, "편집")).toBe(false);
+    });
   });
+
   it("shows the existing startup command and can switch it to a snippet", async () => {
     const existing = {
       ...createExistingHost(),

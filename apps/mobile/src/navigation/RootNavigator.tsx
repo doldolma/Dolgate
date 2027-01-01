@@ -14,6 +14,7 @@ import { AuthLandingScreen } from "../screens/AuthLandingScreen";
 import { HomeScreen } from "../screens/HomeScreen";
 import { SessionScreen } from "../screens/SessionScreen";
 import { AuthSettingsScreen, SettingsScreen } from "../screens/SettingsScreen";
+import { CredentialEditScreen } from "../screens/CredentialEditScreen";
 import { HostFormScreen } from "../screens/HostFormScreen";
 import {
   VaultErrorScreen,
@@ -21,6 +22,7 @@ import {
   VaultSetupScreen,
   VaultUnlockScreen,
 } from "../screens/VaultGateScreen";
+import type { EditedCredential } from "../lib/host-credential";
 import { useKeyboardOffScreen } from "../lib/keyboard-layout";
 import { useMobileAppStore } from "../store/useMobileAppStore";
 import { useMobilePalette } from "../theme";
@@ -39,7 +41,7 @@ export type MainTabParamList = {
   Settings: { section?: SettingsSectionKey } | undefined;
 };
 
-// 메인 탭 위에 얹히는 루트 스택 — 호스트 폼(생성·수정)을 모달로 띄운다.
+// 메인 탭 위에 얹히는 루트 스택 — 호스트 폼(생성·수정)과 거기서 여는 인증 정보 편집을 모달로 띄운다.
 export type RootStackParamList = {
   Main: undefined;
   HostForm:
@@ -54,8 +56,15 @@ export type RootStackParamList = {
          * 다시 받으면 서로 어긋났을 때 종류가 바뀐 것처럼 보인다.
          */
         kind?: 'ssh' | 'rdp' | 'vnc';
+        /** 인증 정보 편집이 저장하고 돌아오며 건넨다. */
+        editedCredential?: EditedCredential;
       }
     | undefined;
+  CredentialEdit: {
+    secretRef: string;
+    /** 고치던 호스트 — "이 호스트만" 의 대상이다. */
+    hostId: string;
+  };
 };
 
 interface RootNavigatorProps {
@@ -199,7 +208,11 @@ function UnauthenticatedNavigator(): React.JSX.Element {
       <AuthStack.Screen
         name="AuthSettings"
         component={AuthSettingsScreen}
-        options={{ title: translate("nav.authSettings") }}
+        options={{
+          title: translate("nav.authSettings"),
+          // iOS 의 뒤로 버튼은 앞 화면의 제목을 쓰는데, 로그인 화면에는 제목이 없어 경로 이름(AuthLanding)이 보인다.
+          headerBackTitle: translate("authLanding.login"),
+        }}
       />
     </AuthStack.Navigator>
   );
@@ -258,6 +271,24 @@ function AuthenticatedNavigator(): React.JSX.Element {
   const { colors } = useTheme();
   const statusBar = useStatusBarOptions();
 
+  const modalHeader = (goBack: () => void): NativeStackNavigationOptions => ({
+    presentation: "modal",
+    headerShown: true,
+    headerStyle: {
+      backgroundColor: colors.card,
+    },
+    headerTintColor: colors.text,
+    headerShadowVisible: false,
+    // 지정하지 않으면 iOS 는 가운데, Android 는 왼쪽으로 갈려 같은 화면이 다르게 보인다.
+    headerTitleAlign: "center",
+    // 모달에는 back chevron 이 없다 — 이게 없으면 화면을 벗어나는 유일한 길이 아래로
+    // 스와이프하는 제스처뿐이고, 그건 보이지 않는 경로다. 저장하지 않은 내용이 있으면
+    // 화면 쪽 beforeRemove 가드가 확인을 받으므로 여기서는 그냥 나가기만 요청한다.
+    headerLeft: () => (
+      <HeaderCloseButton label={translate("common.cancel")} onPress={() => goBack()} />
+    ),
+  });
+
   return (
     <RootStack.Navigator screenOptions={{ ...statusBar, headerShown: false }}>
       <RootStack.Screen name="Main" component={MainTabs} />
@@ -265,25 +296,16 @@ function AuthenticatedNavigator(): React.JSX.Element {
         name="HostForm"
         component={HostFormScreen}
         options={({ navigation, route }) => ({
-          presentation: "modal",
-          headerShown: true,
-          headerStyle: {
-            backgroundColor: colors.card,
-          },
-          headerTintColor: colors.text,
-          headerShadowVisible: false,
-          // 지정하지 않으면 iOS 는 가운데, Android 는 왼쪽으로 갈려 같은 화면이 다르게 보인다.
-          headerTitleAlign: "center",
+          ...modalHeader(navigation.goBack),
           title: route.params?.hostId ? translate("nav.hostEdit") : translate("nav.hostAdd"),
-          // 모달에는 back chevron 이 없다 — 이게 없으면 화면을 벗어나는 유일한 길이 아래로
-          // 스와이프하는 제스처뿐이고, 그건 보이지 않는 경로다. 저장하지 않은 내용이 있으면
-          // 화면 쪽 beforeRemove 가드가 확인을 받으므로 여기서는 그냥 나가기만 요청한다.
-          headerLeft: () => (
-            <HeaderCloseButton
-              label={translate("common.cancel")}
-              onPress={() => navigation.goBack()}
-            />
-          ),
+        })}
+      />
+      <RootStack.Screen
+        name="CredentialEdit"
+        component={CredentialEditScreen}
+        options={({ navigation }) => ({
+          ...modalHeader(navigation.goBack),
+          title: translate("nav.credentialEdit"),
         })}
       />
     </RootStack.Navigator>

@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react';
-import { MAX_HOST_STARTUP_COMMAND_LENGTH, canUseSavedCredential, deriveDefaultHostLabel, describeRdpDrives, isAwsEc2HostRecord, isHostDraftValid, isAwsEcsHostRecord, isRdpHostDraft, isRdpHostRecord, isVncHostDraft, isVncHostRecord, isSerialHostDraft, isSerialHostRecord, isSshHostDraft, isSshHostRecord, isWarpgateSshHostRecord } from '@shared';
-import type { AwsProfileSummary, HostDraft, HostEnvVar, HostRecord, HostSecretInput, HostStartupCommand, RdpHostDraft, SecretMetadataRecord, SerialHostDraft, SerialPortSummary, SnippetRecord, SshAgentProbeResult, SshHostDraft, SshHostRecord, TerminalThemeId, VncHostDraft } from '@shared';
+import { MAX_HOST_STARTUP_COMMAND_LENGTH, canUseSavedCredential, deriveDefaultHostLabel, describeRdpDrives, isAwsEc2HostRecord, isHostDraftValid, isHostEnvName, isAwsEcsHostRecord, isRdpHostDraft, isRdpHostRecord, isVncHostDraft, isVncHostRecord, isSerialHostDraft, isSerialHostRecord, isSshHostDraft, isSshHostRecord, isWarpgateSshHostRecord, missingCredentialField, normalizeHostEnvVars, typedCredential } from '@shared';
+import type { AwsProfileSummary, CredentialField, HostDraft, HostEnvVar, HostRecord, HostSecretInput, HostStartupCommand, RdpHostDraft, SecretMetadataRecord, SerialHostDraft, SerialPortSummary, SnippetRecord, SshAgentProbeResult, SshHostDraft, SshHostRecord, TerminalThemeId, VncHostDraft } from '@shared';
 import { useHostFormController } from '../controllers/useHostFormController';
 import { EnvironmentVariablesEditor } from './EnvironmentVariablesEditor';
 import { loadSavedCredential } from '../services/desktop/settings';
@@ -437,38 +437,6 @@ interface AwsProfileSelectOption {
   isUnconfigured?: boolean;
 }
 
-// @shared의 normalizeHostEnvVars를 인라인한다. vite dev가 shared-core의 export*로
-// 새로 추가된 value export를 렌더러 module graph에서 비결정적으로 누락시켜 렌더러
-// 로드를 깨는 이슈를 피하기 위함(설정 기본값 인라인과 동일한 이유).
-const MAX_HOST_ENV_VARS = 100;
-function normalizeHostEnvVars(
-  value: HostEnvVar[] | null | undefined,
-): HostEnvVar[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
-  const result: HostEnvVar[] = [];
-  for (const entry of value) {
-    if (
-      !entry ||
-      typeof entry.key !== 'string' ||
-      typeof entry.value !== 'string'
-    ) {
-      continue;
-    }
-    const key = entry.key.trim();
-    if (!envNamePattern.test(key)) {
-      continue;
-    }
-    result.push({ key, value: entry.value.replace(/[\r\n]+/g, '') });
-    if (result.length >= MAX_HOST_ENV_VARS) {
-      break;
-    }
-  }
-  return result;
-}
-
 function buildHostFormSubmission(input: {
   draft: HostDraft;
   tags: string[];
@@ -506,87 +474,40 @@ function buildHostFormSubmission(input: {
                 : null,
         }
       : input.draft;
-  // RDP·VNC 도 비밀번호를 시크릿 저장소에 둔다(SSH 와 같은 규칙). 아래 SSH 전용 경로는 키/인증서
-  // 까지 다루므로 재사용하지 않고, 비밀번호만 취급하는 짧은 경로를 따로 둔다.
-  //
-  // **두 종류를 한 분기에서 처리한다.** RDP 만 보던 자리인데 VNC 를 추가할 때 여기를 잊어서
-  // 비밀번호가 폼을 벗어나지 못했다 — 호스트는 저장되고 자격증명만 조용히 사라진다.
-  if (isRdpHostDraft(normalizedDraft) || isVncHostDraft(normalizedDraft)) {
-    const nextDraft: RdpHostDraft | VncHostDraft = {
-      ...normalizedDraft,
-      label: nextLabel,
-      tags: nextTags,
-      secretRef: input.credentialMode === 'existing' ? input.selectedSecretRef || null : null,
-    };
-
-    if (input.credentialMode !== 'new') {
-      return { draft: nextDraft };
-    }
-
-    const username = input.credentialUsername?.trim() ?? '';
-    const domain = input.credentialDomain?.trim() ?? '';
-    return {
-      draft: nextDraft,
-      // 비밀번호가 없으면 자격증명을 만들지 않는다. 계정만 있는 자격증명은 의미가 없고,
-      // hasSecretValue 도 그렇게 판단한다.
-      secrets: input.password
-        ? {
-            // 종류를 그대로 실어 보낸다. 'rdp' 로 굳히면 VNC 자격증명이 RDP 목록에 섞인다.
-            kind: normalizedDraft.kind,
-            password: input.password,
-            // VNC 폼에는 계정 칸이 없어서 지금은 비어 온다. VeNCrypt 의 Plain 계열을 지원하게
-            // 되면 그때 폼만 채우면 이 경로는 그대로 쓴다.
-            username: username || undefined,
-            domain: domain || undefined,
-          }
-        : undefined,
-    };
-  }
-
-  if (!isSshHostDraft(normalizedDraft)) {
-    return {
-      draft: {
-        ...normalizedDraft,
-        label: nextLabel,
-        tags: nextTags
-      }
-    };
-  }
-
-  const nextDraft: SshHostDraft = {
+  const draft: HostDraft = {
     ...normalizedDraft,
     label: nextLabel,
     tags: nextTags,
-    secretRef: input.credentialMode === 'existing' ? input.selectedSecretRef || null : null,
-    privateKeyPath: null,
-    certificatePath: null,
-    // env는 자격증명이 아니라 호스트 속성 — 자격증명 모드와 무관하게 항상 드래프트(=호스트 레코드)에 저장.
-    env: normalizeHostEnvVars(input.env)
+    ...(usesSavedCredential(normalizedDraft) && {
+      secretRef: input.credentialMode === 'existing' ? input.selectedSecretRef || null : null,
+    }),
+    ...(isSshHostDraft(normalizedDraft) && {
+      privateKeyPath: null,
+      certificatePath: null,
+      // env는 자격증명이 아니라 호스트 속성 — 자격증명 모드와 무관하게 항상 드래프트(=호스트 레코드)에 저장.
+      env: normalizeHostEnvVars(input.env),
+    }),
   };
-
-  if (input.credentialMode !== 'new') {
-    return {
-      draft: nextDraft
-    };
-  }
-
-  const nextSecrets = {
-    password: input.password || undefined,
-    passphrase: input.passphrase || undefined,
-    privateKeyPem: input.privateKeyPem || undefined,
-    certificateText: input.certificateText || undefined
-  };
-
   return {
-    draft: nextDraft,
+    draft,
+    // 모자란 것도 그대로 싣는다(계정만 적은 RDP 등). 저장은 폼이 까닭을 보이고 막는다 — 여기서 빼면 넣은 것이 말없이 사라진다.
     secrets:
-      nextSecrets.password ||
-      nextSecrets.passphrase ||
-      nextSecrets.privateKeyPem ||
-      nextSecrets.certificateText
-        ? nextSecrets
-        : undefined
+      input.credentialMode === 'new'
+        ? (typedCredential(normalizedDraft, {
+            username: input.credentialUsername?.trim(),
+            domain: input.credentialDomain?.trim(),
+            password: input.password,
+            passphrase: input.passphrase,
+            privateKeyPem: input.privateKeyPem,
+            certificateText: input.certificateText,
+          }) ?? undefined)
+        : undefined,
   };
+}
+
+/** 저장된 자격증명을 거는 종류인지. */
+function usesSavedCredential(draft: HostDraft): draft is SshHostDraft | RdpHostDraft | VncHostDraft {
+  return isSshHostDraft(draft) || isRdpHostDraft(draft) || isVncHostDraft(draft);
 }
 
 function serializeHostFormSubmission(submission: HostFormSubmission): string {
@@ -715,6 +636,35 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
   const [selectedSecretRef, setSelectedSecretRef] = useState('');
   const [privateKeyFile, setPrivateKeyFile] = useState<ImportedShellCredentialFile | null>(null);
   const [certificateFile, setCertificateFile] = useState<ImportedShellCredentialFile | null>(null);
+  // 저장할 내용을 만드는 입력. 지금 내용·고쳤는지·만들기·저장이 모두 이것을 쓴다 — 따로 적었을 때 계정이 한 곳에서 빠져, 비밀번호보다
+  // 나중에 적은 계정이 빈 값으로 저장됐다.
+  const formInput = useMemo(
+    () => ({
+      credentialMode,
+      selectedSecretRef,
+      credentialUsername,
+      credentialDomain,
+      password,
+      passphrase,
+      privateKeyPem: privateKeyFile?.content,
+      certificateText: certificateFile?.content,
+      env: envVars,
+    }),
+    [
+      certificateFile?.content,
+      credentialDomain,
+      credentialMode,
+      credentialUsername,
+      envVars,
+      passphrase,
+      password,
+      privateKeyFile?.content,
+      selectedSecretRef,
+    ],
+  );
+  /** 빠진 것이 있어 저장을 막은 횟수. 막을 때마다 그 자리를 보인다. */
+  const [blockedSaves, setBlockedSaves] = useState(0);
+  const blockedReasonRef = useRef<HTMLParagraphElement | null>(null);
   const [saveStatus, setSaveStatus] = useState<HostFormSaveStatus>('idle');
   const [lastSavedSubmissionKey, setLastSavedSubmissionKey] = useState<string | null>(null);
   const [saveInFlight, setSaveInFlight] = useState(false);
@@ -838,34 +788,13 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
   const isAwsEcsDraft = draft.kind === 'aws-ecs';
   const isAwsDraft = isAwsEc2Draft || isAwsEcsDraft;
   const currentSubmission = useMemo(
-    () =>
-      buildHostFormSubmission({
-        draft,
-        tags: tagTokens,
-        credentialMode,
-        selectedSecretRef,
-        credentialUsername,
-        credentialDomain,
-        password,
-        passphrase,
-        privateKeyPem: privateKeyFile?.content,
-        certificateText: certificateFile?.content,
-        env: envVars
-      }),
-    [
-      certificateFile?.content,
-      credentialMode,
-      draft,
-      envVars,
-      passphrase,
-      password,
-      privateKeyFile?.content,
-      selectedSecretRef,
-      tagTokens,
-    ]
+    () => buildHostFormSubmission({ draft, tags: tagTokens, ...formInput }),
+    [draft, formInput, tagTokens],
   );
   const currentSubmissionKey = useMemo(() => serializeHostFormSubmission(currentSubmission), [currentSubmission]);
-  const isEditDirty = isEditMode && currentSubmissionKey !== lastSavedSubmissionKey;
+  // 셸이 받지 못하는 이름이거나 값만 있고 이름이 없다. 저장할 내용에는 실리지 않으므로 고쳤는지도 따로 본다.
+  const hasInvalidEnv = Boolean(sshDraft) && envVars.some(({ key, value }) => (key.trim() || value) && !isHostEnvName(key));
+  const isEditDirty = isEditMode && (currentSubmissionKey !== lastSavedSubmissionKey || hasInvalidEnv);
   // 고를 수 있는 저장된 자격증명. 규칙(종류·인증 방식마다 필요한 것)은 MCP 의 호스트 저장과 같이 쓴다.
   const reusableEntries = useMemo(
     () => (sshDraft ? keychainEntries.filter((entry) => canUseSavedCredential(sshDraft, entry)) : []),
@@ -904,9 +833,18 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     },
     [credentialMode, keychainEntries, selectedSecretRef],
   );
-  // 계정을 적었는데 비밀번호가 없는 상태. 이대로 저장하면 자격증명이 만들어지지 않는다.
-  const accountNeedsPassword =
-    credentialMode === 'new' && credentialUsername.trim().length > 0 && !password;
+  /**
+   * 새로 넣는 자격증명에 빠진 필드. 아무것도 넣지 않았으면 괜찮다 — 접속할 때 묻는다. 키로 붙는 방식만 키가 있어야 한다. 규칙은
+   * 저장하는 쪽·MCP 와 같다(missingCredentialField).
+   */
+  const { secrets: typedSecrets } = currentSubmission;
+  const needsKey = sshDraft?.authType === 'privateKey' || sshDraft?.authType === 'certificate';
+  const missingField =
+    credentialMode === 'new' && (typedSecrets || needsKey) ? missingCredentialField(draft, typedSecrets ?? {}) : null;
+  const sshSelectedMissingEntry = useMemo(
+    () => findSelectedMissingEntry(Boolean(sshDraft), reusableEntries),
+    [findSelectedMissingEntry, reusableEntries, sshDraft],
+  );
   const rdpSelectedMissingEntry = useMemo(
     () => findSelectedMissingEntry(Boolean(rdpDraft), rdpReusableEntries),
     [findSelectedMissingEntry, rdpDraft, rdpReusableEntries],
@@ -991,6 +929,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
       setTagInput('');
       setSaveStatus('idle');
       setSaveInFlight(false);
+      setBlockedSaves(0);
       setLastSavedSubmissionKey(null);
       lastHydratedHostIdRef.current = null;
       lastHydratedHostKeyRef.current = null;
@@ -1195,22 +1134,47 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     setTagInput('');
     setSaveStatus('idle');
     setSaveInFlight(false);
+    setBlockedSaves(0);
     setLastSavedSubmissionKey(serializeHostFormSubmission(nextSubmission));
     lastHydratedHostIdRef.current = host.id;
     lastHydratedHostKeyRef.current = nextHydrationKey;
   }, [createKind, defaultGroupPath, host, isEditDirty, saveInFlight, vaultId]);
 
+  // 걸어 둔 자격증명이 지워지면 새로 넣기로 돌아간다. 지금 방식에 맞지 않는 것은 여기서 떼지 않는다(방식을 바꿀 때만 본다) — 열어서
+  // 포트만 고쳤는데 자격증명이 떨어졌다.
   useEffect(() => {
-    if (!sshDraft) {
-      return;
-    }
-
-    if (credentialMode === 'existing' && selectedSecretRef && !reusableEntries.some((entry) => entry.secretRef === selectedSecretRef)) {
+    if (sshDraft && credentialMode === 'existing' && !keychainEntries.some((entry) => entry.secretRef === selectedSecretRef)) {
       setSelectedSecretRef('');
       setCredentialMode('new');
     }
-  }, [credentialMode, reusableEntries, selectedSecretRef, sshDraft]);
+  }, [credentialMode, keychainEntries, selectedSecretRef, sshDraft]);
 
+  useEffect(() => {
+    if (blockedSaves > 0) {
+      blockedReasonRef.current?.scrollIntoView?.({ block: 'center' });
+    }
+  }, [blockedSaves]);
+
+  /** 인증 방식을 바꾼다. 고른 자격증명이 새 방식에 맞지 않으면 이 호스트가 쓰던 것으로, 그것도 맞지 않으면 새로 넣기로 간다. */
+  const changeAuthType = (authType: SshHostDraft['authType']) => {
+    if (!sshDraft) {
+      return;
+    }
+    const nextDraft: SshHostDraft = { ...sshDraft, authType, privateKeyPath: null, certificatePath: null };
+    setDraft(nextDraft);
+    if (authType !== 'privateKey' && authType !== 'certificate') {
+      setPrivateKeyFile(null);
+    }
+    if (authType !== 'certificate') {
+      setCertificateFile(null);
+    }
+    const saved = host && isSshHostRecord(host) ? host.secretRef : null;
+    const fitting = [selectedSecretRef, saved].find((secretRef) =>
+      keychainEntries.some((entry) => entry.secretRef === secretRef && canUseSavedCredential(nextDraft, entry)),
+    );
+    setSelectedSecretRef(fitting ?? '');
+    setCredentialMode(fitting ? 'existing' : 'new');
+  };
 
   const refreshSerialPorts = useCallback(async () => {
     setIsLoadingSerialPorts(true);
@@ -1442,36 +1406,24 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     updateDraftTags(tagTokens.filter((tag) => tag.toLocaleLowerCase() !== normalized));
   }
 
-  const isFormValid = useCallback(
-    (nextDraft: HostDraft) => {
-      const hasRequiredSshCredentials = (() => {
-        if (!isSshHostDraft(nextDraft)) {
-          return true;
-        }
-        if (credentialMode === 'existing') {
-          return Boolean(selectedSecretRef.trim());
-        }
-        if (nextDraft.authType === 'privateKey') {
-          return Boolean(privateKeyFile?.content);
-        }
-        if (nextDraft.authType === 'certificate') {
-          return Boolean(
-            privateKeyFile?.content &&
-            certificateFile?.content
-          );
-        }
-        return true;
-      })();
-      // RDP 자격증명이 없어도 저장은 막지 않는다. SSH 도 비밀번호 없이 저장되고, 막아 두면
-      // 버튼을 눌러도 아무 일이 없는데 이유를 알 수 없다(실제로 그렇게 막혔다).
-      const browserValidity = formRef.current?.checkValidity();
-      if (typeof browserValidity === 'boolean') {
-        return browserValidity && isHostDraftValid(nextDraft) && hasRequiredSshCredentials;
-      }
-      return isHostDraftValid(nextDraft) && hasRequiredSshCredentials;
-    },
-    [certificateFile?.content, credentialMode, privateKeyFile?.content, selectedSecretRef]
-  );
+  /** 저장을 막은 까닭 — 빠진 필드 아래에 보인다. */
+  const blockedReason = (field: CredentialField, message: string) =>
+    blockedSaves > 0 && missingField === field ? (
+      <p ref={blockedReasonRef} role="alert" className="m-0 text-[0.85rem] text-[var(--danger-text)]">
+        {message}
+      </p>
+    ) : null;
+
+  /** 저장해도 되는지. 안 되면 브라우저의 안내나, 빠진 필드 아래의 글로 까닭을 보인다 — 눌러도 아무 일이 없는 것처럼 보이지 않게. */
+  const reportCurrentValidity = useCallback(() => {
+    const valid =
+      (formRef.current?.checkValidity() ?? true) && isHostDraftValid(draft) && !missingField && !hasInvalidEnv;
+    if (!valid) {
+      formRef.current?.reportValidity();
+      setBlockedSaves((count) => count + 1);
+    }
+    return valid;
+  }, [draft, hasInvalidEnv, missingField]);
 
   const persistChanges = useCallback(
     async (options: { commitPendingTag: boolean }) => {
@@ -1485,27 +1437,11 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
         tags: nextTagTokens
       };
 
-      if (!isFormValid(nextDraft)) {
-        // **왜 막혔는지 브라우저가 말해 주게 한다.** 생성 경로(reportCurrentValidity)는 이걸
-        // 부르는데 저장 경로는 부르지 않아서, 필수 칸이 비면 저장 버튼을 눌러도 아무 일도
-        // 일어나지 않고 이유도 보이지 않았다.
-        formRef.current?.reportValidity();
+      if (!reportCurrentValidity()) {
         return false;
       }
 
-      const submission = buildHostFormSubmission({
-        draft: nextDraft,
-        tags: nextTagTokens,
-        credentialMode,
-        selectedSecretRef,
-        credentialUsername,
-        credentialDomain,
-        password,
-        passphrase,
-        privateKeyPem: privateKeyFile?.content,
-        certificateText: certificateFile?.content,
-        env: envVars
-      });
+      const submission = buildHostFormSubmission({ draft: nextDraft, tags: nextTagTokens, ...formInput });
       const submissionKey = serializeHostFormSubmission(submission);
       if (submissionKey === lastSavedSubmissionKey) {
         if (options.commitPendingTag && nextTagTokens !== tagTokens) {
@@ -1536,28 +1472,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
         setSaveInFlight(false);
       }
     },
-    // submitCreate 와 같은 규칙이다: buildHostFormSubmission 이 읽는 값이 전부 들어 있어야 한다.
-    // 계정·도메인이 빠져 있어서, 비밀번호를 먼저 넣고 계정을 나중에 적으면 계정만 빈 값으로
-    // 저장됐다(RDP 편집에서도 같은 자리다).
-    [
-      credentialDomain,
-      credentialMode,
-      credentialUsername,
-      draft,
-      envVars,
-      host,
-      isEditMode,
-      isFormValid,
-      lastSavedSubmissionKey,
-      onSubmit,
-      passphrase,
-      password,
-      certificateFile?.content,
-      privateKeyFile?.content,
-      selectedSecretRef,
-      tagInput,
-      tagTokens
-    ]
+    [draft, formInput, host, isEditMode, lastSavedSubmissionKey, onSubmit, reportCurrentValidity, tagInput, tagTokens]
   );
 
   // 호스트 필드 자동저장 제거 — submit()로 명시적으로 저장(하단 "저장" 버튼)할 때만 반영한다.
@@ -1831,14 +1746,6 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     </div>
   ) : null;
 
-  const reportCurrentValidity = useCallback(() => {
-    const valid = isFormValid(draft);
-    if (!valid) {
-      formRef.current?.reportValidity();
-    }
-    return valid;
-  }, [draft, isFormValid]);
-
   const submitCreate = useCallback(async () => {
     if (isEditMode) {
       return false;
@@ -1854,47 +1761,13 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     // RDP·VNC 를 만들면서 비밀번호를 넣거나 기존 자격증명을 골라도 **아무것도 저장되지 않았다** —
     // 편집 화면에 들어가면 선택이 비어 있었다. 종류별 처리를 한 곳(buildHostFormSubmission)에만
     // 두면 생성과 편집이 갈릴 수 없다.
-    const submission = buildHostFormSubmission({
-      draft,
-      tags: nextTags,
-      credentialMode,
-      selectedSecretRef,
-      credentialUsername,
-      credentialDomain,
-      password,
-      passphrase,
-      privateKeyPem: privateKeyFile?.content,
-      certificateText: certificateFile?.content,
-      env: envVars,
-    });
+    const submission = buildHostFormSubmission({ draft, tags: nextTags, ...formInput });
     await onSubmit(submission.draft, submission.secrets);
     return true;
-    // **buildHostFormSubmission 이 읽는 값이 전부 들어 있어야 한다.** 하나라도 빠지면 그 값은
-    // 마지막으로 콜백이 다시 만들어진 시점의 것으로 굳는다 — 계정을 비밀번호보다 나중에 입력하면
-    // 계정만 조용히 빈 값으로 저장됐다(그렇게 새고 있었다).
-  }, [
-    credentialDomain,
-    credentialMode,
-    credentialUsername,
-    draft,
-    envVars,
-    isEditMode,
-    onSubmit,
-    passphrase,
-    password,
-    certificateFile?.content,
-    privateKeyFile?.content,
-    reportCurrentValidity,
-    selectedSecretRef,
-    tagInput,
-    tagTokens
-  ]);
+  }, [draft, formInput, isEditMode, onSubmit, reportCurrentValidity, tagInput, tagTokens]);
 
   const submitAndConnect = useCallback(async () => {
     if (!isEditMode || !host || !onConnect) {
-      return false;
-    }
-    if (!reportCurrentValidity()) {
       return false;
     }
 
@@ -1905,7 +1778,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
 
     await onConnect(host.id);
     return true;
-  }, [host, isEditMode, onConnect, persistChanges, reportCurrentValidity]);
+  }, [host, isEditMode, onConnect, persistChanges]);
 
   /**
    * 저장되지 않은 변경이 있는가.
@@ -1916,19 +1789,10 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
    * 생성 모드에서는 비교 기준이 없다. 한 글자라도 입력했으면 버릴 것이 있다고 본다.
    */
   const isDirty = useCallback(() => {
-    const submission = buildHostFormSubmission({
-      draft,
-      tags: tagTokens,
-      credentialMode,
-      selectedSecretRef,
-      credentialUsername,
-      credentialDomain,
-      password,
-      passphrase,
-      privateKeyPem: privateKeyFile?.content,
-      certificateText: certificateFile?.content,
-      env: envVars,
-    });
+    if (hasInvalidEnv) {
+      return true;
+    }
+    const submission = buildHostFormSubmission({ draft, tags: tagTokens, ...formInput });
     const currentKey = serializeHostFormSubmission(submission);
     if (!isEditMode) {
       // 생성 모드에는 "저장된 상태" 가 없다. 손대지 않은 새 폼과 비교해, 아무것도 입력하지 않았으면
@@ -1953,28 +1817,10 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
       return currentKey !== pristineKey;
     }
     return currentKey !== lastSavedSubmissionKey;
-  }, [
-    certificateFile?.content,
-    credentialDomain,
-    credentialMode,
-    credentialUsername,
-    defaultGroupPath,
-    draft,
-    envVars,
-    isEditMode,
-    lastSavedSubmissionKey,
-    passphrase,
-    password,
-    privateKeyFile?.content,
-    selectedSecretRef,
-    tagTokens,
-  ]);
+  }, [defaultGroupPath, draft, formInput, hasInvalidEnv, isEditMode, lastSavedSubmissionKey, tagTokens]);
 
   const submit = useCallback(async () => {
     if (!isEditMode) {
-      return false;
-    }
-    if (!reportCurrentValidity()) {
       return false;
     }
     const didSave = await persistChanges({ commitPendingTag: true }).catch(() => false);
@@ -1983,7 +1829,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     }
     // env는 호스트 레코드(드래프트)에 포함돼 persistChanges에서 함께 저장된다(시크릿과 분리).
     return true;
-  }, [isEditMode, reportCurrentValidity, persistChanges]);
+  }, [isEditMode, persistChanges]);
 
   useImperativeHandle(ref, () => ({
     submitCreate,
@@ -2313,29 +2159,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
               <span className={fieldLabelClassName}>{translate('hostForm.field.authType')}</span>
               <SelectField
                 value={sshDraft.authType}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  const nextAuthType =
-                    value === 'privateKey'
-                      ? 'privateKey'
-                      : value === 'certificate'
-                        ? 'certificate'
-                        : value === 'agent'
-                          ? 'agent'
-                          : 'password';
-                  setDraft({
-                    ...sshDraft,
-                    authType: nextAuthType,
-                    privateKeyPath: null,
-                    certificatePath: null
-                  });
-                  if (nextAuthType === 'password' || nextAuthType === 'agent') {
-                    setPrivateKeyFile(null);
-                    setCertificateFile(null);
-                  } else if (nextAuthType === 'privateKey') {
-                    setCertificateFile(null);
-                  }
-                }}
+                onChange={(event) => changeAuthType(event.target.value as SshHostDraft['authType'])}
               >
                 <option value="password">{translate('hostForm.option.authPassword')}</option>
                 <option value="privateKey">{translate('hostForm.option.authPrivateKey')}</option>
@@ -2365,7 +2189,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
             {sshDraft.authType === 'password' && credentialMode === 'new' ? (
               <label className={fieldClassName}>
                 <span className={fieldLabelClassName}>{translate('hostForm.field.password')}</span>
-                <Input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder={host ? translate('hostForm.placeholder.keepBlank') : ''} />
+                <Input type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder={host ? translate('hostForm.placeholder.askOnConnect') : ''} />
               </label>
             ) : null}
 
@@ -2384,6 +2208,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                     </Button>
                   </div>
                 </label>
+                {blockedReason('privateKeyPem', translate('credentialRetry.keyRequired'))}
                 {sshDraft.authType === 'certificate' ? (
                   <label className={fieldClassName}>
                     <span className={fieldLabelClassName}>{translate('hostForm.field.certificateFile')}</span>
@@ -2399,17 +2224,11 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                     </div>
                   </label>
                 ) : null}
-                {credentialMode === 'new' ? (
-                  <label className={fieldClassName}>
-                    <span className={fieldLabelClassName}>{translate('hostForm.field.passphrase')}</span>
-                    <Input
-                      type="password"
-                      value={passphrase}
-                      onChange={(event) => setPassphrase(event.target.value)}
-                      placeholder={host ? translate('hostForm.placeholder.keepBlank') : ''}
-                    />
-                  </label>
-                ) : null}
+                {blockedReason('certificateText', translate('credentialRetry.certificateRequired'))}
+                <label className={fieldClassName}>
+                  <span className={fieldLabelClassName}>{translate('hostForm.field.passphrase')}</span>
+                  <Input type="password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} />
+                </label>
               </>
             ) : null}
 
@@ -2423,6 +2242,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                 ariaLabel={translate('hostForm.field.savedCredentials')}
                 value={credentialMode === 'existing' ? `existing:${selectedSecretRef}` : credentialMode}
                 entries={reusableEntries}
+                missingEntry={sshSelectedMissingEntry}
                 onSelectNew={() => {
                   setCredentialMode('new');
                   setSelectedSecretRef('');
@@ -2558,6 +2378,8 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
               <EnvironmentVariablesEditor
                 variables={envVars}
                 onChange={setEnvVars}
+                showBlankNames={blockedSaves > 0}
+                reasonRef={missingField ? undefined : blockedReasonRef}
               />
               <span className="text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                 {translate('hostForm.env.description')}
@@ -2814,14 +2636,11 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
 
             <label className={fieldClassName}>
               <span className={fieldLabelClassName}>{translate('hostForm.field.port')}</span>
-              <Input
-                type="number"
+              <NumberInput
                 min={1}
                 max={65535}
-                value={String(vncDraft.port)}
-                onChange={(event) =>
-                  handleVncFieldChange('port', Number.parseInt(event.target.value, 10) || 5900)
-                }
+                value={vncDraft.port}
+                onValueChange={(port) => handleVncFieldChange('port', port)}
                 required
               />
             </label>
@@ -2877,10 +2696,9 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                   type="password"
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
-                  // 계정만 넣으면 자격증명을 만들지 않는다(비밀번호 없는 자격증명은 인증에 쓸 수
-                  // 없다). 그런데 그것을 말해 주지 않으면 입력한 계정이 조용히 사라진다 —
-                  // 여기서 막고 위 문구로 이유를 보여 준다.
-                  required={accountNeedsPassword}
+                  // 비밀번호 없는 계정은 둘 곳이 없다. 말해 주지 않으면 넣은 계정이 조용히 사라지므로, 막고
+                  // 아래에 이유를 보인다.
+                  required={missingField === 'password'}
                 />
                 {/* 계정은 서버가 VeNCrypt 의 Plain 계열을 쓸 때만 필요하다. 대부분의 VNC 서버는
                     비밀번호만 쓰므로 비워 두는 것이 기본이고, 비어 있으면 코어가 계정을 요구하는
@@ -2901,13 +2719,13 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                 <span
                   id="hostform-vnc-username-hint"
                   className={`text-[0.85rem] ${
-                    accountNeedsPassword
-                      ? 'text-[var(--danger,#e2504a)]'
+                    missingField === 'password'
+                      ? 'text-[var(--danger-text)]'
                       : 'text-[var(--text-muted)]'
                   }`}
                 >
-                  {accountNeedsPassword
-                    ? translate('hostForm.vnc.accountNeedsPassword')
+                  {missingField === 'password'
+                    ? translate('hostForm.auth.accountNeedsPassword')
                     : translate('hostForm.vnc.accountHint')}
                 </span>
               </div>
@@ -3037,14 +2855,11 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
 
             <label className={fieldClassName}>
               <span className={fieldLabelClassName}>{translate('hostForm.field.port')}</span>
-              <Input
-                type="number"
+              <NumberInput
                 min={1}
                 max={65535}
-                value={String(rdpDraft.port)}
-                onChange={(event) =>
-                  handleRdpFieldChange('port', Number.parseInt(event.target.value, 10) || 3389)
-                }
+                value={rdpDraft.port}
+                onValueChange={(port) => handleRdpFieldChange('port', port)}
                 required
               />
             </label>
@@ -3087,16 +2902,24 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
 
             {credentialMode === 'new' ? (
               <>
-                <label className={fieldClassName}>
-                  <span className={fieldLabelClassName}>
-                    {translate('hostForm.field.username')}
-                  </span>
-                  <Input
-                    value={credentialUsername}
-                    onChange={(event) => setCredentialUsername(event.target.value)}
-                    required
-                  />
-                </label>
+                {/* 계정과 비밀번호는 둘 다 넣거나 둘 다 비운다. 비우면 접속할 때 묻는다. */}
+                <div className={fieldClassName}>
+                  <label className={fieldClassName}>
+                    <span className={fieldLabelClassName}>
+                      {translate('hostForm.field.username')}
+                    </span>
+                    <Input
+                      value={credentialUsername}
+                      onChange={(event) => setCredentialUsername(event.target.value)}
+                      required={missingField === 'username'}
+                    />
+                  </label>
+                  {missingField === 'username' ? (
+                    <span className="text-[0.85rem] text-[var(--danger-text)]">
+                      {translate('secretEdit.validation.account')}
+                    </span>
+                  ) : null}
+                </div>
 
                 <label className={fieldClassName}>
                   <span className={fieldLabelClassName}>{translate('hostForm.rdp.domain')}</span>
@@ -3107,16 +2930,24 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
                   />
                 </label>
 
-                <label className={fieldClassName}>
-                  <span className={fieldLabelClassName}>
-                    {translate('hostForm.field.password')}
-                  </span>
-                  <Input
-                    type="password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                  />
-                </label>
+                <div className={fieldClassName}>
+                  <label className={fieldClassName}>
+                    <span className={fieldLabelClassName}>
+                      {translate('hostForm.field.password')}
+                    </span>
+                    <Input
+                      type="password"
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                      required={missingField === 'password'}
+                    />
+                  </label>
+                  {missingField === 'password' ? (
+                    <span className="text-[0.85rem] text-[var(--danger-text)]">
+                      {translate('hostForm.auth.accountNeedsPassword')}
+                    </span>
+                  ) : null}
+                </div>
               </>
             ) : null}
 

@@ -42,7 +42,7 @@ import {
   resolveErrorProgress,
   resolveHostKeyCheckProgress,
   resolveLocalStartingProgress,
-  myUsernameOf,
+  retryLoginOf,
   buildHopCredentialRetry,
   buildRdpCredentialRetry,
   buildVncCredentialRetry,
@@ -761,14 +761,8 @@ export function createSessionServices(deps: SliceDeps) {
             sessionId,
             hostId: host.id,
             source: "ssh",
-            authType:
-              host.authType === "certificate"
-                ? "certificate"
-                : host.authType === "privateKey"
-                  ? "privateKey"
-                  : "password",
+            ...retryLoginOf(get().vaultIndex, host),
             message,
-            initialUsername: myUsernameOf(get().vaultIndex, host.id) ?? host.username,
             carried: { secrets, jumpSecrets },
           },
         });

@@ -120,7 +120,7 @@ describe("teams IPC", () => {
         "team-2": { portForwards: [{ id: "pf-t" }], dnsOverrides: [{ id: "dns-t" }] },
       },
     );
-    vaults.getScope("team-1")!.mine!.setCredentials("host-t", { username: "bob" });
+    vaults.getScope("team-1")!.mine!.setCredentials("host-t", { username: "bob", privateKeyPem: "BOB-KEY" });
     registerTeamsIpcHandlers({ teams: { list: () => [acme, beta] }, vaults } as never);
 
     await expect(electronMocks.handlers.get(ipcChannels.teams.getVaultIndex)?.({})).resolves.toEqual({
@@ -136,6 +136,8 @@ describe("teams IPC", () => {
       teamIdByDnsOverrideId: { "dns-t": "team-2" },
       teamIdBySnippetId: { "snip-t": "team-1" },
       myUsernameByHostId: { "host-t": "bob" },
+      // 팀 호스트는 비밀번호 방식이지만 나는 내 키로 붙는다. 다시 묻는 창은 키를 묻는다.
+      myAuthTypeByHostId: { "host-t": "privateKey" },
     });
   });
 

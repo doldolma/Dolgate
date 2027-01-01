@@ -3,6 +3,7 @@ import {
   clampAutoReconnectDelayMs,
   clampAutoReconnectMaxAttempts,
   clampCommandNotificationThresholdSeconds,
+  clampEditorMaxFileSizeMB,
   DEFAULT_AI_SETTINGS,
   DEFAULT_AUTO_RECONNECT_SETTINGS,
   DEFAULT_COMMAND_NOTIFICATION_SETTINGS,
@@ -83,7 +84,8 @@ export class SettingsRepository {
     return this.configService.getConfig().sync.serverUrl;
   }
 
-  get(): AppSettings {
+  /** 지금 설정 전부. 선택 필드까지 적게 한다(Required) — 두 설정이 여기와 update 에서 빠져, 바꿔도 저장되지 않았다. */
+  get(): Required<AppSettings> {
     const state = getDesktopStateStorage().read(({ settings, terminal, updater }) => ({ settings, terminal, updater }));
     const serverUrlOverride = state.settings.serverUrlOverride ?? null;
     return {
@@ -105,6 +107,7 @@ export class SettingsRepository {
       sftpConflictPolicy: state.settings.sftpConflictPolicy,
       sftpPreserveMtime: state.settings.sftpPreserveMtime,
       sftpPreservePermissions: state.settings.sftpPreservePermissions,
+      editorMaxFileSizeMB: state.settings.editorMaxFileSizeMB,
       sessionReplayRetentionCount:
         state.settings.sessionReplayRetentionCount ??
         DEFAULT_SESSION_REPLAY_RETENTION_COUNT,
@@ -139,6 +142,8 @@ export class SettingsRepository {
         state.settings.autoReconnectMaxDelayMs ??
         DEFAULT_AUTO_RECONNECT_SETTINGS.autoReconnectMaxDelayMs,
       tmuxPrefixKey: state.settings.tmuxPrefixKey ?? 'C-b',
+      subshellReinjectEnabled: state.settings.subshellReinjectEnabled,
+      subshellReinjectPatterns: [...state.settings.subshellReinjectPatterns],
       ai: state.settings.ai ?? { ...DEFAULT_AI_SETTINGS },
       serverUrl: serverUrlOverride || this.getDefaultServerUrl(),
       serverUrlOverride,
@@ -174,7 +179,7 @@ export class SettingsRepository {
     });
   }
 
-  update(input: Partial<AppSettings>): AppSettings {
+  update(input: Partial<AppSettings>): Required<AppSettings> {
     if (isGlobalTerminalThemeId(input.globalTerminalThemeId)) {
       this.account.setTerminalTheme(input.globalTerminalThemeId);
     }
@@ -225,6 +230,11 @@ export class SettingsRepository {
 
       if (hasSftpPreservePermissionsInput && typeof input.sftpPreservePermissions === 'boolean') {
         state.settings.sftpPreservePermissions = input.sftpPreservePermissions;
+        state.settings.updatedAt = nowIso();
+      }
+
+      if (typeof input.editorMaxFileSizeMB === 'number' && Number.isFinite(input.editorMaxFileSizeMB)) {
+        state.settings.editorMaxFileSizeMB = clampEditorMaxFileSizeMB(input.editorMaxFileSizeMB);
         state.settings.updatedAt = nowIso();
       }
 
@@ -310,6 +320,16 @@ export class SettingsRepository {
 
       if (typeof input.tmuxPrefixKey === 'string' && input.tmuxPrefixKey.trim()) {
         state.settings.tmuxPrefixKey = input.tmuxPrefixKey.trim();
+        state.settings.updatedAt = nowIso();
+      }
+
+      if (typeof input.subshellReinjectEnabled === 'boolean') {
+        state.settings.subshellReinjectEnabled = input.subshellReinjectEnabled;
+        state.settings.updatedAt = nowIso();
+      }
+
+      if (Array.isArray(input.subshellReinjectPatterns)) {
+        state.settings.subshellReinjectPatterns = input.subshellReinjectPatterns.filter((pattern) => typeof pattern === 'string');
         state.settings.updatedAt = nowIso();
       }
 

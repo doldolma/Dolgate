@@ -953,14 +953,18 @@ describe('HostForm', () => {
   });
 
   // 칸을 백스페이스로 비우면 예전엔 22 로 되돌아가 이어 친 80 이 2280 이 됐다(범위 안이라 막히지도 않음).
-  it('lets the SSH port be cleared and retyped without appending to the old port', async () => {
+  it.each([
+    ['ssh', 22, createHost()],
+    ['rdp', 3389, { ...createVncHost(), kind: 'rdp', port: 3389 }],
+    ['vnc', 5900, createVncHost()],
+  ])('lets the %s port be cleared and retyped without appending to %i', async (_kind, savedPort, host) => {
     const onSubmit = vi.fn().mockResolvedValue(undefined);
     const ref = createRef<HostFormHandle>();
 
     render(
       <HostForm
         ref={ref}
-        host={createHost()}
+        host={host as HostRecord}
         keychainEntries={keychainEntries}
         groupOptions={groupOptions}
         onSubmit={onSubmit}
@@ -978,7 +982,125 @@ describe('HostForm', () => {
 
     await saveEdit(ref);
 
-    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ port: 80 }), undefined, expect.objectContaining({ port: 22 }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ port: 80 }), undefined, expect.objectContaining({ port: savedPort }));
+  });
+
+  describe('SSH credentials', () => {
+    const key = { path: '/k', name: 'id_ed25519', content: 'PRIVATE KEY' };
+    const certificate = { path: '/c', name: 'id-cert.pub', content: 'CERTIFICATE' };
+
+    function openForm(host: SshHostRecord | null, entries = reusableKeychainEntries) {
+      const onSubmit = vi.fn().mockResolvedValue(undefined);
+      const ref = createRef<HostFormHandle>();
+      render(<HostForm ref={ref} host={host} keychainEntries={entries} groupOptions={groupOptions} onSubmit={onSubmit} />);
+      return { onSubmit, ref, save: () => act(async () => void (await (host ? ref.current!.submit() : ref.current!.submitCreate()))) };
+    }
+    const chooseMethod = (authType: string) => fireEvent.change(screen.getByLabelText('인증 방식'), { target: { value: authType } });
+
+    // 눌러도 아무 일이 없고 까닭도 보이지 않았다.
+    it('says what is missing when a key or certificate was not chosen', async () => {
+      const { onSubmit, save } = openForm(createHost());
+      chooseMethod('certificate');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      await save();
+      expect(screen.getByRole('alert')).toHaveTextContent('개인키를 가져오거나 기존 저장된 인증 정보를 사용해 주세요.');
+
+      pickPrivateKeyMock.mockResolvedValue(key);
+      pickSshCertificateMock.mockResolvedValue(certificate);
+      const [importKey, importCertificate] = screen.getAllByRole('button', { name: '가져오기' });
+      fireEvent.click(importKey);
+      await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('SSH 인증서를 가져와 주세요.'));
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      fireEvent.click(importCertificate);
+      await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+      await save();
+      expect(onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({ authType: 'certificate', secretRef: null }),
+        { privateKeyPem: 'PRIVATE KEY', certificateText: 'CERTIFICATE' },
+        expect.anything(),
+      );
+    });
+
+    it('keeps the attached credential when another field is edited, whatever it holds', async () => {
+      const vncPassword: SecretMetadataRecord = { ...reusableKeychainEntries[0], secretRef: 'secret-vnc', label: 'Lab screen', kind: 'vnc' };
+      const { onSubmit, save } = openForm(createHost({ secretRef: 'secret-vnc' }), [...reusableKeychainEntries, vncPassword]);
+      expect(selectedOptionText('저장된 인증 정보')).toContain('Lab screen');
+      fireEvent.change(screen.getByLabelText('포트'), { target: { value: '2222' } });
+      await save();
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ port: 2222, secretRef: 'secret-vnc' }), undefined, expect.anything());
+    });
+
+    it('offers no VNC or RDP credentials', () => {
+      openForm(null, [
+        ...reusableKeychainEntries,
+        { ...reusableKeychainEntries[0], secretRef: 'secret-vnc', label: 'Lab screen', kind: 'vnc' },
+        { ...reusableKeychainEntries[0], secretRef: 'secret-rdp', label: 'Win admin', kind: 'rdp' },
+      ]);
+      fireEvent.click(screen.getByRole('button', { name: '저장된 인증 정보' }));
+      const options = screen.getAllByRole('option').map((option) => option.textContent ?? '');
+      expect(options.some((text) => text.includes('Shared Password'))).toBe(true);
+      expect(options.some((text) => /Lab screen|Win admin/.test(text))).toBe(false);
+    });
+
+    it('returns to the attached credential when the method is changed back', async () => {
+      const { onSubmit, save } = openForm(createHost({ secretRef: 'secret-password' }));
+      chooseMethod('privateKey');
+      expect(selectedOptionText('저장된 인증 정보')).toContain('새 인증 정보 저장');
+      chooseMethod('password');
+      expect(selectedOptionText('저장된 인증 정보')).toContain('Shared Password');
+      fireEvent.change(screen.getByLabelText('포트'), { target: { value: '2222' } });
+      await save();
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ secretRef: 'secret-password' }), undefined, expect.anything());
+    });
+
+    it('sends only what the chosen method shows', async () => {
+      const { onSubmit, save } = openForm(createHost());
+      fireEvent.change(screen.getByLabelText('비밀번호'), { target: { value: 'typed before' } });
+      chooseMethod('privateKey');
+      pickPrivateKeyMock.mockResolvedValue(key);
+      fireEvent.click(screen.getByRole('button', { name: '가져오기' }));
+      await waitFor(() => expect(screen.getByLabelText('개인키 파일')).toHaveValue('id_ed25519'));
+      await save();
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ authType: 'privateKey' }), { privateKeyPem: 'PRIVATE KEY' }, expect.anything());
+    });
+
+    // 비우면 걸려 있던 것이 떨어진다. '그대로 유지' 라고 하면 틀린다.
+    it('says that a blank new password is asked for when connecting', async () => {
+      const { onSubmit, save } = openForm(createHost({ secretRef: 'secret-password' }));
+      pickFromSearchableSelect('저장된 인증 정보', '새 인증 정보 저장');
+      expect(screen.getByLabelText('비밀번호')).toHaveAttribute('placeholder', '비워 두면 접속할 때 묻습니다');
+      await save();
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ secretRef: null }), undefined, expect.anything());
+    });
+  });
+
+  // 저장할 때 말없이 사라졌다.
+  it('explains an environment variable name the shell does not accept and does not save it', async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    const ref = createRef<HostFormHandle>();
+    render(<HostForm ref={ref} host={createHost()} keychainEntries={keychainEntries} groupOptions={groupOptions} onSubmit={onSubmit} />);
+    const reason = '변수 이름은 영문·숫자·밑줄만 쓸 수 있고 숫자로 시작할 수 없습니다.';
+    fireEvent.click(screen.getByRole('button', { name: '+ 변수 추가' }));
+    const [name, value] = [screen.getByLabelText('환경변수 이름'), screen.getByLabelText('환경변수 값')];
+
+    fireEvent.change(name, { target: { value: 'BAD-NAME' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(reason);
+    expect(ref.current!.isDirty()).toBe(true);
+    await saveEdit(ref);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // 값만 있고 이름이 없는 것도 사라진다. 이름도 값도 없는 줄은 그냥 뺀다.
+    fireEvent.change(name, { target: { value: '' } });
+    fireEvent.change(value, { target: { value: '1' } });
+    expect(screen.getByRole('alert')).toHaveTextContent(reason);
+    await saveEdit(ref);
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.change(name, { target: { value: 'GOOD_NAME' } });
+    fireEvent.click(screen.getByRole('button', { name: '+ 변수 추가' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await saveEdit(ref);
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ env: [{ key: 'GOOD_NAME', value: '1' }] }), undefined, expect.anything());
   });
 
   it.each([
@@ -1290,6 +1412,33 @@ describe('HostForm RDP credential selection', () => {
 
   // 생성 경로가 SSH 만 자격증명을 다루던 탓에 RDP 도 같이 새고 있었다. 종류별로 갈리지 않는지
   // 여기서 함께 본다.
+  // 계정만 넣으면 계정이 말없이 버려지고, 쓰던 자격증명까지 떨어졌다.
+  it('RDP 는 계정과 비밀번호를 둘 다 넣거나 둘 다 비워야 저장하고, 하나만 넣으면 이유를 보인다', async () => {
+    const ref = createRef<HostFormHandle>();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(<HostForm ref={ref} host={createRdpHost({ secretRef: null }) as never} keychainEntries={[]} groupOptions={groupOptions} onSubmit={onSubmit} />);
+    const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+    type('사용자 이름', 'Administrator');
+    expect(screen.getByText('계정을 쓰려면 비밀번호도 함께 입력해야 합니다.')).toBeInTheDocument();
+    await saveEdit(ref);
+    type('사용자 이름', '');
+    type('비밀번호', 'pw');
+    expect(screen.getByText('계정을 입력하세요.')).toBeInTheDocument();
+    await saveEdit(ref);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // 다 비우면 접속할 때 묻는다. 주소만 고치는데 계정을 넣으라고 막지 않는다.
+    type('비밀번호', '');
+    type('호스트 이름', '10.0.2.200');
+    await saveEdit(ref);
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ hostname: '10.0.2.200', secretRef: null }), undefined, expect.anything());
+    type('사용자 이름', 'Administrator');
+    type('비밀번호', 'pw');
+    await saveEdit(ref);
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.anything(), { kind: 'rdp', username: 'Administrator', password: 'pw' }, expect.anything());
+  });
+
   it('RDP 생성에서 입력한 비밀번호가 자격증명으로 나간다', async () => {
     const ref = createRef<HostFormHandle>();
     const onSubmit = vi.fn().mockResolvedValue(undefined);

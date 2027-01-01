@@ -4,7 +4,7 @@
 // 전용·공유가 온다. 한 화면에 넣으면 대부분 숨어 있는 칸이 되어, 어느 종류를 고치는 중인지
 // 읽기 어려워진다.
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Alert,
@@ -28,11 +28,18 @@ import {
   type HostFormKind,
 } from "../components/HostFormFields";
 import Ionicons from "react-native-vector-icons/Ionicons";
+import { CredentialSection } from "../components/CredentialSection";
 import { FormScrollView } from "../components/FormScrollView";
 import { ListPickerModal } from "../components/ListPickerModal";
 import { SettingsGroup, SettingsRow } from "../components/SettingsList";
 import type { RootStackParamList } from "../navigation/RootNavigator";
+import {
+  MISSING_FIELD_MESSAGES,
+  useHostCredential,
+  withLinkedCredential,
+} from "../lib/host-credential";
 import { useScreenPadding } from "../lib/screen-layout";
+import { useDiscardGuard } from "../lib/use-discard-guard";
 import { useMobileAppStore } from "../store/useMobileAppStore";
 import { useVaults, vaults } from "../store/vaults";
 import { useMobilePalette } from "../theme";
@@ -70,7 +77,8 @@ export function RemoteDesktopHostFormScreen({
   );
 
   // 폼을 열었을 때의 호스트. 저장할 때 이것과 다른 칸만 고친 것으로 본다(SSH 폼과 같다).
-  const [existing] = useState(() => {
+  // 인증 정보만은 편집 화면이 바로 저장하므로, 돌아올 때 함께 옮긴다.
+  const [existing, setExisting] = useState(() => {
     const found = hosts.find(host => host.id === hostId);
     return found && (isRdpHostRecord(found) || isVncHostRecord(found))
       ? found
@@ -81,6 +89,20 @@ export function RemoteDesktopHostFormScreen({
     existing?.kind ?? (createKind === "vnc" ? "vnc" : "rdp");
   const vnc = existing && isVncHostRecord(existing) ? existing : null;
   const rdp = existing && isRdpHostRecord(existing) ? existing : null;
+  // RDP 는 계정이 호스트 레코드가 아니라 인증 정보에 있다.
+  const credential = useHostCredential(existing?.secretRef, { kind });
+
+  // 편집 화면에서 저장하고 돌아왔다.
+  const { editedCredential } = route.params ?? {};
+  useEffect(() => {
+    if (!editedCredential) {
+      return;
+    }
+    setExisting((opened) => opened && withLinkedCredential(opened));
+    credential.select(editedCredential.secretRef);
+    // 고르는 함수는 그릴 때마다 새것이라, 돌아온 것이 바뀔 때만 본다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editedCredential]);
 
   const [label, setLabel] = useState(existing?.label ?? "");
   const [hostname, setHostname] = useState(existing?.hostname ?? "");
@@ -122,40 +144,14 @@ export function RemoteDesktopHostFormScreen({
   ]
     .filter((part): part is string => Boolean(part))
     .join(" · ");
-  const portDraft = portOverride ?? String(existing?.port ?? DEFAULT_PORTS[kind]);
+  const savedPort = String(existing?.port ?? DEFAULT_PORTS[kind]);
+  const portDraft = portOverride ?? savedPort;
   const setPortDraft = (next: string): void => setPortOverride(next);
   // 그룹을 보다가 들어왔으면 그 그룹에 만든다(SSH 폼과 같다) — 무시하면 최상위에 생기고,
   // 사용자는 폼에서 "그룹 없음" 을 보고 직접 다시 골라야 한다.
   const [groupName, setGroupName] = useState(
     existing?.groupName ?? route.params?.defaultGroupPath ?? "",
   );
-  /**
-   * 계정·도메인은 **시크릿에서 읽어 채운다.**
-   *
-   * RDP 는 계정이 호스트 레코드가 아니라 자격증명에 있다. 빈 칸으로 열어 두면 계정만 고치는
-   * 길이 없고(비워 두면 저장이 무시한다), 비밀번호만 바꾸려던 사람이 저장된 계정을 지운다.
-   *
-   * 사용자가 손대기 전에는 저장된 값을 그대로 비춘다 — state 초기값으로 굳히면 시크릿이
-   * 하이드레이트보다 먼저 열린 화면에서 영영 빈 칸으로 남는다.
-   */
-  const [accountDraft, setAccountDraft] = useState<{
-    username: string;
-    domain: string;
-  } | null>(null);
-  const secretRef = existing?.secretRef;
-  const storedSecret = useVaults(
-    () => (secretRef ? vaults.personal.credentials.getById(secretRef) : null),
-    [secretRef],
-  );
-  const storedUsername = storedSecret?.username ?? "";
-  const storedDomain = storedSecret?.domain ?? "";
-  const username = accountDraft?.username ?? storedUsername;
-  const domain = accountDraft?.domain ?? storedDomain;
-  const setUsername = (next: string): void =>
-    setAccountDraft({ username: next, domain });
-  const setDomain = (next: string): void =>
-    setAccountDraft({ username, domain: next });
-  const [password, setPassword] = useState("");
   // 없거나 null 이면 공유(true), 화질은 무손실이다 — VncHostRecord 가 그렇게 규정한다.
   // `=== true` / `?? "balanced"` 로 읽으면 데스크톱에서 만든 호스트를 열자마자 값이 뒤집힌
   // 것으로 보이고, 저장하면 그 뒤집힌 값이 모든 기기로 퍼진다.
@@ -181,16 +177,11 @@ export function RemoteDesktopHostFormScreen({
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
       return translate("hostForm.validation.port");
     }
-    // RDP 는 계정과 비밀번호가 **둘 다 시크릿에 있어야** 연결이 시작된다 — 연결 경로가
-    // 그렇게 판정한다. 비운 채 저장하면 저장은 되는데 접속만 안 되는 호스트가 생기고(만들 때),
-    // 고칠 때는 조용히 예전 값을 쓰거나 자격증명을 떼는 두 갈래뿐이다. 여기서 막는다.
-    if (kind === "rdp" && !username.trim()) {
-      return translate("hostForm.validation.username");
-    }
-    if (kind === "rdp" && !existing?.secretRef && !password) {
-      return translate("hostForm.validation.password");
-    }
-    return null;
+    // RDP 는 계정과 비밀번호가 **둘 다 있어야** 연결이 시작된다 — 폰은 접속하며 물을 수 없다. 비운 채 저장하면 저장은 되는데
+    // 접속만 안 되는 호스트가 생긴다.
+    return credential.missingField
+      ? translate(MISSING_FIELD_MESSAGES[credential.missingField])
+      : null;
   })();
   const canSave = !saving && !validationMessage;
   const selectedTailnet = tailnets.find(item => item.id === tailnetId) ?? null;
@@ -211,48 +202,20 @@ export function RemoteDesktopHostFormScreen({
       .join(" · ");
   }, [awsProfiles, existing]);
 
-  const credentialsChanged =
-    Boolean(password) ||
-    (kind === "rdp" &&
-      (username.trim() !== storedUsername || domain.trim() !== storedDomain));
+  // 저장할 것과, 고쳤는지 견줄 것을 같은 묶음에서 꺼낸다. 고쳤는지를 따로 나열하던 때는 고급 설정과 태그가 빠져서, 고치고 나가면
+  // 묻지 않고 버려졌다.
+  const edited = {
+    common: { label, hostname, groupName, tags, tailnetId },
+    rdp: { adminSession, colorDepth, audioEnabled, clipboardEnabled },
+    vnc: { shared, viewOnly, imageQuality },
+    // 종류를 바꾸면 기본 포트가 따라 바뀐다. 손댄 것이 아니다.
+    port: portDraft === savedPort ? null : portDraft,
+    credential: credential.isDirty,
+  };
+  const [untouched] = useState(() => JSON.stringify(edited));
+  const isDirty = JSON.stringify(edited) !== untouched;
 
-  // 저장에 성공해 스스로 닫는 경우와 도중에 나가는 경우를 구분한다(SSH 폼과 같은 장치다).
-  // 이 화면은 SSH 폼의 자식으로 그려지는데, 부모의 가드는 부모의 SSH 필드만 보므로 여기서
-  // 고친 값은 확인 없이 사라졌다.
-  const savedRef = useRef(false);
-  const isDirty =
-    label !== (existing?.label ?? "") ||
-    hostname !== (existing?.hostname ?? "") ||
-    portDraft !== String(existing?.port ?? DEFAULT_PORTS[kind]) ||
-    groupName !== (existing?.groupName ?? "") ||
-    tailnetId !== (existing?.tailnetId ?? null) ||
-    credentialsChanged ||
-    (kind === "vnc" &&
-      (shared !== (vnc?.shared !== false) ||
-        viewOnly !== (vnc?.viewOnly === true) ||
-        imageQuality !== (vnc?.imageQuality ?? "lossless")));
-
-  useEffect(() => {
-    const unsubscribe = navigation.addListener("beforeRemove", event => {
-      if (savedRef.current || !isDirty) {
-        return;
-      }
-      event.preventDefault();
-      Alert.alert(
-        translate("hostForm.discardTitle"),
-        translate("hostForm.discardBody"),
-        [
-          { text: translate("hostForm.keepEditing"), style: "cancel" },
-          {
-            text: translate("hostForm.discardConfirm"),
-            style: "destructive",
-            onPress: () => navigation.dispatch(event.data.action),
-          },
-        ],
-      );
-    });
-    return unsubscribe;
-  }, [isDirty, navigation, translate]);
+  const leaveSaved = useDiscardGuard(isDirty);
 
   const handleSave = async (): Promise<void> => {
     if (!canSave) {
@@ -263,39 +226,16 @@ export function RemoteDesktopHostFormScreen({
       await saveRemoteDesktopHost({
         hostId,
         kind,
-        label,
-        hostname,
+        ...edited.common,
         port,
         groupName: groupName.trim() ? groupName : null,
-        tags,
-        tailnetId,
-        // 비밀번호를 비워 두면 저장된 자격증명을 그대로 둔다 — 이름만 고치려고 들어왔다가
-        // 비밀번호가 지워지면 다음 접속이 막힌다. 다만 **계정을 고친 것도 교체다** —
-        // 그러지 않으면 계정만 바꿔 저장했을 때 아무 말 없이 버려진다(비밀번호는 스토어가
-        // 저장된 값을 이어 준다).
-        credentialMode: credentialsChanged ? "replace" : "preserve",
-        credentials: credentialsChanged
-          ? {
-              // VNC 에는 계정 칸이 없다. RDP 에서 치던 값을 그대로 실어 보내면 vnc-core 가
-              // 인증 방식을 달리 고른다(계정이 있으면 ARD·TlsPlain).
-              username: kind === "rdp" ? username.trim() : undefined,
-              domain: kind === "rdp" ? domain.trim() : undefined,
-              password: password || undefined,
-            }
-          : null,
-        ...(kind === "vnc"
-          ? { shared, viewOnly, imageQuality }
-          : {
-              adminSession,
-              colorDepth,
-              audioEnabled,
-              clipboardEnabled,
-              // 마이크·카메라는 **보내지 않는다.** 폰이 붙이지 않는 설정이라 폼에도 없고,
-              // 저장부는 생략을 보존으로 읽으므로 데스크톱에서 켜 둔 값이 그대로 남는다
-              // (`useAllMonitors` 도 같은 방식이다).
-            }),
+        ...credential.changes,
+        // 마이크·카메라는 **보내지 않는다.** 폰이 붙이지 않는 설정이라 폼에도 없고,
+        // 저장부는 생략을 보존으로 읽으므로 데스크톱에서 켜 둔 값이 그대로 남는다
+        // (`useAllMonitors` 도 같은 방식이다).
+        ...edited[kind],
       }, existing ?? undefined);
-      savedRef.current = true;
+      leaveSaved();
       navigation.goBack();
     } catch (error) {
       Alert.alert(
@@ -324,7 +264,12 @@ export function RemoteDesktopHostFormScreen({
         {createKind ? (
           <HostKindField
             kind={createKind}
-            onChange={onCreateKindChange}
+            onChange={(next) => {
+              if (next !== "ssh") {
+                credential.selectFor({ kind: next });
+              }
+              onCreateKindChange(next);
+            }}
             label={translate("hostForm.kindSection")}
           />
         ) : null}
@@ -373,42 +318,16 @@ export function RemoteDesktopHostFormScreen({
           ) : null}
         </SettingsGroup>
 
-        <SettingsGroup
-          header={translate("hostForm.credentialSection")}
-          footer={translate(
-            existing?.secretRef
-              ? "hostForm.rd.credentialKeepHint"
-              : "hostForm.syncHint",
+        <CredentialSection
+          use={{ kind }}
+          credential={credential}
+          hostId={hostId}
+          passwordPlaceholder={translate(
+            kind === "rdp"
+              ? "credentialEdit.passwordPlaceholder"
+              : "hostForm.passwordPlaceholder",
           )}
-        >
-          {kind === "rdp" ? (
-            <FieldRow
-              label={translate("hostForm.fields.username")}
-              value={username}
-              placeholder={translate("hostForm.usernamePlaceholder")}
-              onChangeText={setUsername}
-            />
-          ) : null}
-          {kind === "rdp" ? (
-            <FieldRow
-              label={translate("hostForm.rd.domain")}
-              value={domain}
-              placeholder={translate("hostForm.rd.domainPlaceholder")}
-              onChangeText={setDomain}
-            />
-          ) : null}
-          <FieldRow
-            label={translate("hostForm.fields.password")}
-            value={password}
-            placeholder={translate(
-              existing?.secretRef
-                ? "hostForm.rd.passwordKeepPlaceholder"
-                : "hostForm.passwordPlaceholder",
-            )}
-            onChangeText={setPassword}
-            secureTextEntry
-          />
-        </SettingsGroup>
+        />
 
         {kind === "vnc" ? (
           <SettingsGroup
@@ -468,7 +387,7 @@ export function RemoteDesktopHostFormScreen({
 
             {advancedOpen ? (
               <>
-                <SettingsGroup footer={translate("hostForm.toggles.hint")}>
+                <SettingsGroup>
                   <ChipField
                     label={translate("hostForm.tags.header")}
                     chips={tags.map(tag => ({ id: tag, text: tag }))}

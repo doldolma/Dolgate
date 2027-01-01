@@ -272,15 +272,23 @@ export function SessionScreen(): React.JSX.Element {
   // iOS도 네이티브 입력 오버레이를 쓴다 — WebView(xterm) 직접 입력은 iOS WKWebView에서
   // 한글 IME 조합이 글자마다 끊겨 자모가 분리된다(조합은 네이티브 UITextView에서만 안전).
   const useTerminalInputOverlay = true;
-  // iOS 의 키보드는 확인 창 위로 올라온다. 호스트 키 확인 창이 떠 있는데 터미널이 포커스를 쥐고 있으면 창의
-  // 버튼이 덮인다(펼친 iPhone Duo 에서는 신뢰 버튼이 거의 다). 그동안만 놓았다가 창이 닫히면 되돌린다.
-  const serverKeyPromptOpen = useMobileAppStore(
-    state => Platform.OS === 'ios' && Boolean(state.pendingServerKeyPrompt),
+  // iOS 의 키보드는 묻는 창 위로 올라온다. 창이 떠 있는데 터미널이 포커스를 쥐면 확인 버튼이 덮이고(펼친 iPhone Duo 에서는 호스트 키의
+  // 신뢰 버튼이 거의 다), 비밀번호를 치는 중이면 글자가 터미널로 들어간다. 그동안만 놓았다가 창이 닫히면 되돌린다.
+  const promptOpen = useMobileAppStore(
+    state =>
+      Platform.OS === 'ios' &&
+      Boolean(
+        state.pendingServerKeyPrompt ||
+          state.pendingCredentialPrompt ||
+          state.pendingCredentialRetry ||
+          state.pendingInteractiveAuthPrompt ||
+          state.pendingStartupCommandPrompt,
+      ),
   );
   // 포커스 요청 콜백은 이 값을 ref 로 본다 — 의존성에 넣으면 콜백이 새로 만들어질 때마다 터미널 구독이 다시
   // 걸리며 화면이 지워진다.
-  const serverKeyPromptOpenRef = useRef(serverKeyPromptOpen);
-  serverKeyPromptOpenRef.current = serverKeyPromptOpen;
+  const promptOpenRef = useRef(promptOpen);
+  promptOpenRef.current = promptOpen;
   const keyboardClosedViewportHeightRef = useRef(height);
   const terminalViewportSizeRef = useRef<{
     width: number;
@@ -993,7 +1001,7 @@ export function SessionScreen(): React.JSX.Element {
       }
 
       scheduleFrame(() => {
-        if (serverKeyPromptOpenRef.current || (isAndroid && !force)) {
+        if (promptOpenRef.current || (isAndroid && !force)) {
           return;
         }
         if (force) {
@@ -2017,7 +2025,7 @@ export function SessionScreen(): React.JSX.Element {
                         ref={nativeTerminalInputRef}
                         clearToken={nativeInputClearToken}
                         focusToken={nativeInputFocusToken}
-                        focused={inputFocused && !serverKeyPromptOpen}
+                        focused={inputFocused && !promptOpen}
                         softKeyboardEnabled={
                           isAndroid ? keyboardRequestedVisible : undefined
                         }

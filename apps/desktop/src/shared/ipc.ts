@@ -1689,6 +1689,8 @@ export interface VaultIndex {
   teamIdBySnippetId: Record<string, string>;
   /** 팀 호스트에 둔 내 사용자 이름(내 자격 증명에 있을 때만). 화면은 팀 레코드의 이름 대신 이것을 보인다. */
   myUsernameByHostId: Record<string, string>;
+  /** 내 자격 증명을 둔 팀 SSH 호스트에 붙는 인증 방식. 팀 레코드의 방식과 다를 수 있다 — 다시 묻는 창은 이것으로 묻는다. */
+  myAuthTypeByHostId?: Record<string, AuthType>;
 }
 
 export interface DesktopApi {

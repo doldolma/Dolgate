@@ -280,7 +280,7 @@ export function createSshKeyCoordinator(deps: {
       );
       const { id: vaultId, hosts, mine } = vaults.scopeOfHost(host.id);
       if (vaultId === PERSONAL_VAULT_ID) {
-        hosts.setSshKey(host.id, "privateKey", keyMaterial.secretRef);
+        hosts.setCredential(host.id, keyMaterial.secretRef, "privateKey");
       } else {
         // 팀 호스트의 인증을 내 키로 바꾸면 팀원은 그 키가 없어 못 붙는다 — 내 자격 증명(멤버 개인 칸)을
         // 이 키로 바꾸고, 팀 호스트의 인증은 그대로 둔다. 개인 호스트처럼 전에 쓰던 비밀값은 버린다.

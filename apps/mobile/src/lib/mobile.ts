@@ -6,7 +6,6 @@ import type {
   AccountPasswordState,
   AuthSession,
   AuthState,
-  ManagedSecretPayload,
   SyncStatus,
   ServerInfoResponse,
   VaultKdfDescriptor,
@@ -16,7 +15,6 @@ import type {
 import {
   normalizeServerUrl,
   parseVaultCacheRecord,
-  type HostSecretInput,
   type MobileSettings,
 } from '@dolssh/shared-core';
 import { APP_VERSION } from './app-metadata';
@@ -748,25 +746,6 @@ export async function fetchServerInfo(
   return fetchJson<ServerInfoResponse>(
     new URL('/api/info', normalizeServerUrl(serverUrl)).toString(),
   );
-}
-
-/** 요청 창에 넣은 값을 있던 자격 증명에 얹는다. 비운 칸은 있던 값이다. 키를 새로 넣었으면 앞 키에 딸린 것(공개키 등)은 버린다. */
-export function mergePromptedSecrets(
-  previous: ManagedSecretPayload | null,
-  secretRef: string,
-  hostLabel: string,
-  prompt: HostSecretInput,
-): Omit<ManagedSecretPayload, 'updatedAt'> {
-  const newKey = prompt.privateKeyPem && prompt.privateKeyPem !== previous?.privateKeyPem;
-  return {
-    ...(newKey ? { kind: previous?.kind } : previous),
-    secretRef,
-    label: previous?.label ?? `${hostLabel} credentials`,
-    password: prompt.password ?? previous?.password,
-    passphrase: prompt.passphrase ?? previous?.passphrase,
-    privateKeyPem: prompt.privateKeyPem ?? previous?.privateKeyPem,
-    certificateText: prompt.certificateText ?? previous?.certificateText,
-  };
 }
 
 export function sanitizeTerminalSnapshot(input: string): string {

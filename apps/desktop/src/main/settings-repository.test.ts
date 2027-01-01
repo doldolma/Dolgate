@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS } from '@shared';
+import { DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS, type AppSettings } from '@shared';
 import { SettingsRepository } from './settings-repository';
 import { resetDesktopStateStorageForTests } from './state-storage';
 import { createTestVaults } from './vaults.test-support';
@@ -39,19 +39,64 @@ function openSettings(stateFile?: object) {
 }
 
 describe('SettingsRepository', () => {
-  // update() 는 필드별 명시 허용목록이라, 새 설정을 읽기 경로에만 추가하면 저장이 조용히
-  // 무시된다(설정 화면의 스위치가 눌러도 안 켜진다). 실제로 그렇게 새어 나간 적이 있다.
-  it('호스트 상태 표시 토글을 저장한다', () => {
-    const { settings } = openSettings();
+  /**
+   * 기본값과 다른 값 하나씩. 설정을 새로 만들면 여기에도 적어야 한다(타입 검사가 알린다).
+   *
+   * 읽기(get)·저장(update)·파일에서 다시 읽기(state-storage)가 저마다 필드를 하나하나 적는다. 한 곳이라도 빠뜨리면 화면에서 바꿔도
+   * 말없이 되돌아간다 — 두 설정이 그렇게 처음부터 저장되지 않았다.
+   */
+  const CHANGED: { [name in Exclude<keyof AppSettings, 'updatedAt' | 'serverUrl'>]-?: NonNullable<AppSettings[name]> } = {
+    theme: 'dark',
+    language: 'en',
+    homeHostViewMode: 'list',
+    globalTerminalThemeId: 'dolssh-light',
+    localTerminalThemeId: 'night-owl',
+    terminalFontFamily: 'jetbrains-mono',
+    terminalFontSize: 16,
+    terminalScrollbackLines: 8000,
+    terminalLineHeight: 1.5,
+    terminalLetterSpacing: 1,
+    terminalMinimumContrastRatio: 7,
+    terminalAltIsMeta: true,
+    terminalWebglEnabled: process.platform === 'linux',
+    terminalAutocompleteEnabled: false,
+    sftpBrowserColumnWidths: { ...DEFAULT_SFTP_BROWSER_COLUMN_WIDTHS, name: 420 },
+    sftpConflictPolicy: 'overwrite',
+    sftpPreserveMtime: false,
+    sftpPreservePermissions: true,
+    editorMaxFileSizeMB: 20,
+    sessionReplayRetentionCount: 200,
+    commandNotificationsEnabled: false,
+    commandNotificationThresholdSeconds: 45,
+    commandNotificationOnlyWhenUnfocused: false,
+    commandNotificationOnFailure: true,
+    commandNotificationSound: true,
+    hostMetricsEnabled: false,
+    autoReconnectEnabled: false,
+    autoReconnectMaxAttempts: 25,
+    autoReconnectBaseDelayMs: 2000,
+    autoReconnectMaxDelayMs: 20000,
+    tmuxPrefixKey: 'C-a',
+    subshellReinjectEnabled: false,
+    subshellReinjectPatterns: ['^enter-box'],
+    ai: { enabled: true, providerId: 'anthropic', baseUrl: 'https://ai.example.com/v1', model: 'm', temperature: 0.5, contextTokens: 64000 },
+    serverUrlOverride: 'https://sync.example.com',
+    tailnetHostname: 'my-mac',
+    rdpMonitorsByHostId: { h: [{ id: 1, label: 'A', width: 1920, height: 1080 }] },
+    rdpDrivesByHostId: { h: [{ path: '/Users/me/docs', readOnly: true }] },
+    // 배포판이 아니면 켜져 있다.
+    developerMode: false,
+    dismissedUpdateVersion: '9.9.9',
+  };
 
-    expect(settings.get().hostMetricsEnabled).toBe(true);
-
-    expect(settings.update({ hostMetricsEnabled: false }).hostMetricsEnabled).toBe(false);
-    // 다시 읽어도 유지돼야 한다(저장이 아니라 반환값만 바뀌는 경우를 배제).
-    expect(settings.get().hostMetricsEnabled).toBe(false);
-
-    expect(settings.update({ hostMetricsEnabled: true }).hostMetricsEnabled).toBe(true);
-    expect(settings.get().hostMetricsEnabled).toBe(true);
+  it.each(Object.entries(CHANGED))('%s — 바꾸면 저장되고, 앱을 다시 켜도 남는다', (name, value) => {
+    const { settings, vaults } = openSettings();
+    const read = (from: SettingsRepository) => from.get()[name as keyof AppSettings];
+    expect(read(settings)).not.toEqual(value);
+    settings.update({ [name]: value });
+    expect(read(settings)).toEqual(value);
+    resetDesktopStateStorageForTests();
+    expect(read(new SettingsRepository(config as never, vaults.personal.settings))).toEqual(value);
   });
 
   it('UI 언어 선택을 저장한다', () => {

@@ -87,9 +87,6 @@ function createCoordinator(
       }),
       buildDiagnosticDetails: vi.fn(() => ({})),
     },
-    resolveRuntimeSshSecrets: vi
-      .fn()
-      .mockResolvedValue({ secrets: {}, shouldPersistHostSecret: false }),
     ensureCertificateAuthReady: vi.fn().mockResolvedValue(null),
   } as any;
 

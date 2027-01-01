@@ -36,7 +36,7 @@ import {
   shouldPromptAwsSftpConfigRetry,
   updatePaneState,
   upsertTransferJob,
-  myUsernameOf,
+  retryLoginOf,
   buildHopCredentialRetry,
 } from "../utils";
 import { t } from '../../i18n';
@@ -553,15 +553,9 @@ export function createSftpServices(deps: SliceDeps) {
           pendingCredentialRetry: {
             hostId: input.hostId,
             source: "sftp",
-            authType:
-              host.authType === "certificate"
-                ? "certificate"
-                : host.authType === "privateKey"
-                  ? "privateKey"
-                  : "password",
+            ...retryLoginOf(get().vaultIndex, host),
             paneId: input.paneId,
             message,
-            initialUsername: myUsernameOf(get().vaultIndex, host.id) ?? host.username,
             carried: { secrets: input.secrets, jumpSecrets: input.jumpSecrets },
           },
         });

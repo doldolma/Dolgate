@@ -92,7 +92,11 @@ export function StartupSnippetPickerModal({
             />
           </View>
 
-          <ScrollView contentContainerStyle={styles.list}>
+          <ScrollView
+            contentContainerStyle={styles.list}
+            // 검색하느라 키보드가 열려 있어도 한 번에 골라진다.
+            keyboardShouldPersistTaps="handled"
+          >
             {visibleSnippets.length === 0 ? (
               <Text style={[styles.empty, { color: palette.mutedText }]}>
                 {translate('hostForm.startup.emptyText')}

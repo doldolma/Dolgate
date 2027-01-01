@@ -3,7 +3,6 @@ import { ipcMain } from "electron";
 import type { ChangeLog, HostDraft, SshHostRecord, VaultScope } from "@shared";
 import { ipcChannels } from "../../common/ipc-channels";
 import { addTeam, rdpHost, seed, sshHost, vaultsWith } from "../vaults.test-support";
-import { createSecretCoordinator } from "./coordinators/secret-coordinator";
 import { registerHostsGroupsIpcHandlers } from "./hosts-groups";
 
 vi.mock("electron", () => ({
@@ -15,20 +14,15 @@ vi.mock("electron", () => ({
 const ssh = (label: string, more: object = {}): HostDraft =>
   ({ kind: "ssh", label, hostname: `${label}.example.com`, port: 22, username: "ubuntu", authType: "password", ...more }) as HostDraft;
 
-/** 개인 볼트와 팀 볼트 하나. 비밀값 저장은 앱이 쓰는 그대로다. */
+/** 개인 볼트와 팀 볼트 하나. */
 function open(personal: Record<string, object[]> = {}, team: Record<string, object[]> = {}) {
   const vaults = vaultsWith(personal);
   const teamScope = addTeam(vaults, "team-1");
   seed(teamScope, team);
   const activityLogs = { append: vi.fn() };
-  const { persistSecret } = createSecretCoordinator({ vaults, activityLogs: activityLogs as never, inspectCertificate: vi.fn() });
   const ctx = {
     vaults,
     activityLogs,
-    persistSecret,
-    // 고른 키 파일을 읽는 자리 — 시험마다 정한다.
-    resolveManagedPrivateKeyPem: vi.fn(async (_draft: unknown, secrets?: { privateKeyPem?: string }) => secrets?.privateKeyPem),
-    resolveManagedCertificateText: vi.fn(async (_draft: unknown, secrets?: { certificateText?: string }) => secrets?.certificateText),
     describeHostLabel: ({ label }: { label: string }) => label,
     describeHostTarget: () => "target",
     emitWorkspaceChanged: vi.fn(),
@@ -52,7 +46,10 @@ describe("hosts IPC — saving", () => {
       {
         hosts: [sshHost("my-jump"), sshHost("my-host", { tailnetId: "team-net" })],
         tailnets: [{ id: "my-net", label: "내 망" }],
-        secrets: [{ secretRef: "secret:mine", label: "내 것", password: "my-pw" }],
+        secrets: [
+          { secretRef: "secret:mine", label: "내 것", password: "my-pw" },
+          { secretRef: "secret:my-key", label: "내 키", privateKeyPem: "KEY" },
+        ],
       },
       {
         hosts: [sshHost("team-jump"), sshHost("team-host", { label: "Prod", secretRef: "secret:team" })],
@@ -69,7 +66,7 @@ describe("hosts IPC — saving", () => {
     expect(labels(personal)).not.toContain("new");
     expect(secretOf(created)).toMatchObject({ label: "new", password: "pw" });
     expect(team.credentials.list()).toHaveLength(2);
-    expect(personal.credentials.list()).toHaveLength(1);
+    expect(personal.credentials.list()).toHaveLength(2);
     // 이름도 남긴다 — 호스트를 지운 뒤에도 최근 로그가 id 대신 이름을 보인다.
     expect(logged()).toContainEqual(expect.objectContaining({ hostId: created.id, label: "new", secretRef: created.secretRef }));
     expect(ctx.emitWorkspaceChanged).toHaveBeenCalledExactlyOnceWith("window");
@@ -79,24 +76,56 @@ describe("hosts IPC — saving", () => {
     await expect(call(ipcChannels.hosts.create, ssh("x"), undefined, "missing-team")).rejects.toThrow("이 기기에 없는 팀입니다.");
   });
 
-  it("keeps an explicitly selected saved secret", async () => {
+  it("keeps an explicitly selected saved secret, and leaves no file paths on the host", async () => {
     const { call, personal, logged } = opened;
-    const created = await call(ipcChannels.hosts.create, ssh("with-key", { authType: "privateKey", privateKeyPath: "/tmp/id", secretRef: "secret:mine" }));
-    expect(personal.hosts.getById(created.id)).toMatchObject({ secretRef: "secret:mine", privateKeyPath: null, certificatePath: null });
-    expect(personal.credentials.list()).toHaveLength(1);
-    expect(logged()).toContainEqual(expect.objectContaining({ label: "with-key", secretRef: "secret:mine" }));
+    const created = await call(ipcChannels.hosts.create, ssh("with-key", { authType: "privateKey", privateKeyPath: "/tmp/id", secretRef: "secret:my-key" }));
+    expect(personal.hosts.getById(created.id)).toMatchObject({ secretRef: "secret:my-key", privateKeyPath: null, certificatePath: null });
+    expect(personal.credentials.list()).toHaveLength(2);
+    expect(logged()).toContainEqual(expect.objectContaining({ label: "with-key", secretRef: "secret:my-key" }));
   });
 
-  it("stores the key and certificate it read, and leaves no file paths on the host", async () => {
-    const { call, ctx, secretOf } = opened;
-    ctx.resolveManagedPrivateKeyPem.mockResolvedValue("PRIVATE KEY");
-    ctx.resolveManagedCertificateText.mockResolvedValue("ssh-ed25519-cert-v01@openssh.com AAAA");
-    const created = await call(
-      ipcChannels.hosts.create,
-      ssh("cert", { authType: "certificate", privateKeyPath: "/tmp/id", certificatePath: "/tmp/id-cert.pub" }),
-    );
-    expect(created).toMatchObject({ privateKeyPath: null, certificatePath: null });
-    expect(secretOf(created)).toMatchObject({ privateKeyPem: "PRIVATE KEY", certificateText: "ssh-ed25519-cert-v01@openssh.com AAAA" });
+  // 방식을 바꾸기 전에 고른 키가 비밀번호로 붙는 호스트에 남지 않는다.
+  it.each([
+    ["password", { password: "pw" }],
+    ["privateKey", { password: "pw", privateKeyPem: "KEY", passphrase: "pp", publicKey: "PUB" }],
+    ["certificate", { password: "pw", privateKeyPem: "KEY", certificateText: "CERT", passphrase: "pp", publicKey: "PUB" }],
+  ])("stores only what %s sign-in uses", async (authType, kept) => {
+    const { call, secretOf } = opened;
+    const all = { password: "pw", privateKeyPem: "KEY", certificateText: "CERT", passphrase: "pp", publicKey: "PUB" };
+    const created = await call(ipcChannels.hosts.create, ssh("new", { authType }), all);
+    const { secretRef, label, createdAt, updatedAt, ...content } = secretOf(created) as unknown as Record<string, unknown>;
+    expect(content).toEqual(kept);
+  });
+
+  // 비밀번호로 붙는 호스트에 키가 걸려 있으면 붙지 못한다.
+  it("drops the saved credential when the new sign-in method cannot use it, and keeps it otherwise", async () => {
+    const { call, personal } = opened;
+    const { id } = await call(ipcChannels.hosts.create, ssh("h", { secretRef: "secret:mine" }));
+    const written = () => personal.vault.get("hosts", id);
+    await call(ipcChannels.hosts.update, id, ssh("h", { port: 2222 }));
+    expect(written()).toMatchObject({ port: 2222, secretRef: "secret:mine" });
+    await call(ipcChannels.hosts.update, id, ssh("h", { authType: "agent" }));
+    expect(written()).toMatchObject({ authType: "agent", secretRef: "secret:mine" });
+    await call(ipcChannels.hosts.update, id, ssh("h", { authType: "privateKey" }));
+    expect(written()).toMatchObject({ authType: "privateKey", secretRef: null });
+    expect(personal.credentials.list()).toHaveLength(2);
+  });
+
+  // 비밀번호 없이 넣은 계정은 둘 곳이 없다. 말없이 버리면서 쓰던 것까지 떼었다.
+  it.each([
+    ["an RDP account without a password", { kind: "rdp", port: 3389 }, { username: "admin" }, "비밀번호를"],
+    ["an RDP password without an account", { kind: "rdp", port: 3389 }, { password: "pw" }, "계정을"],
+    ["a VNC account without a password", { kind: "vnc", port: 5900 }, { username: "alice" }, "비밀번호를"],
+    ["a certificate without a key", { kind: "ssh", port: 22, username: "u", authType: "certificate" }, { certificateText: "CERT" }, "개인키"],
+  ])("refuses %s and changes nothing", async (_name, fields, secrets, reason) => {
+    const { call, vaults, personal } = opened;
+    const draft = { label: "Box", hostname: "box", ...fields };
+    const saved = fields.kind === "ssh" ? { privateKeyPem: "KEY", certificateText: "OLD" } : { username: "old", password: "old" };
+    const created = await call(ipcChannels.hosts.create, draft, saved);
+    await expect(call(ipcChannels.hosts.update, created.id, { ...draft, label: "Box 2", secretRef: null }, secrets)).rejects.toThrow(reason);
+    await expect(call(ipcChannels.hosts.create, draft, secrets)).rejects.toThrow(reason);
+    expect(vaults.getHost(created.id)).toMatchObject({ label: "Box", secretRef: created.secretRef });
+    expect(personal.credentials.list()).toHaveLength(3);
   });
 
   // 여기서 필드를 하나라도 빠뜨리면 저장은 되는데 목록에 안 나온다(kind 가 없으면 그 종류의 목록에 안 걸린다).
@@ -121,7 +150,7 @@ describe("hosts IPC — saving", () => {
     const updated = await call(ipcChannels.hosts.update, "team-host", ssh("Prod", { hostname: "new" }), { password: "new-pw" });
     expect(team.hosts.getById("team-host")).toMatchObject({ hostname: "new" });
     expect(secretOf(updated)).toMatchObject({ password: "new-pw" });
-    expect(personal.credentials.list()).toHaveLength(1);
+    expect(personal.credentials.list()).toHaveLength(2);
     expect(logged()).toContainEqual(expect.objectContaining({ hostId: "team-host", label: "Prod", secretRef: updated.secretRef }));
     await expect(call(ipcChannels.hosts.update, "없는 것", ssh("x"))).rejects.toThrow("Host not found");
   });

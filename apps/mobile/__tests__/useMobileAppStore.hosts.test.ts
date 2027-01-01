@@ -289,12 +289,11 @@ describe("useMobileAppStore host mutations", () => {
         port: 22,
         username: "ubuntu",
         authType: "certificate",
-        credentialMode: "replace",
         credentials: {
           privateKeyPem: "-----BEGIN OPENSSH PRIVATE KEY-----",
         },
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("개인 키와 인증서를 함께");
     expect(vaults.personal.hosts.list()).toHaveLength(0);
   });
 
@@ -444,51 +443,6 @@ describe("useMobileAppStore host mutations", () => {
     expect(saved.jumpHostId).toBe("jump-2");
   });
 
-  // 비운 것과 안 보낸 것을 같게 다루면, 도메인을 지우고 저장해도 옛 값이 되살아난다 —
-  // 폼은 저장됐다고 말하는데 로그인은 계속 그 도메인으로 나간다.
-  it("clears the RDP domain when the field is emptied", async () => {
-    const existing = {
-      id: "rdp-1",
-      kind: "rdp",
-      label: "Office PC",
-      hostname: "10.0.0.5",
-      port: 3389,
-      secretRef: "secret-rdp",
-      groupName: null,
-      createdAt: "2026-08-01T00:00:00.000Z",
-      updatedAt: "2026-08-01T00:00:00.000Z",
-    } as unknown as SshHostRecord;
-    const secret: LoadedManagedSecretPayload = {
-      secretRef: "secret-rdp",
-      label: "Office PC credentials",
-      username: "Administrator",
-      domain: "CORP",
-      password: "hunter2",
-      updatedAt: "2026-08-01T00:00:00.000Z",
-    };
-    await act(async () => {
-      resetStore({ hosts: [existing], secretsByRef: { "secret-rdp": secret } });
-    });
-
-    await act(async () => {
-      await useMobileAppStore.getState().saveRemoteDesktopHost({
-        hostId: existing.id,
-        kind: "rdp",
-        label: existing.label,
-        hostname: existing.hostname,
-        port: existing.port,
-        credentialMode: "replace",
-        credentials: { username: "Administrator", domain: "", password: "" },
-      });
-    });
-
-    const saved = personalSecrets()["secret-rdp"];
-    expect(saved?.domain).toBeUndefined();
-    // 손대지 않은 것은 그대로다 — 지운 것은 도메인뿐이다.
-    expect(saved?.username).toBe("Administrator");
-    expect(saved?.password).toBe("hunter2");
-  });
-
   it("unlinks the credential of an RDP host", async () => {
     const existing = {
       id: "rdp-1",
@@ -511,53 +465,156 @@ describe("useMobileAppStore host mutations", () => {
         label: existing.label,
         hostname: existing.hostname,
         port: existing.port,
-        credentialMode: "remove",
+        secretRef: null,
       });
     });
 
     expect(vaults.personal.vault.get("hosts", "rdp-1")?.secretRef).toBeNull();
   });
 
-  it("replaces an existing host credential only when explicitly requested", async () => {
+  // 새로 넣은 것은 늘 새 인증 정보다(데스크톱과 같다). 같이 쓰던 것을 덮으면 다른 호스트의 비밀번호까지 바뀐다.
+  it("makes a new credential for the host from what was typed, and leaves the one it used alone", async () => {
     const existing = createExistingHost();
-    const secret: LoadedManagedSecretPayload = {
-      secretRef: "secret-1",
-      label: "Existing credentials",
-      password: "old-password",
-      updatedAt: "2026-07-01T00:00:00.000Z",
-    };
+    const copy = { ...existing, id: "host-2", label: "Copy" };
+    const shared = { secretRef: "secret-1", label: "Shared", password: "old-password", updatedAt: "2026-07-01T00:00:00.000Z" };
     await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(),
-        hosts: [existing],
-        secretsByRef: { "secret-1": secret },
-      });
-    useServer();
+      resetStore({ auth: createAuthenticatedState(), hosts: [existing, copy], secretsByRef: { "secret-1": shared } });
+      useServer();
     });
 
     await act(async () => {
       await useMobileAppStore.getState().saveHost({
-        hostId: existing.id,
-        label: existing.label,
-        hostname: existing.hostname,
-        port: existing.port,
-        username: existing.username,
-        authType: "password",
-        credentialMode: "replace",
-        credentials: { password: "new-password" },
+        ...{ hostname: existing.hostname, port: existing.port, username: existing.username, hostId: existing.id, label: existing.label },
+        authType: "privateKey",
+        credentials: { privateKeyPem: " PRIVATE KEY\n", passphrase: "pp" },
       });
     });
     await flush();
+    const [mine, other] = ["host-1", "host-2"].map((id) => vaults.personal.hosts.getById(id) as SshHostRecord);
+    expect(other).toMatchObject({ authType: "password", secretRef: "secret-1" });
+    expect(personalSecrets()["secret-1"]).toMatchObject({ label: "Shared", password: "old-password" });
+    expect(mine.authType).toBe("privateKey");
+    expect(personalSecrets()[mine.secretRef!]).toMatchObject({ label: "Existing host", privateKeyPem: "PRIVATE KEY", passphrase: "pp" });
+    expect(personalSecrets()[mine.secretRef!]?.password).toBeUndefined();
+    // 새것만 올린다.
+    expect(pushedPayloads()[0].secrets.map(({ id }) => id)).toEqual([mine.secretRef]);
+  });
 
-    expect(pushedPayloads()[0].secrets).toHaveLength(1);
-    expect(
-      decryptRecord<LoadedManagedSecretPayload>(
-        pushedPayloads()[0].secrets[0].encrypted_payload,
-      ).password,
-    ).toBe("new-password");
-    expect(personalSecrets()["secret-1"]?.password).toBe(
-      "new-password",
-    );
+  it("links a saved credential picked from the list", async () => {
+    const existing = createExistingHost();
+    const at = "2026-07-01T00:00:00.000Z";
+    await act(async () => {
+      resetStore({
+        hosts: [existing],
+        secretsByRef: {
+          "secret-1": { secretRef: "secret-1", label: "Old", password: "old", updatedAt: at },
+          "secret-key": { secretRef: "secret-key", label: "Key", privateKeyPem: "KEY", updatedAt: at },
+        },
+      });
+    });
+    await act(async () => {
+      await useMobileAppStore.getState().saveHost({
+        ...{ hostname: existing.hostname, port: existing.port, username: existing.username, hostId: existing.id, label: existing.label },
+        authType: "privateKey",
+        secretRef: "secret-key",
+      });
+    });
+    expect(vaults.personal.vault.get("hosts", existing.id)).toMatchObject({ authType: "privateKey", secretRef: "secret-key" });
+    expect(Object.keys(personalSecrets())).toHaveLength(2);
+  });
+
+  // 편집 화면. 데스크톱의 편집 창과 같다.
+  describe("editing a saved credential", () => {
+    const at = "2026-07-01T00:00:00.000Z";
+    const rdp = (id: string) =>
+      ({ id, kind: "rdp", label: id, hostname: "10.0.0.5", port: 3389, secretRef: "secret-1", createdAt: at, updatedAt: at }) as unknown as SshHostRecord;
+    const ssh = (id: string): SshHostRecord => ({ ...createExistingHost(), id, label: id });
+    const secretOf = (id: string) => personalSecrets()[(vaults.personal.hosts.getById(id) as SshHostRecord).secretRef!];
+    const seed = async (host: (id: string) => SshHostRecord, saved: object) => {
+      await act(async () => {
+        resetStore({ hosts: [host("a"), host("b")], secretsByRef: { "secret-1": { secretRef: "secret-1", label: "Shared", updatedAt: at, ...saved } } });
+      });
+    };
+    const save = async (input: Partial<Parameters<ReturnType<typeof useMobileAppStore.getState>["saveCredential"]>[0]>) => {
+      let edited!: Awaited<ReturnType<ReturnType<typeof useMobileAppStore.getState>["saveCredential"]>>;
+      await act(async () => {
+        edited = await useMobileAppStore.getState().saveCredential({
+          ...{ secretRef: "secret-1", hostId: null, label: "Shared", use: { kind: "ssh", authType: "password" }, credentials: {} },
+          ...input,
+        });
+      });
+      return edited;
+    };
+
+    it("changes every host that uses it, together with how they sign in", async () => {
+      await seed(ssh, { password: "old" });
+      const edited = await save({ label: " Keys ", use: { kind: "ssh", authType: "privateKey" }, credentials: { password: "typed before", privateKeyPem: "KEY" } });
+      expect(edited).toEqual({ secretRef: "secret-1", authType: "privateKey" });
+      for (const id of ["a", "b"]) {
+        expect(vaults.personal.vault.get("hosts", id)).toMatchObject({ secretRef: "secret-1", authType: "privateKey" });
+      }
+      expect(secretOf("a")).toMatchObject({ label: "Keys", privateKeyPem: "KEY" });
+      expect(secretOf("a")).not.toHaveProperty("password");
+    });
+
+    it("gives only this host a new one", async () => {
+      await seed(ssh, { password: "old" });
+      const edited = await save({ hostId: "a", credentials: { password: "new" } });
+      expect(vaults.personal.vault.get("hosts", "a")).toMatchObject({ secretRef: edited.secretRef, authType: "password" });
+      expect(edited.secretRef).not.toBe("secret-1");
+      expect(secretOf("a")).toMatchObject({ label: "Shared", password: "new" });
+      expect(secretOf("b")).toMatchObject({ secretRef: "secret-1", password: "old" });
+    });
+
+    // 비운 필드는 비운 것이다. 종류가 적히지 않은 옛 RDP 것도 그렇다.
+    it.each([
+      ["", { kind: "rdp" as const }],
+      [" even when its kind was never written down", {}],
+    ])("clears an emptied RDP domain%s", async (_name, written) => {
+      await seed(rdp, { ...written, username: "Administrator", domain: "CORP", password: "pw" });
+      await save({ use: { kind: "rdp" }, credentials: { username: " operator ", domain: "", password: "pw" } });
+      expect(secretOf("a")).toMatchObject({ kind: "rdp", username: "operator", password: "pw" });
+      expect(secretOf("a")).not.toHaveProperty("domain");
+    });
+
+    it("keeps an RDP host's own copy a complete account", async () => {
+      await seed(rdp, { kind: "rdp", username: "Administrator", password: "pw" });
+      await save({ hostId: "a", use: { kind: "rdp" }, credentials: { username: "operator", domain: "LAB", password: "new" } });
+      expect(secretOf("a")).toMatchObject({ kind: "rdp", username: "operator", domain: "LAB", password: "new" });
+      expect(secretOf("b")).toMatchObject({ username: "Administrator", password: "pw" });
+    });
+
+    it.each([
+      ["an SSH password", ssh, { kind: "ssh" as const, authType: "password" as const }, {}, "비밀번호를"],
+      ["an SSH key", ssh, { kind: "ssh" as const, authType: "privateKey" as const }, { passphrase: "pp" }, "개인 키를"],
+      ["an RDP account", rdp, { kind: "rdp" as const }, { password: "pw" }, "사용자 이름을"],
+      ["a VNC password", rdp, { kind: "vnc" as const }, { username: "alice" }, "비밀번호를"],
+    ])("refuses to save without %s", async (_name, host, use, credentials, reason) => {
+      await seed(host, { password: "old" });
+      await expect(useMobileAppStore.getState().saveCredential({ secretRef: "secret-1", hostId: null, label: "Shared", use, credentials })).rejects.toThrow(reason);
+      expect(personalSecrets()["secret-1"]?.password).toBe("old");
+    });
+
+    it("says so when it was deleted meanwhile", async () => {
+      await seed(ssh, { password: "old" });
+      vaults.personal.credentials.remove("secret-1");
+      await expect(
+        useMobileAppStore.getState().saveCredential({ secretRef: "secret-1", hostId: "a", label: "", use: { kind: "ssh", authType: "password" }, credentials: { password: "new" } }),
+      ).rejects.toThrow("불러오지 못했습니다");
+    });
+  });
+
+  it("refuses an RDP account that has no password to go with it", async () => {
+    await act(async () => {
+      resetStore();
+    });
+    await expect(
+      useMobileAppStore.getState().saveRemoteDesktopHost({
+        ...{ kind: "rdp", label: "pc", hostname: "10.0.0.5", port: 3389 },
+        credentials: { username: "Administrator" },
+      }),
+    ).rejects.toThrow("비밀번호를 입력해 주세요");
+    expect(vaults.personal.hosts.list()).toEqual([]);
   });
 
   it("preserves leading and trailing whitespace in SSH passwords", async () => {
@@ -582,52 +639,6 @@ describe("useMobileAppStore host mutations", () => {
       pushedPayloads()[0]!.secrets[0].encrypted_payload,
     );
     expect(secret.password).toBe("  secret with spaces  ");
-  });
-
-  it("rejects preserving a credential after changing the authentication type", async () => {
-    const existing = createExistingHost();
-    await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(),
-        hosts: [existing],
-      });
-    });
-
-    await expect(
-      useMobileAppStore.getState().saveHost({
-        hostId: existing.id,
-        label: existing.label,
-        hostname: existing.hostname,
-        port: existing.port,
-        username: existing.username,
-        authType: "privateKey",
-        credentialMode: "preserve",
-      }),
-    ).rejects.toThrow("인증 방식을 변경할 때");
-    expect(pushedPayloads()).toHaveLength(0);
-  });
-
-  it("rejects an empty replacement instead of silently unlinking the credential", async () => {
-    const existing = createExistingHost();
-    await act(async () => {
-      resetStore({
-        auth: createAuthenticatedState(),
-        hosts: [existing],
-      });
-    });
-
-    await expect(
-      useMobileAppStore.getState().saveHost({
-        hostId: existing.id,
-        label: existing.label,
-        hostname: existing.hostname,
-        port: existing.port,
-        username: existing.username,
-        authType: "password",
-        credentialMode: "replace",
-      }),
-    ).rejects.toThrow("교체할 자격 증명");
-    expect(pushedPayloads()).toHaveLength(0);
   });
 
   it("unlinks a credential from one host without deleting the shared secret", async () => {
@@ -655,7 +666,7 @@ describe("useMobileAppStore host mutations", () => {
         port: existing.port,
         username: existing.username,
         authType: "password",
-        credentialMode: "remove",
+        secretRef: null,
       });
     });
     await flush();

@@ -2,25 +2,30 @@ import React from "react";
 import renderer, { act } from "react-test-renderer";
 import { Text, TextInput } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
-import type { HostRecord, VncHostRecord } from "@dolssh/shared-core";
+import type { HostRecord, ManagedSecretPayload, VncHostRecord } from "@dolssh/shared-core";
 import {
   createDefaultMobileSettings,
   createDefaultSyncStatus,
   createUnauthenticatedState,
 } from "../src/lib/mobile";
+import { ListPickerModal } from "../src/components/ListPickerModal";
+import type { EditedCredential } from "../src/lib/host-credential";
 import { HostFormScreen } from "../src/screens/HostFormScreen";
 import { useMobileAppStore } from "../src/store/useMobileAppStore";
+import { vaults } from "../src/store/vaults";
 import { setAppState } from "../test-support/app-vaults";
 
 // RDP·VNC 호스트는 접속만 되고 주소 하나 못 고쳤다. 필드가 SSH 와 겹치지 않아 화면을 나눴다.
 
 const mockGoBack = jest.fn();
+const mockNavigate = jest.fn();
 const mockDispatch = jest.fn();
 let mockRouteParams:
   | {
       hostId?: string;
       kind?: "ssh" | "rdp" | "vnc";
       defaultGroupPath?: string;
+      editedCredential?: EditedCredential;
     }
   | undefined;
 // 이 화면은 SSH 폼과 **같은 라우트** 안에서 자식으로 그려지므로 beforeRemove 리스너가 둘
@@ -30,7 +35,7 @@ let mockBeforeRemoveListeners: Array<(event: unknown) => void> = [];
 jest.mock("@react-navigation/native", () => ({
   useNavigation: () => ({
     goBack: mockGoBack,
-    navigate: jest.fn(),
+    navigate: mockNavigate,
     addListener: (name: string, listener: (event: unknown) => void) => {
       if (name === "beforeRemove") {
         mockBeforeRemoveListeners.push(listener);
@@ -70,12 +75,14 @@ const SAFE_AREA_METRICS = {
  */
 const mountedTrees: renderer.ReactTestRenderer[] = [];
 
+const form = () => (
+  <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+    <HostFormScreen />
+  </SafeAreaProvider>
+);
+
 function render(): renderer.ReactTestRenderer {
-  const tree = renderer.create(
-    <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
-      <HostFormScreen />
-    </SafeAreaProvider>,
-  );
+  const tree = renderer.create(form());
   mountedTrees.push(tree);
   return tree;
 }
@@ -154,6 +161,18 @@ function vncHost(): VncHostRecord {
   } as VncHostRecord;
 }
 
+const RDP_SECRETS: Record<string, ManagedSecretPayload> = {
+  "secret-rdp": {
+    secretRef: "secret-rdp",
+    label: "Office PC credentials",
+    kind: "rdp",
+    username: "Administrator",
+    domain: "CORP",
+    password: "hunter2",
+    updatedAt: "2026-08-01T00:00:00.000Z",
+  },
+};
+
 function rdpHost(): HostRecord {
   return {
     id: "rdp-1",
@@ -177,6 +196,7 @@ function rdpHost(): HostRecord {
 describe("원격 데스크톱 호스트 폼", () => {
   beforeEach(() => {
     mockGoBack.mockReset();
+    mockNavigate.mockReset();
     mockDispatch.mockReset();
     mockBeforeRemoveListeners = [];
     mockRouteParams = undefined;
@@ -228,8 +248,8 @@ describe("원격 데스크톱 호스트 폼", () => {
     );
   });
 
-  it("비밀번호를 비워 두면 저장된 자격증명을 건드리지 않는다", async () => {
-    // 이름만 고치려고 들어왔다가 비밀번호가 지워지면 다음 접속이 막힌다.
+  it("이름만 고치면 걸려 있는 인증 정보를 건드리지 않는다", async () => {
+    // 이름만 고치려고 들어왔다가 비밀번호가 지워지면 다음 접속이 막힌다. 가리키는 것이 이 폰에 없어도 그대로 둔다.
     const host = vncHost();
     resetStore([host]);
     mockRouteParams = { hostId: host.id };
@@ -247,10 +267,10 @@ describe("원격 데스크톱 호스트 폼", () => {
       findPressableByText(tree!.root, "변경 사항 저장").props.onPress();
     });
 
-    expect(saveMock).toHaveBeenCalledWith(
-      expect.objectContaining({ credentialMode: "preserve", credentials: null }),
-      expect.objectContaining({ id: host.id }),
-    );
+    const [input] = saveMock.mock.calls[0] as unknown as [Record<string, unknown>];
+    expect(input).toMatchObject({ label: "Renamed" });
+    expect(input).not.toHaveProperty("secretRef");
+    expect(input).not.toHaveProperty("credentials");
   });
 
   it("종류를 RDP 로 바꿔 새로 만든다", async () => {
@@ -289,11 +309,7 @@ describe("원격 데스크톱 호스트 폼", () => {
         hostname: "pc.example.com",
         // RDP 는 기본 포트가 3389 다.
         port: 3389,
-        credentialMode: "replace",
-        credentials: expect.objectContaining({
-          username: "doyoung",
-          password: "hunter2",
-        }),
+        credentials: { kind: "rdp", username: "doyoung", password: "hunter2" },
       }),
       undefined,
     );
@@ -344,49 +360,100 @@ describe("원격 데스크톱 호스트 폼", () => {
     );
   });
 
-  // RDP 는 계정이 호스트가 아니라 자격증명에 있다. 빈 칸으로 열면 계정만 고칠 길이 없고,
-  // 비밀번호만 바꾸려던 사람이 저장된 계정을 지운다.
-  it("RDP 계정을 저장된 자격증명에서 채우고, 계정만 고쳐도 저장한다", async () => {
-    const host = rdpHost();
-    resetStore([host]);
-    setAppState({
-      secretsByRef: {
-        "secret-rdp": {
-          secretRef: "secret-rdp",
-          label: "Office PC credentials",
-          kind: "rdp",
-          username: "Administrator",
-          domain: "CORP",
-          password: "hunter2",
-          updatedAt: "2026-08-01T00:00:00.000Z",
-        },
-      },
-    });
-    mockRouteParams = { hostId: host.id };
-    const saveMock = jest.fn(async () => undefined);
-    useMobileAppStore.setState({ saveRemoteDesktopHost: saveMock });
+  // 데스크톱의 호스트 폼과 같다. RDP 는 계정이 인증 정보에 있어 계정을 앞세워 보인다.
+  describe("저장된 인증 정보", () => {
+    const at = "2026-08-01T00:00:00.000Z";
+    const others: Record<string, ManagedSecretPayload> = {
+      "secret-lab": { secretRef: "secret-lab", label: "Lab", kind: "rdp", username: "lab", password: "pw", updatedAt: at },
+      "secret-vnc": { secretRef: "secret-vnc", label: "Console", kind: "vnc", password: "pw", updatedAt: at },
+      "secret-ssh": { secretRef: "secret-ssh", label: "Server", password: "pw", updatedAt: at },
+    };
+    const texts = (root: renderer.ReactTestInstance) => root.findAllByType(Text).map(node => String(node.props.children));
+    const picker = (root: renderer.ReactTestInstance) =>
+      root.findAllByType(ListPickerModal).find(node => node.props.title === "저장된 인증 정보")!;
 
-    let tree: renderer.ReactTestRenderer;
-    await act(async () => {
-      tree = render();
-    });
-    expect(findInput(tree!.root, "사용자").props.value).toBe("Administrator");
-    expect(findInput(tree!.root, "도메인").props.value).toBe("CORP");
+    async function open(params: typeof mockRouteParams, hosts: HostRecord[] = []) {
+      resetStore(hosts);
+      setAppState({ secretsByRef: { ...RDP_SECRETS, ...others } });
+      mockRouteParams = params;
+      const save = jest.fn(async () => undefined);
+      useMobileAppStore.setState({ saveRemoteDesktopHost: save });
+      let tree!: renderer.ReactTestRenderer;
+      await act(async () => {
+        tree = render();
+      });
+      const saved = () => (save.mock.calls as unknown as Array<[Record<string, unknown>]>).at(-1)?.[0];
+      return { tree, root: tree.root, saved, press: (label: string) => act(async () => findPressableByText(tree.root, label).props.onPress()) };
+    }
 
-    await act(async () => {
-      findInput(tree!.root, "사용자").props.onChangeText("doyoung");
-    });
-    await act(async () => {
-      findPressableByText(tree!.root, "변경 사항 저장").props.onPress();
+    it("그 종류의 것만 고르게 하고, 고르면 넣는 필드가 사라진다", async () => {
+      const { root, press, saved } = await open({ hostId: "rdp-1" }, [rdpHost()]);
+      expect(texts(root)).toEqual(expect.arrayContaining(["Office PC credentials", "CORP\\Administrator · 1개 호스트"]));
+      expect(() => findInput(root, "비밀번호")).toThrow();
+      expect(picker(root).props.items.map(({ label }: { label: string }) => label)).toEqual(["Lab", "Office PC credentials"]);
+
+      await act(async () => picker(root).props.onSelect("secret-lab"));
+      await press("변경 사항 저장");
+      expect(saved()).toMatchObject({ secretRef: "secret-lab" });
+      expect(saved()).not.toHaveProperty("credentials");
     });
 
-    expect(saveMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        credentialMode: "replace",
-        credentials: expect.objectContaining({ username: "doyoung" }),
-      }),
-      expect.objectContaining({ id: host.id }),
-    );
+    it("RDP 를 새로 넣으려면 계정과 비밀번호가 있어야 한다 — 폰은 접속하며 물을 수 없다", async () => {
+      const { root, press, saved } = await open({ hostId: "rdp-1" }, [rdpHost()]);
+      await act(async () => picker(root).props.onSelect(null));
+      expect(texts(root)).toContain("사용자 이름을 입력해 주세요.");
+      await act(async () => findInput(root, "사용자").props.onChangeText("operator"));
+      expect(texts(root)).toContain("비밀번호를 입력해 주세요.");
+      await press("변경 사항 저장");
+      expect(saved()).toBeUndefined();
+      // 폰의 자동 완성은 계정과 비밀번호를 한꺼번에 채운다.
+      await act(async () => {
+        findInput(root, "사용자").props.onChangeText("filled");
+        findInput(root, "비밀번호").props.onChangeText("new");
+      });
+      await press("변경 사항 저장");
+      expect(saved()).toMatchObject({ credentials: { kind: "rdp", username: "filled", password: "new" } });
+    });
+
+    it("VNC 는 비밀번호 없이도 저장되고, 계정은 비밀번호와 함께일 때만 담는다", async () => {
+      const { root, press, saved } = await open({ kind: "vnc" });
+      await act(async () => {
+        findInput(root, "이름").props.onChangeText("Lab VNC");
+        findInput(root, "호스트").props.onChangeText("lab.example.com");
+      });
+      await press("호스트 추가");
+      expect(saved()).not.toHaveProperty("credentials");
+      await act(async () => findInput(root, "계정").props.onChangeText("alice"));
+      expect(texts(root)).toContain("비밀번호를 입력해 주세요.");
+      await act(async () => findInput(root, "비밀번호").props.onChangeText("pw"));
+      await press("호스트 추가");
+      expect(saved()).toMatchObject({ credentials: { kind: "vnc", username: "alice", password: "pw" } });
+    });
+
+    it("종류를 바꾸면 고른 것을 놓는다 — RDP 것은 VNC 에 쓰지 못한다", async () => {
+      const { root, press, saved } = await open({ kind: "rdp" });
+      await act(async () => picker(root).props.onSelect("secret-lab"));
+      await press("VNC");
+      await act(async () => {
+        findInput(root, "이름").props.onChangeText("Lab VNC");
+        findInput(root, "호스트").props.onChangeText("lab.example.com");
+      });
+      await press("호스트 추가");
+      expect(saved()).not.toHaveProperty("secretRef");
+    });
+
+    it("편집하고 돌아오면 바뀐 것을 보이고, 고친 것으로 세지 않는다", async () => {
+      const { tree, root, press } = await open({ hostId: "rdp-1" }, [rdpHost()]);
+      await press("편집");
+      expect(mockNavigate).toHaveBeenCalledWith("CredentialEdit", { hostId: "rdp-1", secretRef: "secret-rdp" });
+      await act(async () => {
+        const secretRef = vaults.personal.credentials.createForHost("rdp-1", { kind: "rdp", username: "operator", password: "new" }, { label: "이 PC", authType: null });
+        mockRouteParams = { hostId: "rdp-1", editedCredential: { secretRef, authType: null } };
+        tree.update(form());
+      });
+      expect(texts(root)).toEqual(expect.arrayContaining(["이 PC", "operator · 1개 호스트"]));
+      expect(fireBeforeRemove().preventDefault).not.toHaveBeenCalled();
+    });
   });
 
   // 주소만 봐서는 SSM 을 거치는지 알 수 없다 — 사설 IP 가 적혀 있어 직접 붙는 것처럼 보인다.
@@ -420,19 +487,7 @@ describe("원격 데스크톱 호스트 폼", () => {
   it("RDP 고급에서 고친 값이 호스트에 저장된다", async () => {
     const host = rdpHost();
     resetStore([host]);
-    setAppState({
-      secretsByRef: {
-        "secret-rdp": {
-          secretRef: "secret-rdp",
-          label: "Office PC credentials",
-          kind: "rdp",
-          username: "Administrator",
-          domain: "CORP",
-          password: "hunter2",
-          updatedAt: "2026-08-01T00:00:00.000Z",
-        },
-      },
-    });
+    setAppState({ secretsByRef: RDP_SECRETS });
     mockRouteParams = { hostId: host.id };
     const saveMock = jest.fn(async () => undefined);
     useMobileAppStore.setState({ saveRemoteDesktopHost: saveMock });
@@ -477,19 +532,7 @@ describe("원격 데스크톱 호스트 폼", () => {
     // 데스크톱에서 붙인 태그를 모바일이 보존만 하고 있었다 — 여기서도 고칠 수 있어야 한다.
     const host = rdpHost();
     resetStore([host]);
-    setAppState({
-      secretsByRef: {
-        "secret-rdp": {
-          secretRef: "secret-rdp",
-          label: "Office PC credentials",
-          kind: "rdp",
-          username: "Administrator",
-          domain: "CORP",
-          password: "hunter2",
-          updatedAt: "2026-08-01T00:00:00.000Z",
-        },
-      },
-    });
+    setAppState({ secretsByRef: RDP_SECRETS });
     mockRouteParams = { hostId: host.id };
     const saveMock = jest.fn(async () => undefined);
     useMobileAppStore.setState({ saveRemoteDesktopHost: saveMock });
@@ -596,39 +639,65 @@ describe("원격 데스크톱 호스트 폼", () => {
     expect(fireBeforeRemove().preventDefault).toHaveBeenCalledTimes(1);
   });
 
-  // 계정만 바꾸는 것도 교체로 받게 되면서, 값 없는 replace 가 자격증명을 통째로 떼어 갈
-  // 자리가 생겼다 — 지우려던 것은 계정이었다.
-  it("RDP 계정을 비우면 저장을 막고 자격증명을 떼지 않는다", async () => {
-    const host = rdpHost();
-    resetStore([host]);
-    setAppState({
-      secretsByRef: {
-        "secret-rdp": {
-          secretRef: "secret-rdp",
-          label: "Office PC credentials",
-          kind: "rdp",
-          username: "Administrator",
-          password: "hunter2",
-          updatedAt: "2026-08-01T00:00:00.000Z",
-        },
-      },
-    });
-    mockRouteParams = { hostId: host.id };
-    const saveMock = jest.fn(async () => undefined);
-    useMobileAppStore.setState({ saveRemoteDesktopHost: saveMock });
-
+  // 고급 설정과 태그는 빠져 있어서, 고치고 나가면 묻지 않고 버려졌다.
+  type Step = (root: renderer.ReactTestInstance) => void;
+  it.each<[string, Step[]]>([
+    ["색 깊이", [root => findPressableByText(root, "16비트").props.onPress()]],
+    ["소리", [root => findPressableByText(root, "소리").props.onPress()]],
+    ["클립보드", [root => findPressableByText(root, "클립보드").props.onPress()]],
+    ["관리 세션", [root => findPressableByText(root, "관리 세션").props.onPress()]],
+    [
+      "태그",
+      [
+        root => findInput(root, "태그 추가").props.onChangeText("운영"),
+        root => findInput(root, "태그 추가").props.onSubmitEditing(),
+      ],
+    ],
+  ])("RDP 고급의 %s만 고치고 나가도 확인을 받는다", async (_name, steps) => {
+    resetStore([rdpHost()]);
+    mockRouteParams = { hostId: "rdp-1" };
     let tree: renderer.ReactTestRenderer;
     await act(async () => {
       tree = render();
     });
     await act(async () => {
-      findInput(tree!.root, "사용자").props.onChangeText("");
+      findPressableByText(tree!.root, "고급").props.onPress();
+    });
+    expect(fireBeforeRemove().preventDefault).not.toHaveBeenCalled();
+    for (const step of steps) {
+      await act(async () => {
+        step(tree!.root);
+      });
+    }
+    expect(fireBeforeRemove().preventDefault).toHaveBeenCalledTimes(1);
+  });
+
+  it("그룹 안에서 새로 만들기를 열거나 종류만 바꾼 것은 고친 것이 아니다", async () => {
+    mockRouteParams = { defaultGroupPath: "work/aws", kind: "rdp" };
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = render();
+    });
+    expect(fireBeforeRemove().preventDefault).not.toHaveBeenCalled();
+    await act(async () => {
+      findPressableByText(tree!.root, "VNC").props.onPress();
+    });
+    expect(fireBeforeRemove().preventDefault).not.toHaveBeenCalled();
+  });
+
+  it("태그 아래에 상관없는 에이전트 포워딩 설명을 보이지 않는다", async () => {
+    resetStore([rdpHost()]);
+    mockRouteParams = { hostId: "rdp-1" };
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = render();
     });
     await act(async () => {
-      findPressableByText(tree!.root, "변경 사항 저장").props.onPress();
+      findPressableByText(tree!.root, "고급").props.onPress();
     });
-
-    expect(saveMock).not.toHaveBeenCalled();
+    const texts = tree!.root.findAllByType(Text).map(node => String(node.props.children));
+    expect(texts.some(text => text.includes("관리 세션은 라이선스를"))).toBe(true);
+    expect(texts.some(text => text.includes("에이전트 포워딩"))).toBe(false);
   });
 
   // 저장은 되는데 접속만 안 되는 호스트가 만들어졌다 — 연결은 계정과 비밀번호를 둘 다

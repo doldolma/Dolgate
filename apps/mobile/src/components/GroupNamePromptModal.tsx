@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Modal,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -9,6 +10,9 @@ import {
   View,
 } from "react-native";
 import { useMobilePalette } from "../theme";
+
+/** 안드로이드에서 창이 뜬 뒤 입력을 받을 수 있게 되기를 기다리는 시간. 느린 에뮬레이터에서 재니 40ms 쯤 걸렸다. */
+const ANDROID_FOCUS_DELAY_MS = 150;
 
 interface GroupNamePromptModalProps {
   visible: boolean;
@@ -40,6 +44,7 @@ export function GroupNamePromptModal({
   const palette = useMobilePalette();
   const { t: translate } = useTranslation();
   const [value, setValue] = useState(initialValue);
+  const inputRef = useRef<TextInput | null>(null);
 
   // 열릴 때마다 초기값으로 되돌린다. 남겨 두면 다른 그룹을 눌렀는데 앞의 이름이 남는다.
   useEffect(() => {
@@ -57,6 +62,12 @@ export function GroupNamePromptModal({
       transparent
       animationType="fade"
       onRequestClose={onClose}
+      // 안드로이드는 창이 입력을 받기 전에 포커스를 주면(autoFocus 가 그렇다) 커서만 가고 키보드가 올라오지 않는다.
+      onShow={() => {
+        if (Platform.OS === "android") {
+          setTimeout(() => inputRef.current?.focus(), ANDROID_FOCUS_DELAY_MS);
+        }
+      }}
     >
       <Pressable
         style={[styles.backdrop, { backgroundColor: palette.overlay }]}
@@ -74,9 +85,10 @@ export function GroupNamePromptModal({
         >
           <Text style={[styles.title, { color: palette.text }]}>{title}</Text>
           <TextInput
+            ref={inputRef}
             value={value}
             onChangeText={setValue}
-            autoFocus
+            autoFocus={Platform.OS !== "android"}
             autoCapitalize="none"
             autoCorrect={false}
             editable={!busy}

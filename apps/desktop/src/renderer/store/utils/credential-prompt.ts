@@ -1,14 +1,25 @@
 import { isRdpCredentialFailure, isSshHostRecord, isVncCredentialFailure } from "@shared";
-import type { AuthType, ConnectCredentialsNeeded, HostRecord, VaultIndex, VncCredentialFailure } from "@shared";
+import type { AuthType, ConnectCredentialsNeeded, HostRecord, SshHostRecord, VaultIndex, VncCredentialFailure } from "@shared";
 import { t } from "../../i18n";
 import type { ConnectAttemptSecrets, PendingCredentialRetry } from "../types";
 import { myUsernameOf } from "./vaults";
 
 /** 요청 창이 다룰 수 있는 인증 방식으로(에이전트·대화형 등은 비밀번호 칸으로 묻는다 — 지금까지와 같다). */
-export function credentialRetryAuthType(
+function credentialRetryAuthType(
   authType: AuthType,
 ): PendingCredentialRetry["authType"] {
   return authType === "certificate" ? "certificate" : authType === "privateKey" ? "privateKey" : "password";
+}
+
+/** 이 호스트의 요청 창이 물을 방식과 미리 채울 사용자 이름. 팀 호스트는 내 자격 증명이 먼저다 — 붙을 때 쓴 것을 물어야 한다. */
+export function retryLoginOf(
+  index: VaultIndex | null | undefined,
+  host: SshHostRecord,
+): Pick<PendingCredentialRetry, "authType" | "initialUsername"> {
+  return {
+    authType: credentialRetryAuthType(index?.myAuthTypeByHostId?.[host.id] ?? host.authType),
+    initialUsername: myUsernameOf(index, host.id) ?? host.username,
+  };
 }
 
 /**
@@ -50,6 +61,7 @@ export function buildHopCredentialRetry(input: {
           ? t("credentialRetry.tunnelPasswordNeeded", { label: promptHost.label, target: input.tunnelFor })
           : t("credentialRetry.passwordNeeded", { label: promptHost.label })
       : (input.needed.message ?? "");
+  const login = retryLoginOf(input.vaultIndex, promptHost);
   return {
     requestId: globalThis.crypto.randomUUID(),
     sessionId: input.sessionId ?? null,
@@ -57,9 +69,9 @@ export function buildHopCredentialRetry(input: {
     promptHostId: isJumpHop ? promptHost.id : undefined,
     source: input.source,
     // 붙기 전 검사는 비밀번호 방식에서만 "없음"을 알린다.
-    authType: input.needed.reason === "missing" ? "password" : credentialRetryAuthType(promptHost.authType),
+    authType: input.needed.reason === "missing" ? "password" : login.authType,
     message,
-    initialUsername: myUsernameOf(input.vaultIndex, promptHost.id) ?? promptHost.username,
+    initialUsername: login.initialUsername,
     ...(input.paneId ? { paneId: input.paneId } : {}),
     ...(input.ruleId ? { ruleId: input.ruleId } : {}),
     ...(input.containerId ? { containerId: input.containerId } : {}),

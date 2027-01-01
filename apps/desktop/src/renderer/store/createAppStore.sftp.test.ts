@@ -734,7 +734,7 @@ describe("createAppStore sftp", () => {
     expect(JSON.stringify(store.getState())).not.toContain("sudo-secret");
   });
 
-  it("prefills my username when an SFTP login to a team host fails", async () => {
+  it("asks for my own login when an SFTP login to a team host fails", async () => {
     const api = createMockApi();
     api.teams.getVaultIndex = vi.fn().mockResolvedValue({
         teams: [],
@@ -744,6 +744,7 @@ describe("createAppStore sftp", () => {
         teamIdByDnsOverrideId: {},
         teamIdBySnippetId: {},
         myUsernameByHostId: { "host-1": "deploy" },
+        myAuthTypeByHostId: { "host-1": "privateKey" },
       });
     api.sftp.connect = vi.fn().mockRejectedValue(new Error("ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password], no supported methods remain"));
     const store = createAppStore(api);
@@ -757,6 +758,7 @@ describe("createAppStore sftp", () => {
       hostId: "host-1",
       source: "sftp",
       initialUsername: "deploy",
+      authType: "privateKey",
     });
   });
 

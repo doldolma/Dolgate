@@ -7,8 +7,9 @@ import type {
   HostSecretInput,
   VaultScope,
 } from "@shared";
-import { getHostSecretRef, isSshHostRecord } from "@shared";
+import { getHostSecretRef, isSshHostRecord, missingCredentialField, sshAuthTypeOf } from "@shared";
 import { BrowserWindow, clipboard, ipcMain } from "electron";
+import { MISSING_FIELD_MESSAGES } from "../../common/credential-messages";
 import { ipcChannels } from "../../common/ipc-channels";
 import type { MainIpcContext } from "./context";
 import { handleSave } from "./handle-save";
@@ -42,22 +43,14 @@ function normalizeReplacementSecrets(secrets: HostSecretInput, kind: HostSecretI
   };
 }
 
-function validateReplacementSecrets(secrets: HostSecretInput): string | null {
-  if (
-    !secrets.password &&
-    !secrets.passphrase &&
-    !secrets.privateKeyPem &&
-    !secrets.certificateText
-  ) {
-    return t('knownHostsIpc.noSecrets');
+/** 편집 창이 보낸 것만으로 붙을 수 있는지. SSH 의 인증 방식은 보낸 것으로 안다 — 편집 창은 고른 방식의 필드만 보낸다. */
+function assertUsable(secrets: HostSecretInput): void {
+  const { kind = "ssh" } = secrets;
+  const authType = secrets.certificateText ? "certificate" : secrets.privateKeyPem || secrets.passphrase ? "privateKey" : "password";
+  const missing = missingCredentialField({ kind, authType }, secrets);
+  if (missing) {
+    throw new Error(t(MISSING_FIELD_MESSAGES[missing]));
   }
-  if (secrets.certificateText && !secrets.privateKeyPem) {
-    return t('knownHostsIpc.certificateNeedsKey');
-  }
-  if (secrets.passphrase && !secrets.privateKeyPem) {
-    return t('knownHostsIpc.passphraseNeedsKey');
-  }
-  return null;
 }
 
 /**
@@ -300,21 +293,9 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
       if (!current) {
         throw new Error("Keychain secret not found");
       }
-      const { kind, username, domain } = current;
-      const replacementSecrets = normalizeReplacementSecrets(input.secrets, kind);
-      const validationError = validateReplacementSecrets(replacementSecrets);
-      if (validationError) {
-        throw new Error(validationError);
-      }
-      // 키가 그대로면 키에서 읽어 둔 것(지문 등)도 그대로다. 다른 키면 옛 키의 것이라 비운다.
-      const keepsKey = Boolean(current.privateKeyPem) && current.privateKeyPem === replacementSecrets.privateKeyPem;
-      credentials.save({
-        ...(keepsKey ? current : { kind, username, domain }),
-        ...replacementSecrets,
-        secretRef: input.secretRef,
-        // 빈 이름은 "그대로" 로 본다 — 이름 없는 자격증명은 고를 수 없다.
-        label: input.label?.trim() || current.label,
-      });
+      const replacementSecrets = normalizeReplacementSecrets(input.secrets, current.kind);
+      assertUsable(replacementSecrets);
+      credentials.replace(input.secretRef, input.label ?? "", replacementSecrets);
       ctx.activityLogs.append("info", "audit", logMessage('knownHostsIpc.sharedSecretUpdated'), {
         secretRef: input.secretRef,
       });
@@ -330,20 +311,13 @@ export function registerKnownHostsLogsKeychainIpcHandlers(
       }
 
       const replacementSecrets = normalizeReplacementSecrets(input.secrets, ctx.vaults.getCredential(input.sourceSecretRef)?.kind);
-      const validationError = validateReplacementSecrets(replacementSecrets);
-      if (validationError) {
-        throw new Error(validationError);
-      }
+      assertUsable(replacementSecrets);
 
       // 새 비밀값은 그 호스트의 볼트에 둔다(팀 호스트면 그 팀).
-      const scope = ctx.vaults.scopeOfHost(host.id);
-      const label = input.label?.trim() ? input.label.trim() : ctx.describeHostLabel(host);
-      const nextSecretRef = await ctx.persistSecret(label, replacementSecrets, scope);
-      if (!nextSecretRef) {
-        throw new Error(t('knownHostsIpc.secretCreateFailed'));
-      }
-
-      scope.hosts.setSecretRef(host.id, nextSecretRef);
+      const nextSecretRef = ctx.vaults.scopeOfHost(host.id).credentials.createForHost(host.id, replacementSecrets, {
+        label: input.label?.trim() || ctx.describeHostLabel(host),
+        authType: sshAuthTypeOf(replacementSecrets),
+      });
       ctx.activityLogs.append(
         "info",
         "audit",

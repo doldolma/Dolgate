@@ -62,6 +62,7 @@ import {
   FieldGroup,
   IconButton,
   Input,
+  NumberInput,
   ModalBody,
   ModalFooter,
   ModalHeader,
@@ -2552,23 +2553,26 @@ export function PortForwardingPanel({
                           </span>
                         </span>
                       </button>
-                      <Input
-                        type="number"
-                        className="bg-[var(--dialog-surface-muted)]"
-                        value={isAutoLocalPort ? '' : draft.bindPort}
-                        onChange={(event) =>
-                          setDraft((current) =>
-                            isContainerPortForwardDraft(current)
-                              ? {
-                                  ...current,
-                                  bindPort: Number(event.target.value),
-                                }
-                              : current
-                          )
-                        }
-                        disabled={isSubmitting || isAutoLocalPort}
-                        placeholder={isAutoLocalPort ? translate('portForward.form.autoLocalPortPlaceholder') : '9000'}
-                      />
+                      {isAutoLocalPort ? (
+                        <Input
+                          type="number"
+                          className="bg-[var(--dialog-surface-muted)]"
+                          value=""
+                          readOnly
+                          disabled
+                          placeholder={translate('portForward.form.autoLocalPortPlaceholder')}
+                        />
+                      ) : (
+                        <NumberInput
+                          className="bg-[var(--dialog-surface-muted)]"
+                          value={draft.bindPort}
+                          onValueChange={(bindPort) =>
+                            setDraft((current) => (isContainerPortForwardDraft(current) ? { ...current, bindPort } : current))
+                          }
+                          disabled={isSubmitting}
+                          placeholder="9000"
+                        />
+                      )}
                     </div>
                   </FieldGroup>
 
@@ -2756,23 +2760,26 @@ export function PortForwardingPanel({
                           </span>
                         </span>
                       </button>
-                      <Input
-                        type="number"
-                        className="bg-[var(--dialog-surface-muted)]"
-                        value={isAutoEcsLocalPort ? '' : draft.bindPort}
-                        onChange={(event) =>
-                          setDraft((current) =>
-                            isEcsTaskPortForwardDraft(current)
-                              ? {
-                                  ...current,
-                                  bindPort: Number(event.target.value),
-                                }
-                              : current
-                          )
-                        }
-                        disabled={isSubmitting || isAutoEcsLocalPort}
-                        placeholder={isAutoEcsLocalPort ? translate('portForward.form.autoLocalPortPlaceholder') : '9000'}
-                      />
+                      {isAutoEcsLocalPort ? (
+                        <Input
+                          type="number"
+                          className="bg-[var(--dialog-surface-muted)]"
+                          value=""
+                          readOnly
+                          disabled
+                          placeholder={translate('portForward.form.autoLocalPortPlaceholder')}
+                        />
+                      ) : (
+                        <NumberInput
+                          className="bg-[var(--dialog-surface-muted)]"
+                          value={draft.bindPort}
+                          onValueChange={(bindPort) =>
+                            setDraft((current) => (isEcsTaskPortForwardDraft(current) ? { ...current, bindPort } : current))
+                          }
+                          disabled={isSubmitting}
+                          placeholder="9000"
+                        />
+                      )}
                     </div>
                   </FieldGroup>
 
@@ -2838,15 +2845,9 @@ export function PortForwardingPanel({
 
               {!isContainerPortForwardDraft(draft) && !isEcsTaskPortForwardDraft(draft) ? (
                 <FieldGroup label={isAwsSsmPortForwardDraft(draft) ? 'Local port' : 'Bind port'}>
-                  <input
-                    type="number"
+                  <NumberInput
                     value={draft.bindPort}
-                    onChange={(event) =>
-                      setDraft({
-                        ...draft,
-                        bindPort: Number(event.target.value)
-                      })
-                    }
+                    onValueChange={(bindPort) => setDraft({ ...draft, bindPort })}
                     disabled={isSubmitting}
                   />
                 </FieldGroup>
@@ -2868,15 +2869,9 @@ export function PortForwardingPanel({
                   </FieldGroup>
 
                   <FieldGroup label={translate('portForward.field.targetPort')}>
-                    <input
-                      type="number"
-                      value={draft.targetPort ?? ''}
-                      onChange={(event) =>
-                        setDraft({
-                          ...draft,
-                          targetPort: Number(event.target.value)
-                        })
-                      }
+                    <NumberInput
+                      value={draft.targetPort ?? 0}
+                      onValueChange={(targetPort) => setDraft({ ...draft, targetPort })}
                       disabled={isSubmitting}
                     />
                   </FieldGroup>
@@ -2901,15 +2896,9 @@ export function PortForwardingPanel({
                   ) : null}
 
                   <FieldGroup label={translate('portForward.field.targetPort')}>
-                    <input
-                      type="number"
+                    <NumberInput
                       value={draft.targetPort}
-                      onChange={(event) =>
-                        setDraft({
-                          ...draft,
-                          targetPort: Number(event.target.value)
-                        })
-                      }
+                      onValueChange={(targetPort) => setDraft({ ...draft, targetPort })}
                       disabled={isSubmitting}
                     />
                   </FieldGroup>

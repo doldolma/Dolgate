@@ -8,6 +8,7 @@ import {
   normalizeTeamHostCredentials,
   portableNotes,
   stripHostMemberPrefs,
+  teamSshLogin,
   type DnsOverrideRecord,
   type GroupRecord,
   type HostRecord,
@@ -344,7 +345,7 @@ export function planVaultCopy(
           ? {
               ...copy,
               username: myCredentials.username ?? copy.username,
-              authType: myCredentials.authType ?? copy.authType,
+              authType: teamSshLogin(copy, vaultSecret, myCredentials).authType,
               privateKeyPath: myCredentials.privateKeyPath ?? copy.privateKeyPath ?? null,
               certificatePath: myCredentials.certificatePath ?? copy.certificatePath ?? null,
             }

@@ -43,6 +43,7 @@ import {
   ModalFooter,
   ModalHeader,
   ModalShell,
+  NumberInput,
   OptionCard,
   InfoHint,
   InfoHintPoints,
@@ -775,16 +776,14 @@ export function SettingsPanel({
               </FieldGroup>
 
               <FieldGroup label="Scrollback">
-                <Input
+                <NumberInput
                   aria-label="Scrollback"
-                  type="number"
                   min={1000}
                   max={25000}
                   step={100}
+                  fitToRange
                   value={settings.terminalScrollbackLines}
-                  onChange={async (event) =>
-                    handleChangeTerminalScrollbackLines(Number(event.target.value))
-                  }
+                  onValueChange={(value) => void handleChangeTerminalScrollbackLines(value)}
                 />
                 <p className="m-0 text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                   {translate('settings.preferences.scrollbackHint')}
@@ -792,16 +791,14 @@ export function SettingsPanel({
               </FieldGroup>
 
               <FieldGroup label="Line Height">
-                <Input
+                <NumberInput
                   aria-label="Line Height"
-                  type="number"
                   min={1}
                   max={2}
                   step={0.05}
+                  fitToRange
                   value={settings.terminalLineHeight}
-                  onChange={async (event) =>
-                    handleChangeTerminalLineHeight(Number(event.target.value))
-                  }
+                  onValueChange={(value) => void handleChangeTerminalLineHeight(value)}
                 />
                 <p className="m-0 text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                   {translate('settings.preferences.lineHeightHint')}
@@ -809,16 +806,14 @@ export function SettingsPanel({
               </FieldGroup>
 
               <FieldGroup label="Letter Spacing">
-                <Input
+                <NumberInput
                   aria-label="Letter Spacing"
-                  type="number"
                   min={0}
                   max={2}
                   step={1}
+                  fitToRange
                   value={settings.terminalLetterSpacing}
-                  onChange={async (event) =>
-                    handleChangeTerminalLetterSpacing(Number(event.target.value))
-                  }
+                  onValueChange={(value) => void handleChangeTerminalLetterSpacing(value)}
                 />
                 <p className="m-0 text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                   {translate('settings.preferences.letterSpacingHint')}
@@ -826,16 +821,14 @@ export function SettingsPanel({
               </FieldGroup>
 
               <FieldGroup label="Minimum Contrast">
-                <Input
+                <NumberInput
                   aria-label="Minimum Contrast"
-                  type="number"
                   min={1}
                   max={21}
                   step={0.5}
+                  fitToRange
                   value={settings.terminalMinimumContrastRatio}
-                  onChange={async (event) =>
-                    handleChangeTerminalMinimumContrastRatio(Number(event.target.value))
-                  }
+                  onValueChange={(value) => void handleChangeTerminalMinimumContrastRatio(value)}
                 />
                 <p className="m-0 text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                   {translate('settings.preferences.contrastHint')}
@@ -968,19 +961,15 @@ export function SettingsPanel({
               {settings.commandNotificationsEnabled ? (
                 <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] items-start gap-[0.9rem] border-t border-[color-mix(in_srgb,var(--border)_60%,transparent_40%)] pt-[0.9rem] max-[760px]:grid-cols-1">
                   <FieldGroup label={translate('settings.preferences.notifyThresholdLabel')}>
-                    <Input
+                    <NumberInput
                       aria-label={translate('settings.preferences.notifyThresholdLabel')}
-                      type="number"
                       min={COMMAND_NOTIFICATION_THRESHOLD_MIN_SECONDS}
                       max={COMMAND_NOTIFICATION_THRESHOLD_MAX_SECONDS}
                       step={5}
+                      fitToRange
                       value={settings.commandNotificationThresholdSeconds}
-                      onChange={async (event) =>
-                        onUpdateSettings({
-                          commandNotificationThresholdSeconds: Number(
-                            event.target.value,
-                          ),
-                        })
+                      onValueChange={(commandNotificationThresholdSeconds) =>
+                        void onUpdateSettings({ commandNotificationThresholdSeconds })
                       }
                     />
                     <p className="m-0 text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
@@ -1045,18 +1034,14 @@ export function SettingsPanel({
               {settings.autoReconnectEnabled ? (
                 <div className="grid grid-cols-[repeat(2,minmax(0,1fr))] items-start gap-[0.9rem] border-t border-[color-mix(in_srgb,var(--border)_60%,transparent_40%)] pt-[0.9rem] max-[760px]:grid-cols-1">
                   <FieldGroup label={translate('settings.preferences.maxRetriesLabel')}>
-                    <Input
+                    <NumberInput
                       aria-label={translate('settings.preferences.maxRetriesLabel')}
-                      type="number"
                       min={1}
                       max={100}
                       step={1}
+                      fitToRange
                       value={settings.autoReconnectMaxAttempts}
-                      onChange={async (event) =>
-                        onUpdateSettings({
-                          autoReconnectMaxAttempts: Number(event.target.value),
-                        })
-                      }
+                      onValueChange={(autoReconnectMaxAttempts) => void onUpdateSettings({ autoReconnectMaxAttempts })}
                     />
                     <p className="m-0 text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                       {translate('settings.preferences.maxRetriesHint')}
@@ -1064,19 +1049,14 @@ export function SettingsPanel({
                   </FieldGroup>
 
                   <FieldGroup label={translate('settings.preferences.maxRetryDelayLabel')}>
-                    <Input
+                    <NumberInput
                       aria-label={translate('settings.preferences.maxRetryDelayLabel')}
-                      type="number"
                       min={1}
                       max={300}
                       step={1}
+                      fitToRange
                       value={Math.round(settings.autoReconnectMaxDelayMs / 1000)}
-                      onChange={async (event) =>
-                        onUpdateSettings({
-                          autoReconnectMaxDelayMs:
-                            Number(event.target.value) * 1000,
-                        })
-                      }
+                      onValueChange={(seconds) => void onUpdateSettings({ autoReconnectMaxDelayMs: seconds * 1000 })}
                     />
                     <p className="m-0 text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                       {translate('settings.preferences.maxRetryDelayHint')}
@@ -1691,21 +1671,14 @@ export function SettingsPanel({
             </FieldGroup>
 
             <FieldGroup label="Editor Max File Size (MB)">
-              <Input
+              <NumberInput
                 aria-label="Editor max file size"
-                type="number"
                 min={1}
                 max={50}
                 step={1}
+                fitToRange
                 value={settings.editorMaxFileSizeMB ?? 5}
-                onChange={async (event) => {
-                  const next = Number(event.target.value);
-                  await onUpdateSettings({
-                    editorMaxFileSizeMB: Number.isFinite(next)
-                      ? Math.min(50, Math.max(1, Math.round(next)))
-                      : 5,
-                  });
-                }}
+                onValueChange={(editorMaxFileSizeMB) => void onUpdateSettings({ editorMaxFileSizeMB })}
               />
               <p className="m-0 text-[0.76rem] leading-[1.45] text-[var(--text-soft)]">
                 {translate('settings.transfer.editorMaxSizeHint')}

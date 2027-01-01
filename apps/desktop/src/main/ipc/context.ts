@@ -29,7 +29,6 @@ import type {
   SshKeyInstallResult,
   SshKeyMaterialResult,
   SshCertificateInfo,
-  VaultScope,
   VaultLogs,
   VaultSet,
 } from "@shared";
@@ -261,12 +260,6 @@ export interface MainIpcContext {
   resolveWindowFromSender: (sender: WebContents) => BrowserWindow;
   buildWindowState: (window: BrowserWindow) => DesktopWindowState;
   emitWorkspaceChanged: (sender?: WebContents) => void;
-  /** target 은 비밀값을 둘 볼트다(없으면 개인). 팀 호스트의 비밀값은 그 팀 볼트에 둔다. */
-  persistSecret: (
-    label: string,
-    secrets?: HostSecretInput,
-    target?: Pick<VaultScope, "credentials">,
-  ) => Promise<string | null>;
   persistImportedSecret: (
     label: string,
     secrets: HostSecretInput,
@@ -275,10 +268,6 @@ export interface MainIpcContext {
   /** RDP·VNC 처럼 비밀값만 읽는 접속. 팀 호스트는 내 자격 증명이 먼저다. */
   loadHostSecrets: (host: { id: string; secretRef?: string | null }) => Promise<HostSecretInput>;
   hasSecretValue: (secrets: HostSecretInput) => boolean;
-  mergeSecrets: (
-    current: HostSecretInput,
-    patch: HostSecretInput,
-  ) => HostSecretInput;
   /**
    * SSH 로 붙을 자격 증명. 호스트의 사용자 이름·인증 방식·비밀값을 따로 읽지 말고 이것을 쓴다 — 팀
    * 호스트는 내 자격 증명이 먼저다(작업 3).
@@ -291,16 +280,6 @@ export interface MainIpcContext {
     host: SshHostRecord,
     jumpSecrets?: Record<string, HostSecretInput>,
   ) => Promise<ResolvedJumpHost | undefined>;
-  resolveManagedPrivateKeyPem: (
-    draft: HostDraft,
-    nextSecrets: HostSecretInput | undefined,
-    currentSecretRef: string | null,
-  ) => Promise<string | undefined>;
-  resolveManagedCertificateText: (
-    draft: HostDraft,
-    nextSecrets: HostSecretInput | undefined,
-    currentSecretRef: string | null,
-  ) => Promise<string | undefined>;
   inspectCertificate: (certificateText: string) => Promise<SshCertificateInfo>;
   generateSshKey: (input: SshKeyGenerateInput) => Promise<SshKeyMaterialResult>;
   resolveSshPublicKey: (

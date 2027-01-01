@@ -171,7 +171,7 @@ describe('폰 동기화', () => {
     await launchPhone();
     await untilSynced();
     await act(() =>
-      store().saveHost({ hostId: 'web', label: 'web', hostname: 'web.example.com', port: 2222, username: 'ubuntu', authType: 'password', groupName: null, credentialMode: 'replace' }),
+      store().saveHost({ hostId: 'web', label: 'web', hostname: 'web.example.com', port: 2222, username: 'ubuntu', authType: 'password', groupName: null }),
     );
     await until('이력이 올라감', () => fake.personal('changes', PHONE_KEY).length === 1);
     expect(fake.personal<ChangeLog>('changes', PHONE_KEY)[0]).toMatchObject({

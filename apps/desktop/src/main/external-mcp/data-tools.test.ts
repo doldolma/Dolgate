@@ -451,16 +451,29 @@ describe("호스트·그룹 도구", () => {
     await tools.run(job("save_host", { host: { kind: "ssh", label: "db", hostname: "db.internal" } }));
     expect(saving.createHost).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "ssh", port: 22, username: "", authType: "password" }),
-      {},
+      undefined,
       "personal",
     );
     saving.updateHost.mockImplementation(async (id, draft) => ({ ...rdpHost, ...draft, id }));
     await tools.run(job("save_host", { hostId: "r1", host: { password: "new-pass" } }));
     expect(saving.updateHost.mock.calls[0][2]).toEqual({
+      kind: "rdp",
       password: "new-pass",
       username: "Administrator",
       domain: "CORP",
     });
+  });
+
+  it("준 비밀값에 나머지를 이어 저장한다. 이을 것도 없으면 무엇이 더 필요한지 알린다", async () => {
+    const { tools, job } = hosts();
+    saving.updateHost.mockImplementation(async (id, draft) => ({ ...sshHost, ...draft, id }));
+    await tools.run(job("save_host", { hostId: "h1", host: { authType: "privateKey", privateKey: "NEW KEY" } }));
+    expect(saving.updateHost.mock.calls[0][2]).toEqual({ password: "p", privateKeyPem: "NEW KEY" });
+    await expect(tools.run(job("save_host", { host: { kind: "rdp", hostname: "a", password: "pw" } }))).rejects.toMatchObject({
+      message: "invalid_arguments",
+      detail: { field: "host.username", message: expect.stringContaining("rdp") },
+    });
+    expect(saving.createHost).not.toHaveBeenCalled();
   });
 
   it("save_host 는 바꾼 칸을 전·후로 남기고, 비밀값은 바꿨다는 것만 남긴다", async () => {
@@ -715,7 +728,7 @@ describe("호스트·그룹 도구", () => {
     );
     expect(saving.createHost).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "rdp", secretRef: "secret:2" }),
-      {},
+      undefined,
       "personal",
     );
   });

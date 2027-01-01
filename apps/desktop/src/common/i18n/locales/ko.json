@@ -1625,6 +1625,7 @@
     },
     "auth": {
       "agentHint": "키 파일이나 비밀번호 없이, 이 컴퓨터의 SSH 에이전트로 인증합니다. 1Password나 ssh-add로 등록해 둔 키가 자동으로 사용됩니다.",
+      "accountNeedsPassword": "계정을 쓰려면 비밀번호도 함께 입력해야 합니다.",
       "newCredential": "새 인증 정보 저장",
       "edit": "편집"
     },
@@ -1689,7 +1690,6 @@
       },
       "account": "계정 (선택)",
       "accountHint": "서버가 계정 기반 인증(VeNCrypt Plain)을 쓸 때만 필요합니다. 대부분은 비워 둡니다.",
-      "accountNeedsPassword": "계정을 쓰려면 비밀번호도 함께 입력해야 합니다.",
       "quality": {
         "label": "화질",
         "lossless": "무손실 (기본)",
@@ -1727,7 +1727,8 @@
       "add": "추가"
     },
     "placeholder": {
-      "keepBlank": "비워 두면 그대로 유지"
+      "keepBlank": "비워 두면 그대로 유지",
+      "askOnConnect": "비워 두면 접속할 때 묻습니다"
     },
     "field": {
       "awsProfile": "AWS 프로필",
@@ -2878,9 +2879,6 @@
     "logonDenied": "이 계정은 이 컴퓨터에 원격으로 로그인할 수 없습니다. 원격 데스크톱 사용 권한과 로그인 제한을 관리자에게 확인하세요."
   },
   "knownHostsIpc": {
-    "noSecrets": "저장할 인증 정보가 없습니다.",
-    "certificateNeedsKey": "SSH 인증서를 저장하려면 개인키도 함께 포함해야 합니다.",
-    "passphraseNeedsKey": "패스프레이즈는 개인키와 함께만 저장할 수 있습니다.",
     "connectFailed": "호스트 연결에 실패했습니다.",
     "hostKeyTrusted": "새 호스트 키를 신뢰 목록에 저장했습니다.",
     "hostKeyReplaced": "호스트 키를 교체했습니다.",
@@ -2889,7 +2887,6 @@
     "noStoredPassword": "이 인증 정보에는 저장된 비밀번호가 없습니다.",
     "secretRemoved": "호스트 secret을 제거했습니다.",
     "sharedSecretUpdated": "공유 secret을 갱신했습니다.",
-    "secretCreateFailed": "새 secret을 생성하지 못했습니다.",
     "hostSecretCreated": "호스트 전용 secret을 새로 생성했습니다."
   },
   "logsExport": {
@@ -3691,6 +3688,7 @@
     "importFailed": "Termius 데이터를 가져오지 못했습니다."
   },
   "envEditor": {
+    "invalidName": "변수 이름은 영문·숫자·밑줄만 쓸 수 있고 숫자로 시작할 수 없습니다.",
     "nameAria": "환경변수 이름",
     "valueAria": "환경변수 값",
     "deleteAria": "환경변수 삭제",

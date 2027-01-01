@@ -69,6 +69,17 @@ describe("jump host credentials", () => {
     expect(retry?.message).toContain("Target");
     expect(retry?.requestId).toEqual(expect.any(String));
 
+    // 팀 호스트에 둔 내 것이 거절됐으면 내 것의 방식으로 묻는다.
+    expect(
+      buildHopCredentialRetry({
+        hosts: [bastion, target],
+        vaultIndex: { myUsernameByHostId: {}, myAuthTypeByHostId: { bastion: "privateKey" } } as never,
+        hostId: "target",
+        needed: { hostId: "bastion", reason: "rejected" },
+        source: "ssh",
+      }),
+    ).toMatchObject({ promptHostId: "bastion", authType: "privateKey", initialUsername: "jump" });
+
     // 대상 자신이면 묻는 호스트가 따로 없다.
     expect(
       buildHopCredentialRetry({

@@ -179,6 +179,11 @@ export interface HostEnvVar {
 
 export const MAX_HOST_ENV_VARS = 100;
 
+/** 셸이 받는 환경변수 이름인지. 아니면 저장할 때 버려지므로, 화면과 MCP 는 저장하기 전에 알린다. */
+export function isHostEnvName(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name.trim());
+}
+
 // 호스트 환경변수 정규화: 유효한 env 이름만 남기고, 값은 한 줄로 만든다
 // (연결 시 `export KEY='VALUE'` 폴백의 줄 분리를 깨지 않도록 개행 제거).
 export function normalizeHostEnvVars(
@@ -187,7 +192,6 @@ export function normalizeHostEnvVars(
   if (!Array.isArray(value)) {
     return [];
   }
-  const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const result: HostEnvVar[] = [];
   for (const entry of value) {
     if (
@@ -197,11 +201,10 @@ export function normalizeHostEnvVars(
     ) {
       continue;
     }
-    const key = entry.key.trim();
-    if (!envNamePattern.test(key)) {
+    if (!isHostEnvName(entry.key)) {
       continue;
     }
-    result.push({ key, value: entry.value.replace(/[\r\n]+/g, '') });
+    result.push({ key: entry.key.trim(), value: entry.value.replace(/[\r\n]+/g, '') });
     if (result.length >= MAX_HOST_ENV_VARS) {
       break;
     }
@@ -1649,6 +1652,13 @@ export interface HostMetricsSettings {
 export const DEFAULT_HOST_METRICS_SETTINGS: HostMetricsSettings = {
   hostMetricsEnabled: true
 };
+
+export const DEFAULT_EDITOR_MAX_FILE_SIZE_MB = 5;
+
+/** SFTP 편집기로 여는 파일의 최대 크기. */
+export function clampEditorMaxFileSizeMB(value: number): number {
+  return Number.isFinite(value) ? Math.min(50, Math.max(1, Math.round(value))) : DEFAULT_EDITOR_MAX_FILE_SIZE_MB;
+}
 
 export const MIN_COMMAND_NOTIFICATION_THRESHOLD_SECONDS = 1;
 export const MAX_COMMAND_NOTIFICATION_THRESHOLD_SECONDS = 86400;
