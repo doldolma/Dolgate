@@ -4,7 +4,9 @@ import {
   ActivityIndicator,
   Alert,
   Linking,
+  NativeModules,
   Platform,
+  processColor,
   StatusBar,
   StyleSheet,
   Text,
@@ -146,6 +148,12 @@ export function AppRoot(): React.JSX.Element {
   }, [hydrated, handleAuthCallbackUrl]);
 
   const palette = getPalette(settingsTheme, systemScheme);
+  // 안드로이드 14 이하의 상태바 바탕. 15 부터는 상태바가 투명해서 네이티브가 아무 일도 하지 않는다.
+  useEffect(() => {
+    NativeModules.StatusBarColorModule?.setColor(
+      processColor(palette.background),
+    );
+  }, [palette.background]);
   const navigationTheme = createNavigationTheme(settingsTheme, systemScheme);
   const barStyle =
     resolveAppTheme(settingsTheme, systemScheme) === "light"
@@ -160,7 +168,6 @@ export function AppRoot(): React.JSX.Element {
         {Platform.OS === "android" ? (
           <StatusBar
             barStyle={barStyle}
-            backgroundColor={palette.background}
             hidden={remoteDesktopImmersive}
           />
         ) : null}

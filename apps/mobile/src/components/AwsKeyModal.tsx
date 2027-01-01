@@ -3,7 +3,6 @@ import { useTranslation } from "react-i18next";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -14,6 +13,7 @@ import {
 } from "react-native";
 import Ionicons from "react-native-vector-icons/Ionicons";
 import { useMobilePalette } from "../theme";
+import { Modal } from "./Modal";
 
 /** 키를 넣을 팀 프로필. */
 export interface AwsKeyModalRequest {

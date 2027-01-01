@@ -7,7 +7,12 @@
  */
 
 import { NativeEventEmitter, NativeModules } from "react-native";
-import type { EmitterSubscription, NativeModule } from "react-native";
+import type { EmitterSubscription } from "react-native";
+
+/** 네이티브가 보내는 알림은 값 하나(객체)를 싣는다. */
+type SessionEventEmitter = NativeEventEmitter<
+  Record<string, [Record<string, unknown>]>
+>;
 
 export type RemoteDesktopSessionEventType =
   | "status"
@@ -86,7 +91,8 @@ export interface RemoteDesktopConnectOptions {
   drives?: RemoteDesktopDriveShare[];
 }
 
-interface RemoteDesktopSessionNativeModule extends NativeModule {
+interface RemoteDesktopSessionNativeModule
+  extends NonNullable<ConstructorParameters<typeof NativeEventEmitter>[0]> {
   isAvailable(protocol: string): Promise<boolean>;
   connect(
     sessionId: string,
@@ -269,13 +275,13 @@ export async function nativeResize(
   await getNativeModule()?.resize(sessionId, width, height);
 }
 
-let emitterInstance: NativeEventEmitter | null = null;
+let emitterInstance: SessionEventEmitter | null = null;
 
-function getEmitter(): NativeEventEmitter | null {
+function getEmitter(): SessionEventEmitter | null {
   if (emitterInstance) return emitterInstance;
   const mod = getNativeModule();
   if (!mod) return null;
-  emitterInstance = new NativeEventEmitter(mod);
+  emitterInstance = new NativeEventEmitter(mod) as SessionEventEmitter;
   return emitterInstance;
 }
 

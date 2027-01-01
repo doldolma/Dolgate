@@ -7,15 +7,17 @@ import type { LayoutChangeEvent } from "react-native";
 import {
   Alert,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
+  type ScrollViewInstance,
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from "react-native";
+import { Modal } from "../components/Modal";
 import { APP_VERSION } from "../lib/app-metadata";
 import {
   DEVELOPER_MODE_TAP_GAP_MS,
@@ -121,7 +123,7 @@ function SettingsContent({
   const terminalAutocompleteEnabled =
     settings.terminalAutocompleteEnabled !== false;
 
-  const serverUrlInputRef = useRef<TextInput | null>(null);
+  const serverUrlInputRef = useRef<TextInputInstance | null>(null);
   const [serverUrlDraft, setServerUrlDraft] = useState(settings.serverUrl);
   const [savingServerUrl, setSavingServerUrl] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
@@ -186,7 +188,7 @@ function SettingsContent({
 
   // 섹션 직행 — 그룹이 실제로 배치된 뒤라야 위치를 알 수 있어서, onLayout 으로 받아 둔 y 를
   // 쓴다. 요청이 먼저 오고 배치가 나중일 수도 있으므로 요청을 들고 있다가 y 가 채워지면 간다.
-  const scrollRef = useRef<ScrollView | null>(null);
+  const scrollRef = useRef<ScrollViewInstance | null>(null);
   const sectionOffsets = useRef<Partial<Record<SettingsSectionKey, number>>>({});
   const [layoutTick, setLayoutTick] = useState(0);
 

@@ -1,7 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -9,6 +8,7 @@ import {
 } from "react-native";
 import type { PendingServerKeyPromptState } from "../store/useMobileAppStore";
 import { useMobilePalette } from "../theme";
+import { Modal } from "./Modal";
 
 interface ServerKeyPromptModalProps {
   prompt: PendingServerKeyPromptState | null;

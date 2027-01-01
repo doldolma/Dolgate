@@ -1,8 +1,9 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import type { PendingRdpCertificatePromptState } from '../store/useMobileAppStore';
 import { useMobilePalette } from '../theme';
+import { Modal } from './Modal';
 
 interface RdpCertificatePromptModalProps {
   prompt: PendingRdpCertificatePromptState | null;

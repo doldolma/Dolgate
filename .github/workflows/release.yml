@@ -23,7 +23,7 @@ permissions:
   contents: write
 
 env:
-  MOBILE_ENGINE_NDK_VERSION: "27.1.12297006"
+  MOBILE_ENGINE_NDK_VERSION: "28.2.13676358"
 
 concurrency:
   group: repository-release-${{ github.ref }}

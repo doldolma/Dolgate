@@ -1,15 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from "react-native";
 import { useMobilePalette } from "../theme";
+import { Modal } from "./Modal";
 
 /** 안드로이드에서 창이 뜬 뒤 입력을 받을 수 있게 되기를 기다리는 시간. 느린 에뮬레이터에서 재니 40ms 쯤 걸렸다. */
 const ANDROID_FOCUS_DELAY_MS = 150;
@@ -44,7 +45,7 @@ export function GroupNamePromptModal({
   const palette = useMobilePalette();
   const { t: translate } = useTranslation();
   const [value, setValue] = useState(initialValue);
-  const inputRef = useRef<TextInput | null>(null);
+  const inputRef = useRef<TextInputInstance | null>(null);
 
   // 열릴 때마다 초기값으로 되돌린다. 남겨 두면 다른 그룹을 눌렀는데 앞의 이름이 남는다.
   useEffect(() => {

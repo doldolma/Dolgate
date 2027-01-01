@@ -1,6 +1,6 @@
 import { fromByteArray, toByteArray } from 'base64-js';
 import { NativeEventEmitter, NativeModules } from 'react-native';
-import type { EmitterSubscription, NativeModule } from 'react-native';
+import type { EmitterSubscription } from 'react-native';
 
 import {
   HostKeyRejectedError,
@@ -101,7 +101,14 @@ type NativeStartShellResult = {
 };
 
 /** The native module surface, implemented by Kotlin and Swift. */
-type GoSshEngineNativeModule = NativeModule & {
+/** 네이티브가 보내는 알림은 모두 값 하나(객체)를 싣는다. */
+type EngineEventEmitter = NativeEventEmitter<
+  Record<string, [Record<string, unknown>]>
+>;
+
+type GoSshEngineNativeModule = NonNullable<
+  ConstructorParameters<typeof NativeEventEmitter>[0]
+> & {
   getEngineVersion(): Promise<string>;
   getCommandSpec(name: string): Promise<string>;
   getCommandSpecNames(): Promise<string>;
@@ -469,7 +476,7 @@ function jumpPayload(jump: EngineJumpTarget): Record<string, unknown> {
 
 /** Shared event plumbing: one emitter, fanned out to per-shell subscribers. */
 class GoEngineEvents {
-  private emitter: NativeEventEmitter | null = null;
+  private emitter: EngineEventEmitter | null = null;
   private subscriptions: EmitterSubscription[] = [];
 
   // Keyed by subscription token. A shell can have several subscriptions (the
@@ -499,7 +506,7 @@ class GoEngineEvents {
       return;
     }
     const native = requireNative();
-    this.emitter = new NativeEventEmitter(native);
+    this.emitter = new NativeEventEmitter(native) as EngineEventEmitter;
     this.subscriptions = [
       this.emitter.addListener(EVENT_CHUNK, payload =>
         this.handleChunk(payload),

@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -16,6 +15,7 @@ import Ionicons from "react-native-vector-icons/Ionicons";
 import { useScreenPadding } from "../lib/screen-layout";
 import { useMobileAppStore } from "../store/useMobileAppStore";
 import { useMobilePalette } from "../theme";
+import { Modal } from "./Modal";
 
 // 원격 파일 편집기. 데스크톱과 같은 규칙(크기 상한·바이너리 거부·충돌 감지·원자적 저장)을
 // 엔진에서 처리하므로 이 화면은 상태를 보여주고 사용자의 결정을 받는 일만 한다.

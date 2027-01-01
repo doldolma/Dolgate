@@ -2,7 +2,7 @@ const { spawn } = require("child_process");
 
 const { appRoot, buildEnvForAndroid } = require("./android-env.cjs");
 
-const reactNativeCli = require.resolve("react-native/cli.js", { paths: [appRoot] });
+const { reactNativeCli } = require("./react-native-cli.cjs");
 const command = process.execPath;
 const args = [reactNativeCli, "run-android", ...process.argv.slice(2)];
 const androidEnv = buildEnvForAndroid(process.env);

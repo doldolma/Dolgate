@@ -2,13 +2,13 @@ import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from "react-native";
 import type {
@@ -16,6 +16,7 @@ import type {
   EngineInteractiveChallenge,
 } from "../engine/types";
 import { useMobilePalette } from "../theme";
+import { Modal } from "./Modal";
 
 interface InteractiveAuthPromptModalProps {
   /** 지금 묻는 라운드. 기다리는 것이 없으면 null. */
@@ -50,7 +51,7 @@ export function InteractiveAuthPromptModal({
   const { t: translate } = useTranslation();
   const [responses, setResponses] = useState<string[]>([]);
   const [storedPasswordPrompts, setStoredPasswordPrompts] = useState<boolean[]>([]);
-  const inputRefs = useRef<Array<TextInput | null>>([]);
+  const inputRefs = useRef<Array<TextInputInstance | null>>([]);
 
   // 챌린지 ID 로 초기화한다 — 같은 연결의 다음 라운드는 빈 칸으로 시작해야 한다. 앞 라운드의
   // 입력이 남으면 비밀번호가 코드 칸의 답으로 들어간다.

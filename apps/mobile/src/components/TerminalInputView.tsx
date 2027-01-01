@@ -31,20 +31,19 @@ const NativeTerminalInputViewComponent =
 
 function dispatchTerminalInputCommand(
   nativeRef: React.RefObject<any>,
-  commandName: "focus" | "blur",
+  commandName: "focus" | "blur" | "setBuffer",
+  args: string[] = [],
 ) {
   const nativeHandle = findNodeHandle(nativeRef.current);
-  if (!nativeHandle) {
-    return;
-  }
-
-  const config = UIManager.getViewManagerConfig("TerminalInputView");
+  const config = UIManager.getViewManagerConfig("TerminalInputView") as {
+    Commands?: Record<string, number>;
+  } | null;
   const command = config?.Commands?.[commandName];
-  if (command == null) {
+  if (!nativeHandle || command == null) {
     return;
   }
 
-  UIManager.dispatchViewManagerCommand(nativeHandle, command, []);
+  UIManager.dispatchViewManagerCommand(nativeHandle, command, args);
 }
 
 export const TerminalInputView = React.forwardRef<
@@ -63,14 +62,7 @@ export const TerminalInputView = React.forwardRef<
         dispatchTerminalInputCommand(nativeRef, "blur");
       },
       setBuffer: (value: string) => {
-        const nativeHandle = findNodeHandle(nativeRef.current);
-        const command =
-          UIManager.getViewManagerConfig("TerminalInputView")?.Commands
-            ?.setBuffer;
-        if (!nativeHandle || command == null) {
-          return;
-        }
-        UIManager.dispatchViewManagerCommand(nativeHandle, command, [value]);
+        dispatchTerminalInputCommand(nativeRef, "setBuffer", [value]);
       },
     }),
     [],

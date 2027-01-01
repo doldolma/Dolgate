@@ -3,7 +3,6 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
-  Modal,
   Pressable,
   RefreshControl,
   StyleSheet,
@@ -20,6 +19,7 @@ import type {
 import type { MobilePalette } from '../theme';
 import { useTranslation } from 'react-i18next';
 import { getFormatLocale } from '../i18n';
+import { Modal } from './Modal';
 
 type PromptKind = 'mkdir' | 'rename' | 'chmod';
 

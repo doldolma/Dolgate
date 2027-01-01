@@ -8,6 +8,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from "react-native";
 import {
@@ -379,7 +380,7 @@ export function HomeScreen(): React.JSX.Element {
   const navigation =
     useNavigation<NavigationProp<MainTabParamList & RootStackParamList>>();
   const listRef = useRef<FlatList<HomeListItem> | null>(null);
-  const searchInputRef = useRef<TextInput | null>(null);
+  const searchInputRef = useRef<TextInputInstance | null>(null);
   const scrollToTopRef = useRef<{ scrollToTop: () => void }>({
     scrollToTop: () => undefined,
   });

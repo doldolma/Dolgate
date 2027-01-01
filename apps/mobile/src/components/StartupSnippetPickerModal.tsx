@@ -6,7 +6,6 @@ import React, { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -17,6 +16,7 @@ import {
 } from 'react-native';
 import type { SnippetRecord } from '@dolssh/shared-core';
 import { useMobilePalette } from '../theme';
+import { Modal } from './Modal';
 
 interface StartupSnippetPickerModalProps {
   visible: boolean;

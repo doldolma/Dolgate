@@ -10,7 +10,7 @@ const {
   removeLegacyIosApps,
 } = require("./ios-env.cjs");
 
-const reactNativeCli = require.resolve("react-native/cli.js", { paths: [appRoot] });
+const { reactNativeCli } = require("./react-native-cli.cjs");
 const command = process.execPath;
 
 function buildRunIosArgs(extraArgs, env) {

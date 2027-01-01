@@ -1,7 +1,8 @@
 import React from "react";
-import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import Ionicons from "react-native-vector-icons/Ionicons";
 import { useMobilePalette } from "../theme";
+import { Modal } from "./Modal";
 
 export interface ActionSheetItem {
   key: string;

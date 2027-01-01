@@ -131,7 +131,7 @@ tasks.register('buildRustLibs') {
             return
         }
         logger.lifecycle("Building remote-desktop Rust cores for: ${rustTargets.keySet().join(', ')}")
-        def ndkVersion = safeExtGet('ndkVersion', '27.1.12297006')
+        def ndkVersion = safeExtGet('ndkVersion', '28.2.13676358')
         def ndkDir = file("${android.sdkDirectory}/ndk/${ndkVersion}")
         if (!ndkDir.exists()) {
             throw new GradleException("NDK not found at ${ndkDir}. Install NDK ${ndkVersion}.")

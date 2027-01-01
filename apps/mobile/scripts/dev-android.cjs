@@ -18,7 +18,7 @@ const {
 } = require("./dev-session.cjs");
 
 const nodeCommand = process.execPath;
-const reactNativeCli = require.resolve("react-native/cli.js", { paths: [appRoot] });
+const { reactNativeCli } = require("./react-native-cli.cjs");
 const androidScript = path.join(__dirname, "run-android.cjs");
 const deviceReadyTimeoutMs = 180_000;
 const defaultAndroidArgs =

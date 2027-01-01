@@ -3,13 +3,13 @@ import { useTranslation } from "react-i18next";
 import {
   Alert,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from "react-native";
 import type {
@@ -35,6 +35,7 @@ import {
   documentPickerTypes,
   pickLocalDocument,
 } from "../lib/document-picker";
+import { Modal } from "./Modal";
 
 interface CredentialPromptModalProps {
   prompt: CredentialModalRequest | null;
@@ -67,7 +68,7 @@ export function CredentialPromptModal({
   const [certificateText, setCertificateText] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const passwordRef = useRef<TextInput | null>(null);
+  const passwordRef = useRef<TextInputInstance | null>(null);
 
   useEffect(() => {
     setUsername(prompt?.initialUsername ?? "");

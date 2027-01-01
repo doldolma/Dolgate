@@ -128,64 +128,26 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     self.window = window
     appDelegate.window = window
 
+    // 앱이 꺼져 있을 때 링크로 켜졌으면 그 링크도 여기로 온다 — React Native 가 Linking.getInitialURL 로 넘긴다.
     factory.startReactNative(
       withModuleName: "Dolgate",
       in: window,
-      launchOptions: Self.launchOptions(from: connectionOptions)
+      connectionOptions: connectionOptions
     )
-  }
-
-  /// 앱이 꺼져 있을 때 링크로 켜지면 그 링크는 여기로만 온다 — 예전의 실행 옵션 모양으로 넘겨
-  /// Linking.getInitialURL 이 그대로 읽게 한다.
-  private static func launchOptions(
-    from options: UIScene.ConnectionOptions
-  ) -> [UIApplication.LaunchOptionsKey: Any]? {
-    if let url = options.urlContexts.first?.url {
-      return [.url: url]
-    }
-    if let activity = options.userActivities.first(where: {
-      $0.activityType == NSUserActivityTypeBrowsingWeb
-    }) {
-      let dictionary: [String: Any] = [
-        UIApplication.LaunchOptionsKey.userActivityType.rawValue: activity.activityType,
-        "UIApplicationLaunchOptionsUserActivityKey": activity,
-      ]
-      return [.userActivityDictionary: dictionary]
-    }
-    return nil
   }
 
   func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
-    for context in URLContexts {
-      var options: [UIApplication.OpenURLOptionsKey: Any] = [
-        .openInPlace: context.options.openInPlace,
-      ]
-      if let source = context.options.sourceApplication {
-        options[.sourceApplication] = source
-      }
-      if let annotation = context.options.annotation {
-        options[.annotation] = annotation
-      }
-      _ = RCTLinkingManager.application(UIApplication.shared, open: context.url, options: options)
-    }
+    RCTLinkingManager.scene(scene, openURLContexts: URLContexts)
   }
 
   func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
-    _ = RCTLinkingManager.application(
-      UIApplication.shared,
-      continue: userActivity,
-      restorationHandler: { _ in }
-    )
+    RCTLinkingManager.scene(scene, continue: userActivity)
   }
 }
 
 class ReactNativeDelegate: RCTDefaultReactNativeFactoryDelegate {
   override func createRootViewController() -> UIViewController {
     RootViewController()
-  }
-
-  override func sourceURL(for bridge: RCTBridge) -> URL? {
-    self.bundleURL()
   }
 
   override func bundleURL() -> URL? {

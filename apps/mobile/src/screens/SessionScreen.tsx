@@ -11,7 +11,6 @@ import {
   BackHandler,
   Dimensions,
   Keyboard,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -46,6 +45,7 @@ import {
 } from '@fressh/react-native-xtermjs-webview';
 import { AwsKeyModal } from '../components/AwsKeyModal';
 import { ConnectionStagesPanel } from '../components/ConnectionStagesPanel';
+import { Modal } from '../components/Modal';
 import { openInAppBrowser } from '../lib/in-app-browser';
 import { resolveMobileConnectionStages } from '../lib/connection-stages';
 import { IosEdgeSwipeBack } from '../components/IosEdgeSwipeBack';

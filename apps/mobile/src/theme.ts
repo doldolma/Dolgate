@@ -118,7 +118,7 @@ const lightPalette: MobilePalette = {
 
 export function resolveAppTheme(
   theme: AppTheme,
-  systemScheme: ColorSchemeName,
+  systemScheme: ColorSchemeName | null,
 ): "light" | "dark" {
   if (theme === "system") {
     return systemScheme === "light" ? "light" : "dark";
@@ -128,7 +128,7 @@ export function resolveAppTheme(
 
 export function getPalette(
   theme: AppTheme,
-  systemScheme: ColorSchemeName,
+  systemScheme: ColorSchemeName | null,
 ): MobilePalette {
   return resolveAppTheme(theme, systemScheme) === "light"
     ? lightPalette
@@ -137,7 +137,7 @@ export function getPalette(
 
 export function createNavigationTheme(
   theme: AppTheme,
-  systemScheme: ColorSchemeName,
+  systemScheme: ColorSchemeName | null,
 ): NavigationTheme {
   const resolved = resolveAppTheme(theme, systemScheme);
   const palette = resolved === "light" ? lightPalette : darkPalette;

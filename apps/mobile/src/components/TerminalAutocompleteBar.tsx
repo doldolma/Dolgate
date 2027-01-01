@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,6 +12,7 @@ import { useTranslation } from 'react-i18next';
 import type { PendingAutocompleteSnippet } from '../hooks/useTerminalAutocomplete';
 import { completionLabel } from '../lib/completion-label';
 import { useMobilePalette } from '../theme';
+import { Modal } from './Modal';
 
 interface TerminalAutocompleteBarProps {
   command: string;

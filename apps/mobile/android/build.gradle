@@ -1,11 +1,13 @@
 buildscript {
     ext {
-        buildToolsVersion = "36.0.0"
+        buildToolsVersion = "37.0.0"
         minSdkVersion = 24
-        compileSdkVersion = 36
+        compileSdkVersion = 37
+        // 37 로 올리면 내부망(192.168.x.x 등)에 접속할 때 사용자에게 권한을 물어야 한다(ACCESS_LOCAL_NETWORK). 그 화면을 만들기
+        // 전에는 올리지 않는다.
         targetSdkVersion = 36
-        ndkVersion = "27.1.12297006"
-        kotlinVersion = "2.1.20"
+        ndkVersion = "28.2.13676358"
+        kotlinVersion = "2.3.21"
     }
     repositories {
         google()

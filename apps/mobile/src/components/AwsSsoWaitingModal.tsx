@@ -2,7 +2,6 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -11,6 +10,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { AwsSsoBrowserLoginPrompt } from "../lib/aws-session";
 import { useMobilePalette } from "../theme";
+import { Modal } from "./Modal";
 
 interface AwsSsoWaitingModalProps {
   prompt: AwsSsoBrowserLoginPrompt | null;

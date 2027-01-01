@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Dimensions, Keyboard, Platform } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 /**
  * iOS 가 키보드가 떴다고 알려 왔지만 화면에는 없는 동안 참.
@@ -44,6 +45,41 @@ export function useKeyboardOffScreen(): boolean {
   }, []);
 
   return offScreen;
+}
+
+/** 안드로이드 15 부터 창이 상태 표시줄과 아래 시스템 버튼 자리까지 깔리고, 키보드가 열려도 줄지 않는다. */
+export function windowCoversSystemBars(): boolean {
+  return Platform.OS === 'android' && Platform.Version >= 35;
+}
+
+/**
+ * 키보드가 창 아래쪽을 덮은 높이.
+ *
+ * 안드로이드 15 부터는 키보드가 열려도 창이 줄지 않아 직접 비워야 한다. 그 전 버전은 창이 줄어들고 iOS 는
+ * ScrollView 가 알아서 비우므로 0 이다. 열린 채 높이가 바뀔 때도 같은 알림이 온다(MainActivity).
+ */
+export function useKeyboardCover(): number {
+  const { bottom } = useSafeAreaInsets();
+  // 창이 뜰 때 이미 열려 있던 키보드는 다시 알려 오지 않는다.
+  const [keyboardHeight, setKeyboardHeight] = useState(() =>
+    windowCoversSystemBars() ? (Keyboard.metrics()?.height ?? 0) : 0,
+  );
+
+  useEffect(() => {
+    if (!windowCoversSystemBars()) {
+      return;
+    }
+    const subscriptions = [
+      Keyboard.addListener('keyboardDidShow', ({ endCoordinates }) =>
+        setKeyboardHeight(endCoordinates.height),
+      ),
+      Keyboard.addListener('keyboardDidHide', () => setKeyboardHeight(0)),
+    ];
+    return () => subscriptions.forEach(subscription => subscription.remove());
+  }, []);
+
+  // 알려 오는 높이에는 키보드 밑에 깔린 시스템 버튼 자리가 빠져 있다.
+  return keyboardHeight > 0 ? keyboardHeight + bottom : 0;
 }
 
 export function getKeyboardDockInset(params: {

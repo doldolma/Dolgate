@@ -7,17 +7,18 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
+  type TextInputInstance,
   View,
 } from 'react-native';
 import type { PendingStartupCommandPromptState } from '../store/useMobileAppStore';
 import { useMobilePalette } from '../theme';
+import { Modal } from './Modal';
 
 interface StartupVarsPromptModalProps {
   prompt: PendingStartupCommandPromptState | null;
@@ -33,7 +34,7 @@ export function StartupVarsPromptModal({
   const palette = useMobilePalette();
   const { t: translate } = useTranslation();
   const [values, setValues] = useState<Record<string, string>>({});
-  const inputRefs = useRef<Array<TextInput | null>>([]);
+  const inputRefs = useRef<Array<TextInputInstance | null>>([]);
   const variables = prompt?.variables ?? [];
 
   useEffect(() => {

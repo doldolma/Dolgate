@@ -12,6 +12,7 @@ class AwsSsoBridgePackage : ReactPackage {
       DolsshFileTransferModule(reactContext),
       GoSshEngineModule(reactContext),
       ScreenOrientationModule(reactContext),
+      StatusBarColorModule(reactContext),
     )
 
   override fun createViewManagers(

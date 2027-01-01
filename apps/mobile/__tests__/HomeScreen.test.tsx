@@ -250,7 +250,7 @@ describe("HomeScreen group browsing", () => {
     jest
       .spyOn(BackHandler, "addEventListener")
       .mockImplementation((_eventName, handler) => {
-        mockHardwareBackHandler = () => handler() ?? false;
+        mockHardwareBackHandler = () => handler({ type: "hardwareBackPress", timeStamp: 0 }) ?? false;
         return {
           remove: jest.fn(() => {
             mockHardwareBackHandler = null;

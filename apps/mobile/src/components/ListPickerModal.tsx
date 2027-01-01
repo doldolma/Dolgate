@@ -6,7 +6,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -16,6 +15,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { Modal } from './Modal';
 import { SettingsGroup, SettingsRow } from './SettingsList';
 import { useMobilePalette } from '../theme';
 
