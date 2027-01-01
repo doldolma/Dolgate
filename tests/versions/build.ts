@@ -1,5 +1,5 @@
 /*
- * 시험할 앱과 서버를 만든다. 나간 버전은 그 태그의 코드를 고치지 않고 쓴다. 앱은 동기화에 닿는 만큼만 esbuild 로 묶어 Node 에서 돌린다 —
+ * 시험할 앱과 서버를 만든다. 서버의 수신 주소만 빌드 시 루프백으로 제한한다. 앱은 동기화에 닿는 만큼만 esbuild 로 묶어 Node 에서 돌린다 —
  * Electron 과 폰의 네이티브 모듈은 빈 것으로 바꾼다(apps/native).
  */
 import { execFileSync } from "node:child_process";
@@ -53,9 +53,25 @@ function makeOnce(name: string, make: (partial: string) => void): string {
 
 export function buildServer(version: string): string {
   const name = `sync-api-${version}${EXE}`;
-  const make = (output: string) => execFileSync("go", ["build", "-o", output, "./cmd/api"], { cwd: path.join(sourceOf(version), "services/sync-api"), stdio: "pipe" });
+  const make = (output: string) => {
+    // 이전 릴리스도 외부 연결을 받지 않도록 원본 대신 빌드용 파일만 바꾼다.
+    const cwd = path.join(sourceOf(version), "services/sync-api");
+    if (version === NEW_VERSION) {
+      execFileSync("go", ["build", "-ldflags", "-X main.listenHost=127.0.0.1", "-o", output, "./cmd/api"], { cwd, stdio: "pipe" });
+      return;
+    }
+    const main = path.join(cwd, "cmd/api/main.go");
+    const source = readFileSync(main, "utf8");
+    const listen = 'net.Listen("tcp", ":"+cfg.Server.Port)';
+    if (source.split(listen).length !== 2) throw new Error(`Check test server bind address for ${version}`);
+    const local = path.join(OWN, "main-loopback.go");
+    const overlay = path.join(OWN, "overlay.json");
+    writeFileSync(local, source.replace(listen, 'net.Listen("tcp", "127.0.0.1:"+cfg.Server.Port)'));
+    writeFileSync(overlay, JSON.stringify({ Replace: { [main]: local } }));
+    execFileSync("go", ["build", "-overlay", overlay, "-o", output, "./cmd/api"], { cwd, stdio: "pipe" });
+  };
   if (version !== NEW_VERSION) {
-    return makeOnce(path.join("servers", name), make);
+    return makeOnce(path.join("loopback-servers", name), make);
   }
   make(path.join(OWN, name));
   return path.join(OWN, name);

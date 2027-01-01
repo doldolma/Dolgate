@@ -64,6 +64,13 @@ vi.mock("./ai/codex-app-server", () => ({
   codexLogout: codexMocks.logout,
   codexUsage: codexMocks.usage,
   codexListModels: codexMocks.listModels,
+  hasCodexLogin: () => true,
+}));
+const codexDownload = vi.hoisted(() => ({ needed: vi.fn(() => false), ensure: vi.fn(async () => undefined) }));
+vi.mock("./ai/codex-runtime", () => ({
+  needsCodexDownload: codexDownload.needed,
+  ensureCodex: codexDownload.ensure,
+  isCodexDownloading: () => false,
 }));
 vi.mock("./ai/codex-mcp-server", () => ({
   registerCodexMcpTools: codexMocks.registerMcp,
@@ -266,6 +273,37 @@ describe("AiService.startChat", () => {
     } finally {
       toolsMock.defs = [];
     }
+  });
+
+  it("waits for a Codex that is still downloading, says so in the chat, then answers", async () => {
+    adapterMocks.chat.mockResolvedValue({ text: "ok", finishReason: "stop" });
+    codexDownload.needed.mockReturnValueOnce(true);
+    const service = new AiService(makeSettings({ enabled: true, providerId: "codex", model: "" }) as never, makeSecretStore() as never);
+
+    const events = await collectChat(service, "r-codex-download", { model: "", messages: [{ role: "user", content: "hi" }] });
+
+    expect(events.filter((event) => event.type === "tool").map((event) => [event.tool.status, event.tool.label])).toEqual([
+      ["running", "Codex를 내려받는 중…"],
+      ["done", "Codex를 내려받았습니다."],
+    ]);
+    expect(events.at(-1)?.type).toBe("done");
+  });
+
+  it("tells why when the download fails, and only stops waiting when the chat is cancelled", async () => {
+    const service = new AiService(makeSettings({ enabled: true, providerId: "codex", model: "" }) as never, makeSecretStore() as never);
+    const request = { model: "", messages: [{ role: "user", content: "hi" }] };
+    codexDownload.needed.mockReturnValueOnce(true);
+    codexDownload.ensure.mockRejectedValueOnce(new Error("인터넷 연결을 확인하고"));
+    expect((await collectChat(service, "r-codex-offline", request)).at(-1)).toMatchObject({
+      type: "error",
+      error: { reason: "network", message: "인터넷 연결을 확인하고" },
+    });
+
+    codexDownload.needed.mockReturnValueOnce(true);
+    codexDownload.ensure.mockReturnValueOnce(new Promise(() => undefined));
+    const cancelled = collectChat(service, "r-codex-cancel", request);
+    service.cancelChat("r-codex-cancel");
+    expect((await cancelled).at(-1)).toMatchObject({ type: "done", result: { finishReason: "aborted" } });
   });
 
   it("stops codex chats before SDK execution when the account is not authenticated", async () => {

@@ -266,6 +266,7 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
   const clearAiSearchKey = useAppStore((state) => state.clearAiSearchKey);
   const codexLoginStart = useAppStore((state) => state.codexLoginStart);
   const getCodexAuthStatus = useAppStore((state) => state.getCodexAuthStatus);
+  const isCodexDownloading = useAppStore((state) => state.isCodexDownloading);
   const codexLogout = useAppStore((state) => state.codexLogout);
   const getCodexUsage = useAppStore((state) => state.getCodexUsage);
   const listCodexModels = useAppStore((state) => state.listCodexModels);
@@ -291,6 +292,8 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
   // model/list 실시간 목록(로그인 상태에서 조회). null 이면 폴백 정적 목록 사용.
   const [codexModels, setCodexModels] = useState<CodexModel[] | null>(null);
   const [codexError, setCodexError] = useState<string | null>(null);
+  // 상태 조회·로그인이 Codex 를 내려받느라 기다리는 중인가. 문구만 바꾼다.
+  const [codexDownloading, setCodexDownloading] = useState(false);
   const [codexLoggingIn, setCodexLoggingIn] = useState(false);
   const [codexLoginUrl, setCodexLoginUrl] = useState<string | null>(null);
   // 언마운트/프로바이더 전환 시 로그인 폴링을 멈추기 위한 세대 토큰.
@@ -384,10 +387,23 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
     void refreshSearchKeyStatus();
   }, [refreshSearchKeyStatus]);
 
+  // 메인은 부른 차례대로 답한다 — 앞의 호출이 내려받기를 시작했으면 바로 뒤에 묻는 이 답이 참이다.
+  const waitShowingDownload = useCallback(
+    async <T,>(call: Promise<T>): Promise<T> => {
+      void isCodexDownloading().then(setCodexDownloading, () => undefined);
+      try {
+        return await call;
+      } finally {
+        setCodexDownloading(false);
+      }
+    },
+    [isCodexDownloading],
+  );
+
   const refreshCodexStatus = useCallback(async () => {
     try {
       setCodexError(null);
-      const status = await getCodexAuthStatus();
+      const status = await waitShowingDownload(getCodexAuthStatus());
       setCodexStatus(status);
       // 로그인 상태면 플랜 사용량·모델 목록도 함께 조회(실패해도 상태 표시는 유지 —
       // 모델 목록은 폴백 정적 목록으로 대체된다).
@@ -414,7 +430,7 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
         error instanceof Error ? error.message : translate('ai.error.statusFailed'),
       );
     }
-  }, [getCodexAuthStatus, getCodexUsage, listCodexModels]);
+  }, [getCodexAuthStatus, getCodexUsage, listCodexModels, waitShowingDownload]);
 
   // codex 선택 시 상태 조회, 다른 프로바이더로 전환 시 진행 중이던 로그인 폴링 중단.
   useEffect(() => {
@@ -441,7 +457,7 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
     setCodexLoginUrl(null);
     const generation = ++codexPollGeneration.current;
     try {
-      const { authUrl } = await codexLoginStart();
+      const { authUrl } = await waitShowingDownload(codexLoginStart());
       if (codexPollGeneration.current !== generation) {
         return;
       }
@@ -698,11 +714,13 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
               <FieldGroup label={translate('ai.codex.accountLabel')}>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[0.85rem] text-[var(--text)]">
-                    {codexStatus === null
-                      ? translate('ai.codex.checkingStatus')
-                      : codexStatus.authenticated
-                        ? `${translate('ai.codex.signedIn')}${codexStatus.email ? ` — ${codexStatus.email}` : ''}${codexStatus.planType ? ` (${codexStatus.planType})` : ''}`
-                        : translate('ai.codex.signInRequired')}
+                    {codexDownloading
+                      ? translate('codex.downloading')
+                      : codexStatus === null
+                        ? translate('ai.codex.checkingStatus')
+                        : codexStatus.authenticated
+                          ? `${translate('ai.codex.signedIn')}${codexStatus.email ? ` — ${codexStatus.email}` : ''}${codexStatus.planType ? ` (${codexStatus.planType})` : ''}`
+                          : translate('ai.codex.signInRequired')}
                   </span>
                 </div>
                 {codexStatus?.authenticated && codexUsage && (codexUsage.primary || codexUsage.secondary) ? (
@@ -722,7 +740,7 @@ export function AiSettingsPanel({ settings, onUpdateSettings }: AiSettingsPanelP
                     disabled={codexLoggingIn}
                   >
                     {codexLoggingIn
-                      ? translate('ai.codex.waitingBrowser')
+                      ? translate(codexDownloading ? 'codex.downloading' : 'ai.codex.waitingBrowser')
                       : codexStatus?.authenticated
                         ? translate('ai.codex.signInAgain')
                         : translate('ai.codex.signIn')}

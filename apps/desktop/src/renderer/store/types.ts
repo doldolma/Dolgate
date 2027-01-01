@@ -1405,6 +1405,7 @@ interface AppStateParts {
   clearAiSearchKey: (backend: AiSearchBackend) => Promise<AiApiKeyStatus>;
   codexLoginStart: () => Promise<CodexLoginStart>;
   getCodexAuthStatus: () => Promise<CodexAuthStatus>;
+  isCodexDownloading: () => Promise<boolean>;
   codexLogout: () => Promise<void>;
   getCodexUsage: () => Promise<CodexUsage>;
   listCodexModels: () => Promise<CodexModel[]>;
@@ -1892,6 +1893,7 @@ export type SettingsSlice = Pick<
   | "clearAiSearchKey"
   | "codexLoginStart"
   | "getCodexAuthStatus"
+  | "isCodexDownloading"
   | "codexLogout"
   | "getCodexUsage"
   | "listCodexModels"

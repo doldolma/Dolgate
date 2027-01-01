@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { AiSettings, CodexModel } from '@shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,6 +14,7 @@ const { storeState } = vi.hoisted(() => ({
     clearAiSearchKey: vi.fn(),
     codexLoginStart: vi.fn(),
     getCodexAuthStatus: vi.fn(),
+    isCodexDownloading: vi.fn(),
     codexLogout: vi.fn(),
     getCodexUsage: vi.fn(),
     listCodexModels: vi.fn(),
@@ -118,11 +119,61 @@ describe('buildCodexModelOptions', () => {
   });
 });
 
+describe('AiSettingsPanel codex download', () => {
+  const SIGNED_OUT = { authenticated: false, authMode: null, email: null, planType: null };
+  beforeEach(() => {
+    for (const fn of Object.values(storeState)) {
+      fn.mockReset();
+    }
+    storeState.getAiApiKeyStatus.mockResolvedValue({ hasKey: false });
+    storeState.getAiSearchKeyStatus.mockResolvedValue({ hasKey: false });
+    storeState.getCodexUsage.mockResolvedValue({ planType: null, primary: null, secondary: null });
+    storeState.listCodexModels.mockResolvedValue([]);
+  });
+
+  it('says it is downloading instead of checking, then shows the account or why it failed', async () => {
+    let finish!: (status: unknown) => void;
+    storeState.getCodexAuthStatus.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    storeState.isCodexDownloading.mockResolvedValue(true);
+    render(<AiSettingsPanel settings={CODEX_SETTINGS} onUpdateSettings={vi.fn()} />);
+    expect(await screen.findByText('Codex를 내려받는 중…')).toBeInTheDocument();
+
+    finish({ authenticated: true, authMode: 'chatgpt', email: 'dev@example.com', planType: 'pro' });
+    expect(await screen.findByText(/dev@example\.com/)).toBeInTheDocument();
+    expect(screen.queryByText('Codex를 내려받는 중…')).toBeNull();
+
+    storeState.getCodexAuthStatus.mockRejectedValueOnce(new Error('인터넷 연결을 확인하고 다시 시도해 주세요.'));
+    fireEvent.click(screen.getByRole('button', { name: '상태 새로고침' }));
+    expect(await screen.findByText('인터넷 연결을 확인하고 다시 시도해 주세요.')).toBeInTheDocument();
+  });
+
+  it('downloads when a first-time user signs in, and opens the browser only after that', async () => {
+    let finish!: (start: unknown) => void;
+    storeState.getCodexAuthStatus.mockResolvedValue(SIGNED_OUT);
+    storeState.isCodexDownloading.mockResolvedValue(false);
+    render(<AiSettingsPanel settings={CODEX_SETTINGS} onUpdateSettings={vi.fn()} />);
+    expect(await screen.findByText('로그인이 필요합니다.')).toBeInTheDocument();
+
+    storeState.isCodexDownloading.mockResolvedValue(true);
+    storeState.codexLoginStart.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    fireEvent.click(screen.getByText('Codex 로그인'));
+    // 계정 칸과 로그인 단추가 함께 바뀐다.
+    await waitFor(() => expect(screen.getAllByText('Codex를 내려받는 중…')).toHaveLength(2));
+    expect(storeState.openExternalUrl).not.toHaveBeenCalled();
+
+    finish({ loginId: 'L1', authUrl: 'https://auth.example/login' });
+    await waitFor(() => expect(storeState.openExternalUrl).toHaveBeenCalledWith('https://auth.example/login'));
+    expect(screen.getByText('브라우저에서 로그인 대기 중…')).toBeInTheDocument();
+    expect(screen.queryByText('Codex를 내려받는 중…')).toBeNull();
+  });
+});
+
 describe('AiSettingsPanel codex model select', () => {
   beforeEach(() => {
     for (const fn of Object.values(storeState)) {
       fn.mockReset();
     }
+    storeState.isCodexDownloading.mockResolvedValue(false);
     storeState.getAiApiKeyStatus.mockResolvedValue({ hasKey: false });
     storeState.getAiSearchKeyStatus.mockResolvedValue({ hasKey: false });
     storeState.getCodexUsage.mockResolvedValue({ planType: null, primary: null, secondary: null });

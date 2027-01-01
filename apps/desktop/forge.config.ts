@@ -3,9 +3,17 @@ import { FusesPlugin } from '@electron-forge/plugin-fuses';
 import { VitePlugin } from '@electron-forge/plugin-vite';
 import { FuseV1Options, FuseVersion } from '@electron/fuses';
 import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const require = createRequire(import.meta.url);
+const { keepAppLanguages } = require('./scripts/electron-languages.cjs') as {
+  keepAppLanguages: (extractedDirectory: string, platform: string) => void;
+};
+const { writeThirdPartyLicenses } = require('./scripts/third-party-licenses.cjs') as {
+  writeThirdPartyLicenses: (resourcesDirectory: string) => Promise<void>;
+};
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const targetPlatform = process.env.DOLSSH_TARGET_PLATFORM ?? process.platform;
 const hasExplicitPackageTarget =
@@ -40,41 +48,20 @@ const isPackagingCommand = process.argv.some((arg) => {
   );
 });
 
-function resolvePrepareHint(missingPath: string): string {
-  if (missingPath.endsWith(`${path.sep}bin`)) {
-    return 'npm run prepare:ssh-core:dev';
-  }
-
-  if (targetPlatform === 'darwin') {
-    return 'npm run release:prepare:codex:mac';
-  }
-
-  if (targetPlatform === 'win32') {
-    return 'npm run release:prepare:codex:win';
-  }
-
-  return 'npm run release:prepare:codex:linux';
-}
-
 function resolveExtraResources(): string[] {
   const extraResources = [path.resolve(__dirname, 'config'), path.resolve(__dirname, 'assets')];
 
   const binDir = path.resolve(__dirname, `release/resources/${targetPlatform}/${targetArch}/bin`);
-  const codexDir = path.resolve(__dirname, `release/resources/${targetPlatform}/${targetArch}/codex-cli`);
-  const missingReleaseResources = [binDir, codexDir].filter((resourcePath) => !existsSync(resourcePath));
-  if (missingReleaseResources.length > 0) {
-    const detail = missingReleaseResources
-      .map((resourcePath) => `${resourcePath} (fix: ${resolvePrepareHint(resourcePath)})`)
-      .join(', ');
+  if (!existsSync(binDir)) {
+    const detail = `${binDir} (fix: npm run prepare:ssh-core:dev)`;
     if (hasExplicitPackageTarget || isPackagingCommand) {
       throw new Error(`Bundled release resource directory not found: ${detail}`);
     }
-    console.warn(`[forge] Bundled release resource directory not found, packaging would omit ssh-core/codex-cli: ${detail}`);
+    console.warn(`[forge] Bundled release resource directory not found, packaging would omit ssh-core: ${detail}`);
     return extraResources;
   }
 
   extraResources.push(binDir);
-  extraResources.push(codexDir);
   return extraResources;
 }
 
@@ -136,20 +123,27 @@ const config = {
       }
     ],
     icon: resolveAppIcon(),
-    osxUniversal: {
-      x64ArchFiles: '**/codex-cli/vendor/**/*'
-    },
     ignore: (file: string) => {
       if (!file) {
         return false;
       }
 
-      // Vite 산출물과 패키지 런타임 의존성만 남기고 나머지는 패키징에서 제외한다.
-      return !(file.startsWith('/.vite') || file.startsWith('/node_modules'));
+      // Vite 산출물만 넣는다. npm 패키지의 코드도 모두 그 안에 합쳐져 있다. 소스맵은 뺀다.
+      return !(file === '/.vite' || file.startsWith('/.vite/')) || file.endsWith('.map');
     },
     extraResource: resolveExtraResources()
   },
   rebuildConfig: {},
+  hooks: {
+    packageAfterExtract: async (_config: unknown, extractedDirectory: string, _electronVersion: string, platform: string) => {
+      keepAppLanguages(extractedDirectory, platform);
+    },
+    // 앱에 합쳐진 npm 패키지의 라이선스 글을 한 파일로 모아 resources 폴더(맥은 .app/Contents/Resources)에 넣는다.
+    // 이때 앱 코드는 아직 그 안의 app 폴더에 있다.
+    packageAfterCopy: async (_config: unknown, appDirectory: string) => {
+      await writeThirdPartyLicenses(path.dirname(appDirectory));
+    }
+  },
   makers: [],
   plugins: [
     new AutoUnpackNativesPlugin({}),

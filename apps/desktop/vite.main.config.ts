@@ -1,26 +1,24 @@
+import { readFileSync } from 'node:fs';
 import { mergeConfig } from 'vite';
 import baseConfig from './vite.base.config';
 
-const externalMainDependencies = [
-  '@anthropic-ai/sdk',
-  /^@modelcontextprotocol\/sdk(\/.*)?$/,
-  'html-to-text',
-  'openai'
-];
+/** 앱이 내려받을 Codex(src/main/ai/codex-runtime.ts). package-lock.json 에 SDK 와 함께 잠긴 버전·주소·검사값을 쓴다. */
+function codexDownloads() {
+  const lock = JSON.parse(readFileSync(new URL('../../package-lock.json', import.meta.url), 'utf8'));
+  const downloads = Object.fromEntries(
+    ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64'].map((device) => {
+      const { version, resolved, integrity } = lock.packages[`node_modules/@openai/codex-${device}`];
+      return [device, { version, url: resolved, integrity }];
+    })
+  );
+  return JSON.stringify(downloads);
+}
 
 export default mergeConfig(baseConfig, {
   define: {
+    __CODEX_DOWNLOADS__: codexDownloads(),
     // Playwright 용 스모크 패키지(scripts/ensure-smoke-package.cjs)만 디버깅 스위치를 받는다(main.ts).
     __DOLSSH_SMOKE_PACKAGE__: JSON.stringify(process.env.DOLSSH_SMOKE_PACKAGE === '1')
-  },
-  build: {
-    rollupOptions: {
-      // AI provider/MCP packages have large server-side dependency graphs and
-      // are copied into the packaged app by sync-runtime-deps. Keep the Codex
-      // SDK bundled because it is ESM-only and cannot be required by the CJS
-      // Electron main entry at runtime.
-      external: externalMainDependencies
-    }
   },
   test: {
     environment: 'node',

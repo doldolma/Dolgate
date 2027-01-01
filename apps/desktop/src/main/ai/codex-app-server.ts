@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { app } from "electron";
+import type { AiSettings } from "@shared";
 import type {
   CodexAuthStatus,
   CodexLoginStart,
@@ -12,6 +13,7 @@ import type {
   CodexUsage,
 } from "../../shared/ai";
 import { t } from '../i18n';
+import { ensureCodex, findCodex, needsCodexDownload } from "./codex-runtime";
 
 // Codex(ChatGPT 계정) 연동의 main 프로세스 배관.
 // - 인증: `codex app-server` 자식 프로세스와 stdio JSON-RPC 로 통신(login/status/logout).
@@ -56,138 +58,9 @@ type ModelListResponse = {
   }> | null;
 };
 
-// npm 플랫폼 패키지 이름/vendor 트리플 매핑(@openai/codex bin/codex.js 와 동일한 규칙).
-function platformTarget(): { pkg: string; triple: string } | null {
-  const { platform, arch } = process;
-  if (platform === "darwin" && arch === "arm64") {
-    return { pkg: "@openai/codex-darwin-arm64", triple: "aarch64-apple-darwin" };
-  }
-  if (platform === "darwin" && arch === "x64") {
-    return { pkg: "@openai/codex-darwin-x64", triple: "x86_64-apple-darwin" };
-  }
-  if (platform === "linux" && arch === "x64") {
-    return { pkg: "@openai/codex-linux-x64", triple: "x86_64-unknown-linux-musl" };
-  }
-  if (platform === "linux" && arch === "arm64") {
-    return { pkg: "@openai/codex-linux-arm64", triple: "aarch64-unknown-linux-musl" };
-  }
-  if (platform === "win32" && arch === "x64") {
-    return { pkg: "@openai/codex-win32-x64", triple: "x86_64-pc-windows-msvc" };
-  }
-  if (platform === "win32" && arch === "arm64") {
-    return { pkg: "@openai/codex-win32-arm64", triple: "aarch64-pc-windows-msvc" };
-  }
-  return null;
-}
-
-function appAsarUnpackedPath(appPath: string): string | null {
-  const normalizedPath = path.normalize(appPath);
-  const asarSegment = `${path.sep}app.asar`;
-  const asarIndex = normalizedPath.indexOf(asarSegment);
-  if (asarIndex === -1) {
-    return null;
-  }
-  return `${normalizedPath.slice(0, asarIndex)}${path.sep}app.asar.unpacked${normalizedPath.slice(
-    asarIndex + asarSegment.length,
-  )}`;
-}
-
-function nodeModulesRootsForCodex(): string[] {
-  const appPath = app.getAppPath();
-  if (app.isPackaged) {
-    const unpackedAppPath = appAsarUnpackedPath(appPath);
-    return unpackedAppPath ? [path.join(unpackedAppPath, "node_modules")] : [];
-  }
-  return [
-    path.join(appPath, "node_modules"),
-    path.resolve(appPath, "..", "..", "node_modules"),
-  ];
-}
-
-interface CodexInstallation {
-  binaryPath: string;
-  pathDirs: string[];
-  managedPackageRoot?: string;
-}
-
-function findPackagedCodexRuntime(binaryName: string): CodexInstallation | null {
-  const target = platformTarget();
-  if (!target || !app.isPackaged) {
-    return null;
-  }
-
-  const packageRoot = path.join(process.resourcesPath, "codex-cli");
-  const targetRoot = path.join(packageRoot, "vendor", target.triple);
-  const binaryPath = path.join(targetRoot, "bin", binaryName);
-  if (!existsSync(binaryPath)) {
-    return null;
-  }
-
-  return {
-    binaryPath,
-    pathDirs: [path.join(targetRoot, "codex-path")].filter((dir) => existsSync(dir)),
-    managedPackageRoot: packageRoot,
-  };
-}
-
-function findCodexNativePackage(binaryName: string): CodexInstallation | null {
-  const target = platformTarget();
-  if (!target) {
-    return null;
-  }
-
-  for (const root of nodeModulesRootsForCodex()) {
-    const packageRoot = path.join(root, ...target.pkg.split("/"));
-    const vendorRoot = path.join(packageRoot, "vendor", target.triple);
-    const packageBinaryPath = path.join(vendorRoot, "bin", binaryName);
-    if (existsSync(packageBinaryPath)) {
-      return {
-        binaryPath: packageBinaryPath,
-        pathDirs: [path.join(vendorRoot, "codex-path")].filter((dir) => existsSync(dir)),
-        managedPackageRoot: packageRoot,
-      };
-    }
-
-    const legacyBinaryPath = path.join(vendorRoot, "codex", binaryName);
-    if (existsSync(legacyBinaryPath)) {
-      return {
-        binaryPath: legacyBinaryPath,
-        pathDirs: [path.join(vendorRoot, "path")].filter((dir) => existsSync(dir)),
-        managedPackageRoot: packageRoot,
-      };
-    }
-  }
-
-  return null;
-}
-
-function findCodexInstallation(binaryName: string): CodexInstallation | null {
-  return findPackagedCodexRuntime(binaryName) ?? findCodexNativePackage(binaryName);
-}
-
-// codex 네이티브 바이너리 경로 해석.
-// - 패키지 앱: extraResource 로 실어둔 resources/codex-cli/vendor/<triple>/bin 을 우선 사용한다.
-// - dev: 워크스페이스 node_modules 의 플랫폼 패키지(vendor/<triple>/bin — 0.142+, 구버전은 codex/).
-// - 폴백: PATH 의 codex.
+// codex 실행 파일. 패키지 앱은 ensureCodex 로 마련한 뒤에 부른다. 개발 중에 플랫폼 패키지가 없으면 PATH 의 codex 를 쓴다.
 export function resolveCodexBin(): string {
-  const binaryName = process.platform === "win32" ? "codex.exe" : "codex";
-  if (app.isPackaged) {
-    const packagedInstallation = findPackagedCodexRuntime(binaryName);
-    if (packagedInstallation) {
-      return packagedInstallation.binaryPath;
-    }
-    const resourceBinaryPath = path.join(process.resourcesPath, "bin", binaryName);
-    if (existsSync(resourceBinaryPath)) {
-      return resourceBinaryPath;
-    }
-    return findCodexNativePackage(binaryName)?.binaryPath ?? resourceBinaryPath;
-  }
-  return findCodexInstallation(binaryName)?.binaryPath ?? binaryName;
-}
-
-export function resolveCodexPathDirs(): string[] {
-  const binaryName = process.platform === "win32" ? "codex.exe" : "codex";
-  return findCodexInstallation(binaryName)?.pathDirs ?? [];
+  return findCodex()?.binaryPath ?? (process.platform === "win32" ? "codex.exe" : "codex");
 }
 
 function pathEnvKey(env: Record<string, string>): string {
@@ -214,6 +87,18 @@ export function resolveCodexHome(): string {
   return home;
 }
 
+/** 로그인한 적이 있는가 — codex 가 로그인 정보를 이 파일에 두고 로그아웃하면 지운다. */
+export function hasCodexLogin(): boolean {
+  return existsSync(path.join(resolveCodexHome(), "auth.json"));
+}
+
+/** 이미 Codex 를 쓰던 사람은 물어볼 때 기다리지 않게 앱을 켤 때 받아 둔다. 실패해도 조용히 넘어간다 — 쓸 때 다시 받는다. */
+export async function downloadCodexAhead(ai: AiSettings | undefined): Promise<void> {
+  if (ai?.enabled && ai.providerId === "codex" && hasCodexLogin()) {
+    await ensureCodex().catch(() => undefined);
+  }
+}
+
 // codex 프로세스(app-server·exec 공용)에 넘길 환경. SDK 의 env 옵션은 process.env 를
 // 상속하지 않으므로 반드시 스프레드해서 만든다.
 export function codexEnv(): Record<string, string> {
@@ -224,11 +109,10 @@ export function codexEnv(): Record<string, string> {
     }
   }
   env.CODEX_HOME = resolveCodexHome();
-  const binaryName = process.platform === "win32" ? "codex.exe" : "codex";
-  const installation = findCodexInstallation(binaryName);
-  if (installation?.managedPackageRoot) {
+  const installation = findCodex();
+  if (installation) {
     env.CODEX_MANAGED_BY_NPM = "1";
-    env.CODEX_MANAGED_PACKAGE_ROOT = installation.managedPackageRoot;
+    env.CODEX_MANAGED_PACKAGE_ROOT = installation.packageRoot;
   }
   prependPathDirs(env, installation?.pathDirs ?? []);
   return env;
@@ -278,6 +162,7 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   private async startInner(): Promise<void> {
+    await ensureCodex();
     const child = this.spawnProcess();
     this.child = child;
 
@@ -367,6 +252,10 @@ export async function codexLoginStart(client: CodexAppServerClient): Promise<Cod
 }
 
 export async function codexAuthStatus(client: CodexAppServerClient): Promise<CodexAuthStatus> {
+  // 로그인한 적이 없으면 물어볼 것도 없다. 설정에서 Codex 를 골라 보기만 한 사람이 내려받게 하지 않는다.
+  if (needsCodexDownload() && !hasCodexLogin()) {
+    return { authenticated: false, authMode: null, email: null, planType: null };
+  }
   const response = await client.request<AccountReadResponse>("account/read", { refreshToken: true });
   const account = response.account;
   return {

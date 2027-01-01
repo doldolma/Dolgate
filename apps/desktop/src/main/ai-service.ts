@@ -13,6 +13,7 @@ import type {
   AiSearchBackend,
   AiToolCall,
   AiToolResult,
+  AiToolStatus,
   AiTestConnectionInput,
   AiTestResult,
   CodexAuthStatus,
@@ -47,7 +48,9 @@ import {
   codexLogout,
   codexUsage,
   getCodexAppServer,
+  hasCodexLogin,
 } from "./ai/codex-app-server";
+import { ensureCodex, isCodexDownloading, needsCodexDownload } from "./ai/codex-runtime";
 import { registerCodexMcpTools, type CodexMcpRegistration } from "./ai/codex-mcp-server";
 import { randomUUID } from "node:crypto";
 import { OpenAiAdapter } from "./ai/provider-openai";
@@ -246,6 +249,7 @@ export class AiService {
     // codex 채팅 동안만 유효한 MCP 도구 등록(1회용 토큰) — finally 에서 해제.
     let codexMcp: CodexMcpRegistration | undefined;
     try {
+      await this.waitForCodexDownload(requestId, controller.signal, emit);
       const config = await this.resolveChatConfig(request.model);
       const registry = await this.resolveTools(sessionId, clientTools);
       // codex 는 커스텀 function calling 이 없어 도구를 MCP 로 받는다. 같은 registry
@@ -503,6 +507,30 @@ export class AiService {
     });
   }
 
+  // Codex 를 쓰던 사람이 아직 받지 못했으면 받는 동안 도구 줄에 알리고 기다린다. 채팅을 멈춰도 받기는 계속한다.
+  private async waitForCodexDownload(
+    requestId: string,
+    signal: AbortSignal,
+    emit: (event: AiChatEvent) => void,
+  ): Promise<void> {
+    const ai = this.settings.get().ai;
+    if (!ai?.enabled || ai.providerId !== "codex" || !needsCodexDownload() || !hasCodexLogin()) {
+      return;
+    }
+    const show = (status: AiToolStatus, label: string) =>
+      emit({ requestId, type: "tool", tool: { id: "codex-download", name: "codex_download", status, label } });
+    show("running", t("codex.downloading"));
+    const stopped = new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    try {
+      await Promise.race([ensureCodex(), stopped]);
+    } catch (error) {
+      throw new AiRequestError("network", error instanceof Error ? error.message : String(error));
+    }
+    show("done", t("codex.downloaded"));
+  }
+
   private async resolveChatConfig(requestModel?: string): Promise<ProviderConfig> {
     const ai = this.settings.get().ai;
     if (!ai || !ai.enabled) {
@@ -583,6 +611,11 @@ export class AiService {
 
   async codexAuthStatus(): Promise<CodexAuthStatus> {
     return codexAuthStatus(getCodexAppServer());
+  }
+
+  /** 지금 내려받는 중인가 — 설정 화면이 "확인 중" 대신 보일 말을 고른다. */
+  codexDownloading(): boolean {
+    return isCodexDownloading();
   }
 
   async codexUsage(): Promise<CodexUsage> {

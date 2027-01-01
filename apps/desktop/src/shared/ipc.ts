@@ -2305,6 +2305,7 @@ export interface DesktopApi {
     // Codex(ChatGPT 계정) 인증. authUrl 은 렌더러가 openExternalUrl 로 연다.
     codexLoginStart: () => Promise<CodexLoginStart>;
     codexAuthStatus: () => Promise<CodexAuthStatus>;
+    codexDownloading: () => Promise<boolean>;
     codexLogout: () => Promise<void>;
     codexUsage: () => Promise<CodexUsage>;
     codexModels: () => Promise<CodexModel[]>;

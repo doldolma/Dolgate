@@ -38,7 +38,7 @@ Android and iOS local runs can share one Metro server on port `8081` when starte
 
 ## Build a desktop app
 
-Build on the operating system you are targeting. Each package includes the SSH, RDP, and VNC engines and the bundled AI runtime.
+Build on the operating system you are targeting. Each package includes the SSH, RDP, and VNC engines. Codex is not included: the app downloads it from the npm registry when someone signs in with a ChatGPT account.
 
 For a macOS Universal app, run:
 
@@ -48,7 +48,6 @@ npm run generate:icons
 npm run release:prepare:ssh:mac
 npm run release:prepare:rdp:mac
 npm run release:prepare:vnc:mac
-npm run release:prepare:codex:mac
 npm run release:package:mac
 ```
 

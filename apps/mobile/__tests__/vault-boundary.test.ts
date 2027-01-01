@@ -22,6 +22,7 @@ const files = readdirSync(SRC, { recursive: true }).filter(file => /\.tsx?$/.tes
 function filesWith(pattern: RegExp): string[] {
   return files
     .filter(file => pattern.test(readFileSync(join(SRC, file), 'utf8').replace(/\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm, '$1')))
+    .map(file => file.replace(/\\/g, '/'))
     .sort();
 }
 

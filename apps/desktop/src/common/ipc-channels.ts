@@ -321,6 +321,8 @@ export const ipcChannels = {
     // Codex(ChatGPT 계정) 인증 — 로그인 URL 발급 / 상태 조회 / 로그아웃.
     codexLoginStart: 'ai:codex-login-start',
     codexAuthStatus: 'ai:codex-auth-status',
+    // Codex 실행 파일을 내려받는 중인가.
+    codexDownloading: 'ai:codex-downloading',
     codexLogout: 'ai:codex-logout',
     // Codex 요금제 사용량(rate limit) 조회.
     codexUsage: 'ai:codex-usage',

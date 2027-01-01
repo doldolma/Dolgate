@@ -233,6 +233,7 @@ export function createSettingsSlice(deps: SliceDeps): SettingsSlice {
     clearAiSearchKey: (backend) => api.ai.clearSearchKey(backend),
     codexLoginStart: () => api.ai.codexLoginStart(),
     getCodexAuthStatus: () => api.ai.codexAuthStatus(),
+    isCodexDownloading: () => api.ai.codexDownloading(),
     codexLogout: () => api.ai.codexLogout(),
     getCodexUsage: () => api.ai.codexUsage(),
     listCodexModels: () => api.ai.codexModels(),

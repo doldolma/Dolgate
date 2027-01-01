@@ -57,6 +57,7 @@ import { TeamReplayCache } from './team-replay-cache';
 import { TeamReplayViewer } from './team-replay-viewer';
 import { createWorkerScanHost, resolveReplayScanWorkerPath } from './replay-scan-host';
 import { getTeamInviteInbox } from './team-invite-inbox';
+import { downloadCodexAhead } from './ai/codex-app-server';
 import { classifyProtocolUrl, findProtocolUrl } from './protocol-links';
 import { createDesktopVaults } from './vaults';
 import { matchCloseActiveTab, matchTabCommand } from './tab-shortcuts';
@@ -1200,6 +1201,8 @@ if (termiusHelperArgIndex >= 0) {
       await handleAuthCallbackUrl(nextUrl);
     }
     updateService.scheduleInitialCheck();
+    // 켜지는 동안 방해하지 않게 조금 뒤에 받는다.
+    setTimeout(() => void downloadCodexAhead(settingsRepository.get().ai), 5_000);
 
     app.on('activate', async () => {
       // macOS에서는 모든 창이 닫혀도 앱이 살아 있으므로 다시 창을 열 수 있게 한다.

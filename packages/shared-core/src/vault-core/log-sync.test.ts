@@ -123,7 +123,8 @@ describe("로그 맞추기 — 개인", () => {
     await until(() => shown(laptop).length === 700);
     const fetched: string[] = [];
     laptop.intercept = (request, send) => {
-      if (request.path.includes("/events?")) fetched.push(request.path);
+      // 새 줄을 받은 뒤에도 50ms 마다 다시 묻는다(after=700). 여기서는 그 줄이 오기까지의 요청만 본다.
+      if (request.path.includes("/events?") && shown(laptop).length === 700) fetched.push(request.path);
       return send();
     };
     log.append("나", [line(900)]);

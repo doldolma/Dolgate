@@ -610,7 +610,7 @@
       "reopenBrowser": "브라우저 다시 열기",
       "logout": "로그아웃",
       "refreshStatus": "상태 새로고침",
-      "loginNote": "버튼을 누르면 브라우저에서 ChatGPT 계정으로 로그인합니다. 로그인 정보는 이 앱 전용 공간(codex)에 저장되며 API 키가 필요 없습니다."
+      "loginNote": "버튼을 누르면 브라우저에서 ChatGPT 계정으로 로그인합니다. 처음에는 Codex(약 170MB)를 먼저 내려받습니다. 로그인 정보는 이 앱 전용 공간(codex)에 저장되며 API 키가 필요 없습니다."
     },
     "context": {
       "label": "컨텍스트 창 (토큰)",
@@ -3648,7 +3648,12 @@
     "localRun": "💻 로컬 실행: {{command}}",
     "unsupportedModel": "Codex에서 지원하지 않는 모델입니다. 설정에서 Codex 모델을 기본값으로 다시 저장해 주세요.",
     "authExpired": "Codex 인증이 만료되었거나 로그인이 필요합니다. 설정에서 'Codex 로그인'을 다시 진행해 주세요.",
-    "requestFailed": "Codex 요청에 실패했습니다."
+    "requestFailed": "Codex 요청에 실패했습니다.",
+    "downloading": "Codex를 내려받는 중…",
+    "downloaded": "Codex를 내려받았습니다.",
+    "downloadOffline": "Codex를 내려받지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.",
+    "downloadNoSpace": "저장 공간이 부족해 Codex를 내려받지 못했습니다. 약 700MB가 필요합니다.",
+    "downloadFailed": "Codex를 내려받지 못했습니다. 잠시 뒤 다시 시도해 주세요. ({{detail}})"
   },
   "sessionSvc": {
     "tailnetAuthCancelled": "{{label}} tailnet 인증을 취소했습니다.",

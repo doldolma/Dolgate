@@ -8,7 +8,7 @@ const {
 module.exports = {
   appId: 'com.doldolma.dolgate',
   productName: 'Dolgate',
-  electronVersion: '44.13.3',
+  electronVersion: '45.8.3',
   artifactName: '${productName}-${version}-${os}-${arch}.${ext}',
   // dolgate: 로그인 콜백, dolgate-invite: 팀 초대 링크 페이지의 `앱 열기`(src/main/protocol-links.ts).
   protocols: [
@@ -94,7 +94,9 @@ module.exports = {
   nsis: {
     oneClick: true,
     perMachine: false,
-    allowToChangeInstallationDirectory: false
+    allowToChangeInstallationDirectory: false,
+    // 앱을 지울 때 앱이 내려받은 Codex 도 지운다.
+    include: path.resolve(__dirname, 'build/installer.nsh')
   },
   // deb·rpm 이 같은 after-install 을 쓴다 — chrome-sandbox 를 항상 SUID(4755)로 설치한다.
   //

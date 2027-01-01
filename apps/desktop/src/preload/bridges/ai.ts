@@ -26,6 +26,7 @@ export function buildAiBridge(ipcRenderer: IpcRenderer): DesktopApi["ai"] {
       ipcRenderer.invoke(ipcChannels.ai.terminalOutputResponse, input),
     codexLoginStart: () => ipcRenderer.invoke(ipcChannels.ai.codexLoginStart),
     codexAuthStatus: () => ipcRenderer.invoke(ipcChannels.ai.codexAuthStatus),
+    codexDownloading: () => ipcRenderer.invoke(ipcChannels.ai.codexDownloading),
     codexLogout: () => ipcRenderer.invoke(ipcChannels.ai.codexLogout),
     codexUsage: () => ipcRenderer.invoke(ipcChannels.ai.codexUsage),
     codexModels: () => ipcRenderer.invoke(ipcChannels.ai.codexModels),

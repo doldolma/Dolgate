@@ -157,6 +157,7 @@ export function registerAiIpcHandlers(ctx: MainIpcContext): void {
   // Codex 인증 — URL 은 렌더러가 openExternalUrl 로 연다(브라우저 열기는 렌더러 경계 규칙 준수).
   ipcMain.handle(ipcChannels.ai.codexLoginStart, async () => ctx.aiService.codexLoginStart());
   ipcMain.handle(ipcChannels.ai.codexAuthStatus, async () => ctx.aiService.codexAuthStatus());
+  ipcMain.handle(ipcChannels.ai.codexDownloading, async () => ctx.aiService.codexDownloading());
   ipcMain.handle(ipcChannels.ai.codexLogout, async () => ctx.aiService.codexLogout());
   ipcMain.handle(ipcChannels.ai.codexUsage, async () => ctx.aiService.codexUsage());
   ipcMain.handle(ipcChannels.ai.codexModels, async () => ctx.aiService.codexListModels());

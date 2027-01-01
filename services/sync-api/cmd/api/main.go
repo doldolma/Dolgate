@@ -24,6 +24,9 @@ import (
 
 var version = "dev"
 
+// Integration tests set this at link time. Production keeps the wildcard default.
+var listenHost string
+
 func main() {
 	if os.Getenv("GIN_MODE") == "" {
 		gin.SetMode(gin.ReleaseMode)
@@ -122,9 +125,10 @@ func main() {
 		log.Fatalf("create router: %v", err)
 	}
 
-	listener, err := net.Listen("tcp", ":"+cfg.Server.Port)
+	address := net.JoinHostPort(listenHost, cfg.Server.Port)
+	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		log.Fatalf("listen on :%s: %v", cfg.Server.Port, err)
+		log.Fatalf("listen on %s: %v", address, err)
 	}
 
 	server := &http.Server{Handler: router}
@@ -136,7 +140,7 @@ func main() {
 		serveErrCh <- server.Serve(listener)
 	}()
 
-	log.Printf("sync API listening on :%s (driver=%s)", cfg.Server.Port, cfg.Database.Driver)
+	log.Printf("sync API listening on %s (driver=%s)", address, cfg.Database.Driver)
 	shutdownSignals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

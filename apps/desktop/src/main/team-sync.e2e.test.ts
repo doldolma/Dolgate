@@ -413,7 +413,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     );
     workDir = mkdtempSync(path.join(os.tmpdir(), "dolgate-team-e2e-"));
     const binary = path.join(workDir, process.platform === "win32" ? "sync-api.exe" : "sync-api");
-    execFileSync("go", ["build", "-o", binary, "./cmd/api"], { cwd: SYNC_API_DIR, stdio: "pipe", timeout: 240_000 });
+    execFileSync("go", ["build", "-ldflags", "-X main.listenHost=127.0.0.1", "-o", binary, "./cmd/api"], { cwd: SYNC_API_DIR, stdio: "pipe", timeout: 240_000 });
     const port = await freePort();
     baseUrl = `http://127.0.0.1:${port}`;
     server = spawn(binary, [], {

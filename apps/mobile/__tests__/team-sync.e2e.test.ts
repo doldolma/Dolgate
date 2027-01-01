@@ -336,7 +336,7 @@ async function freePort(): Promise<number> {
         workDir,
         nodeProcess.platform === 'win32' ? 'sync-api.exe' : 'sync-api',
       );
-      childProcess.execFileSync('go', ['build', '-o', binary, './cmd/api'], {
+      childProcess.execFileSync('go', ['build', '-ldflags', '-X main.listenHost=127.0.0.1', '-o', binary, './cmd/api'], {
         cwd: syncApiDir,
         stdio: 'pipe',
         timeout: 240_000,

@@ -610,7 +610,7 @@
       "reopenBrowser": "Reopen browser",
       "logout": "Sign out",
       "refreshStatus": "Refresh status",
-      "loginNote": "The button signs you in with your ChatGPT account in the browser. Credentials are stored in this app's own codex space and no API key is needed."
+      "loginNote": "The button signs you in with your ChatGPT account in the browser. The first time, it downloads Codex (about 170 MB) first. Credentials are stored in this app's own codex space and no API key is needed."
     },
     "context": {
       "label": "Context window (tokens)",
@@ -3648,7 +3648,12 @@
     "localRun": "💻 Local run: {{command}}",
     "unsupportedModel": "Codex does not support that model. Save the Codex model back to the default in the settings.",
     "authExpired": "Codex authentication expired or a sign-in is needed. Run 'Codex sign-in' again from the settings.",
-    "requestFailed": "The Codex request failed."
+    "requestFailed": "The Codex request failed.",
+    "downloading": "Downloading Codex…",
+    "downloaded": "Codex downloaded.",
+    "downloadOffline": "Could not download Codex. Check the internet connection and try again.",
+    "downloadNoSpace": "There is not enough disk space to download Codex. About 700 MB is needed.",
+    "downloadFailed": "Could not download Codex. Try again in a moment. ({{detail}})"
   },
   "sessionSvc": {
     "tailnetAuthCancelled": "The {{label}} tailnet login was cancelled.",
