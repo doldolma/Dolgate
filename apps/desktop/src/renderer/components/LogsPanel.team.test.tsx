@@ -364,6 +364,45 @@ describe('LogsPanel — team history', () => {
     expect(within(openCard).queryByText('팀에서 빠져 연결이 끝났습니다.')).not.toBeInTheDocument();
   });
 
+  it('folds what an agent did in a row by who it worked for, one line per operation', async () => {
+    const operation = (id: string, minute: number, status: 'running' | 'closed'): ActivityLogRecord => ({
+      id: `mcp-${id}`,
+      level: 'info',
+      category: 'mcp',
+      kind: 'mcp-operation',
+      message: 'Claude Code · 명령 · web · 완료',
+      metadata: {
+        operationId: id,
+        tool: 'run_command',
+        agent: 'Q6L2SF6YDW/com.anthropic.claude-code',
+        hostId: 'team-host',
+        label: 'web',
+        command: `echo ${id}`,
+        status,
+        state: status === 'closed' ? 'succeeded' : 'queued',
+        startedAt: Date.parse('2026-10-21T01:00:00.000Z') + minute * 60_000,
+      },
+      createdAt: new Date(Date.parse('2026-10-21T01:00:00.000Z') + minute * 60_000).toISOString(),
+    });
+    mocks.listTeamActivity.mockResolvedValue([
+      activityItem(5, operation('b2', 3, 'closed'), 'end'),
+      activityItem(4, operation('b2', 3, 'running'), 'start'),
+      activityItem(3, operation('a1', 2, 'closed'), 'end', 'a@example.com'),
+      activityItem(2, operation('b1', 1, 'closed'), 'end'),
+      activityItem(1, operation('b1', 1, 'running'), 'start'),
+    ]);
+    renderPanel();
+    chooseTeam();
+    const cards = await screen.findAllByTestId('logs-mcp-card');
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toHaveTextContent('b@example.com');
+    expect(cards[0]).toHaveTextContent('작업 2개');
+    fireEvent.click(within(cards[0]).getByRole('button', { expanded: false }));
+    expect(within(cards[0]).getAllByText(/^\$ echo/).map((line) => line.textContent)).toEqual(['$ echo b2', '$ echo b1']);
+    expect(cards[1]).toHaveTextContent('a@example.com');
+    expect(cards[1]).toHaveTextContent('$ echo a1');
+  });
+
   it('asks for an update on rows written by a newer app', async () => {
     mocks.listTeamActivity.mockResolvedValue([serverItem(1, '2026-10-21T00:30:00.000Z', { source: 'app', unreadable: 'unsupported-version' })]);
     renderPanel();

@@ -150,7 +150,7 @@ describe('LogsPanel 의 많은 기록', () => {
     render(<LogsPanel logs={logs} onClear={vi.fn()} onOpenReplay={vi.fn()} />);
     const cards = () => screen.queryAllByTestId('logs-lifecycle-card');
     expect(cards()).toHaveLength(100);
-    expect(screen.getByText('250줄')).toBeInTheDocument();
+    expect(screen.getByText('기록 250개')).toBeInTheDocument();
     await reachEnd();
     expect(cards()).toHaveLength(200);
     await reachEnd();
@@ -846,8 +846,10 @@ describe('LogsPanel', () => {
     fireEvent.change(screen.getByLabelText('Category'), {
       target: { value: 'mcp' }
     });
-    // 작업 이름·결과는 그릴 때 그 언어로 다시 옮긴다.
-    expect(screen.getByText('Claude Code · 명령 · nas · 완료')).toBeInTheDocument();
+    // 하나뿐인 일은 접지 않는다. 작업 이름·결과는 그릴 때 그 언어로 옮긴다.
+    const card = screen.getByTestId('logs-mcp-card');
+    expect(within(card).getByText('claude')).toBeInTheDocument();
+    expect(within(card).getByRole('button')).toHaveTextContent(/^nas · 명령.+ · 완료$/);
     expect(screen.queryByText('known_hosts가 갱신되었습니다.')).not.toBeInTheDocument();
   });
 
@@ -1095,6 +1097,133 @@ describe('LogsPanel', () => {
 });
 
 // 써 보는 점검: Logs 의 개인 칸(이 기기 기록)에는 내가 팀 호스트에 붙은 줄도 섞이는데 어느 팀 것인지 표시가 없었다.
+describe('LogsPanel 의 에이전트가 한 일', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const START = Date.parse('2026-12-31T05:00:00.000Z');
+  /** 1분마다 하나씩 한 일. */
+  const job = (index: number, metadata: Record<string, unknown> = {}): ActivityLogRecord => {
+    const startedAt = START + index * 60_000;
+    return {
+      id: `mcp-${index}`,
+      level: metadata.status === 'error' ? 'warn' : 'info',
+      category: 'mcp',
+      kind: 'mcp-operation',
+      message: 'Claude Code · 명령 · web-01 · 완료',
+      messageKey: 'mcp.log.operation',
+      messageParams: { agent: 'Claude Code', tool: 'run_command', target: 'web-01', state: metadata.state ?? 'succeeded' },
+      metadata: {
+        operationId: `${index}`,
+        tool: 'run_command',
+        agent: 'Q6L2SF6YDW/com.anthropic.claude-code',
+        hostId: 'web',
+        label: 'web-01',
+        command: `echo ${index}`,
+        status: 'closed',
+        state: 'succeeded',
+        startedAt,
+        endedAt: startedAt + 1000,
+        ...metadata,
+      },
+      createdAt: new Date(startedAt).toISOString(),
+    };
+  };
+  const newestFirst = (...logs: ActivityLogRecord[]) =>
+    logs.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+  const show = (logs: ActivityLogRecord[]) => <LogsPanel logs={logs} onClear={vi.fn()} onOpenReplay={vi.fn()} />;
+  const rows = (card: HTMLElement) => within(card).getAllByRole('button').slice(1);
+
+  const work = [
+    job(1, { command: 'systemctl status nginx' }),
+    job(2, { command: 'nginx -t', status: 'error', state: 'failed', reason: 'nonzero_exit', exitCode: 1 }),
+    job(3, { tool: 'upload_file', command: undefined, remotePath: '/etc/nginx/nginx.conf', total: 2048 }),
+    job(4, { command: 'sleep 60', status: 'running', state: 'queued', endedAt: undefined }),
+  ];
+
+  it('이어서 한 일을 한 칸으로 접어 몇 개인지와 실패만 보이고, 누르면 하나씩 보인다', () => {
+    render(show(newestFirst(...work)));
+    const card = screen.getByTestId('logs-mcp-card');
+    const header = within(card).getByRole('button', { expanded: false });
+    expect(header).toHaveTextContent(/^Claude Code · web-01작업 4개실패 1개펼치기/);
+    expect(header).toHaveTextContent(/명령 3 · 업로드 1$/);
+    expect(screen.getByText('기록 4개')).toBeInTheDocument();
+    expect(screen.queryByText(/nginx/)).toBeNull();
+
+    fireEvent.click(header);
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+    expect(header).toHaveTextContent('접기');
+    expect(rows(card).map((row) => row.firstElementChild!.textContent)).toEqual([
+      '$ sleep 60',
+      '/etc/nginx/nginx.conf 업로드 · 2.0 KB',
+      '$ nginx -t · 종료 코드 1',
+      '$ systemctl status nginx',
+    ]);
+    // 끝나지 않은 일의 줄은 시작할 때(대기 중) 쓴 그대로다.
+    expect(rows(card).map((row) => row.lastElementChild!.textContent!.split(' · ').slice(1).join(' · '))).toEqual([
+      '실행 중',
+      '완료',
+      '실패 · 0이 아닌 종료 코드',
+      '완료',
+    ]);
+
+    // 줄을 누르면 기록 그대로가 나온다.
+    fireEvent.click(rows(card)[3]);
+    expect(within(card).getByText(/"operationId": "1"/)).toBeInTheDocument();
+    fireEvent.click(header);
+    expect(within(card).getAllByRole('button')).toHaveLength(1);
+  });
+
+  it('펼쳐 둔 묶음은 새 일이 더해져도 펼친 채로 남는다', () => {
+    const view = render(show(newestFirst(job(1), job(2))));
+    const card = () => screen.getByTestId('logs-mcp-card');
+    fireEvent.click(within(card()).getByRole('button', { expanded: false }));
+    fireEvent.click(rows(card())[1]);
+    view.rerender(show(newestFirst(job(1), job(2), job(3))));
+    expect(rows(card()).map((row) => row.firstElementChild!.textContent)).toEqual(['$ echo 3', '$ echo 2', '$ echo 1']);
+    expect(within(card()).getByText(/"operationId": "1"/)).toBeInTheDocument();
+    // 접으면 어느 줄로 기억했든 접힌다.
+    fireEvent.click(within(card()).getAllByRole('button')[0]);
+    expect(within(card()).getAllByRole('button')).toHaveLength(1);
+  });
+
+  it('줄에 보이는 명령으로 찾고, 찾은 일만 센다', () => {
+    render(show(newestFirst(...work)));
+    const search = screen.getByRole('searchbox');
+    fireEvent.change(search, { target: { value: 'nginx' } });
+    expect(within(screen.getByTestId('logs-mcp-card')).getByText('작업 3개')).toBeInTheDocument();
+    // 수준으로 거르면 실패한 일 하나만 남아 그대로 보인다.
+    fireEvent.change(screen.getByLabelText('Level'), { target: { value: 'warn' } });
+    expect(within(screen.getByTestId('logs-mcp-card')).getByRole('button')).toHaveTextContent('$ nginx -t');
+    fireEvent.change(search, { target: { value: 'apache' } });
+    expect(screen.queryByTestId('logs-mcp-card')).toBeNull();
+  });
+
+  it('많은 일을 펼쳐도 한 번에 100줄까지만 그리고, 내려가면 이어서 그린다', async () => {
+    const reachEnd = stubScrolling();
+    const before = createLifecycleLog({
+      sessionId: 'before',
+      hostId: 'host',
+      hostLabel: 'db-01',
+      title: 'db-01',
+      connectionKind: 'ssh',
+      connectedAt: '2026-12-31T04:00:00.000Z',
+      status: 'closed',
+    } as SessionLifecycleLogMetadata);
+    render(show([...newestFirst(...Array.from({ length: 150 }, (_, index) => job(index))), before]));
+    expect(screen.getByText('db-01')).toBeInTheDocument();
+    expect(document.querySelector('[data-logs-load-more]')).toBeNull();
+
+    const card = screen.getByTestId('logs-mcp-card');
+    fireEvent.click(within(card).getByRole('button', { expanded: false }));
+    expect(rows(card)).toHaveLength(99);
+    expect(screen.queryByText('db-01')).toBeNull();
+    await reachEnd();
+    expect(rows(card)).toHaveLength(150);
+    expect(screen.getByText('db-01')).toBeInTheDocument();
+    expect(document.querySelector('[data-logs-load-more]')).toBeNull();
+  });
+});
+
 describe('LogsPanel team marks in this device log', () => {
   it('marks a session on a team host with its team, and leaves a personal host plain', () => {
     appStore.setState({

@@ -8,7 +8,8 @@ import type {
 import type { ActivityLogRepository } from "./activity-log-repository";
 import { t } from "./i18n";
 import type { SessionReplayService } from "./session-replay-service";
-import { isOperationMetadata, operationLogRecord } from "./external-mcp/operation-log";
+import { isOperationMetadata } from "../common/external-mcp";
+import { operationLogRecord } from "./external-mcp/operation-log";
 
 /** 수명 줄마다 끝나지 않은 상태. 앱이 꺼지면 줄이 이대로 남는다. */
 const OPEN_STATUSES: Readonly<Record<string, ReadonlySet<string>>> = {

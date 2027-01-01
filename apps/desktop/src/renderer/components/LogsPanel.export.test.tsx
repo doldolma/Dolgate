@@ -132,7 +132,7 @@ function stubScrolling() {
   return () => act(async () => seen([{ isIntersecting: true }]));
 }
 
-const countLine = () => screen.getByText(/^\d[\d,]*줄/);
+const countLine = () => screen.getByText(/^기록 [\d,]+개/);
 const lifecycleCards = () => screen.queryAllByTestId('logs-lifecycle-card');
 const bulkCalls = () =>
   mocks.listTeamActivity.mock.calls
@@ -184,13 +184,13 @@ describe('LogsPanel — 사람·기간·CSV', () => {
         'c@example.com',
       ]),
     );
-    expect(countLine()).toHaveTextContent('100줄');
+    expect(countLine()).toHaveTextContent('기록 100개');
 
     fireEvent.change(person, { target: { value: 'c@example.com' } });
     expect(lifecycleCards()).toHaveLength(0);
     fireEvent.change(person, { target: { value: 'a@example.com' } });
     expect(lifecycleCards()).toHaveLength(100);
-    expect(countLine()).toHaveTextContent('100줄');
+    expect(countLine()).toHaveTextContent('기록 100개');
   });
 
   it('picks a period in the container logs window, loads older rows up to its start, and goes back to all time', async () => {
@@ -208,7 +208,7 @@ describe('LogsPanel — 사람·기간·CSV', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: '적용' }));
 
     // 1주(168시간) 안은 133..300 — 첫 쪽(300..201) 뒤 한 쪽을 더 받고 멈춘다.
-    await waitFor(() => expect(countLine()).toHaveTextContent('168줄'));
+    await waitFor(() => expect(countLine()).toHaveTextContent('기록 168개'));
     expect(bulkCalls()).toEqual([{ before: 201, limit: 200 }]);
     // 그 기간을 다 받았으니 목록 끝에서는 나머지를 그리기만 하고 더 받지 않는다.
     expect(lifecycleCards()).toHaveLength(100);
@@ -223,7 +223,7 @@ describe('LogsPanel — 사람·기간·CSV', () => {
     fireEvent.click(screen.getByRole('button', { name: '기간: 최근 1주' }));
     fireEvent.click(within(screen.getByRole('dialog', { name: '로그 범위 선택' })).getByRole('button', { name: '전체 기간' }));
     expect(screen.getByRole('button', { name: '기간: 전체 기간' })).toBeInTheDocument();
-    await waitFor(() => expect(countLine()).toHaveTextContent('300줄'));
+    await waitFor(() => expect(countLine()).toHaveTextContent('기록 300개'));
   });
 
   it('exports every row matching the filters, loading the rest first, with the team for the record', async () => {
@@ -377,7 +377,7 @@ describe('LogsPanel — 사람·기간·CSV', () => {
 
     expect(screen.queryByRole('combobox', { name: 'Person' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Export CSV' })).toBeNull();
-    expect(screen.queryByText(/^\d[\d,]*줄/)).toBeNull();
+    expect(screen.queryByText(/^기록 [\d,]+개/)).toBeNull();
   });
 });
 

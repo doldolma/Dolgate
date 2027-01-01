@@ -18,6 +18,7 @@ import { describeMcpAgent } from "../../common/mcp-name";
 import { getFormatLocale } from "../i18n";
 import { cn } from "../lib/cn";
 import { formatFileSize } from "../lib/file-size";
+import { mcpJobLine, mcpJobName, mcpStepsText } from "../lib/mcp-job-text";
 import {
   mcpJobApi,
   readMcpSummary,
@@ -279,42 +280,14 @@ export function McpTabs({ active = true }: { active?: boolean }) {
       hour: "2-digit",
       minute: "2-digit",
     });
-  const operation = (row: McpRow) =>
-    translate("mcp.operation." + row.name, { defaultValue: row.name });
-  // 원격 화면에 한 조작들(WIN+R · 변경 대기 · 글자 7자 · ENTER). 친 글자는 몇 자인지만 안다.
-  const stepsText = (row: McpRow) =>
-    (row.steps ?? [])
-      .map(({ type, keys, chars }) => {
-        if (chars !== undefined) return translate("mcp.step.typed", { count: chars });
-        if (keys && (type === "key_press" || type === "hotkey")) return keys;
-        return translate("mcp.step." + type, { keys, defaultValue: type });
-      })
-      .join(" · ");
-  // 한 줄로 접힌 작업에 보이는 것: 명령(0 이 아닌 종료 코드) 또는 경로와 작업·크기. 명령과 경로만 고정폭 글꼴로 쓴다 —
-  // 작업 이름까지 고정폭이면 Windows 에서 한글이 거친 글꼴로 나온다.
+  const operation = (row: McpRow) => mcpJobName(row.name, translate);
+  // 한 줄로 접힌 작업에 보이는 것.
   const summary = (row: McpRow) => {
-    const code = (text: string) => <span className="font-mono">{text}</span>;
-    if (row.command)
-      return (
-        <>
-          {code("$ " + row.command)}
-          {row.exitCode
-            ? " · " + translate("mcp.activity.exitCode", { code: row.exitCode })
-            : null}
-        </>
-      );
-    const size = row.total ?? row.bytes;
+    const { code, text } = mcpJobLine(row, translate);
     return (
       <>
-        {row.subject ?? (row.remotePath ? code(row.remotePath) : null)}
-        {row.subject || row.remotePath ? " " : null}
-        {operation(row) +
-          // 저장은 새로 만든 것인지 고친 것인지 붙인다(지우기는 작업 이름이 이미 말한다).
-          (row.change && row.change !== "delete"
-            ? " · " + translate("mcp.change.kind." + row.change)
-            : "") +
-          (size ? " · " + formatFileSize(size) : "") +
-          (row.steps?.length ? " · " + stepsText(row) : "")}
+        {code ? <span className="font-mono">{code}</span> : null}
+        {text}
       </>
     );
   };
@@ -423,7 +396,7 @@ export function McpTabs({ active = true }: { active?: boolean }) {
         ) : null}
         {row.steps?.length ? (
           <p className="m-0 select-text break-words text-[0.82rem] text-[var(--text)]">
-            {stepsText(row)}
+            {mcpStepsText(row.steps, translate)}
           </p>
         ) : null}
         {row.changes?.length ? (

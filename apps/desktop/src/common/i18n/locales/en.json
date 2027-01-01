@@ -1561,6 +1561,14 @@
       "forwardEnded": "Forwarding ended",
       "forwarding": "Forwarding"
     },
+    "mcpJobs": {
+      "count": "{{count}} operation",
+      "count_other": "{{count}} operations",
+      "failed": "{{count}} failed",
+      "expand": "Show",
+      "collapse": "Hide",
+      "connectAttempt": "Connection attempt"
+    },
     "count": "{{count}} entries",
     "loadingOlder": " · Loading older entries… back to {{date}}",
     "period": {

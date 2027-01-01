@@ -1561,7 +1561,15 @@
       "forwardEnded": "포워딩 종료",
       "forwarding": "포워딩 중"
     },
-    "count": "{{count}}줄",
+    "mcpJobs": {
+      "count": "작업 {{count}}개",
+      "count_other": "작업 {{count}}개",
+      "failed": "실패 {{count}}개",
+      "expand": "펼치기",
+      "collapse": "접기",
+      "connectAttempt": "연결 시도"
+    },
+    "count": "기록 {{count}}개",
     "loadingOlder": " · 지난 기록을 받는 중… {{date}}까지",
     "period": {
       "all": "전체 기간",

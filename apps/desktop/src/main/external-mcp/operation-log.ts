@@ -56,17 +56,3 @@ export function operationLogRecord(
     updatedAt,
   };
 }
-
-/** 로그의 metadata 가 MCP 작업의 것인가(다른 버전이 쓴 이상한 값은 버린다). */
-export function isOperationMetadata(value: unknown): value is McpOperationLogMetadata {
-  if (!value || typeof value !== "object") return false;
-  const v = value as Record<string, unknown>;
-  return (
-    typeof v.operationId === "string" &&
-    typeof v.tool === "string" &&
-    typeof v.agent === "string" &&
-    typeof v.label === "string" &&
-    typeof v.state === "string" &&
-    typeof v.startedAt === "number"
-  );
-}

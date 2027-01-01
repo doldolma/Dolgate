@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { McpOperationLogMetadata } from "../../common/external-mcp";
+import { isOperationMetadata, type McpOperationLogMetadata } from "../../common/external-mcp";
 import { initMainI18n } from "../i18n";
 import {
-  isOperationMetadata,
   operationLogId,
   operationLogRecord,
   operationStatus,

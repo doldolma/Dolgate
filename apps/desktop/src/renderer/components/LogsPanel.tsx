@@ -40,10 +40,12 @@ import { resolveLogMessage } from '../lib/activity-log-message';
 import { getKeyboardLayoutSearchQueries } from '../lib/keyboard-layout-search';
 import { buildCsv, formatCsvTime, type CsvValue } from '../lib/csv';
 import { formatLogsRangeLabel, normalizeLogsAbsoluteRange, normalizeLogsRelativeRange } from '../lib/log-range';
+import { groupMcpLogs, mcpJobOfLog, mcpLogJobLine, type LogEntry } from '../lib/mcp-log-groups';
 import { portForwardFailureMessage } from '../lib/port-forward-status';
 import { exportLogsCsv } from '../services/desktop/logs';
 import type { LogsAbsoluteRangeValue, LogsRelativeRangeValue } from '../store/types';
 import { LogsRangePickerDialog } from './LogsRangePickerDialog';
+import { McpLogCard } from './McpLogCard';
 import { reachedSince, useTeamActivity } from '../controllers/useTeamActivity';
 import { memberLeavesOf, withMemberLeftEnd } from './teams/team-member-left';
 import { AuthorLine, DeviceLine } from './teams/AuthorLine';
@@ -695,6 +697,12 @@ function getLogSearchText(log: ActivityLogRecord, translate: Translate): string 
   } else {
     // 그 밖의 기록은 일반 카드로 그려진다 — 거기 보이는 것은 문구·레벨·카테고리뿐이다.
     parts.push(resolveLogMessage(log, translate), log.level, log.category);
+    // 에이전트가 한 일은 그 줄(명령·경로·누른 키)도 보인다.
+    const job = mcpJobOfLog(log);
+    if (job) {
+      const { code, text } = mcpLogJobLine(job, translate);
+      parts.push(code + text);
+    }
   }
 
   return parts
@@ -976,7 +984,33 @@ export function LogsPanel({
     setDrawn({ view: drawnView, count: DRAWN_PAGE });
   }
   const drawnCount = drawn.view === drawnView ? drawn.count : DRAWN_PAGE;
-  const moreToDraw = visibleLogs.length > drawnCount;
+
+  // 에이전트가 이어서 한 일은 한 칸으로 묶는다.
+  const entries = useMemo(() => groupMcpLogs(visibleLogs, (log) => authorById.get(log.id)), [authorById, visibleLogs]);
+  // 펼친 묶음 — 그 안의 아무 줄 하나로 기억한다. 새 일이 더해지거나 지난 줄을 더 받아 묶음이 커져도 펼친 채로 남는다.
+  const [openedJobs, setOpenedJobs] = useState<ReadonlySet<string>>(new Set());
+  const isOpened = ({ jobs }: LogEntry) => jobs?.some((job) => openedJobs.has(job.log.id)) ?? false;
+  const toggleJobs = (entry: LogEntry) => {
+    const next = new Set(openedJobs);
+    if (isOpened(entry)) {
+      entry.jobs?.forEach((job) => next.delete(job.log.id));
+    } else if (entry.jobs) {
+      next.add(entry.jobs[0].log.id);
+    }
+    setOpenedJobs(next);
+  };
+  // 펼친 묶음은 그 안의 일도 한 줄씩 센다 — 수천 개짜리를 펼쳐도 한꺼번에 그리지 않는다.
+  let lineCount = 0;
+  const drawnEntries: Array<{ entry: LogEntry; open: boolean; shown: number }> = [];
+  for (const entry of entries) {
+    const open = isOpened(entry);
+    lineCount += 1;
+    if (lineCount <= drawnCount) {
+      drawnEntries.push({ entry, open, shown: Math.max(1, drawnCount - lineCount) });
+    }
+    lineCount += open && entry.jobs ? entry.jobs.length : 0;
+  }
+  const moreToDraw = lineCount > drawnCount;
 
   // 목록 끝에 가까워지면 더 그린다(더 보기 단추는 두지 않는다). 팀 기록은 그릴 것이 떨어지기 전에 지난 줄을 더 받는다 — 거른
   // 줄이 적어 끝 자리가 계속 보이면 쪽마다 다시 지켜 이어 받고, 기간을 골랐으면 그 시작까지만 받는다.
@@ -996,13 +1030,13 @@ export function LogsPanel({
       if (moreToDraw) {
         setDrawn({ view: drawnView, count: next });
       }
-      if (keepLoading && next >= visibleLogs.length) {
+      if (keepLoading && next >= lineCount) {
         loadMore();
       }
     });
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [drawnCount, drawnView, keepLoading, loadMore, moreBelow, moreToDraw, teamActivity.items.length, visibleLogs.length]);
+  }, [drawnCount, drawnView, keepLoading, lineCount, loadMore, moreBelow, moreToDraw, teamActivity.items.length]);
 
   const periodLabel =
     period.mode === 'all'
@@ -1263,7 +1297,8 @@ export function LogsPanel({
             description={translate(teamId ? 'teamLogs.emptyDescription' : 'logs.empty.description')}
           />
         ) : (
-          visibleLogs.slice(0, drawnCount).map((log) => {
+          drawnEntries.map(({ entry, open, shown }) => {
+            const log = entry.log ?? entry.jobs[0].log;
             const sessionLifecycleMetadata =
               log.kind === 'session-lifecycle' && isSessionLifecycleMetadata(log.metadata)
                 ? log.metadata
@@ -1316,7 +1351,17 @@ export function LogsPanel({
               <DeviceLine name={log.deviceName} />
             ) : null;
 
-            return containerLifecycleMetadata ? (
+            return entry.jobs ? (
+              <McpLogCard
+                // 묶음은 새 일이 앞에 더해진다 — 가장 오래된 일로 알아본다.
+                key={entry.jobs[entry.jobs.length - 1].log.id}
+                jobs={entry.jobs}
+                open={open}
+                shown={shown}
+                origin={origin}
+                onToggle={() => toggleJobs(entry)}
+              />
+            ) : containerLifecycleMetadata ? (
               <Card key={log.id} data-testid="logs-container-lifecycle-card">
                 <CardMain>
                   <div className="flex flex-wrap items-center gap-[0.7rem]">

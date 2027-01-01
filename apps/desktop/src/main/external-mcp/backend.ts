@@ -26,8 +26,8 @@ import type { MainIpcContext, SftpCompatibleHostRecord } from "../ipc/context";
 import { connectSftpEndpoint } from "../ipc/sftp";
 import { redactSecrets } from "../ai/redact";
 import { logMessage } from "../activity-log-message";
-import { isOperationMetadata, operationLogRecord, operationStatus } from "./operation-log";
-import type { McpOperationLogMetadata } from "../../common/external-mcp";
+import { operationLogRecord, operationStatus } from "./operation-log";
+import { isOperationMetadata, type McpOperationLogMetadata } from "../../common/external-mcp";
 import {
   coreErrorCodesOf,
   jumpDepthOfCoreError,
