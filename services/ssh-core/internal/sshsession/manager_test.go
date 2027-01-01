@@ -37,6 +37,7 @@ type sshTestServer struct {
 	windowChanges   chan [2]int
 	globalRequests  chan string
 	sessionRequests chan string
+	terminalModes   chan string
 	hostKeyBase64   string
 
 	shellPath                 string
@@ -119,6 +120,34 @@ func TestManagerPasswordFlow(t *testing.T) {
 	}
 
 	waitForEvent(t, events, protocol.EventClosed)
+}
+
+// 서버의 커널이 글자를 UTF-8 로 세게 한다. 이것이 없으면 cat·read 에서 한글을 지울 때 한 바이트만 지워진다.
+func TestManagerAsksForUTF8Terminal(t *testing.T) {
+	server, _, cleanup := newSSHTestServer(t)
+	defer cleanup()
+
+	manager := sshsession.NewManager(func(protocol.Event) {}, func(protocol.StreamFrame, []byte) {})
+	if err := manager.Connect("session-utf8", "req-utf8", protocol.ConnectPayload{
+		Host:                 "127.0.0.1",
+		Port:                 server.port(),
+		Username:             "tester",
+		AuthType:             "password",
+		Password:             "s3cret",
+		TrustedHostKeyBase64: server.hostKeyBase64,
+	}); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	defer manager.Disconnect("session-utf8")
+
+	select {
+	case modes := <-server.terminalModes:
+		if !strings.Contains(modes, string([]byte{ssh.IUTF8, 0, 0, 0, 1})) {
+			t.Fatalf("pty-req 에 IUTF8 이 없다: %x", modes)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pty-req")
+	}
 }
 
 func TestManagerPrivateKeyFlow(t *testing.T) {
@@ -578,6 +607,7 @@ func newSSHTestServer(t *testing.T, options ...sshTestServerOption) (*sshTestSer
 		windowChanges:   make(chan [2]int, 8),
 		globalRequests:  make(chan string, 8),
 		sessionRequests: make(chan string, 16),
+		terminalModes:   make(chan string, 1),
 		shellInputs:     make(chan []byte, 16),
 		hostKeyBase64:   base64.StdEncoding.EncodeToString(hostSigner.PublicKey().Marshal()),
 	}
@@ -743,6 +773,16 @@ func handleConnection(raw net.Conn, config *ssh.ServerConfig, server *sshTestSer
 					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 					return
 				case "pty-req":
+					var pty struct {
+						Term                          string
+						Cols, Rows, WidthPx, HeightPx uint32
+						Modes                         string
+					}
+					_ = ssh.Unmarshal(req.Payload, &pty)
+					select {
+					case server.terminalModes <- pty.Modes:
+					default:
+					}
 					_ = req.Reply(true, nil)
 				case "auth-agent-req@openssh.com":
 					_ = req.Reply(server.agentForwardingAccepted, nil)

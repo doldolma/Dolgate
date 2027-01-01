@@ -78,6 +78,8 @@ export type TerminalGestureEvent =
   | { type: 'arrow'; direction: 'up' | 'down' | 'right' | 'left'; count: number }
   /** 더블탭. 지금은 Tab 만 쓴다. */
   | { type: 'key'; key: 'tab' }
+  /** 화면을 톡 눌렀다. 글은 앱의 입력창이 받으므로 키보드를 여는 것도 RN 이 한다. */
+  | { type: 'tap' }
   /** 사용자가 복사를 눌렀다. 네이티브 클립보드는 RN 쪽에 있다. */
   | { type: 'copy'; text: string }
   /** 사용자가 붙여넣기를 눌렀다. RN 이 클립보드를 읽어 OSC 로 되돌려준다. */
@@ -148,7 +150,7 @@ export const TERMINAL_GESTURE_TUNING = {
  * - 길게 누르고 **떼면**    → 그 자리 단어 선택
  * - 길게 누르고 **움직이면** → 우세한 축으로 잠그고 방향키 (xterm 에는 이벤트가 닿지 않는다)
  * - 짧게 두 번 탭          → Tab
- * - 짧게 한 번 탭          → 손대지 않는다 (원래 동작: 포커스 → 키보드)
+ * - 짧게 한 번 탭          → 흘려보내고(링크, 마우스를 쓰는 프로그램) RN 에 알린다(키보드 열기)
  *
  * 선택이 생기면 양 끝에 핸들과 액션 바(복사·전체 선택)를 그린다. 범위는 드래그가 아니라
  * 핸들을 끌어서 넓힌다 — iOS 텍스트 선택과 같은 방식이다. 핸들·바는 자기 리스너에서
@@ -675,7 +677,7 @@ export function buildTerminalGestureScript(
         state.node.addEventListener('touchcancel', onTouchCancel, { passive: false });
       }
       // touchstart 는 흘려보낸다 — 스크롤로 판정될 수 있으므로 xterm 이 기준 좌표를
-      // 잡아 두게 한다. 탭이면 원래 동작(포커스→키보드)도 이 흐름으로 산다.
+      // 잡아 두게 한다. 탭이면 링크와 마우스 동작도 이 흐름으로 산다.
     }, { capture: true, passive: false });
 
     function onTouchMove(event) {
@@ -814,12 +816,13 @@ export function buildTerminalGestureScript(
           post({ type: 'key', key: 'tab' });
           return;
         }
-        // 손대지 않고 흘린다(원래 동작: 포커스 → 키보드). 더블탭 판정 기준은
+        // 이벤트는 손대지 않고 흘린다(링크, 마우스를 쓰는 프로그램). 더블탭 판정 기준은
         // **탭의 끝**에만 남긴다 — 스크롤·홀드 뒤의 탭이 더블탭으로 오인되지 않게.
         lastTapAt = Date.now();
         lastTapX = touch.clientX;
         lastTapY = touch.clientY;
         if (sel) { clearSelection(); }
+        post({ type: 'tap' });
       }
       // scroll: 이동은 endGesture 가 마지막 프레임까지 반영했다. 여기서 할 일은 없다 —
       // touchmove 를 계속 막았으므로 합성 클릭도 오지 않는다.
@@ -883,6 +886,9 @@ export function parseTerminalGestureEvent(
       }
       if (parsed.type === 'paste') {
         return { type: 'paste' };
+      }
+      if (parsed.type === 'tap') {
+        return { type: 'tap' };
       }
       if (parsed.type === 'trace') {
         return typeof parsed.text === 'string' ? parsed : null;

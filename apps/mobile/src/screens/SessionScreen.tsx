@@ -258,7 +258,15 @@ export function SessionScreen(): React.JSX.Element {
   const terminalRetryCountRef = useRef(0);
   const [nativeInputFocusToken, setNativeInputFocusToken] = useState(0);
   const [nativeInputClearToken, setNativeInputClearToken] = useState(0);
-  const [inputFocused, setInputFocused] = useState(true);
+  /** 아이폰에서 키보드를 열어 둔 상태인지. 안드로이드는 늘 참이고 keyboardRequestedVisible 로 여닫는다. */
+  const [inputFocused, setInputFocusedState] = useState(true);
+  // 포커스 요청 콜백은 이 값을 ref 로 본다 — 의존성에 넣으면 키보드를 닫을 때마다 콜백이 새로 만들어지고, 그 콜백을 쓰는 이펙트가
+  // 다시 돌아 닫은 키보드를 도로 잡는다.
+  const inputFocusedRef = useRef(inputFocused);
+  const setInputFocused = useCallback((focused: boolean) => {
+    inputFocusedRef.current = focused;
+    setInputFocusedState(focused);
+  }, []);
   const [keyboardRequestedVisible, setKeyboardRequestedVisible] =
     useState(false);
   const [keyboardShown, setKeyboardShown] = useState(false);
@@ -758,6 +766,14 @@ export function SessionScreen(): React.JSX.Element {
         // 웹 쪽 판정 트레이스 — 시뮬레이션 검증용 채널이라 UI 에는 띄우지 않는다.
         return;
       }
+      if (gesture.type === 'tap') {
+        // 아이폰의 웹 화면은 키보드를 갖지 못하므로(AppDelegate 의 WebViewKeyboard) 닫아 둔 키보드는 여기서 연다. 스크롤과 길게
+        // 누르기는 이리 오지 않는다 — 키보드를 닫고 출력을 훑어보는 동안 다시 열리면 안 된다.
+        if (Platform.OS === 'ios') {
+          openKeyboard();
+        }
+        return;
+      }
       if (gesture.type === 'key') {
         // sendDirectTerminalInput 이 아니라 sendSessionInput 이다. 전자는 xterm 자체
         // 키 에코용 경로라 소프트 키보드가 떠 있으면 이중 입력 방지로 통째로 막힌다
@@ -996,12 +1012,16 @@ export function SessionScreen(): React.JSX.Element {
         return;
       }
 
-      if (!force && !inputFocused) {
+      if (!force && !inputFocusedRef.current) {
         return;
       }
 
       scheduleFrame(() => {
-        if (promptOpenRef.current || (isAndroid && !force)) {
+        // 아이폰은 사용자가 닫아 둔 키보드를 다시 열지 않는다. 여는 것은 setInputFocused(true) 뿐이다.
+        if (
+          promptOpenRef.current ||
+          (isAndroid ? !force : !inputFocusedRef.current)
+        ) {
           return;
         }
         if (force) {
@@ -1010,13 +1030,7 @@ export function SessionScreen(): React.JSX.Element {
         nativeTerminalInputRef.current?.focus();
       });
     },
-    [
-      focusTerminal,
-      inputFocused,
-      isAndroid,
-      scheduleFrame,
-      useTerminalInputOverlay,
-    ],
+    [focusTerminal, isAndroid, scheduleFrame, useTerminalInputOverlay],
   );
 
   // **레코드가 아니라 id 를 본다.** 레코드를 의존성에 두면 스냅샷 플러시 주기마다 포커스를
@@ -1082,7 +1096,7 @@ export function SessionScreen(): React.JSX.Element {
 
     setInputFocused(true);
     focusRequestedTerminalInput(true);
-  }, [focusRequestedTerminalInput]);
+  }, [focusRequestedTerminalInput, setInputFocused]);
 
   const closeKeyboard = useCallback(() => {
     setKeyboardShown(false);
@@ -1098,7 +1112,7 @@ export function SessionScreen(): React.JSX.Element {
     setInputFocused(false);
     Keyboard.dismiss();
     nativeTerminalInputRef.current?.blur();
-  }, [focusRequestedTerminalInput]);
+  }, [focusRequestedTerminalInput, setInputFocused]);
 
   const toggleKeyboard = useCallback(() => {
     if (keyboardToggleActive) {
@@ -1155,7 +1169,7 @@ export function SessionScreen(): React.JSX.Element {
         subscription.remove();
       }
     };
-  }, [isAndroid]);
+  }, [isAndroid, setInputFocused]);
 
   // 여기도 id·status 만 본다(위와 같은 이유). 판정 자체는 전환만 보므로 레코드가 새 객체가
   // 될 때마다 다시 돌 이유가 없다.
@@ -1187,7 +1201,12 @@ export function SessionScreen(): React.JSX.Element {
 
     setInputFocused(true);
     focusRequestedTerminalInput(true);
-  }, [activeSessionId, activeSessionStatus, focusRequestedTerminalInput]);
+  }, [
+    activeSessionId,
+    activeSessionStatus,
+    focusRequestedTerminalInput,
+    setInputFocused,
+  ]);
 
   // 레코드 객체가 아니라 **필요한 필드만** 읽는다 — 객체를 읽으면 그것이 의존성이 되어 출력이
   // 흐를 때마다 이펙트가 다시 돌고, 그 결과가 화면 클리어 반복이었다(4925f7fe).
@@ -1933,8 +1952,9 @@ export function SessionScreen(): React.JSX.Element {
                       marginHorizontal: 2,
                     },
                   ]}
+                  // 아이폰은 톡 누른 것만 본다(handleTerminalGesture).
                   onTouchEnd={
-                    terminalVisible
+                    isAndroid && terminalVisible
                       ? () => focusRequestedTerminalInput(true)
                       : undefined
                   }
@@ -2045,7 +2065,9 @@ export function SessionScreen(): React.JSX.Element {
                           if (input.kind === 'special-key') {
                             if (accepted !== null) {
                               syncNativeInputBuffer(accepted);
-                            } else {
+                            } else if (isAndroid) {
+                              // 아이폰은 입력창이 스스로 비웠다. 여기서 또 비우면 화면을 다시 그린 뒤에야 닿아서, 그 사이에 치기 시작한
+                              // 한글이 풀린다(글 → ㄱㅡㄹ).
                               resetNativeInputBuffer();
                             }
                           }

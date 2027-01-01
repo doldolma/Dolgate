@@ -326,6 +326,10 @@ func TestShellRequestsMobilePtyDefaults(t *testing.T) {
 	}
 
 	modes := pty.DecodeModes()
+	// 서버의 커널이 글자를 UTF-8 로 세야 한다. 아니면 cat·read 에서 한글을 칠 때마다(조합은 지우고 다시 넣는다) 한 바이트만 지워진다.
+	if modes[ssh.IUTF8] != 1 {
+		t.Errorf("pty-req 에 IUTF8 이 없다: %v", modes)
+	}
 	for _, want := range DefaultTerminalModes() {
 		got, ok := modes[want.Opcode]
 		if !ok {

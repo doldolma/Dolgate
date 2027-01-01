@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/creack/pty"
+	"golang.org/x/sys/unix"
 
 	"dolssh/services/ssh-core/internal/protocol"
 )
@@ -41,7 +42,7 @@ func startPlatformLocalRunner(payload protocol.LocalConnectPayload, runtime loca
 		command.Dir = runtime.workingDirectory
 	}
 
-	ptyFile, err := pty.StartWithSize(command, &pty.Winsize{
+	ptyFile, err := startInPTY(command, &pty.Winsize{
 		Cols: uint16(cols),
 		Rows: uint16(rows),
 	})
@@ -55,6 +56,34 @@ func startPlatformLocalRunner(payload protocol.LocalConnectPayload, runtime loca
 		command:                      command,
 		ptyFile:                      ptyFile,
 	}, nil
+}
+
+// startInPTY 는 pty.StartWithSize 와 같되, 커널이 글자를 UTF-8 로 세게 한 뒤 시작한다. 그러지 않으면 cat·read 처럼 커널이
+// 줄을 편집하는 곳에서 지우기가 한글 한 글자가 아니라 한 바이트만 지운다. 셸은 시작할 때의 설정을 기억해 두었다가 명령마다
+// 되돌려 놓으므로, 시작한 뒤에 켜면 늦다.
+func startInPTY(command *exec.Cmd, size *pty.Winsize) (*os.File, error) {
+	ptyFile, ttyFile, err := pty.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer ttyFile.Close()
+	if err := pty.Setsize(ptyFile, size); err != nil {
+		_ = ptyFile.Close()
+		return nil, err
+	}
+	// 켜지 못해도 터미널은 열려야 한다.
+	if termios, err := unix.IoctlGetTermios(int(ttyFile.Fd()), ioctlGetTermios); err == nil {
+		termios.Iflag |= unix.IUTF8
+		_ = unix.IoctlSetTermios(int(ttyFile.Fd()), ioctlSetTermios, termios)
+	}
+
+	command.Stdin, command.Stdout, command.Stderr = ttyFile, ttyFile, ttyFile
+	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	if err := command.Start(); err != nil {
+		_ = ptyFile.Close()
+		return nil, err
+	}
+	return ptyFile, nil
 }
 
 func resolveLocalRuntime(payload protocol.LocalConnectPayload) (localCommandRuntime, error) {

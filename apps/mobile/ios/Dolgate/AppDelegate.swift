@@ -2,6 +2,7 @@ import UIKit
 import SafariServices
 import Network
 import UniformTypeIdentifiers
+import WebKit
 import React
 import React_RCTAppDelegate
 import ReactAppDependencyProvider
@@ -43,6 +44,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     VerticalStatusBar.applyToWholeApp()
     PlainTyping.applyToWholeApp()
+    WebViewKeyboard.refuse()
 
     let delegate = ReactNativeDelegate()
     let factory = RCTReactNativeFactory(delegate: delegate)
@@ -223,6 +225,26 @@ private enum PlainTyping {
     // 다른 화면 요소가 함께 쓰는 구현을 건드리지 않게, 이 종류의 칸에만 얹는다.
     class_replaceMethod(
       type,
+      focus,
+      imp_implementationWithBlock(behavior),
+      method_getTypeEncoding(method)
+    )
+  }
+}
+
+/// 터미널에 치는 글은 모두 TerminalInputTextView 가 받고, 웹 화면은 글자를 그리기만 한다. 그런데 손가락이 닿으면 웹 화면이
+/// 키보드를 가져가서, 그 뒤로 친 글은 아무 데도 가지 않는다.
+///
+/// 되찾아 오려면 웹 화면이 언제 가져가는지에 순서를 맞춰야 한다. 그래서 아예 가져가지 못하게 한다. 이 앱의 웹 화면은 터미널뿐이다.
+private enum WebViewKeyboard {
+  static func refuse() {
+    let focus = #selector(UIResponder.becomeFirstResponder)
+    guard let method = class_getInstanceMethod(WKWebView.self, focus) else {
+      return
+    }
+    let behavior: @convention(block) (AnyObject) -> Bool = { _ in false }
+    class_replaceMethod(
+      WKWebView.self,
       focus,
       imp_implementationWithBlock(behavior),
       method_getTypeEncoding(method)

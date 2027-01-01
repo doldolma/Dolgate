@@ -86,7 +86,8 @@ type TerminalMode struct {
 	Value  uint32
 }
 
-// DefaultTerminalModes mirrors the modes the previous Rust engine requested.
+// DefaultTerminalModes mirrors the modes the previous Rust engine requested, plus
+// IUTF8.
 // They are deliberately not the same as the desktop session manager's, which
 // asks only for ECHO at 14400 baud: mobile relies on the remote side doing
 // canonical-mode line editing and CR/LF translation, because the on-screen
@@ -99,6 +100,8 @@ func DefaultTerminalModes() []TerminalMode {
 		{Opcode: ssh.ICANON, Value: 1},
 		{Opcode: ssh.ISIG, Value: 1},
 		{Opcode: ssh.ICRNL, Value: 1},
+		// 이것이 없으면 cat·read 처럼 서버의 커널이 줄을 편집하는 곳에서, 지우기가 한글 한 글자가 아니라 한 바이트만 지운다.
+		{Opcode: ssh.IUTF8, Value: 1},
 		{Opcode: ssh.ONLCR, Value: 1},
 		{Opcode: ssh.TTY_OP_ISPEED, Value: DefaultBaud},
 		{Opcode: ssh.TTY_OP_OSPEED, Value: DefaultBaud},

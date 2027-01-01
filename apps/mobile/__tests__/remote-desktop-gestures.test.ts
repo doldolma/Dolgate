@@ -9,6 +9,7 @@ import {
   calculateFitScale,
   DOUBLE_TAP_MS,
   DOUBLE_TAP_SLOP,
+  FingerCounter,
   isRepeatTap,
   getInitialZoomState,
   LONG_PRESS_MS,
@@ -149,6 +150,36 @@ describe('remote-desktop-gestures', () => {
       const result = clampPan(zoom, 390, 844);
       expect(result.panX).toBeLessThanOrEqual((2 - 1) * 390 * 0.5);
       expect(result.panY).toBeLessThanOrEqual((2 - 1) * 844 * 0.5);
+    });
+  });
+
+  describe('FingerCounter', () => {
+    it('다른 때에 닿은 두 손가락을 둘로 센다', () => {
+      const counter = new FingerCounter();
+      counter.down([{ id: 0, x: 100, y: 200 }], 1, 1_000);
+      counter.down([{ id: 1, x: 160, y: 220 }], 2, 1_015);
+      counter.up([{ id: 0, x: 102, y: 200 }]);
+      counter.up([{ id: 1, x: 160, y: 221 }]);
+      expect(counter.fingers).toBe(2);
+      expect(counter.tap(1_100).type).toBe('right-click');
+      expect(counter.center()).toEqual({ x: 130, y: 210 });
+    });
+
+    it('첫 손가락이 다시 닿으면 새로 센다', () => {
+      const counter = new FingerCounter();
+      counter.down([{ id: 0, x: 0, y: 0 }, { id: 1, x: 9, y: 0 }], 2, 1_000);
+      counter.up([{ id: 0, x: 90, y: 0 }, { id: 1, x: 99, y: 0 }]);
+      expect(counter.tap(1_050).type).toBe('none');
+      counter.down([{ id: 0, x: 0, y: 0 }], 1, 5_000);
+      expect(counter.fingers).toBe(1);
+      expect(counter.tap(5_050).type).toBe('left-click');
+    });
+
+    it('시스템이 손짓을 가져가면 탭이 아니다', () => {
+      const counter = new FingerCounter();
+      counter.down([{ id: 0, x: 0, y: 0 }, { id: 1, x: 9, y: 0 }], 2, 1_000);
+      counter.cancel();
+      expect(counter.tap(1_050).type).toBe('none');
     });
   });
 

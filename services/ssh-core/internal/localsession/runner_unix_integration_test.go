@@ -98,6 +98,30 @@ func TestUnixPTYRunnerRoutesTTYOutputInputAndResize(t *testing.T) {
 	<-copyDone
 }
 
+// read·cat 은 커널이 줄을 편집한다. 커널이 UTF-8 인 줄 모르면 지우기 한 번에 한 바이트만 지워 깨진 글자가 프로그램에 간다.
+func TestUnixPTYRunnerErasesOneWholeLetter(t *testing.T) {
+	runner, err := startPlatformLocalRunner(protocol.LocalConnectPayload{}, localCommandRuntime{
+		executablePath:   "/bin/sh",
+		args:             []string{"-c", `printf READY; IFS= read -r line; printf '<%s>' "$(printf %s "$line" | od -An -tx1 | tr -d ' \n')"`},
+		env:              os.Environ(),
+		workingDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("startPlatformLocalRunner failed: %v", err)
+	}
+	defer runner.Close()
+
+	output := &unixCapturedOutput{}
+	for _, reader := range runner.Streams() {
+		go copyUnixReaderOutput(output, reader)
+	}
+	waitForUnixOutputContains(t, output, "READY", nil, nil)
+	if err := runner.Write([]byte("가나\x7f\r")); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	waitForUnixOutputContains(t, output, "<eab080>", nil, nil)
+}
+
 func TestResolveUnixShellExecutableWithLookupPrefersEnvThenFallbacks(t *testing.T) {
 	resolved, err := resolveUnixShellExecutableWithLookup("/custom/shell", func(candidate string) bool {
 		return candidate == "/custom/shell"

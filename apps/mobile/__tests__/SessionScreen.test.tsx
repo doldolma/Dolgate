@@ -1577,6 +1577,67 @@ describe('SessionScreen', () => {
     expect(mockNativeTerminalInputHandle!.blur).toHaveBeenCalled();
     expect(mockTerminalHandle!.blur).not.toHaveBeenCalled();
 
+    // 닫은 뒤에 화면이 다시 그려지면서 입력창을 도로 잡으면, 키보드가 남은 채 단축키 줄만 그 뒤로 내려간다.
+    mockNativeTerminalInputHandle!.focus.mockClear();
+    await act(async () => {
+      emitKeyboardEvent('keyboardDidHide');
+      jest.runOnlyPendingTimers();
+    });
+    await act(async () => {
+      jest.runOnlyPendingTimers();
+    });
+    expect(mockNativeTerminalInputHandle!.focus).not.toHaveBeenCalled();
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  // 아이폰의 웹 화면은 키보드를 갖지 못한다. 톡 누른 것을 앱이 받아 입력창을 열지 않으면, 닫은 키보드를 화면을 눌러 다시 열 수 없다.
+  it('reopens the iOS keyboard from a tap on the terminal, and only from a tap', async () => {
+    jest.spyOn(Keyboard, 'dismiss').mockImplementation(() => undefined);
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+      jest.runOnlyPendingTimers();
+    });
+    const input = () =>
+      tree!.root.find(node => (node.type as unknown) === 'TerminalInputView');
+    const touch = async (payload: unknown) => {
+      const logger = mockCapturedXtermProps?.logger as {
+        log: (...args: unknown[]) => void;
+      };
+      await act(async () => {
+        logger.log(`__dolgate_gesture__ ${JSON.stringify(payload)}`);
+        tree!.root
+          .findByProps({ testID: 'session-terminal-card' })
+          .props.onTouchEnd?.();
+        jest.runOnlyPendingTimers();
+      });
+    };
+
+    await act(async () => {
+      emitKeyboardEvent('keyboardDidShow', { endCoordinates: { height: 280 } });
+    });
+    await act(async () => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '키보드 닫기' })
+        .props.onPress();
+      emitKeyboardEvent('keyboardDidHide');
+      jest.runOnlyPendingTimers();
+    });
+    expect(input().props.focused).toBe(false);
+
+    // 닫고 출력을 훑어보는 동안에는 열리지 않는다.
+    await touch({ type: 'trace', text: 'scroll' });
+    await touch({ type: 'arrow', direction: 'up', count: 1 });
+    expect(input().props.focused).toBe(false);
+
+    mockNativeTerminalInputHandle!.focus.mockClear();
+    await touch({ type: 'tap' });
+    expect(input().props.focused).toBe(true);
+    expect(mockNativeTerminalInputHandle!.focus).toHaveBeenCalled();
+
     await act(async () => {
       tree!.unmount();
     });
@@ -1652,6 +1713,16 @@ describe('SessionScreen', () => {
     });
 
     expect(setActiveSessionTab).toHaveBeenCalledWith('session-2');
+    await act(async () => {
+      useMobileAppStore.setState({
+        activeSessionTabId: 'session-2',
+        activeConnectionTab: { kind: 'terminal', id: 'session-2' },
+      });
+      jest.runOnlyPendingTimers();
+    });
+    await act(async () => {
+      jest.runOnlyPendingTimers();
+    });
     expect(mockNativeTerminalInputHandle!.focus).toHaveBeenCalled();
     expect(mockTerminalHandle!.focus).not.toHaveBeenCalled();
 
@@ -1709,6 +1780,15 @@ describe('SessionScreen', () => {
     });
 
     expect(resumeSession).toHaveBeenCalledWith('session-1');
+    await act(async () => {
+      useMobileAppStore.setState({
+        sessions: [{ ...session, status: 'connected' }, secondSession],
+      });
+      jest.runOnlyPendingTimers();
+    });
+    await act(async () => {
+      jest.runOnlyPendingTimers();
+    });
     expect(mockNativeTerminalInputHandle!.focus).toHaveBeenCalled();
     expect(mockTerminalHandle!.focus).not.toHaveBeenCalled();
 
@@ -2890,6 +2970,33 @@ describe('SessionScreen', () => {
     });
 
     expect(writeToSession).not.toHaveBeenCalled();
+
+    await act(async () => {
+      tree!.unmount();
+    });
+  });
+
+  // 아이폰 입력창은 Enter 를 누르면 스스로 비운다. 화면이 또 비우라고 시키면 다시 그린 뒤에야 닿아, 그 사이에 치기 시작한 한글이
+  // 풀린다(글 → ㄱㅡㄹ). 안드로이드 입력창은 스스로 비우지 않는다.
+  it.each([
+    ['ios', 0],
+    ['android', 1],
+  ] as const)('clears the native input after Enter only where it does not clear itself (%s)', async (os, cleared) => {
+    setPlatformOs(os);
+    let tree: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<SessionScreen />);
+      jest.runOnlyPendingTimers();
+    });
+    const input = () =>
+      tree!.root.find(node => (node.type as unknown) === 'TerminalInputView');
+    const before = input().props.clearToken;
+    await act(async () => {
+      input().props.onTerminalInput({
+        nativeEvent: { kind: 'special-key', key: 'enter' },
+      });
+    });
+    expect(input().props.clearToken - before).toBe(cleared);
 
     await act(async () => {
       tree!.unmount();

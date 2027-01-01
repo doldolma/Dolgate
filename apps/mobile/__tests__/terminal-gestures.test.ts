@@ -56,6 +56,12 @@ describe('parseTerminalGestureEvent', () => {
     });
   });
 
+  it('톡 누른 것을 읽는다', () => {
+    expect(parseTerminalGestureEvent([wrap({ type: 'tap' })])).toEqual({
+      type: 'tap',
+    });
+  });
+
   it('더블탭 키 이벤트를 읽는다', () => {
     expect(
       parseTerminalGestureEvent([wrap({ type: 'key', key: 'tab' })]),

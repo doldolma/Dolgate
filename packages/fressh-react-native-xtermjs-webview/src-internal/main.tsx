@@ -19,6 +19,7 @@ import type {
 	BridgeInboundMessage,
 	BridgeOutboundMessage,
 } from '../src/bridge';
+import { SHOW_CURSOR } from './cursor';
 import {
 	readCommandFromTerminalBuffer,
 	unescapeReportedCommand,
@@ -81,6 +82,7 @@ window.onload = () => {
 			throw new Error('#terminal not found');
 		}
 		terminal.open(element);
+		terminal.write(SHOW_CURSOR);
 		fitAddon.fit();
 		window.terminal = terminal;
 		window.fitAddon = fitAddon;

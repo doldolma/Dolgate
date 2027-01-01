@@ -391,7 +391,9 @@ func (m *Manager) openShell(sessionID, requestID string, client *ssh.Client, pay
 	}
 
 	modes := ssh.TerminalModes{
-		ssh.ECHO:          1,
+		ssh.ECHO: 1,
+		// 이것이 없으면 cat·read 처럼 서버의 커널이 줄을 편집하는 곳에서, 지우기가 한글 한 글자가 아니라 한 바이트만 지운다.
+		ssh.IUTF8:         1,
 		ssh.TTY_OP_ISPEED: 14400,
 		ssh.TTY_OP_OSPEED: 14400,
 	}

@@ -57,6 +57,7 @@ import {
   applyPinchZoom,
   applyTrackpadMove,
   calculateFitScale,
+  FingerCounter,
   isRepeatTap,
   panToRevealCursor,
   clampPan,
@@ -505,6 +506,7 @@ export function RemoteDesktopSurface({
   const pressedButtonRef = useRef<number | null>(null);
   const scrollRemainderRef = useRef({ x: 0, y: 0 });
   const pinchStartRef = useRef(zoomRef.current);
+  const fingerCounterRef = useRef(new FingerCounter());
 
   const releasePressedButton = useCallback(() => {
     const button = pressedButtonRef.current;
@@ -716,7 +718,8 @@ export function RemoteDesktopSurface({
         .withTestId('rd-tap')
         .maxDuration(TAP_TIMEOUT_MS)
         .onEnd((event, success) => {
-          if (success) {
+          // 두 손가락이 동시에 닿으면 이 제스처도 성공한다. 그 탭은 우클릭이다.
+          if (success && fingerCounterRef.current.fingers < 2) {
             clickAt(0, { x: event.x, y: event.y });
           }
         }),
@@ -735,30 +738,47 @@ export function RemoteDesktopSurface({
     [clickAt],
   );
 
-  /** 두 손가락 탭도 우클릭(트랙패드 관습). 스크롤로 번지지 않게 손가락 수로 갈린다. */
+  /** 두 손가락 탭도 우클릭(트랙패드 관습). 손가락은 라이브러리가 아니라 우리가 센다(FingerCounter). */
   const twoFingerTap = useMemo(
     () =>
-      Gesture.Tap()
+      Gesture.Manual()
         .withTestId('rd-two-finger-tap')
-        .minPointers(2)
-        .maxDuration(TAP_TIMEOUT_MS)
-        .onEnd((event, success) => {
-          if (success) {
-            clickAt(2, { x: event.x, y: event.y });
+        .onTouchesDown(event => {
+          fingerCounterRef.current.down(
+            event.changedTouches,
+            event.numberOfTouches,
+            Date.now(),
+          );
+        })
+        .onTouchesUp(event => {
+          const counter = fingerCounterRef.current;
+          counter.up(event.changedTouches);
+          if (
+            event.numberOfTouches === 0 &&
+            counter.fingers === 2 &&
+            counter.tap(Date.now()).type === 'right-click'
+          ) {
+            clickAt(2, counter.center());
           }
+        })
+        .onTouchesCancelled(() => {
+          fingerCounterRef.current.cancel();
         }),
     [clickAt],
   );
 
   const composedGesture = useMemo(
     () =>
-      Gesture.Race(
-        twoFingerScroll,
-        pinchZoom,
+      // 손가락을 세는 쪽은 아무것도 가로채지 않으므로 나머지와 함께 돈다.
+      Gesture.Simultaneous(
         twoFingerTap,
-        longPressRightClick,
-        oneFingerDrag,
-        singleTap,
+        Gesture.Race(
+          twoFingerScroll,
+          pinchZoom,
+          longPressRightClick,
+          oneFingerDrag,
+          singleTap,
+        ),
       ),
     [
       longPressRightClick,

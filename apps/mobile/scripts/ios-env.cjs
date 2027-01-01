@@ -6,6 +6,7 @@ const appRoot = path.resolve(__dirname, "..");
 const iosRoot = path.join(appRoot, "ios");
 const repoRoot = path.resolve(appRoot, "..", "..");
 const xcodeWorkspaceName = "Dolgate.xcworkspace";
+const installedVersionsPath = path.join(iosRoot, "Pods", ".installed-versions");
 const legacyIosBundleIds = ["com.dolgate.mobile"];
 
 function hasExecutable(candidatePath) {
@@ -208,6 +209,24 @@ function shouldInstallPods() {
 }
 
 /**
+ * 네이티브 코드를 들고 있는 패키지들의 지금 버전.
+ *
+ * 패키지를 **올리기만** 하면 경로가 그대로라 위의 경로 검사들이 모두 통과하고, 옛 버전으로 만든 Pods 로 빌드하다 깨진다.
+ * `pod install` 이 끝났을 때의 버전을 Pods 안에 적어 두고 다음에 견준다(ensurePodsInstalled).
+ */
+function describeNativeVersions() {
+  return getNativeDependencyPaths()
+    .map((packageDir) => {
+      const { name, version } = JSON.parse(
+        fs.readFileSync(path.join(packageDir, "package.json"), "utf8"),
+      );
+      return `${name}@${version}\n`;
+    })
+    .sort()
+    .join("");
+}
+
+/**
  * `.xcode.env.local` 의 Node 경로가 사라졌으면 지금 Node 로 다시 쓴다.
  *
  * 이 파일은 RN 의 `pod install` 이 **없을 때만** 만들고, 그때의 `node` 절대 경로를 적는다. Node 가
@@ -247,8 +266,18 @@ function ensurePodsInstalled(env) {
   ensureCocoaPodsAvailable(env);
   // `pod install` 은 이 파일을 새로 만들 때만 경로를 적으니, 있던 파일은 여기서 본다.
   repairStaleXcodeEnvLocal(env);
-  if (!shouldInstallPods()) {
+  const versionsChanged =
+    readFileIfExists(installedVersionsPath) !== describeNativeVersions();
+  if (!versionsChanged && !shouldInstallPods()) {
     return;
+  }
+
+  // React Native 를 올린 뒤의 `pod install` 은 미리 빌드된 본체(React-Core-prebuilt)를 옛 버전 그대로 둔다. 그래서 버전이
+  // 바뀌면 처음부터 깐다. 둘 다 저장소에 없는 생성물이다.
+  if (versionsChanged) {
+    for (const generated of ["Pods", "Podfile.lock"]) {
+      fs.rmSync(path.join(iosRoot, generated), { recursive: true, force: true });
+    }
   }
 
   const result = spawnSync("pod", ["install"], {
@@ -260,6 +289,7 @@ function ensurePodsInstalled(env) {
   if (result.status !== 0) {
     throw new Error("`pod install`에 실패했습니다.");
   }
+  fs.writeFileSync(installedVersionsPath, describeNativeVersions());
 }
 
 function getAvailableSimulators(env) {

@@ -168,6 +168,108 @@ describe('원격 데스크톱 입력', () => {
     });
   });
 
+  describe('두 손가락 탭', () => {
+    const left = { id: 0, x: 100, y: 200 };
+    const right = { id: 1, x: 160, y: 200 };
+
+    /** 라이브러리가 손가락을 알려 주는 모양 그대로 넣는다. count 는 그 뒤에 닿아 있는 수. */
+    function touch(
+      kind: 'onTouchesDown' | 'onTouchesUp',
+      changedTouches: (typeof left)[],
+      count: number,
+    ) {
+      const gesture = getByGestureTestId('rd-two-finger-tap') as unknown as {
+        handlers: Record<string, (event: unknown) => void>;
+      };
+      gesture.handlers[kind]({ changedTouches, numberOfTouches: count });
+    }
+
+    function singleTapSucceeds() {
+      fireGestureHandler(getByGestureTestId('rd-tap'), [
+        { state: State.BEGAN, x: 100, y: 200 },
+        { state: State.ACTIVE, x: 100, y: 200 },
+        { state: State.END, x: 100, y: 200 },
+      ]);
+    }
+
+    function pressedButtons() {
+      return (nativePointerButton as jest.Mock).mock.calls
+        .filter(call => call[2] === true)
+        .map(call => call[1]);
+    }
+
+    let now = 0;
+    beforeEach(() => {
+      now = 1_000;
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('손가락이 조금 다른 때에 닿고 떨어져도 우클릭 한 번이 된다', async () => {
+      const tree = await renderSurface();
+      await act(async () => {
+        touch('onTouchesDown', [left], 1);
+        now += 15;
+        touch('onTouchesDown', [right], 2);
+        now += 80;
+        touch('onTouchesUp', [left], 1);
+        now += 15;
+        touch('onTouchesUp', [right], 0);
+      });
+      expect(pressedButtons()).toEqual([2]);
+      await act(async () => {
+        tree.unmount();
+      });
+    });
+
+    it('두 손가락이 동시에 닿아 한 손가락 탭까지 성공해도 좌클릭은 보내지 않는다', async () => {
+      const tree = await renderSurface();
+      await act(async () => {
+        touch('onTouchesDown', [left, right], 2);
+        now += 80;
+        // 떼는 순간 어느 쪽이 먼저 알려 올지는 정해져 있지 않다.
+        singleTapSucceeds();
+        touch('onTouchesUp', [left, right], 0);
+        singleTapSucceeds();
+      });
+      expect(pressedButtons()).toEqual([2]);
+
+      // 다음 한 손가락 탭은 다시 좌클릭이다.
+      (nativePointerButton as jest.Mock).mockClear();
+      await act(async () => {
+        now += 1_000;
+        touch('onTouchesDown', [left], 1);
+        now += 80;
+        touch('onTouchesUp', [left], 0);
+        singleTapSucceeds();
+      });
+      expect(pressedButtons()).toEqual([0]);
+      await act(async () => {
+        tree.unmount();
+      });
+    });
+
+    it('밀거나 오래 대고 있으면 우클릭이 아니다', async () => {
+      const tree = await renderSurface();
+      await act(async () => {
+        touch('onTouchesDown', [left, right], 2);
+        now += 120;
+        touch('onTouchesUp', [{ ...left, y: 140 }, { ...right, y: 140 }], 0);
+
+        now += 1_000;
+        touch('onTouchesDown', [left, right], 2);
+        now += 400;
+        touch('onTouchesUp', [left, right], 0);
+      });
+      expect(pressedButtons()).toEqual([]);
+      await act(async () => {
+        tree.unmount();
+      });
+    });
+  });
+
   it('한 손가락 끌기는 좌버튼을 눌러 끌고 끝나면 뗀다', async () => {
     // 스크롤을 지키려다 정상적인 드래그(선택·창 이동)를 막으면 안 된다.
     const tree = await renderSurface({ inputMode: 'touch' });

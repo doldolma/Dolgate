@@ -417,6 +417,69 @@ export function classifyTap(
   return { type: 'none' };
 }
 
+/**
+ * 화면에 닿은 손가락을 센다. 첫 손가락이 닿을 때부터 모두 떨어질 때까지가 한 차례다.
+ *
+ * 제스처 라이브러리의 Tap 은 아이폰에서 손가락 수를 믿을 수 없다. **한꺼번에** 닿은 개수만 세므로, 몇 ms 차이로 닿는 실제
+ * 두 손가락은 한 손가락이 두 번 누른 것이 된다.
+ */
+export class FingerCounter {
+  private readonly starts = new Map<number, Point>();
+  private startedAt = 0;
+  private movement = 0;
+
+  /** 이번 차례에 닿은 손가락 수. 모두 떨어진 뒤에도 다음 차례가 시작될 때까지 남는다. */
+  get fingers(): number {
+    return this.starts.size;
+  }
+
+  /** `touchCount` 는 새로 닿은 것까지 합쳐 지금 닿아 있는 수. */
+  down(touches: FingerTouch[], touchCount: number, at: number): void {
+    if (touchCount === touches.length) {
+      this.starts.clear();
+      this.startedAt = at;
+      this.movement = 0;
+    }
+    for (const { id, x, y } of touches) {
+      this.starts.set(id, { x, y });
+    }
+  }
+
+  up(touches: FingerTouch[]): void {
+    for (const { id, x, y } of touches) {
+      const start = this.starts.get(id);
+      if (start) {
+        this.movement = Math.max(
+          this.movement,
+          Math.hypot(x - start.x, y - start.y),
+        );
+      }
+    }
+  }
+
+  /** 시스템이 손짓을 가져갔다 — 더는 탭이 아니다. */
+  cancel(): void {
+    this.movement = Infinity;
+  }
+
+  tap(at: number): TapResult {
+    return classifyTap(this.fingers, at - this.startedAt, this.movement);
+  }
+
+  /** 손가락들이 처음 닿은 자리의 한가운데. */
+  center(): Point {
+    const points = [...this.starts.values()];
+    return {
+      x: points.reduce((sum, point) => sum + point.x, 0) / points.length,
+      y: points.reduce((sum, point) => sum + point.y, 0) / points.length,
+    };
+  }
+}
+
+export interface FingerTouch extends Point {
+  id: number;
+}
+
 // ---------------------------------------------------------------------------
 // Scale Mode
 // ---------------------------------------------------------------------------
