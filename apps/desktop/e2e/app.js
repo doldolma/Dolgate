@@ -70,7 +70,8 @@ class TestApp {
   /** 강제로 끈다 — 정전이나 강제 종료처럼 아무것도 마치지 못한다. */
   async kill() {
     const gone = new Promise((resolve) => this.app.process().once("exit", resolve));
-    this.app.process().kill("SIGKILL");
+    // 윈도우에서 process() 는 앱이 아니라 앱을 띄운 cmd.exe 다.
+    process.kill(await this.app.evaluate(() => process.pid), "SIGKILL");
     await gone;
     this.app = null;
   }

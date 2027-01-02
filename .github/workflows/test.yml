@@ -627,7 +627,7 @@ jobs:
         run: npm run test:desktop
 
   # 앱을 포장해 띄우고 화면을 눌러 본다(apps/desktop/e2e). 저장·편집·파일 전송·동기화·끊김·tmux 처럼 화면과 메인, 코어를
-  # 다 거쳐야 드러나는 것을 여기서 본다. 시험 서버는 모두 이 안에서 띄우고 바깥 서버에는 닿지 않는다.
+  # 다 거쳐야 드러나는 것을 여기서 본다. 시험 서버는 모두 이 안에서 띄우고 운영 서버에는 닿지 않는다.
   desktop-app-test:
     name: desktop app test
     timeout-minutes: 30

@@ -13,6 +13,8 @@ import {
   type IWindowsPty
 } from '@xterm/xterm';
 import { openTerminalExternalUrl } from '../services/desktop/terminal';
+import { isMac } from './app-shortcut';
+import { isComposingKey } from './composing-key';
 
 const WRITE_FLUSH_THRESHOLD_BYTES = 64 * 1024;
 
@@ -190,6 +192,38 @@ function readDefaultDevicePixelRatio(): number {
     return 1;
   }
   return window.devicePixelRatio;
+}
+
+/** Ctrl 과 함께 누르면 제어 문자가 되는 키. 글자 키(KeyA~KeyZ)는 이름에서 읽는다. */
+const CONTROL_SYMBOL_KEYS: Readonly<Record<string, string>> = { BracketLeft: '[', Backslash: '\\', BracketRight: ']' };
+
+/**
+ * 맥에서 한글을 조합하는 중에 누른 Ctrl 키(Ctrl+C 등)를 보낸다.
+ *
+ * 맥은 그 키를 조합 중인 키(229)로만 주면서 글자를 확정하는데, xterm 은 그런 키를 버린다. 그대로 두면 글자만 들어가고 한 번 더
+ * 눌러야 듣는다. 다른 OS 는 글자를 확정한 뒤 진짜 키를 또 주므로, 여기서 보내면 두 번 간다.
+ */
+function sendControlKeysWhileComposing(terminal: Terminal): void {
+  const { textarea } = terminal;
+  if (!textarea || !isMac()) {
+    return;
+  }
+  let held: string | undefined;
+  textarea.addEventListener('keydown', (event) => {
+    const isControl = event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
+    held = isControl && isComposingKey(event) ? (/^Key([A-Z])$/.exec(event.code)?.[1] ?? CONTROL_SYMBOL_KEYS[event.code]) : undefined;
+  });
+  textarea.addEventListener('compositionend', () => {
+    if (held) {
+      const control = String.fromCharCode(held.charCodeAt(0) & 0x1f);
+      // 확정된 글자도 xterm 이 setTimeout 으로 보낸다. 그 뒤에 선다.
+      setTimeout(() => terminal.input(control));
+    }
+  });
+  // 조합을 끝내지 않은 키는 입력기가 쓴 것이다.
+  textarea.addEventListener('keyup', () => {
+    held = undefined;
+  });
 }
 
 function defaultOpenExternal(url: string): void | Promise<void> {
@@ -455,6 +489,7 @@ export function createTerminalRuntime({
     safeWarn(logger, 'Image addon unavailable, continuing without inline image (sixel/iip) support.', error);
   }
   terminal.open(container);
+  sendControlKeysWhileComposing(terminal);
   // 고정 격자(tmux pane)는 만들 때 준 칸 수 그대로 둔다. 여기서 fit 하면 initialSize 를 준 뜻이
   // 없어진다 — 마운트 직후 들어오는 백로그(재연결 복원)가 컨테이너 크기로 어긋난 격자에 쓰인다.
   if (!fixedGrid) {

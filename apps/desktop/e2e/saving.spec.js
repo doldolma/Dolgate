@@ -38,8 +38,13 @@ test.describe("저장", () => {
     expect(await loadCredential(page, "끄기 직전")).toMatchObject({ password: "pw-1" });
   });
 
+  /**
+   * 윈도우의 Electron 은 비밀번호를 잠그는 열쇠를 처음 켠 지 10초쯤 뒤에, 또는 정상으로 끌 때 파일에 적는다. 그 전에 강제로 꺼지면
+   * 비밀번호를 잃는 것은 그대로 두기로 했다. 그래서 한 번 껐다 켠 앱에서 본다.
+   */
   test("저장됐다는 답을 받은 뒤에는 강제로 꺼져도 남는다", async () => {
     const app = await startApp();
+    await app.reopen();
     await app.page.evaluate(([host, secrets]) => window.dolssh.hosts.create(host, secrets), [{ ...draft, label: "강제 종료" }, { password: "pw-2" }]);
     await app.kill();
     const page = await app.open();
