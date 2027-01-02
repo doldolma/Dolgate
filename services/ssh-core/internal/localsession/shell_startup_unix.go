@@ -27,6 +27,7 @@ const (
 	// 사용자의 원래 ZDOTDIR 를 zsh 심(shim)에 전달하는 환경 변수. 심이 이것으로 사용자의 설정을
 	// 찾아 읽고, 다 읽은 뒤 ZDOTDIR 를 원래 값으로 되돌린다.
 	zshUserZdotdirEnv = "DOLGATE_USER_ZDOTDIR"
+	bashInitFileFlag  = "--init-file"
 )
 
 var (
@@ -68,10 +69,11 @@ func withShellStartupIntegration(
 	shellKind string,
 	args []string,
 	env []string,
+	login bool,
 ) ([]string, []string, bool) {
 	switch autocomplete.NormalizeShellIntegrationShell(shellKind) {
 	case "bash":
-		return withBashStartupIntegration(args, env)
+		return withBashStartupIntegration(args, env, login)
 	case "zsh":
 		return withZshStartupIntegration(args, env)
 	case "fish":
@@ -83,10 +85,10 @@ func withShellStartupIntegration(
 
 // bash 는 `--init-file` 로 rc 를 갈아끼운다. 사용자가 이미 rc 관련 인자를 준 경우에는 손대지
 // 않는다 — 그 의도를 우리가 덮어쓰면 안 된다.
-func withBashStartupIntegration(args []string, env []string) ([]string, []string, bool) {
+func withBashStartupIntegration(args []string, env []string, login bool) ([]string, []string, bool) {
 	for _, arg := range args {
 		switch arg {
-		case "--init-file", "--rcfile", "--norc", "--noprofile", "-l", "--login":
+		case bashInitFileFlag, "--rcfile", "--norc", "--noprofile", "-l", "--login":
 			return args, env, false
 		}
 	}
@@ -94,18 +96,28 @@ func withBashStartupIntegration(args []string, env []string) ([]string, []string
 	if err != nil {
 		return args, env, false
 	}
-	// 사용자의 .bashrc 를 먼저 읽는다 — `--init-file` 은 그것을 대신하므로 우리가 불러 줘야 한다.
-	script := `if [ -f "${HOME}/.bashrc" ]; then . "${HOME}/.bashrc"; fi` + "\n" +
-		autocomplete.BashShellIntegrationScript()
-	path, err := writeStartupFile(dir, "bashrc", script)
+	// 사용자의 설정을 먼저 읽는다 — `--init-file` 은 그것을 대신하므로 우리가 불러 줘야 한다.
+	userFiles := `if [ -f "${HOME}/.bashrc" ]; then . "${HOME}/.bashrc"; fi`
+	if login {
+		// 로그인 셸이 읽는 것들이다. ~/ 의 것은 있는 것 하나만 읽는다(bash(1) 의 INVOCATION).
+		userFiles = `if [ -r /etc/profile ]; then . /etc/profile; fi
+if [ -r "${HOME}/.bash_profile" ]; then . "${HOME}/.bash_profile"
+elif [ -r "${HOME}/.bash_login" ]; then . "${HOME}/.bash_login"
+elif [ -r "${HOME}/.profile" ]; then . "${HOME}/.profile"
+fi`
+	}
+	path, err := writeStartupFile(dir, "bashrc", userFiles+"\n"+autocomplete.BashShellIntegrationScript())
 	if err != nil {
 		return args, env, false
 	}
-	return append(append([]string(nil), args...), "--init-file", path), env, true
+	return append(append([]string(nil), args...), bashInitFileFlag, path), env, true
 }
 
 // zsh 는 ZDOTDIR 를 우리 디렉터리로 돌려 심(shim)을 읽게 한다. 심은 사용자의 설정을 그대로 읽고
 // 마지막에 ZDOTDIR 를 되돌린다 — 그래야 셸 안에서 그 값을 보는 설정들이 어긋나지 않는다.
+//
+// 사용자의 설정을 읽는 동안 미리 되돌리면 안 된다. Kiro·Amazon Q 는 설정 맨 위에서 셸을 제 가상 터미널로 바꾸고(exec) 그 안에서 셸을
+// 다시 띄우는데, 그 셸은 환경에 남은 ZDOTDIR 로만 우리 심을 찾는다. 되돌려 두면 통합이 조용히 꺼진다.
 func withZshStartupIntegration(args []string, env []string) ([]string, []string, bool) {
 	dir, err := startupIntegrationDir()
 	if err != nil {
@@ -133,6 +145,9 @@ func withZshStartupIntegration(args []string, env []string) ([]string, []string,
 	reclaim := `if [ "${ZDOTDIR}" != "` + dir + `" ]; then ` +
 		zshUserZdotdirEnv + `="${ZDOTDIR}"; export ` + zshUserZdotdirEnv + `; ` +
 		`ZDOTDIR="` + dir + `"; fi`
+	// macOS 의 /etc/zshrc 는 명령 기록을 ${ZDOTDIR:-$HOME}/.zsh_history 에 두게 한다. 그때 ZDOTDIR 는 우리 것이라, 쓰던 기록은 안 보이고
+	// 새로 친 것은 임시 폴더에 남는다. 원래 자리로 돌린다 — 사용자의 .zshrc 가 따로 정하면 그것이 이긴다.
+	historyBack := `if [ "${HISTFILE}" = "` + dir + `/.zsh_history" ]; then HISTFILE="${` + zshUserZdotdirEnv + `}/.zsh_history"; fi`
 	files := map[string]string{
 		".zshenv":   sourceUser(".zshenv") + "\n" + reclaim,
 		".zprofile": sourceUser(".zprofile") + "\n" + reclaim,
@@ -140,7 +155,7 @@ func withZshStartupIntegration(args []string, env []string) ([]string, []string,
 		// 되돌린 뒤에는 zsh 가 .zlogin 을 사용자 디렉터리에서 직접 읽으므로 심이 필요 없다.
 		// 되돌리기는 우리 값이 그대로 남아 있을 때만 한다 — 사용자의 .zshrc 가 스스로 ZDOTDIR 를
 		// 정했다면 그 값을 덮어쓰면 안 된다.
-		".zshrc": sourceUser(".zshrc") + "\n" +
+		".zshrc": historyBack + "\n" + sourceUser(".zshrc") + "\n" +
 			autocomplete.ZshShellIntegrationScript() + "\n" +
 			`if [ "${ZDOTDIR}" = "` + dir + `" ]; then ZDOTDIR="${` + zshUserZdotdirEnv + `}"; fi`,
 	}

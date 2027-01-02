@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -37,6 +38,10 @@ func (r *unixPTYRunner) ShellIntegrationPreinstalled() bool {
 func startPlatformLocalRunner(payload protocol.LocalConnectPayload, runtime localCommandRuntime) (sessionRunner, error) {
 	cols, rows := normalizedSize(payload.Cols, payload.Rows)
 	command := exec.Command(runtime.executablePath, runtime.args...)
+	if runtime.login {
+		// 이름이 "-" 로 시작하면 로그인 셸이다. 옵션은 셸마다 다르지만 이 약속은 모든 셸에 통하고, 모르는 셸은 그냥 지나친다.
+		command.Args[0] = "-" + filepath.Base(runtime.executablePath)
+	}
 	command.Env = ensureUnixTerminalEnv(runtime.env)
 	if runtime.workingDirectory != "" {
 		command.Dir = runtime.workingDirectory
@@ -98,7 +103,7 @@ func resolveLocalRuntime(payload protocol.LocalConnectPayload) (localCommandRunt
 			shellKind = strings.TrimPrefix(filepath.Base(executablePath), "-")
 		}
 		env := buildRuntimeEnv(os.Environ(), payload.UnsetEnv, payload.Env)
-		args, env, preinstalled := withShellStartupIntegration(shellKind, args, env)
+		args, env, preinstalled := withShellStartupIntegration(shellKind, args, env, false)
 		return localCommandRuntime{
 			shellKind:                    shellKind,
 			shellIntegrationPreinstalled: preinstalled,
@@ -116,14 +121,19 @@ func resolveLocalRuntime(payload protocol.LocalConnectPayload) (localCommandRunt
 
 	workingDirectory := resolveUserHomeDirectory()
 	shellKind := strings.TrimPrefix(filepath.Base(executablePath), "-")
-	args, env, preinstalled := withShellStartupIntegration(shellKind, nil, os.Environ())
+	// 맥의 터미널들은 셸을 로그인 셸로 띄운다. Homebrew 를 비롯해 PATH 를 ~/.zprofile 에 적게 하는 안내가 많아, 그러지 않으면 보통
+	// 터미널에서 되던 명령이 여기서는 없다고 나온다. 리눅스의 터미널들은 그러지 않는다.
+	login := runtime.GOOS == "darwin"
+	args, env, preinstalled := withShellStartupIntegration(shellKind, nil, os.Environ(), login)
 	return localCommandRuntime{
 		shellKind:                    shellKind,
 		shellIntegrationPreinstalled: preinstalled,
-		executablePath:               executablePath,
-		args:                         args,
-		env:                          env,
-		workingDirectory:             workingDirectory,
+		// bash 는 로그인 셸이면 --init-file 을 보지 않는다. 그 파일이 로그인 셸의 설정까지 대신 읽는다(withBashStartupIntegration).
+		login:            login && !slices.Contains(args, bashInitFileFlag),
+		executablePath:   executablePath,
+		args:             args,
+		env:              env,
+		workingDirectory: workingDirectory,
 	}, nil
 }
 
