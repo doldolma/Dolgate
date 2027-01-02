@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
 import { existsSync, mkdirSync } from "node:fs";
+import { readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { app } from "electron";
 import type { AiSettings } from "@shared";
@@ -118,6 +119,42 @@ export function codexEnv(): Record<string, string> {
   return env;
 }
 
+/**
+ * 예전 버전이 남긴 것을 지운다 — 물을 때마다 쌓인 대화 기록과, 앱이 쓰지 않는 플러그인 자료다. 이제는 둘 다 생기지 않는다(대화는
+ * provider-codex.ts 의 --ephemeral, 플러그인은 아래 spawnCodex).
+ */
+async function removeFormerData(): Promise<void> {
+  const home = resolveCodexHome();
+  const names = await readdir(home);
+  const former = ["plugins", ".tmp", path.join("cache", "remote_plugin_catalog")];
+  // 대화는 sessions 와 데이터베이스에 들어 있다. 데이터베이스는 codex 가 다시 만드니 sessions 가 있을 때만 지운다.
+  if (names.includes("sessions")) {
+    former.push(...names.filter((name) => /^(state|thread_history|turn_metadata)_\d/.test(name)), "sessions");
+  }
+  for (const name of former) {
+    await rm(path.join(home, name), { recursive: true, force: true });
+  }
+}
+
+let formerDataRemoved: Promise<void> | null = null;
+
+/** codex 를 띄운다. 플러그인은 끈다 — 켜 두면 띄우자마자 앱이 쓰지 않는 파일을 5천 개 넘게 받는다. */
+export async function spawnCodex(
+  args: string[],
+  options: { env?: Record<string, string>; signal?: AbortSignal } = {},
+): Promise<ChildProcessWithoutNullStreams> {
+  // 떠 있는 codex 가 쓰는 것을 지우지 않게, 앱을 켜고 처음 띄우기 전에 한 번만 한다.
+  formerDataRemoved ??= removeFormerData().catch((error: unknown) =>
+    console.warn("[codex] could not remove old data", error),
+  );
+  await formerDataRemoved;
+  return spawn(resolveCodexBin(), [...args, "-c", "features.plugins=false"], {
+    env: { ...codexEnv(), ...options.env },
+    signal: options.signal,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+}
+
 // `codex app-server` JSON-RPC 클라이언트. 첫 요청 때 lazy spawn 하고 재사용한다.
 // 프로세스가 죽으면 pending 을 전부 reject 하고 다음 요청에서 재기동한다.
 export class CodexAppServerClient extends EventEmitter {
@@ -130,11 +167,8 @@ export class CodexAppServerClient extends EventEmitter {
   private initPromise: Promise<void> | null = null;
 
   constructor(
-    private readonly spawnProcess: () => ChildProcessWithoutNullStreams = () =>
-      spawn(resolveCodexBin(), ["app-server"], {
-        env: codexEnv(),
-        stdio: ["pipe", "pipe", "pipe"],
-      }),
+    private readonly spawnProcess: () => Promise<ChildProcessWithoutNullStreams> = () =>
+      spawnCodex(["app-server"]),
   ) {
     super();
   }
@@ -163,7 +197,7 @@ export class CodexAppServerClient extends EventEmitter {
 
   private async startInner(): Promise<void> {
     await ensureCodex();
-    const child = this.spawnProcess();
+    const child = await this.spawnProcess();
     this.child = child;
 
     child.once("error", (error) => {

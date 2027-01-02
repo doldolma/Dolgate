@@ -1,6 +1,7 @@
 import { BrowserWindow, Notification, app } from 'electron';
 import { autoUpdater, type ProgressInfo, type UpdateInfo } from 'electron-updater';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { UpdateEvent, UpdateReleaseInfo, UpdateState } from '@shared';
 import { ipcChannels } from '../common/ipc-channels';
@@ -21,6 +22,26 @@ const githubReleaseFeed = {
   vPrefixedTagName: true,
   private: false
 } as const;
+
+/**
+ * 받은 설치 파일을 두는 폴더. 윈도우 설치 프로그램은 자기 사본(installer.exe)을 electron-builder 가 패키지 이름으로 정한 폴더에 남긴다 —
+ * 같은 폴더를 써야 다음 업데이트가 그 사본과 견줘 바뀐 부분만 받는다.
+ */
+export const updaterCacheDirName =
+  process.platform === 'win32' ? '@dolsshdesktop-updater' : 'dolgate-updater';
+
+/**
+ * 설치를 마친 설치 파일을 지운다. electron-updater 는 다음 버전을 받을 때에야 지운다. 예전에 쓰던 이름의 폴더도 지우고, 다음 업데이트와
+ * 견줄 사본 하나(윈도우 installer.exe, 맥 update.zip)는 남긴다.
+ */
+async function removeInstalledDownloads(): Promise<void> {
+  // 타입에는 없지만 electron-updater 가 받은 것을 두는 곳이다.
+  const { baseCachePath } = (autoUpdater as unknown as { app: { baseCachePath: string } }).app;
+  const former = ['dolssh-updater', 'dolgate-updater'].filter((name) => name !== updaterCacheDirName);
+  for (const name of [path.join(updaterCacheDirName, 'pending'), ...former]) {
+    await rm(path.join(baseCachePath, name), { recursive: true, force: true });
+  }
+}
 
 function decodeHtmlEntities(input: string): string {
   return input
@@ -108,7 +129,7 @@ function ensureRuntimeUpdateConfig(): void {
     'repo: dolgate',
     'releaseType: release',
     'vPrefixedTagName: true',
-    'updaterCacheDirName: dolgate-updater'
+    `updaterCacheDirName: '${updaterCacheDirName}'`
   ].join('\n');
 
   mkdirSync(path.dirname(updateConfigPath), { recursive: true });
@@ -124,7 +145,8 @@ export class UpdateService {
   private periodicCheckTimer: NodeJS.Timeout | null = null;
   private activeCheckPromise: Promise<void> | null = null;
   private state: UpdateState = {
-    enabled: app.isPackaged,
+    // 자료 폴더를 따로 준 앱(시험)은 업데이트하지 않는다. 받은 파일을 두는 곳은 설치된 앱과 같아서 그 앱의 것을 건드린다.
+    enabled: app.isPackaged && !process.env.DOLSSH_USER_DATA_DIR,
     status: 'idle',
     currentVersion: app.getVersion(),
     dismissedVersion: null,
@@ -173,6 +195,9 @@ export class UpdateService {
     });
 
     autoUpdater.on('update-not-available', () => {
+      void removeInstalledDownloads().catch((error: unknown) =>
+        console.warn('[update] could not remove old installers', error)
+      );
       this.patchState({
         status: 'upToDate',
         checkedAt: new Date().toISOString(),

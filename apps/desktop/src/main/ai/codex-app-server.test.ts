@@ -1,12 +1,22 @@
 import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({ userData: "/mock/user-data", spawn: vi.fn() }));
+
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  spawn: mocks.spawn,
+}));
 
 vi.mock("electron", () => ({
   app: {
     isPackaged: false,
     getAppPath: () => "/mock/app",
-    getPath: () => "/mock/user-data",
+    getPath: () => mocks.userData,
     getVersion: () => "0.0.0-test",
     once: vi.fn(),
   },
@@ -245,6 +255,70 @@ describe("codex auth helpers", () => {
 // 서버가 죽은 직후의 틈 — 메인이 그 죽음(exit)을 처리하기 전에는 stdin 이 아직 쓸 수 있는 것으로 보여 요청이 써지고, 그 쓰기가
 // EPIPE 로 실패한다. 받지 않으면 잡히지 않은 예외가 되어 Electron 기본 알림 창이 메인을 멈췄다(실제 앱, 2026-11-02 — ssh-core 가
 // 죽은 직후 RDP 통로 정리가 쓰다가).
+describe("spawnCodex", () => {
+  let home: string;
+  const put = async (...names: string[]) => {
+    for (const name of names) {
+      await mkdir(path.dirname(path.join(home, name)), { recursive: true });
+      await writeFile(path.join(home, name), "");
+    }
+  };
+  const left = async () =>
+    (await readdir(home, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.relative(home, path.join(entry.parentPath, entry.name)).replaceAll(path.sep, "/"))
+      .sort();
+  /** 앱을 새로 켠 것처럼 부른다. */
+  const spawnCodex = async (...input: Parameters<(typeof import("./codex-app-server"))["spawnCodex"]>) => {
+    vi.resetModules();
+    await (await import("./codex-app-server")).spawnCodex(...input);
+  };
+
+  beforeEach(async () => {
+    mocks.userData = await mkdtemp(path.join(os.tmpdir(), "dolgate-codex-home-"));
+    home = path.join(mocks.userData, "codex");
+  });
+  afterEach(async () => {
+    await rm(mocks.userData, { recursive: true, force: true });
+  });
+
+  it("예전 버전이 남긴 대화와 플러그인 자료를 지운 뒤에 띄운다. 로그인은 남긴다", async () => {
+    await put(
+      "auth.json",
+      "cache/codex_apps_tools/tools.json",
+      "logs_2.sqlite",
+      "sessions/2026/12/18/rollout-1.jsonl",
+      "state_5.sqlite",
+      "state_5.sqlite-wal",
+      "thread_history_1.sqlite",
+      "plugins/cache/figma/skill.md",
+      ".tmp/plugins/README.md",
+      "cache/remote_plugin_catalog/catalog.json",
+    );
+    let whenSpawned: string[] | Promise<string[]> = [];
+    mocks.spawn.mockImplementationOnce(() => {
+      whenSpawned = left();
+    });
+    await spawnCodex(["app-server"]);
+    expect(await whenSpawned).toEqual(["auth.json", "cache/codex_apps_tools/tools.json", "logs_2.sqlite"]);
+  });
+
+  it("지울 대화가 없으면 데이터베이스는 그대로 둔다", async () => {
+    await put("state_5.sqlite", "thread_history_1.sqlite");
+    await spawnCodex(["app-server"]);
+    expect(await left()).toEqual(["state_5.sqlite", "thread_history_1.sqlite"]);
+  });
+
+  it("플러그인을 끄고, 앱의 Codex 폴더를 쓰게 한다", async () => {
+    await spawnCodex(["exec", "--json"], { env: { TOKEN: "t" } });
+    expect(mocks.spawn).toHaveBeenLastCalledWith(
+      expect.stringContaining("codex"),
+      ["exec", "--json", "-c", "features.plugins=false"],
+      expect.objectContaining({ env: expect.objectContaining({ CODEX_HOME: home, TOKEN: "t" }) }),
+    );
+  });
+});
+
 describe("a write that fails because the app server just died", () => {
   it("is noted and swallowed", async () => {
     const { client, child } = makeClient({});

@@ -859,16 +859,19 @@ func (s *Service) sudoRemoteWrite(
 	if err != nil {
 		return fmt.Errorf("failed to stage file for privileged save: %w", err)
 	}
+	defer func() { _ = handle.sftp.Remove(stagePath) }()
+	// Anyone on the server can read /tmp, and this content may be root-only.
+	if err := handle.sftp.Chmod(stagePath, 0o600); err != nil {
+		_ = stage.Close()
+		return err
+	}
 	if _, err := stage.Write(content); err != nil {
 		_ = stage.Close()
-		_ = handle.sftp.Remove(stagePath)
 		return err
 	}
 	if err := stage.Close(); err != nil {
-		_ = handle.sftp.Remove(stagePath)
 		return err
 	}
-	defer func() { _ = handle.sftp.Remove(stagePath) }()
 
 	prefix, stdin := s.sudoInvocation(endpointID, handle, sudoPassword)
 	command := buildSudoInstallCommand(prefix, fmt.Sprintf("%04o", mode.Perm()), stagePath, targetPath)

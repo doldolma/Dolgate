@@ -161,6 +161,13 @@ func AtomicWrite(
 	if err != nil {
 		return err
 	}
+	// Private until it is complete: a new file can be readable by more people
+	// than the file it replaces, and a dropped connection leaves it behind.
+	if err := client.Chmod(tmpPath, 0o600); err != nil {
+		_ = file.Close()
+		_ = client.Remove(tmpPath)
+		return err
+	}
 	if _, err := file.Write(content); err != nil {
 		_ = file.Close()
 		_ = client.Remove(tmpPath)

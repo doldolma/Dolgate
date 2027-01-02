@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Codex, type ThreadEvent, type ThreadItem, type UserInput } from "@openai/codex-sdk";
+import { createInterface } from "node:readline";
+import type { ThreadEvent, ThreadItem } from "@openai/codex-sdk";
 
 import type {
   AiChatMessage,
@@ -14,13 +15,7 @@ import type {
 import { mergeTextAttachments } from "../../shared/ai";
 import type { ProviderAdapter, ProviderChatOptions, ProviderConfig } from "./provider";
 import { AiRequestError, normalizeAiError } from "./provider-errors";
-import {
-  codexAuthStatus,
-  codexEnv,
-  getCodexAppServer,
-  resolveCodexBin,
-  resolveCodexHome,
-} from "./codex-app-server";
+import { codexAuthStatus, getCodexAppServer, resolveCodexHome, spawnCodex } from "./codex-app-server";
 import { CODEX_AUTO_MODEL, normalizeCodexModel } from "./codex-models";
 import { t } from '../i18n';
 import { logMessage } from "../activity-log-message";
@@ -78,50 +73,39 @@ export class CodexAdapter implements ProviderAdapter {
       hasRemoteTools: Boolean(this.mcp),
     });
     try {
-      const env = codexEnv();
-      if (this.mcp) {
-        env[MCP_TOKEN_ENV] = this.mcp.token;
-      }
-      const codex = new Codex({
-        codexPathOverride: resolveCodexBin(),
-        env,
-        // dolssh 도구 MCP 서버 연결(채팅마다 1회용 토큰). 키는 `codex mcp add --url
-        // --bearer-token-env-var` 가 config.toml 에 쓰는 이름과 동일하게 맞춘다.
-        ...(this.mcp
-          ? {
-              config: {
-                mcp_servers: {
-                  dolgate: {
-                    url: this.mcp.url,
-                    bearer_token_env_var: MCP_TOKEN_ENV,
-                    tool_timeout_sec: MCP_TOOL_TIMEOUT_SEC,
-                    // codex 는 MCP 도구 호출마다 승인을 요구하고, 비대화형(exec)에선
-                    // "user cancelled MCP tool call" 로 자동 취소된다. dolssh 도구는
-                    // 자체 승인 게이트(변경 명령 → 승인 카드)가 있으므로 codex 쪽은
-                    // 자동 승인("approve")으로 둔다 — 승인 관문은 dolssh 하나로 단일화.
-                    default_tools_approval_mode: "approve",
-                  },
-                },
-              },
-            }
-          : {}),
-      });
-      const thread = codex.startThread({
+      const args = [
         // "auto" 는 model 을 생략해 codex 가 권장 기본 모델을 고르게 한다(model/list 의 isDefault).
-        ...(model && model !== CODEX_AUTO_MODEL ? { model } : {}),
+        ...(model && model !== CODEX_AUTO_MODEL ? ["--model", model] : []),
         // 원격(SSH) 세션 어시스턴트 컨텍스트 — codex 의 로컬 도구는 읽기전용으로 묶고
         // 승인 프롬프트 없이(대화형 아님) 돌린다. 작업 디렉토리는 CODEX_HOME 으로 고정.
-        sandboxMode: "read-only",
-        approvalPolicy: "never",
-        skipGitRepoCheck: true,
-        workingDirectory: resolveCodexHome(),
-      });
-
-      const input: UserInput[] = [
-        { type: "text", text: prompt },
-        ...imagePaths.map((imagePath) => ({ type: "local_image" as const, path: imagePath })),
+        "--sandbox",
+        "read-only",
+        "-c",
+        'approval_policy="never"',
+        "--skip-git-repo-check",
+        "--cd",
+        resolveCodexHome(),
+        ...imagePaths.flatMap((imagePath) => ["--image", imagePath]),
       ];
-      const { events } = await thread.runStreamed(input, { signal: opts.signal });
+      const env: Record<string, string> = {};
+      if (this.mcp) {
+        env[MCP_TOKEN_ENV] = this.mcp.token;
+        // dolssh 도구 MCP 서버 연결(채팅마다 1회용 토큰). 키는 `codex mcp add --url
+        // --bearer-token-env-var` 가 config.toml 에 쓰는 이름과 동일하게 맞춘다.
+        for (const setting of [
+          `url="${this.mcp.url}"`,
+          `bearer_token_env_var="${MCP_TOKEN_ENV}"`,
+          `tool_timeout_sec=${MCP_TOOL_TIMEOUT_SEC}`,
+          // codex 는 MCP 도구 호출마다 승인을 요구하고, 비대화형(exec)에선
+          // "user cancelled MCP tool call" 로 자동 취소된다. dolssh 도구는
+          // 자체 승인 게이트(변경 명령 → 승인 카드)가 있으므로 codex 쪽은
+          // 자동 승인("approve")으로 둔다 — 승인 관문은 dolssh 하나로 단일화.
+          'default_tools_approval_mode="approve"',
+        ]) {
+          args.push("-c", `mcp_servers.dolgate.${setting}`);
+        }
+      }
+      const events = runCodex(args, prompt, env, opts.signal);
 
       let streamedText = "";
       // 최종 답변 = 마지막 agent_message 항목. 도구 호출 앞의 예고 문장(별도 항목)은
@@ -193,6 +177,41 @@ export class CodexAdapter implements ProviderAdapter {
     } finally {
       await cleanup();
     }
+  }
+}
+
+/**
+ * codex 에 한 번 묻고 이벤트를 받는다. SDK 로 부르면 물을 때마다 대화 전체가 codex 의 파일과 데이터베이스에 저장된다 — 앱은 늘 대화를 통째로
+ * 보내므로 다시 쓸 일이 없다. 저장하지 않는 옵션(--ephemeral)이 SDK 에는 없어 직접 띄운다.
+ */
+async function* runCodex(
+  args: string[],
+  prompt: string,
+  env: Record<string, string>,
+  signal: AbortSignal,
+): AsyncGenerator<ThreadEvent> {
+  const child = await spawnCodex(["exec", "--json", "--ephemeral", ...args], { env, signal });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  const closed = new Promise<string>((resolve, reject) => {
+    child.on("error", reject);
+    child.once("close", (code, killedBy) => resolve(killedBy ? `signal ${killedBy}` : `code ${code}`));
+  });
+  closed.catch(() => undefined); // 아래에서 기다리기 전에 실패할 수 있다.
+  child.stdin.on("error", () => undefined); // 먼저 죽은 codex 에 쓰면 난다. 까닭은 아래에서 알린다.
+  child.stdin.end(prompt);
+  try {
+    for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+      yield JSON.parse(line) as ThreadEvent;
+    }
+    const end = await closed;
+    if (end !== "code 0") {
+      throw new Error(`Codex Exec exited with ${end}: ${stderr}`);
+    }
+  } finally {
+    child.kill();
   }
 }
 

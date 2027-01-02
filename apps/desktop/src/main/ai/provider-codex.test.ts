@@ -1,50 +1,49 @@
+import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
+import { PassThrough, Readable } from "node:stream";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
-const sdkMocks = vi.hoisted(() => ({
-  ctor: vi.fn(),
-  startThread: vi.fn(),
-  runStreamed: vi.fn(),
-}));
-
-vi.mock("@openai/codex-sdk", () => ({
-  Codex: class {
-    constructor(options: unknown) {
-      sdkMocks.ctor(options);
-    }
-    startThread(options: unknown) {
-      sdkMocks.startThread(options);
-      return { runStreamed: sdkMocks.runStreamed };
-    }
-  },
-}));
 
 const appServerMocks = vi.hoisted(() => ({
   codexAuthStatus: vi.fn(),
+  spawnCodex: vi.fn(),
 }));
 
 // electron 의존(app.getPath 등)을 피하기 위해 배관 모듈 전체를 목으로 대체한다.
 vi.mock("./codex-app-server", () => ({
-  resolveCodexBin: () => "/mock/bin/codex",
   resolveCodexHome: () => "/mock/codex-home",
-  codexEnv: () => ({ CODEX_HOME: "/mock/codex-home" }),
   getCodexAppServer: () => ({}),
   codexAuthStatus: appServerMocks.codexAuthStatus,
+  spawnCodex: appServerMocks.spawnCodex,
 }));
 
 import { CodexAdapter, buildCodexInput } from "./provider-codex";
 import type { AiChatMessage } from "../../shared/ai";
 import { AiRequestError } from "./provider-errors";
 
-async function* eventsOf(events: unknown[]) {
-  for (const event of events) {
-    yield event;
-  }
+/** codex 가 이 이벤트들을 내고 끝난다. 받은 질문을 돌려준다. */
+function codexAnswers(events: unknown[], end: { code: number; stderr: string } = { code: 0, stderr: "" }) {
+  const asked = { prompt: "" };
+  appServerMocks.spawnCodex.mockImplementation(async () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: Readable.from(events.map((event) => `${JSON.stringify(event)}\n`)),
+      stderr: Readable.from([end.stderr]),
+      kill: vi.fn(),
+    });
+    child.stdin.on("data", (chunk: Buffer) => {
+      asked.prompt += chunk.toString();
+    });
+    child.stdout.once("end", () => setImmediate(() => child.emit("close", end.code, null)));
+    return child;
+  });
+  return asked;
 }
 
-async function* throwingEvents(message: string) {
-  throw new Error(message);
-}
+/** codex 를 띄울 때 넘긴 것. */
+const spawned = () => {
+  const [args, options] = appServerMocks.spawnCodex.mock.calls[0] as [string[], { env: Record<string, string> }];
+  return { args, env: options.env, after: (flag: string) => args[args.indexOf(flag) + 1] };
+};
 
 function makeAdapter(model = "gpt-5.5") {
   return new CodexAdapter({ providerId: "codex", model, apiKey: "" });
@@ -52,23 +51,19 @@ function makeAdapter(model = "gpt-5.5") {
 
 describe("CodexAdapter.chat", () => {
   beforeEach(() => {
-    sdkMocks.ctor.mockReset();
-    sdkMocks.startThread.mockReset();
-    sdkMocks.runStreamed.mockReset();
+    appServerMocks.spawnCodex.mockReset();
   });
 
   it("flattens history into a single prompt and emits streamed deltas", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: eventsOf([
-        { type: "thread.started", thread_id: "t1" },
-        { type: "item.updated", item: { id: "m1", type: "agent_message", text: "안녕" } },
-        { type: "item.completed", item: { id: "m1", type: "agent_message", text: "안녕하세요" } },
-        {
-          type: "turn.completed",
-          usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5, reasoning_output_tokens: 0 },
-        },
-      ]),
-    });
+    const asked = codexAnswers([
+      { type: "thread.started", thread_id: "t1" },
+      { type: "item.updated", item: { id: "m1", type: "agent_message", text: "안녕" } },
+      { type: "item.completed", item: { id: "m1", type: "agent_message", text: "안녕하세요" } },
+      {
+        type: "turn.completed",
+        usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5, reasoning_output_tokens: 0 },
+      },
+    ]);
 
     const deltas: string[] = [];
     const result = await makeAdapter().chat(
@@ -96,32 +91,27 @@ describe("CodexAdapter.chat", () => {
     expect(result.finishReason).toBe("stop");
     expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5 });
 
-    // 스레드는 읽기전용 샌드박스 + 승인 없음으로 열리고 모델이 전달된다.
-    expect(sdkMocks.startThread).toHaveBeenCalledWith(
-      expect.objectContaining({
-        model: "gpt-5.5",
-        sandboxMode: "read-only",
-        approvalPolicy: "never",
-        skipGitRepoCheck: true,
-      }),
-    );
+    // 읽기전용 샌드박스 + 승인 없음으로 묻고, codex 쪽에는 대화를 저장하지 않는다.
+    const { args, after } = spawned();
+    expect(args.slice(0, 3)).toEqual(["exec", "--json", "--ephemeral"]);
+    expect(args).toContain('approval_policy="never"');
+    expect(args).toContain("--skip-git-repo-check");
+    expect(after("--sandbox")).toBe("read-only");
+    expect(after("--cd")).toBe("/mock/codex-home");
+    expect(after("--model")).toBe("gpt-5.5");
     // 프롬프트에 히스토리가 라벨과 함께 평탄화된다.
-    const input = sdkMocks.runStreamed.mock.calls[0][0] as Array<{ type: string; text?: string }>;
-    const prompt = input[0].text ?? "";
-    expect(prompt).toContain("## System\nbe brief");
-    expect(prompt).toContain("## User\n이전 질문");
-    expect(prompt).toContain("## Assistant\n이전 답");
-    expect(prompt).toContain("## User\n지금 질문");
+    expect(asked.prompt).toContain("## System\nbe brief");
+    expect(asked.prompt).toContain("## User\n이전 질문");
+    expect(asked.prompt).toContain("## Assistant\n이전 답");
+    expect(asked.prompt).toContain("## User\n지금 질문");
   });
 
   it("returns only the LAST agent message as final text (pre-tool preamble stays delta-only)", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: eventsOf([
-        { type: "item.completed", item: { id: "m1", type: "agent_message", text: "확인하겠습니다." } },
-        { type: "item.completed", item: { id: "tool", type: "mcp_tool_call", server: "dolgate", tool: "inspect_command", status: "completed" } },
-        { type: "item.completed", item: { id: "m2", type: "agent_message", text: "DSM 7.3.2 입니다." } },
-      ]),
-    });
+    codexAnswers([
+      { type: "item.completed", item: { id: "m1", type: "agent_message", text: "확인하겠습니다." } },
+      { type: "item.completed", item: { id: "tool", type: "mcp_tool_call", server: "dolgate", tool: "inspect_command", status: "completed" } },
+      { type: "item.completed", item: { id: "m2", type: "agent_message", text: "DSM 7.3.2 입니다." } },
+    ]);
     const deltas: string[] = [];
     const result = await makeAdapter().chat(
       { model: "gpt-5.5", messages: [{ role: "user", content: "os?" }] },
@@ -140,15 +130,13 @@ describe("CodexAdapter.chat", () => {
   });
 
   it("streams reasoning as thinking deltas (item diff + paragraph break between items)", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: eventsOf([
-        { type: "item.started", item: { id: "r1", type: "reasoning", text: "" } },
-        { type: "item.updated", item: { id: "r1", type: "reasoning", text: "**로그 확인**" } },
-        { type: "item.completed", item: { id: "r1", type: "reasoning", text: "**로그 확인** 진행" } },
-        { type: "item.completed", item: { id: "r2", type: "reasoning", text: "이제 답변 정리" } },
-        { type: "item.completed", item: { id: "m1", type: "agent_message", text: "답입니다" } },
-      ]),
-    });
+    codexAnswers([
+      { type: "item.started", item: { id: "r1", type: "reasoning", text: "" } },
+      { type: "item.updated", item: { id: "r1", type: "reasoning", text: "**로그 확인**" } },
+      { type: "item.completed", item: { id: "r1", type: "reasoning", text: "**로그 확인** 진행" } },
+      { type: "item.completed", item: { id: "r2", type: "reasoning", text: "이제 답변 정리" } },
+      { type: "item.completed", item: { id: "m1", type: "agent_message", text: "답입니다" } },
+    ]);
     const thinking: string[] = [];
     const texts: string[] = [];
     const result = await makeAdapter().chat(
@@ -172,26 +160,24 @@ describe("CodexAdapter.chat", () => {
   });
 
   it("surfaces codex builtin activity (web_search, local command) as tool events", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: eventsOf([
-        { type: "item.started", item: { id: "w1", type: "web_search", query: "dsm 7.3 release" } },
-        { type: "item.completed", item: { id: "w1", type: "web_search", query: "dsm 7.3 release" } },
-        {
-          type: "item.started",
-          item: { id: "c1", type: "command_execution", command: "ls /x", aggregated_output: "", status: "in_progress" },
-        },
-        {
-          // 출력 청크마다 오는 updated 는 칩 이벤트를 만들지 않는다.
-          type: "item.updated",
-          item: { id: "c1", type: "command_execution", command: "ls /x", aggregated_output: "no such file", status: "in_progress" },
-        },
-        {
-          type: "item.completed",
-          item: { id: "c1", type: "command_execution", command: "ls /x", aggregated_output: "no such file", exit_code: 1, status: "failed" },
-        },
-        { type: "item.completed", item: { id: "m1", type: "agent_message", text: "ok" } },
-      ]),
-    });
+    codexAnswers([
+      { type: "item.started", item: { id: "w1", type: "web_search", query: "dsm 7.3 release" } },
+      { type: "item.completed", item: { id: "w1", type: "web_search", query: "dsm 7.3 release" } },
+      {
+        type: "item.started",
+        item: { id: "c1", type: "command_execution", command: "ls /x", aggregated_output: "", status: "in_progress" },
+      },
+      {
+        // 출력 청크마다 오는 updated 는 칩 이벤트를 만들지 않는다.
+        type: "item.updated",
+        item: { id: "c1", type: "command_execution", command: "ls /x", aggregated_output: "no such file", status: "in_progress" },
+      },
+      {
+        type: "item.completed",
+        item: { id: "c1", type: "command_execution", command: "ls /x", aggregated_output: "no such file", exit_code: 1, status: "failed" },
+      },
+      { type: "item.completed", item: { id: "m1", type: "agent_message", text: "ok" } },
+    ]);
     const tools: Array<{ id: string; name: string; status: string; label: string }> = [];
     await makeAdapter().chat(
       { model: "gpt-5.5", messages: [{ role: "user", content: "hi" }] },
@@ -210,11 +196,9 @@ describe("CodexAdapter.chat", () => {
   });
 
   it("injects the dolgate MCP server config and token env when a binding is provided", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: eventsOf([
-        { type: "item.completed", item: { id: "m1", type: "agent_message", text: "ok" } },
-      ]),
-    });
+    const asked = codexAnswers([
+      { type: "item.completed", item: { id: "m1", type: "agent_message", text: "ok" } },
+    ]);
     const adapter = new CodexAdapter(
       { providerId: "codex", model: "gpt-5.5", apiKey: "" },
       { url: "http://127.0.0.1:1234/mcp", token: "secret-token" },
@@ -224,74 +208,67 @@ describe("CodexAdapter.chat", () => {
       { signal: new AbortController().signal, onDelta: () => {} },
     );
 
-    const options = sdkMocks.ctor.mock.calls[0][0] as {
-      env: Record<string, string>;
-      config?: { mcp_servers?: Record<string, Record<string, unknown>> };
-    };
-    expect(options.env.DOLGATE_MCP_TOKEN).toBe("secret-token");
-    expect(options.config?.mcp_servers?.dolgate).toMatchObject({
-      url: "http://127.0.0.1:1234/mcp",
-      bearer_token_env_var: "DOLGATE_MCP_TOKEN",
-      // 비대화형에서 MCP 호출이 "user cancelled" 로 자동 취소되지 않도록 자동 승인
-      // (승인 관문은 dolssh 의 run_in_terminal 게이트로 단일화).
-      default_tools_approval_mode: "approve",
-    });
+    const { args, env } = spawned();
+    expect(env.DOLGATE_MCP_TOKEN).toBe("secret-token");
+    expect(args.join(" ")).not.toContain("secret-token");
+    expect(args).toEqual(
+      expect.arrayContaining([
+        'mcp_servers.dolgate.url="http://127.0.0.1:1234/mcp"',
+        'mcp_servers.dolgate.bearer_token_env_var="DOLGATE_MCP_TOKEN"',
+        "mcp_servers.dolgate.tool_timeout_sec=1200",
+        // 비대화형에서 MCP 호출이 "user cancelled" 로 자동 취소되지 않도록 자동 승인
+        // (승인 관문은 dolssh 의 run_in_terminal 게이트로 단일화).
+        'mcp_servers.dolgate.default_tools_approval_mode="approve"',
+      ]),
+    );
 
     // 도구 연결 시 지시문이 "MCP 도구를 써라"로 바뀐다.
-    const input = sdkMocks.runStreamed.mock.calls[0][0] as Array<{ text?: string }>;
-    expect(input[0].text).toContain("dolgate MCP tools");
-    expect(input[0].text).toContain("run_in_terminal");
+    expect(asked.prompt).toContain("dolgate MCP tools");
+    expect(asked.prompt).toContain("run_in_terminal");
   });
 
   it("omits MCP config entirely without a binding (suggest-only instructions)", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({ events: eventsOf([]) });
+    const asked = codexAnswers([]);
     await makeAdapter().chat(
       { model: "gpt-5.5", messages: [{ role: "user", content: "hi" }] },
       { signal: new AbortController().signal, onDelta: () => {} },
     );
-    const options = sdkMocks.ctor.mock.calls[0][0] as {
-      env: Record<string, string>;
-      config?: unknown;
-    };
-    expect(options.config).toBeUndefined();
-    expect(options.env.DOLGATE_MCP_TOKEN).toBeUndefined();
-    const input = sdkMocks.runStreamed.mock.calls[0][0] as Array<{ text?: string }>;
-    expect(input[0].text).toContain("suggest commands for the user to run instead");
+    expect(spawned().args.join(" ")).not.toContain("mcp_servers");
+    expect(spawned().env).toEqual({});
+    expect(asked.prompt).toContain("suggest commands for the user to run instead");
   });
 
   it("omits the model for auto so codex picks its recommended default", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({ events: eventsOf([]) });
+    codexAnswers([]);
     await makeAdapter("").chat(
       { model: "", messages: [{ role: "user", content: "hi" }] },
       { signal: new AbortController().signal, onDelta: () => {} },
     );
-    expect(sdkMocks.startThread.mock.calls[0][0].model).toBeUndefined();
+    expect(spawned().args).not.toContain("--model");
   });
 
   it("normalizes unsupported Codex models to auto (model omitted) before starting the thread", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({ events: eventsOf([]) });
+    codexAnswers([]);
     await makeAdapter("Qwen-AgentWorld-35B-A3B").chat(
       { model: "", messages: [{ role: "user", content: "hi" }] },
       { signal: new AbortController().signal, onDelta: () => {} },
     );
-    expect(sdkMocks.startThread.mock.calls[0][0].model).toBeUndefined();
+    expect(spawned().args).not.toContain("--model");
   });
 
   it("passes explicitly selected models (gpt-5.6 family) through to the thread", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({ events: eventsOf([]) });
+    codexAnswers([]);
     await makeAdapter("gpt-5.6-sol").chat(
       { model: "", messages: [{ role: "user", content: "hi" }] },
       { signal: new AbortController().signal, onDelta: () => {} },
     );
-    expect(sdkMocks.startThread.mock.calls[0][0]).toMatchObject({ model: "gpt-5.6-sol" });
+    expect(spawned().after("--model")).toBe("gpt-5.6-sol");
   });
 
-  it("writes image attachments to temp files, passes them as local_image, and cleans up", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: eventsOf([
-        { type: "item.completed", item: { id: "m1", type: "agent_message", text: "ok" } },
-      ]),
-    });
+  it("writes image attachments to temp files, passes them as --image, and cleans up", async () => {
+    codexAnswers([
+      { type: "item.completed", item: { id: "m1", type: "agent_message", text: "ok" } },
+    ]);
     await makeAdapter().chat(
       {
         model: "gpt-5.5",
@@ -306,19 +283,16 @@ describe("CodexAdapter.chat", () => {
       { signal: new AbortController().signal, onDelta: () => {} },
     );
 
-    const input = sdkMocks.runStreamed.mock.calls[0][0] as Array<{ type: string; path?: string }>;
-    const image = input.find((part) => part.type === "local_image");
-    expect(image?.path).toMatch(/\.png$/);
+    const image = spawned().after("--image");
+    expect(image).toMatch(/\.png$/);
     // chat 종료 후 임시 파일은 정리된다.
-    expect(existsSync(image!.path!)).toBe(false);
+    expect(existsSync(image)).toBe(false);
   });
 
   it("maps auth-looking turn failures to an AiRequestError(auth)", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: eventsOf([
-        { type: "turn.failed", error: { message: "401 Unauthorized: please login" } },
-      ]),
-    });
+    codexAnswers([
+      { type: "turn.failed", error: { message: "401 Unauthorized: please login" } },
+    ]);
     await expect(
       makeAdapter().chat(
         { model: "gpt-5.5", messages: [{ role: "user", content: "hi" }] },
@@ -327,12 +301,12 @@ describe("CodexAdapter.chat", () => {
     ).rejects.toMatchObject({ name: "AiRequestError", reason: "auth" });
   });
 
-  it("maps SDK exec auth stderr to an AiRequestError(auth)", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: throwingEvents(
-        "Codex Exec exited with code 1: Reading prompt from stdin...\n" +
-          "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header",
-      ),
+  it("maps exec auth stderr to an AiRequestError(auth)", async () => {
+    codexAnswers([], {
+      code: 1,
+      stderr:
+        "Reading prompt from stdin...\n" +
+        "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header",
     });
     await expect(
       makeAdapter().chat(
@@ -343,12 +317,12 @@ describe("CodexAdapter.chat", () => {
   });
 
   it("maps unsupported ChatGPT-account models to model-not-found", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: throwingEvents(
+    codexAnswers([], {
+      code: 1,
+      stderr:
         '{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The ' +
-          "'Qwen-AgentWorld-35B-A3B' model is not supported when using Codex with a ChatGPT account." +
-          '"}}',
-      ),
+        "'Qwen-AgentWorld-35B-A3B' model is not supported when using Codex with a ChatGPT account." +
+        '"}}',
     });
     await expect(
       makeAdapter().chat(
@@ -359,9 +333,7 @@ describe("CodexAdapter.chat", () => {
   });
 
   it("throws plain errors for other stream failures", async () => {
-    sdkMocks.runStreamed.mockResolvedValue({
-      events: eventsOf([{ type: "error", message: "boom" }]),
-    });
+    codexAnswers([{ type: "error", message: "boom" }]);
     await expect(
       makeAdapter().chat(
         { model: "gpt-5.5", messages: [{ role: "user", content: "hi" }] },
