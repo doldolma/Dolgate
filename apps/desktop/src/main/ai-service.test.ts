@@ -112,7 +112,7 @@ function makeSecretStore() {
     remove: vi.fn(async (account: string) => {
       store.delete(account);
     }),
-    isEncryptionAvailable: () => true,
+    isEncryptionAvailable: async () => true,
   };
 }
 

@@ -2894,7 +2894,7 @@ export class AuthService {
     session: AuthSession,
   ): Promise<void> {
     if (
-      !this.secretStore.isEncryptionAvailable() ||
+      !(await this.secretStore.isEncryptionAvailable()) ||
       !hasUsableOfflineLease(session)
     ) {
       await this.secretStore
@@ -2917,7 +2917,7 @@ export class AuthService {
   }
 
   private async loadOfflineSessionCache(): Promise<OfflineSessionCache | null> {
-    if (!this.secretStore.isEncryptionAvailable()) {
+    if (!(await this.secretStore.isEncryptionAvailable())) {
       return null;
     }
 

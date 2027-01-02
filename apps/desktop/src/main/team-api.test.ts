@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("electron", () => ({
   app: { getPath: vi.fn(() => "/tmp"), getVersion: vi.fn(() => "1.9.14-test"), isPackaged: false },
-  safeStorage: { isEncryptionAvailable: () => false },
+  safeStorage: { isEncryptionAvailable: () => false, isAsyncEncryptionAvailable: async () => false },
 }));
 
 const { TeamApi, TeamApiError } = await import("./team-api");

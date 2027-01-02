@@ -9,10 +9,21 @@ import { localDeviceName } from "./local-device-name";
 
 const saves = new AsyncLocalStorage<VaultSave>();
 let readAuthor: () => ChangeAuthor | undefined = () => undefined;
+let waitUntilSaved: () => Promise<void> = async () => undefined;
 
 /** 이력에 적을 사람(지금 로그인한 계정)을 읽는 곳을 붙인다. */
 export function setChangeAuthor(read: () => ChangeAuthor | undefined): void {
   readAuthor = read;
+}
+
+/** 고친 것이 파일에 적히기를 기다리는 것을 붙인다(vaults.ts). */
+export function setVaultsSaved(wait: () => Promise<void>): void {
+  waitUntilSaved = wait;
+}
+
+/** 여태 고친 것이 파일에 다 적힐 때까지 기다린다. 적지 못하면 던진다. */
+export function vaultsSaved(): Promise<void> {
+  return waitUntilSaved();
 }
 
 /** run 안에서 고친 것을 저장 하나로 묶는다. by 를 주지 않으면 지금 로그인한 사람이다. */

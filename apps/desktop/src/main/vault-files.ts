@@ -38,6 +38,9 @@ const NOTHING_SEALED: Sealed = { vault: [], mine: [], local: {} };
 export class VaultFiles implements VaultStore {
   /** 파일에 있는 잠근 것과 그 내용. 내용이 그대로면 다시 잠그지 않는다. */
   private readonly sealed = new Map<string, { text: string; value: StoredEncryptedValue }>();
+  /** 아직 적지 않은 볼트. 지운 볼트면 null. */
+  private readonly unsaved = new Map<string, VaultContents | null>();
+  private writing: Promise<void> | null = null;
 
   constructor(
     private readonly directory: string,
@@ -48,30 +51,30 @@ export class VaultFiles implements VaultStore {
    * 저장해 둔 볼트들. 다른 계정의 것은 지운다. 파일을 읽지 못하면(윈도우에서 다른 프로그램이 잡고 있을 때) 던진다 — 빈 볼트로 켜면
    * 다음 저장이 그 파일을 덮는다.
    */
-  load(): StoredContents[] {
+  async load(): Promise<StoredContents[]> {
     mkdirSync(this.directory, { recursive: true });
-    return readdirSync(this.directory)
-      .filter((name) => name.endsWith(".json"))
-      .flatMap((name) => {
-        const filePath = path.join(this.directory, name);
-        const text = retryWhileHeld(() => readFileSync(filePath, "utf8"));
-        try {
-          const file = JSON.parse(text) as VaultFile;
-          if (file.owner === null || file.owner === this.owner()) {
-            return [this.open(file)];
-          }
-        } catch (error) {
-          console.warn("[vaults] a vault file is damaged; it will be received again", error);
+    const stored: StoredContents[] = [];
+    for (const name of readdirSync(this.directory).filter((entry) => entry.endsWith(".json"))) {
+      const filePath = path.join(this.directory, name);
+      const text = retryWhileHeld(() => readFileSync(filePath, "utf8"));
+      try {
+        const file = JSON.parse(text) as VaultFile;
+        if (file.owner === null || file.owner === this.owner()) {
+          stored.push(await this.open(file));
+          continue;
         }
-        rmSync(filePath, { force: true });
-        return [];
-      });
+      } catch (error) {
+        console.warn("[vaults] a vault file is damaged; it will be received again", error);
+      }
+      rmSync(filePath, { force: true });
+    }
+    return stored;
   }
 
-  private open({ id, team, vault, mine, sealed }: VaultFile): StoredContents {
+  private async open({ id, team, vault, mine, sealed }: VaultFile): Promise<StoredContents> {
     // 잠긴 것을 열 수 없으면(사용자가 열쇠고리를 허락하지 않았거나 바뀌었다) 그 기록만 빠진다. 파일의 것은 새로 잠글 것이 생길 때까지
     // 그대로 둔다 — 다음에 열릴 수 있다.
-    const text = (sealed && decodeSecretFromStorage(sealed)) ?? JSON.stringify(NOTHING_SEALED);
+    const text = (sealed && (await decodeSecretFromStorage(sealed))) ?? JSON.stringify(NOTHING_SEALED);
     const secret = JSON.parse(text) as Sealed;
     if (sealed) {
       this.sealed.set(id, { text, value: sealed });
@@ -85,27 +88,72 @@ export class VaultFiles implements VaultStore {
     };
   }
 
-  save({ id, team, vault, mine, local }: VaultContents): void {
+  save(contents: VaultContents): void {
+    this.note(contents.id, contents);
+  }
+
+  remove(id: string): void {
+    this.note(id, null);
+  }
+
+  /** 여태 고친 것이 파일에 다 적힐 때까지 기다린다. 적지 못하면 던지고, 그것은 다음에 적을 때 함께 적는다. */
+  saved(): Promise<void> {
+    if (!this.writing && this.unsaved.size > 0) {
+      this.writing = this.writeUnsaved();
+    }
+    return this.writing ?? Promise.resolve();
+  }
+
+  private note(id: string, contents: VaultContents | null): void {
+    this.unsaved.set(id, contents);
+    this.saved().catch(() => undefined);
+  }
+
+  /** 하나씩 적는다. 적는 사이에 고친 것도 이어서 적으므로 늦게 잠근 것이 나중에 고친 것을 덮지 않는다. */
+  private async writeUnsaved(): Promise<void> {
+    await null; // 한꺼번에 고친 것은 한 번에 적는다.
+    const failed = new Map<string, { contents: VaultContents | null; error: unknown }>();
+    while (this.unsaved.size > 0) {
+      const [[id, contents]] = this.unsaved;
+      this.unsaved.delete(id);
+      failed.delete(id);
+      try {
+        await this.write(id, contents);
+      } catch (error) {
+        console.warn("[vaults] could not save a vault", error);
+        failed.set(id, { contents, error });
+      }
+    }
+    this.writing = null;
+    failed.forEach(({ contents }, id) => this.unsaved.set(id, contents));
+    const [failure] = failed.values();
+    if (failure) {
+      throw failure.error;
+    }
+  }
+
+  private async write(id: string, contents: VaultContents | null): Promise<void> {
+    if (!contents) {
+      this.sealed.delete(id);
+      rmSync(this.pathOf(id), { force: true });
+      return;
+    }
+    const { team, vault, mine, local } = contents;
     const [records, mineRecords] = [split(vault), mine ? split(mine) : null];
     const secret: Sealed = { vault: records.secret, mine: mineRecords?.secret ?? [], local: local.stored() };
-    const file: VaultFile = {
+    const file: Omit<VaultFile, "sealed"> = {
       version: 1,
       owner: this.owner(),
       id,
       team,
       vault: { cursor: vault.cursor, records: records.plain },
       mine: mine && { cursor: mine.cursor, records: mineRecords!.plain },
-      sealed: this.seal(id, secret),
     };
-    writeFileAtomically(this.pathOf(id), JSON.stringify(file));
+    const sealed = await this.seal(id, secret);
+    writeFileAtomically(this.pathOf(id), JSON.stringify({ ...file, sealed } satisfies VaultFile));
   }
 
-  remove(id: string): void {
-    this.sealed.delete(id);
-    rmSync(this.pathOf(id), { force: true });
-  }
-
-  private seal(id: string, secret: Sealed): StoredEncryptedValue | null {
+  private async seal(id: string, secret: Sealed): Promise<StoredEncryptedValue | null> {
     const text = JSON.stringify(secret);
     const last = this.sealed.get(id);
     if (last?.text === text) {
@@ -115,7 +163,7 @@ export class VaultFiles implements VaultStore {
       this.sealed.delete(id);
       return null;
     }
-    const value = encodeSecretForStorage(text);
+    const value = await encodeSecretForStorage(text);
     this.sealed.set(id, { text, value });
     return value;
   }

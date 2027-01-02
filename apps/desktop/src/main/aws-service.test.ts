@@ -12,7 +12,7 @@ import {
 import { resetDesktopStateStorageForTests } from './state-storage';
 import { addTeam, createTestVaults, seed } from './vaults.test-support';
 
-vi.mock('electron', () => ({
+vi.mock('electron', async () => ({
   app: {
     getPath: vi.fn((name: string) =>
       name === 'userData'
@@ -21,11 +21,7 @@ vi.mock('electron', () => ({
     ),
     isPackaged: false,
   },
-  safeStorage: {
-    isEncryptionAvailable: vi.fn(() => true),
-    encryptString: vi.fn((value: string) => Buffer.from(value, 'utf8')),
-    decryptString: vi.fn((value: Buffer) => Buffer.from(value).toString('utf8')),
-  },
+  safeStorage: (await import('./safe-storage.test-support')).fakeSafeStorage(),
 }));
 
 const tempDirectories: string[] = [];

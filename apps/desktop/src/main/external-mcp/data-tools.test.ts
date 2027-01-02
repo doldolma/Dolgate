@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { hostRecordToDraft, VaultReadOnlyError } from "@shared";
 import type { MainIpcContext } from "../ipc/context";
+import { setVaultsSaved } from "../vault-history";
 import { ecsHost, seed, sshHost as savedSshHost, vaultsWith } from "../vaults.test-support";
 import { DataTools, forwardDraft } from "./data-tools";
 import { Fault, type Args, type Job } from "./operations";
@@ -946,6 +947,7 @@ describe("스니펫 도구", () => {
   }
   afterEach(() => {
     for (const fn of Object.values(snippetSaving)) fn.mockReset();
+    setVaultsSaved(async () => undefined);
   });
 
   it("목록은 저장할 때와 같은 필드를 주고 명령·키워드로도 찾는다", () => {
@@ -975,6 +977,15 @@ describe("스니펫 도구", () => {
     expect(() => tools.target("snippet", { action: "delete", snippetId: "gone" } as Args)).toThrow(
       expect.objectContaining({ message: "not_found" }),
     );
+  });
+
+  it("고친 것을 파일에 적지 못하면 저장했다고 답하지 않는다", async () => {
+    const { tools, job } = snippets();
+    snippetSaving.update.mockImplementation(async (id, draft) => ({ ...deploy, ...draft, id }));
+    setVaultsSaved(() => Promise.reject(new Error("disk full")));
+    await expect(
+      tools.run(job({ action: "save", snippetId: "s1", snippet: { command: "make all" } })),
+    ).rejects.toMatchObject({ message: "execution_failed", detail: expect.objectContaining({ message: "disk full" }) });
   });
 
   it("무엇을 만들고 고치고 지웠는지 남긴다", async () => {

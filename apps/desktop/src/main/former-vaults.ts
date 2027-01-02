@@ -53,13 +53,13 @@ const PLAIN_KINDS: Readonly<Record<string, string>> = {
   savedWorkspaces: "workspaces",
 };
 
-function open(sealed: Sealed | undefined): unknown {
-  const text = sealed && decodeSecretFromStorage(sealed);
+async function open(sealed: Sealed | undefined): Promise<unknown> {
+  const text = sealed && (await decodeSecretFromStorage(sealed));
   return text ? (JSON.parse(text) as unknown) : null;
 }
 
 /** 개인과 팀이 같은 모양이던 것. */
-function readVault({ data = {}, secure = {} }: FormerVault, records: FormerRecords, local: VaultContents["local"], isTeam: boolean): void {
+async function readVault({ data = {}, secure = {} }: FormerVault, records: FormerRecords, local: VaultContents["local"], isTeam: boolean): Promise<void> {
   const note = (name: LocalValueName, id: unknown, value: unknown) => typeof id === "string" && value && local.set(name, id, value);
   for (const [field, kind] of Object.entries(PLAIN_KINDS)) {
     data[field]?.forEach((record) => records.add(kind, record.id, kind === "workspaces" ? { ...record, lastOpenedAt: null } : record, record.updatedAt));
@@ -70,15 +70,15 @@ function readVault({ data = {}, secure = {} }: FormerVault, records: FormerRecor
   }
   // 폰이 만든 자격 증명을 앱 비밀값의 자리에 두던 버전이 있다.
   for (const [secretRef, sealed] of Object.entries({ ...secure.appSecretsByAccount, ...secure.managedSecretsByRef })) {
-    const secret = isCredentialRef(secretRef) && (open(sealed) as JsonObject | null);
+    const secret = isCredentialRef(secretRef) && ((await open(sealed)) as JsonObject | null);
     if (secret) {
       records.add("secrets", secret.secretRef, secret, secret.updatedAt);
     }
   }
-  data.awsProfiles?.forEach(({ id, name }) => {
-    const payload = open(secure.managedAwsProfilesById?.[String(id)]) as JsonObject | null;
+  for (const { id, name } of data.awsProfiles ?? []) {
+    const payload = (await open(secure.managedAwsProfilesById?.[String(id)])) as JsonObject | null;
     if (!payload) {
-      return;
+      continue;
     }
     const { accessKeyId, secretAccessKey, ...settings } = payload;
     if (isTeam) {
@@ -86,18 +86,18 @@ function readVault({ data = {}, secure = {} }: FormerVault, records: FormerRecor
       note("awsKey", id, (accessKeyId || secretAccessKey) && { accessKeyId, secretAccessKey });
     }
     records.add("awsProfiles", id, { ...(isTeam ? settings : payload), name }, payload.updatedAt);
-  });
-  data.tailnets?.forEach((record) => {
+  }
+  for (const record of data.tailnets ?? []) {
     const authKey = secure.tailnetAuthKeysById?.[String(record.id)];
-    const text = authKey && decodeSecretFromStorage(authKey);
+    const text = authKey && (await decodeSecretFromStorage(authKey));
     if (isTeam) {
       note("tailnetAuthKey", record.id, text);
     }
     records.add("tailnets", record.id, isTeam || !text ? record : { ...record, authKey: text }, record.updatedAt);
-  });
-  data.changes?.forEach(({ sealed, ...line }) =>
-    records.add("changes", line.id, sealed ? { ...line, changes: open(sealed as Sealed) ?? [] } : line, line.updatedAt),
-  );
+  }
+  for (const { sealed, ...line } of data.changes ?? []) {
+    records.add("changes", line.id, sealed ? { ...line, changes: (await open(sealed as Sealed)) ?? [] } : line, line.updatedAt);
+  }
   readDeletions(data.syncOutbox, records);
 }
 
@@ -105,11 +105,11 @@ function readDeletions(deletions: JsonObject[] | undefined, records: FormerRecor
   deletions?.forEach(({ kind, recordId, deletedAt }) => records.add(String(kind), recordId, null, deletedAt));
 }
 
-function adoptTeam(vaults: VaultSet, id: string, former: FormerTeam): void {
+async function adoptTeam(vaults: VaultSet, id: string, former: FormerTeam): Promise<void> {
   vaults.putTeam({ ...former.info, id, role: normalizeTeamRole(former.info.role) });
   const { vault, mine, local } = vaults.getTeam(id)!;
   const team = new FormerRecords(former.sync?.records);
-  readVault(former, team, local, true);
+  await readVault(former, team, local, true);
   vault.adopt(team.list);
   Object.entries(former.local?.terminalThemeByHostId ?? {}).forEach(([hostId, theme]) => local.set("hostTheme", hostId, theme));
   Object.entries(former.local?.tailnetLoginNameById ?? {}).forEach(([tailnetId, name]) => local.set("tailnetLogin", tailnetId, name));
@@ -117,18 +117,18 @@ function adoptTeam(vaults: VaultSet, id: string, former: FormerTeam): void {
   const own = new FormerRecords(former.sync?.mine);
   former.private?.hostPrefs?.forEach((record) => own.add("hostPrefs", record.id, record, record.updatedAt));
   former.private?.workspacePrefs?.forEach((record) => own.add("workspacePrefs", record.id, record, record.updatedAt));
-  former.private?.hostCredentials?.forEach(({ id: hostId, value, updatedAt }) => {
-    const credentials = open(value) as JsonObject | null;
+  for (const { id: hostId, value, updatedAt } of former.private?.hostCredentials ?? []) {
+    const credentials = (await open(value)) as JsonObject | null;
     own.add("hostCredentials", hostId, credentials && { id: hostId, credentials, updatedAt }, credentials && updatedAt);
-  });
+  }
   readDeletions(former.private?.syncOutbox, own);
   mine.adopt(own.list);
 }
 
 /** 옛 상태 파일의 볼트를 옮긴다. */
-export function adoptFormerVaults(vaults: VaultSet, former: FormerState): void {
+export async function adoptFormerVaults(vaults: VaultSet, former: FormerState): Promise<void> {
   const personal = new FormerRecords(former.sync?.position);
-  readVault(former, personal, vaults.personal.local, false);
+  await readVault(former, personal, vaults.personal.local, false);
   const { globalThemeId, globalThemeUpdatedAt } = former.terminal ?? {};
   // 고른 적이 없으면 시각이 1970 년이다. 옮기면 이 기기의 기본값이 계정의 것을 덮는다.
   if (globalThemeId && globalThemeUpdatedAt && Date.parse(globalThemeUpdatedAt) > 0) {
@@ -139,5 +139,7 @@ export function adoptFormerVaults(vaults: VaultSet, former: FormerState): void {
   personal.add("historySettings", history?.id, history ?? null, history?.updatedAt);
   former.settings?.mcpHostRules?.forEach((rule) => personal.add("mcpHostRules", rule.id, rule, rule.updatedAt));
   vaults.personal.vault.adopt(personal.list);
-  Object.entries(former.teams ?? {}).forEach(([id, team]) => adoptTeam(vaults, id, team));
+  for (const [id, team] of Object.entries(former.teams ?? {})) {
+    await adoptTeam(vaults, id, team);
+  }
 }

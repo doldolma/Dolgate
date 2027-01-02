@@ -14,7 +14,7 @@ import { createTestVaults } from "./vaults.test-support";
 let tempDir = "";
 const electron = vi.hoisted(() => ({ isPackaged: false }));
 
-vi.mock("electron", () => ({
+vi.mock("electron", async () => ({
   app: {
     getPath: vi.fn((name: string) => (name === "userData" ? tempDir : os.tmpdir())),
     getAppPath: vi.fn(() => tempDir),
@@ -23,11 +23,7 @@ vi.mock("electron", () => ({
       return electron.isPackaged;
     },
   },
-  safeStorage: {
-    isEncryptionAvailable: vi.fn(() => true),
-    encryptString: vi.fn((value: string) => Buffer.from(value, "utf8")),
-    decryptString: vi.fn((value: Buffer) => value.toString("utf8")),
-  },
+  safeStorage: (await import("./safe-storage.test-support")).fakeSafeStorage(),
 }));
 
 beforeEach(() => {

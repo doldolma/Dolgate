@@ -68,7 +68,7 @@ import {
 } from "./save-input";
 import type { McpChange } from "../../common/external-mcp";
 import { describeMcpAgent } from "../../common/mcp-name";
-import { asOneSave } from "../vault-history";
+import { asOneSave, vaultsSaved } from "../vault-history";
 
 /** 창에 맡기는 일(사람이 그 창에서 누른 것처럼). ipc/external-mcp.ts 가 준다. */
 export interface DataWindows {
@@ -484,7 +484,9 @@ export class DataTools {
     j.state = "running";
     try {
       // 고친 것은 볼트 이력에 그 에이전트의 이름으로 남는다.
-      return await asOneSave(() => this.save(j), { agent: describeMcpAgent(j.caller.program).name });
+      const result = await asOneSave(() => this.save(j), { agent: describeMcpAgent(j.caller.program).name });
+      await vaultsSaved();
+      return result;
     } catch (error) {
       throw this.failure(error, j.name);
     }

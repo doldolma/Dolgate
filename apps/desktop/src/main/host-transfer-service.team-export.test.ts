@@ -14,17 +14,13 @@ const T1 = "2026-11-20T01:00:00.000Z";
 
 let tempDir = "";
 
-vi.mock("electron", () => ({
+vi.mock("electron", async () => ({
   app: {
     getPath: vi.fn((name: string) => (name === "userData" ? tempDir : os.tmpdir())),
     getVersion: vi.fn(() => "1.9.14-test"),
     isPackaged: false,
   },
-  safeStorage: {
-    isEncryptionAvailable: vi.fn(() => true),
-    encryptString: vi.fn((value: string) => Buffer.from(value, "utf8")),
-    decryptString: vi.fn((value: Buffer) => value.toString("utf8")),
-  },
+  safeStorage: (await import("./safe-storage.test-support")).fakeSafeStorage(),
 }));
 
 beforeEach(() => {

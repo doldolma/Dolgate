@@ -59,6 +59,7 @@ import { createWorkerScanHost, resolveReplayScanWorkerPath } from './replay-scan
 import { getTeamInviteInbox } from './team-invite-inbox';
 import { downloadCodexAhead } from './ai/codex-app-server';
 import { classifyProtocolUrl, findProtocolUrl } from './protocol-links';
+import { vaultsSaved } from './vault-history';
 import { createDesktopVaults } from './vaults';
 import { matchCloseActiveTab, matchTabCommand } from './tab-shortcuts';
 import {
@@ -947,6 +948,9 @@ if (termiusHelperArgIndex >= 0) {
 
   installDevStdioWriteGuard();
 
+  /** 볼트를 열고 창구까지 등록했는가. 그 전에 온 로그인 답은 켜진 뒤에 처리하고, 새 창은 그때 열리는 것으로 충분하다. */
+  let opened = false;
+
   app.on('second-instance', (_event, argv) => {
     // 에이전트 둘이 거의 함께 켰다. 이미 켜지는 중이니 새 창을 열지 않는다.
     if (openedByAgent(argv)) {
@@ -979,7 +983,7 @@ if (termiusHelperArgIndex >= 0) {
       // OS 가 dolgate:// 인증 콜백을 전달하려고 앱을 다시 띄운 경우다. 새 창을 열지
       // 않고 콜백만 처리한 뒤 기존 창을 앞으로 가져온다.
       pendingAuthCallbackUrl = protocolUrl;
-      if (app.isReady()) {
+      if (opened) {
         void handleAuthCallbackUrl(protocolUrl);
       }
       focusExistingWindow();
@@ -995,7 +999,7 @@ if (termiusHelperArgIndex >= 0) {
     // 크롬처럼 앱을 다시 실행하면(바로가기·시작 메뉴·작업 표시줄 점프리스트·exe 재실행)
     // 새 창을 연다. 단일 인스턴스 구조는 그대로다 — 두 번째 프로세스는 이 이벤트만
     // 넘기고 종료되고, 창 생성과 상태 공유는 이 메인 프로세스가 담당한다.
-    if (app.isReady()) {
+    if (opened) {
       void createWindow();
       return;
     }
@@ -1014,7 +1018,7 @@ if (termiusHelperArgIndex >= 0) {
       return;
     }
     pendingAuthCallbackUrl = url;
-    if (app.isReady()) {
+    if (opened) {
       void handleAuthCallbackUrl(url);
     }
   });
@@ -1076,7 +1080,7 @@ if (termiusHelperArgIndex >= 0) {
     // OS 키체인(보안 저장소)을 못 쓰면 저장된 시크릿 복호화가 전부 실패해 호스트/로그인이
     // 빈 상태로 뜬다(대표: 우분투 자동 로그인 → 키링 잠김 → basic_text 폴백, macOS 에서 키체인
     // 접근을 허용하지 않음). 조용히 빈 화면을 보여주는 대신 원인을 안내하고 종료한다.
-    if (!isSecureStorageUsable()) {
+    if (!(await isSecureStorageUsable())) {
       dialog.showMessageBoxSync({
         type: 'error',
         title: t('mainApp.keychainTitle'),
@@ -1090,7 +1094,7 @@ if (termiusHelperArgIndex >= 0) {
       return;
     }
     try {
-      openVaults();
+      await openVaults();
     } catch (error) {
       console.error('[vaults] could not open', error);
       dialog.showMessageBoxSync({
@@ -1153,6 +1157,7 @@ if (termiusHelperArgIndex >= 0) {
     });
     registerNotificationsIpcHandlers(notificationService);
     registerExternalMcp(mcpContext, { openWindow: () => createWindow() }, screens);
+    opened = true;
     await awsService.initializeManagedProfiles();
     const openNewWindow = () => {
       void createWindow();
@@ -1252,7 +1257,7 @@ if (termiusHelperArgIndex >= 0) {
         void coreManager
           .shutdown({ finalizePortForwardsAsStopped: true })
           .finally(() => {
-            void hostsOverrideManager.shutdown().finally(() => {
+            void Promise.allSettled([hostsOverrideManager.shutdown(), vaultsSaved()]).finally(() => {
               if (updateService.consumePendingInstall()) {
                 updateService.quitAndInstall();
                 return;

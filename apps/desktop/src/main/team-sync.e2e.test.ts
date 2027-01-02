@@ -39,17 +39,13 @@ const SESSION_LINES: Array<[number, string]> = [
   [600, " 10:00 up 3 days\r\n\x1b]133;D;0\x07"],
 ];
 
-vi.mock("electron", () => ({
+vi.mock("electron", async () => ({
   app: {
     getPath: vi.fn(() => os.tmpdir()),
     getVersion: vi.fn(() => "1.10.2-e2e"),
     isPackaged: false,
   },
-  safeStorage: {
-    isEncryptionAvailable: vi.fn(() => true),
-    encryptString: vi.fn((value: string) => Buffer.from(value, "utf8")),
-    decryptString: vi.fn((value: Buffer) => value.toString("utf8")),
-  },
+  safeStorage: (await import("./safe-storage.test-support")).fakeSafeStorage(),
 }));
 
 interface Account {
@@ -198,7 +194,7 @@ describe.skipIf(!RUN)("team vault against the real sync server", () => {
     };
     // 앱처럼 연결한다(main.ts). 팀을 잃으면 그 팀의 로그·녹화 올리기·녹화 캐시를 지운다.
     const { vaults, open } = createDesktopVaults();
-    open();
+    await open();
     const { VaultLogs } = await import("@shared");
     const { LogFiles } = await import("./log-files");
     /** 이 기기의 활동 기록. */

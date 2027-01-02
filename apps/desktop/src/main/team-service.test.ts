@@ -18,17 +18,13 @@ import { createTeamHarness, PERSONAL_KEY, SERVER, sshDraft } from "./team-sync.t
 
 let tempDir = "";
 
-vi.mock("electron", () => ({
+vi.mock("electron", async () => ({
   app: {
     getPath: vi.fn((name: string) => (name === "userData" ? tempDir : os.tmpdir())),
     getVersion: vi.fn(() => "1.9.14-test"),
     isPackaged: false,
   },
-  safeStorage: {
-    isEncryptionAvailable: vi.fn(() => true),
-    encryptString: vi.fn((value: string) => Buffer.from(value, "utf8")),
-    decryptString: vi.fn((value: Buffer) => value.toString("utf8")),
-  },
+  safeStorage: (await import("./safe-storage.test-support")).fakeSafeStorage(),
 }));
 
 const OTHER_PERSONAL_KEY = Buffer.alloc(32, 9).toString("base64");

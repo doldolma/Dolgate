@@ -831,7 +831,7 @@ export async function createTeamHarness(dataDir: string) {
     getClientIdentificationHeaders: () => ({ "X-Dolgate-Client": "desktop" }),
   };
   const { vaults, open: openVaults } = createDesktopVaults();
-  openVaults();
+  await openVaults();
   const secretStore = new SecretStore();
   const serverInfo = createDesktopServerInfoReader();
   const onChanged = vi.fn();

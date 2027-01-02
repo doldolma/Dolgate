@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ChangeLog } from "@shared";
-import { setChangeAuthor } from "../vault-history";
+import { setChangeAuthor, setVaultsSaved } from "../vault-history";
 import { addTeam, seed, sshHost, vaultsWith } from "../vaults.test-support";
 
 const { handlers } = vi.hoisted(() => ({ handlers: new Map<string, (...args: unknown[]) => unknown>() }));
@@ -48,6 +48,17 @@ describe("handleSave", () => {
     await expect(call()).rejects.toThrow("읽기 전용 팀입니다. 이 팀의 것은 고칠 수 없습니다.");
     handleSave("save", () => Promise.reject(new Error("그대로")));
     await expect(call()).rejects.toThrow("그대로");
+  });
+
+  it("고친 것이 파일에 적힌 뒤에 답한다. 적지 못하면 알린다", async () => {
+    const steps: string[] = [];
+    setVaultsSaved(async () => void steps.push("적음"));
+    handleSave("save", () => steps.push("고침"));
+    await call();
+    expect(steps).toEqual(["고침", "적음"]);
+    setVaultsSaved(() => Promise.reject(new Error("디스크가 꽉 찼다")));
+    await expect(call()).rejects.toThrow("디스크가 꽉 찼다");
+    setVaultsSaved(async () => undefined);
   });
 
   it("이름이 겹친 그룹은 화면에 보일 말로 알린다", async () => {

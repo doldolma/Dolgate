@@ -8,7 +8,7 @@ import { createDesktopServerInfoReader } from "./server-info";
 
 let tempDir = "";
 
-vi.mock("electron", () => ({
+vi.mock("electron", async () => ({
   app: {
     getPath: vi.fn((name: string) =>
       name === "userData" ? tempDir : os.tmpdir(),
@@ -19,13 +19,7 @@ vi.mock("electron", () => ({
   shell: {
     openExternal: vi.fn().mockResolvedValue(undefined),
   },
-  safeStorage: {
-    isEncryptionAvailable: vi.fn(() => true),
-    encryptString: vi.fn((value: string) => Buffer.from(value, "utf8")),
-    decryptString: vi.fn((value: Buffer) =>
-      Buffer.from(value).toString("utf8"),
-    ),
-  },
+  safeStorage: (await import("./safe-storage.test-support")).fakeSafeStorage(),
 }));
 
 // 상태 머신 테스트는 Argon2 구현 자체가 아니라 descriptor/cache 전이를 검증한다.
@@ -566,9 +560,8 @@ describe("AuthService offline bootstrap", () => {
 
   it("keeps the current session authenticated when secure persistence is unavailable", async () => {
     const electron = await import("electron");
-    vi.mocked(electron.safeStorage.isEncryptionAvailable).mockReturnValue(
-      false,
-    );
+    vi.mocked(electron.safeStorage.isEncryptionAvailable).mockReturnValue(false);
+    vi.mocked(electron.safeStorage.isAsyncEncryptionAvailable).mockResolvedValue(false);
 
     const serverUrl = "https://ssh.doldolma.com";
     const { service, secretStore } = await createService(serverUrl);
