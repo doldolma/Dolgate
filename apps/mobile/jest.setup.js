@@ -1,5 +1,15 @@
 require("react-native-gesture-handler/jestSetup");
 
+// 시험은 바깥 인터넷에 나가지 않는다 — 인터넷이 없는 폰과 같다. 막지 않으면 기본 주소인 운영 서버로 요청이 나가고, 그때 인터넷이
+// 느리면 시험이 실패한다. 이 컴퓨터에 띄운 시험 서버에는 나간다.
+const localFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const { hostname } = new URL(String(input?.url ?? input));
+  return ["localhost", "127.0.0.1"].includes(hostname)
+    ? localFetch(input, init)
+    : Promise.reject(new TypeError("Network request failed"));
+};
+
 // 앱 저장소와 키체인 — 메모리에 두는 가짜다. 시험마다 비운다(jest.each-test.js).
 jest.mock("@react-native-async-storage/async-storage", () => require("./test-support/storage").asyncStorageModule);
 jest.mock("react-native-keychain", () => require("./test-support/storage").keychainModule);

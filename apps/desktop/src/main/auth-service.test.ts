@@ -2331,6 +2331,37 @@ describe("AuthService E2EE vault", () => {
     expect(await secretStore.load(dekAccount("user-2"))).not.toBeNull();
   });
 
+  it("signs out on this computer even when the server never answers", async () => {
+    const serverUrl = "https://ssh.doldolma.com";
+    const { service, secretStore } = await createService(serverUrl);
+    const session = createSession(serverUrl);
+    await secretStore.save("auth:refresh-token", session.tokens.refreshToken);
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (new URL(String(input)).pathname === "/auth/refresh") {
+          return Response.json(session);
+        }
+        // 답이 오지 않는 서버. 기다리기를 그만두라고 할 때만 끝난다.
+        return new Promise<Response>((_resolve, reject) => {
+          const giveUp = () => reject(init?.signal?.reason);
+          if (init?.signal?.aborted) giveUp();
+          init?.signal?.addEventListener("abort", giveUp);
+        });
+      }),
+    );
+    await service.bootstrap();
+
+    timeout.mockReturnValue(AbortSignal.abort());
+    await service.logout();
+
+    expect(timeout).toHaveBeenLastCalledWith(5_000);
+    expect(service.getState().status).toBe("unauthenticated");
+    expect(await secretStore.load("auth:refresh-token")).toBeNull();
+    timeout.mockRestore();
+  });
+
   it("keeps legacy v1 sessions untouched and drops the legacy shared cache on logout", async () => {
     const serverUrl = "https://ssh.doldolma.com";
     const { service, secretStore, setServerUrl } =

@@ -191,6 +191,22 @@ describe('mobile auth client headers', () => {
     expect(isSessionServer(createAuthSession(), 'https://any.example.com')).toBe(true);
   });
 
+  it('stops waiting for a server that never answers a sign-out', async () => {
+    jest.useFakeTimers();
+    try {
+      globalThis.fetch = jest.fn(
+        () => new Promise(() => undefined),
+      ) as typeof fetch;
+      const outcome = expect(
+        logoutRemoteSession('https://ssh.doldolma.com', createAuthSession()),
+      ).rejects.toThrow();
+      await jest.advanceTimersByTimeAsync(5_000);
+      await outcome;
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('rejects when Keychain reports that the auth session was not saved', async () => {
     keychainMock.setGenericPassword.mockResolvedValueOnce(false);
 

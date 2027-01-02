@@ -418,6 +418,9 @@ export async function refreshAuthSession(
   return { ...refreshed, issuerServerUrl: normalizeServerUrl(serverUrl) };
 }
 
+/** 서버가 답하지 않아도 로그아웃은 이 기기에서 끝나야 한다. */
+const LOGOUT_REQUEST_TIMEOUT_MS = 5_000;
+
 export async function logoutRemoteSession(
   serverUrl: string,
   session: AuthSession | null,
@@ -438,6 +441,7 @@ export async function logoutRemoteSession(
         refreshToken: session.tokens.refreshToken,
       }),
     },
+    { timeoutMs: LOGOUT_REQUEST_TIMEOUT_MS },
   );
 }
 

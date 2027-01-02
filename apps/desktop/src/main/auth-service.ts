@@ -78,6 +78,8 @@ const OFFLINE_RETRY_MAX_DELAY_MS = 15 * 60_000;
 const VAULT_API_REQUEST_TIMEOUT_MS = 30_000;
 
 const ACCOUNT_PASSWORD_REQUEST_TIMEOUT_MS = 10_000;
+/** 서버가 답하지 않아도 로그아웃은 이 컴퓨터에서 끝나야 한다. */
+const LOGOUT_REQUEST_TIMEOUT_MS = 5_000;
 
 const CLIENT_HEADER_NAME = "X-Dolgate-Client";
 const CLIENT_VERSION_HEADER_NAME = "X-Dolgate-Client-Version";
@@ -1034,6 +1036,7 @@ export class AuthService {
         body: JSON.stringify({
           refreshToken,
         }),
+        signal: AbortSignal.timeout(LOGOUT_REQUEST_TIMEOUT_MS),
       }).catch(() => undefined);
     }
     if (
