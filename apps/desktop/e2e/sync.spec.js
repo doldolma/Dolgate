@@ -75,7 +75,7 @@ test.describe("동기화", () => {
     await addHost(mine.page, { label: "함께 보는 서버" }, { password: "pw-1" });
     const other = await device();
     await expect(hostCard(other.page, "함께 보는 서버")).toBeVisible({ timeout: 20_000 });
-    expect(await loadCredential(other.page, "함께 보는 서버")).toMatchObject({ password: "pw-1" });
+    await expect.poll(() => loadCredential(other.page, "함께 보는 서버")).toMatchObject({ password: "pw-1" });
 
     await rename(other.page, "함께 보는 서버", "이름 바꾼 서버");
     await expect(hostCard(mine.page, "이름 바꾼 서버")).toBeVisible({ timeout: 20_000 });
@@ -102,7 +102,7 @@ test.describe("동기화", () => {
         await expect(hostCard(page, label)).toBeVisible({ timeout: 40_000 });
       }
     }
-    expect(await loadCredential(mine.page, "끊긴 쪽에서 만듦")).toMatchObject({ password: "pw-3" });
+    await expect.poll(() => loadCredential(mine.page, "끊긴 쪽에서 만듦")).toMatchObject({ password: "pw-3" });
     for (const opened of [mine, other]) {
       const page = await opened.reopen();
       await expect(hostCard(page, "끊긴 쪽에서 만듦")).toBeVisible();

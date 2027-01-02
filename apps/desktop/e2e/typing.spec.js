@@ -130,7 +130,7 @@ test.describe("입력", () => {
     await ask();
     await dialog(page).getByRole("button", { name: "삭제", exact: true }).click();
     await expect(hostCard(page, "지울 호스트")).toHaveCount(0);
-    expect(await page.evaluate(() => window.dolssh.keychain.list())).toEqual([]);
+    await expect.poll(() => page.evaluate(() => window.dolssh.keychain.list())).toEqual([]);
   });
 
   test("호스트 찾기: 한글 자판인 채로 쳐도 찾는다", async () => {

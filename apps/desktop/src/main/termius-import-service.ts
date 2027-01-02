@@ -1,4 +1,4 @@
-import { access, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { access, mkdtemp, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -555,6 +555,22 @@ function runHelper(command: string, args: string[], envOverride?: NodeJS.Process
   });
 }
 
+/**
+ * 전에 남은 임시 폴더를 지운다. 1.10.2 까지는 윈도우에서 가져오기를 열 때마다 Termius 자료의 사본(profile)이 남았고, 가져오는 도중에
+ * 앱이 꺼지면 지금도 남는다. 다른 창이 지금 가져오고 있을 수 있어 한 시간이 지난 것만 지운다.
+ */
+async function removeLeftovers(): Promise<void> {
+  const names = (await readdir(os.tmpdir())).filter((name) => /^dolssh-termius-(profile|export)-/.test(name));
+  await Promise.allSettled(
+    names.map(async (name) => {
+      const folder = path.join(os.tmpdir(), name);
+      if (Date.now() - (await stat(folder)).mtimeMs > 60 * 60_000) {
+        await rm(folder, { recursive: true, force: true });
+      }
+    })
+  );
+}
+
 export class TermiusImportService {
   private readonly snapshots = new Map<string, TermiusSnapshot>();
 
@@ -576,6 +592,7 @@ export class TermiusImportService {
       throw new Error(`Unsupported platform: ${process.platform}`);
     }
 
+    void removeLeftovers().catch(() => undefined);
     const helperProbeFile = resolveTermiusHelperAssetPath('termius-probe.html');
     const helperTempRoot = await mkdtemp(path.join(os.tmpdir(), 'dolssh-termius-export-'));
     const outputPath = path.join(helperTempRoot, 'termius-export.json');
@@ -592,7 +609,11 @@ export class TermiusImportService {
       const raw = await readFile(outputPath, 'utf8');
       return JSON.parse(raw) as TermiusExportBundle;
     } finally {
-      await rm(helperTempRoot, { recursive: true, force: true });
+      // 도우미가 쓰던 Termius 자료의 사본도 여기 있다. 도우미를 도중에 끄면 윈도우에서는 파일이 잠깐 더 잡혀 있어 다시 해 본다.
+      // 그래도 못 지운 것은 다음에 가져올 때 지운다.
+      await rm(helperTempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch((error: unknown) =>
+        console.warn('[termius] could not remove the temporary copy', error)
+      );
     }
   }
 

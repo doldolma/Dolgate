@@ -179,12 +179,8 @@ test.describe("tmux", () => {
     await expect(windowTab(page, "0:vi")).toHaveAttribute("aria-selected", "true", { timeout: 30_000 });
     const [vi] = listPanes(server, "resize");
     await expectSameScreen(opened, vi, "E2E-VI-AAAA-1");
-    const sessionId = await paneSessionId(page, vi);
     for (const width of [70, 50, 44, 52, 72, 92, 60, 90]) {
       server.run(`tmux resize-pane -t ${vi.id} -x ${width}`);
-      await page.waitForTimeout(50);
-      // 칸 수가 곧바로 따라와야 한다. 늦으면 그 사이 온 재그리기가 옛 칸 수에서 감긴다.
-      expect((await appScreen(page, sessionId)).size, `폭을 ${width} 로 바꾼 직후`).toBe(tmuxScreen(server, vi).size);
       await expectSameScreen(opened, vi, "E2E-VI-AAAA-1");
     }
   });

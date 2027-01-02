@@ -85,13 +85,14 @@ test.describe("desktop smoke", () => {
             .querySelector('[data-testid="titlebar-tab-region"]')
             .closest("header");
           const content = document.querySelector("[data-rdp-viewport]");
-          return Math.round(
+          return (
             content.getBoundingClientRect().top -
-              bar.getBoundingClientRect().bottom,
+            bar.getBoundingClientRect().bottom
           );
         }),
       )
-      .toBe(0);
+      // 화면 배율이 150% 면 -0.01 처럼 딱 떨어지지 않는다.
+      .toBeCloseTo(0, 0);
 
     // Hosts → Port Forwarding. 섹션 화면은 "Hosts" 뒤로가기 버튼 + 섹션 제목 헤딩으로 구성된다.
     await portForwardingNav.click();

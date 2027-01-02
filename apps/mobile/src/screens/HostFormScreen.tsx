@@ -674,7 +674,7 @@ export function HostFormScreen(): React.JSX.Element {
                     // 여기서 받아 주면 동기화된 뒤 그 경계에서 조용히 사라진다 — 폰에서는
                     // 넣었는데 없어진 것으로만 보인다.
                     const [normalized] = normalizeHostEnvVars([
-                      { key, value: envValueDraft.trim() },
+                      { key, value: envValueDraft },
                     ]);
                     if (!normalized) {
                       setEnvError(translate("hostForm.env.invalidName"));

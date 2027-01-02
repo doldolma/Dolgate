@@ -402,15 +402,6 @@ function snapshotProfile(sourceDir, destinationDir) {
   return copiedItems;
 }
 
-function formatTimestamp(date = new Date()) {
-  const pad = (value) => String(value).padStart(2, '0');
-  return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate()), '-', pad(date.getHours()), pad(date.getMinutes()), pad(date.getSeconds())].join('');
-}
-
-function createProfileCopyDir() {
-  return path.join(os.tmpdir(), `dolssh-termius-profile-${process.pid}-${formatTimestamp()}`);
-}
-
 function waitForRendererCollection(ipcMain, window) {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
@@ -1294,7 +1285,9 @@ async function runTermiusHelper(argv = process.argv.slice(1)) {
   const { app } = getElectronBindings();
   const disposeLifecycleGuard = installHelperAppLifecycleGuard(app);
   const runtimeConfig = resolveTermiusRuntimeConfig(process.env);
-  const profileCopyDir = createProfileCopyDir();
+  // 사본은 결과 파일 옆에 둔다. 이 프로세스가 userData 로 쓰는 동안 윈도우에서는 지울 수 없어, 끝난 뒤에 앱이 그 폴더를 통째로
+  // 지운다(termius-import-service.ts).
+  const profileCopyDir = path.join(path.dirname(options.outPath), 'profile');
   const nativeDecryptInputPath = path.join(profileCopyDir, 'native-decrypt-input.json');
 
   try {
@@ -1325,13 +1318,6 @@ async function runTermiusHelper(argv = process.argv.slice(1)) {
     await runNativeDecryptHelper(runtimeConfig.executablePath, nativeDecryptInputPath, options.outPath);
   } finally {
     disposeLifecycleGuard();
-    debugLog(`cleanup profileCopyDir=${profileCopyDir}`);
-    try {
-      fs.rmSync(profileCopyDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      debugLog(`cleanup skipped: ${message}`);
-    }
   }
 
   app.exit(0);

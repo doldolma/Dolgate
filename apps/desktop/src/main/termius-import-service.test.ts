@@ -1,5 +1,7 @@
+import { mkdir, mkdtemp, readdir, rm, utimes } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TermiusImportSelectionInput } from '@shared';
 import {
   buildTermiusEntityKey,
@@ -10,11 +12,16 @@ import {
   collectSelectedTermiusHosts,
   deriveElectronExecutableCandidate,
   resolveTermiusCredential,
+  TermiusImportService,
   type TermiusExportBundle,
   type TermiusExportGroup,
   type TermiusExportHost,
   type TermiusSnapshot
 } from './termius-import-service';
+
+const { spawn } = vi.hoisted(() => ({ spawn: vi.fn() }));
+vi.mock('electron', () => ({ app: { isPackaged: false } }));
+vi.mock('node:child_process', async (importActual) => ({ ...(await importActual<typeof import('node:child_process')>()), spawn }));
 
 const groups: TermiusExportGroup[] = [
   {
@@ -172,5 +179,58 @@ describe('Termius import helpers', () => {
       path.join(baseDir, 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')
     );
     expect(deriveElectronExecutableCandidate(path.join(baseDir, 'cli.js'), 'win32')).toBe(path.join(baseDir, 'dist', 'electron.exe'));
+  });
+});
+
+describe('Termius 자료를 읽느라 만든 임시 폴더', () => {
+  // 도우미 노릇을 하는 프로그램. 사본을 결과 파일 옆에 두고 끝난다. 그 폴더는 다른 프로세스가 잠깐 더 잡고 있어, 윈도우에서는 그동안
+  // 지울 수 없다 — 브라우저 엔진의 프로세스들이 그렇다.
+  const helper = `
+    const fs = require('node:fs'), path = require('node:path'), { spawn } = require('node:child_process');
+    const out = process.argv[1], copy = path.join(path.dirname(out), 'profile');
+    fs.mkdirSync(path.join(copy, 'IndexedDB'), { recursive: true });
+    fs.writeFileSync(out, JSON.stringify({ groups: [], hosts: [{ id: 1, name: 'web', address: 'web.example.com' }] }));
+    spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300)'], { cwd: copy, detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  `;
+  const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  let temp: string;
+
+  beforeEach(async () => {
+    temp = await mkdtemp(path.join(os.tmpdir(), 'dolgate-termius-test-'));
+    ['TEMP', 'TMP', 'TMPDIR'].forEach((name) => vi.stubEnv(name, temp));
+    if (process.platform === 'linux') {
+      // 리눅스에는 Termius 가져오기가 없지만, 폴더를 지우는 것은 맥과 같다.
+      Object.defineProperty(process, 'platform', { ...realPlatform, value: 'darwin' });
+    }
+    const real = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    spawn.mockImplementation((_command: string, args: string[], options: object) =>
+      real.spawn(process.execPath, ['-e', helper, args[args.indexOf('--out') + 1]], options)
+    );
+  });
+
+  afterEach(async () => {
+    Object.defineProperty(process, 'platform', realPlatform);
+    vi.unstubAllEnvs();
+    await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  it('도우미가 끝나면 사본까지 지운다. 파일이 잠깐 더 잡혀 있어도 그렇다', async () => {
+    expect(await new TermiusImportService().probeLocal()).toMatchObject({ status: 'ready', hosts: [{ name: 'web' }] });
+    expect(await readdir(temp)).toEqual([]);
+  });
+
+  it('전에 남은 것도 지운다. 지금 쓰고 있을 수 있는 것과 다른 프로그램의 것은 둔다', async () => {
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60_000);
+    for (const [name, time] of [
+      ['dolssh-termius-profile-8444-20261225-210702', twoHoursAgo],
+      ['dolssh-termius-export-old', twoHoursAgo],
+      ['dolssh-termius-export-now', new Date()],
+      ['another-program', twoHoursAgo]
+    ] as const) {
+      await mkdir(path.join(temp, name, 'IndexedDB'), { recursive: true });
+      await utimes(path.join(temp, name), time, time);
+    }
+    await new TermiusImportService().probeLocal();
+    await vi.waitFor(async () => expect((await readdir(temp)).sort()).toEqual(['another-program', 'dolssh-termius-export-now']));
   });
 });

@@ -70,4 +70,9 @@ async function readFields(scope, names) {
   return values;
 }
 
-module.exports = { changeEveryField, listFields, readFields };
+/** 화면의 값이 이것이 되는지 본다. 창은 빈 채로 먼저 뜨고 값이 뒤따라 채워지므로, 한 번 읽고 견주지 않는다. names 를 주면 그것만. */
+async function expectFields(scope, expected, names) {
+  await expect(async () => expect(await readFields(scope, names)).toEqual(expected)).toPass({ timeout: 15_000 });
+}
+
+module.exports = { changeEveryField, expectFields, listFields, readFields };

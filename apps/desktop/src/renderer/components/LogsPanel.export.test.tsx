@@ -129,7 +129,11 @@ function stubScrolling() {
       disconnect() {}
     },
   );
-  return () => act(async () => seen([{ isIntersecting: true }]));
+  return async () => {
+    // 목록이 바뀌면 끝 자리를 지키는 것도 새로 만든다. 그 일이 끝난 뒤의 것에 알린다.
+    await act(async () => undefined);
+    await act(async () => seen([{ isIntersecting: true }]));
+  };
 }
 
 const countLine = () => screen.getByText(/^기록 [\d,]+개/);
@@ -359,6 +363,7 @@ describe('LogsPanel — 사람·기간·CSV', () => {
     // 받은 쪽에 b 의 줄이 없어도 '기록 없음'이 아니라 찾는 중이다.
     expect(screen.getByText('팀 기록을 불러오는 중입니다')).toBeInTheDocument();
     for (let page = 0; page < 2; page += 1) {
+      await act(async () => undefined);
       const seen = observers.length;
       await act(async () => {
         observers.at(-1)?.([{ isIntersecting: true }]);

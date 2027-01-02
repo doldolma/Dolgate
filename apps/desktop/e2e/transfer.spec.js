@@ -1,5 +1,5 @@
 const { test, expect } = require("@playwright/test");
-const { readFile, writeFile } = require("node:fs/promises");
+const { mkdir, readdir, readFile, writeFile } = require("node:fs/promises");
 const { answerFileDialogs, hostCard, startApp } = require("./app");
 const { everything, makeEverything } = require("./everything");
 const { drainCleanups, mkdtemp, os, path, removeFixtureDir, trackCleanup } = require("./helpers");
@@ -82,5 +82,29 @@ test.describe("내보내기와 가져오기", () => {
     await openFile(into, file, passphrase);
     await expect(refused).toBeVisible();
     expect(await into.page.evaluate(() => window.dolssh.hosts.list())).toEqual([]);
+  });
+
+  /** 도우미가 Termius 자료를 복사해 자기 userData 로 읽는다. 윈도우에서는 그 사본이 임시 폴더에 늘 남던 적이 있다. */
+  test("Termius 에서 읽고 나면 그 자료의 사본을 남기지 않는다", async () => {
+    test.skip(process.platform === "linux", "Termius 가져오기는 맥과 윈도우에만 있다");
+    const dir = await mkdtemp(path.join(os.tmpdir(), "dolgate-e2e-termius-"));
+    trackCleanup(() => removeFixtureDir(dir));
+    // 가짜 Termius. 도우미가 부르는 것만 있고 자료는 비어 있다.
+    const fake = { "data/Preferences": "{}", "libtermius/index.js": "exports.crypto = {};", "keytar/index.js": "exports.getPassword = async () => null;" };
+    for (const [name, text] of Object.entries(fake)) {
+      await mkdir(path.join(dir, path.dirname(name)), { recursive: true });
+      await writeFile(path.join(dir, name), text);
+    }
+    const app = await startApp({
+      env: {
+        TEMP: dir, TMP: dir, TMPDIR: dir, TERMIUS_EXECUTABLE_PATH: process.execPath,
+        TERMIUS_DATA_DIR: path.join(dir, "data"), TERMIUS_LIB_PATH: path.join(dir, "libtermius"), TERMIUS_KEYTAR_PATH: path.join(dir, "keytar"),
+      },
+    });
+    await app.page.getByRole("button", { name: "Open import menu" }).click();
+    await app.page.getByRole("menuitem", { name: "Import from Termius" }).click();
+    // 도우미가 끝까지 돌아야 나오는 글이다.
+    await expect(app.page.getByText("가져올 그룹이나 호스트를 찾지 못했습니다")).toBeVisible({ timeout: 30_000 });
+    expect((await readdir(dir)).filter((name) => name.startsWith("dolssh-termius-"))).toEqual([]);
   });
 });

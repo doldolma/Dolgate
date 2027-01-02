@@ -3,7 +3,6 @@ import {
   TERMINAL_SECONDARY_SHORTCUTS,
   stripTerminalQueryReplies,
   translateTerminalInputEventToSequence,
-  undoPeriodShortcut,
   type NativeTerminalInputEvent,
 } from "../src/lib/terminal-input";
 
@@ -55,44 +54,6 @@ describe("translateTerminalInputEventToSequence", () => {
     for (const [event, expected] of cases) {
       expect(translateTerminalInputEventToSequence(event)).toBe(expected);
     }
-  });
-});
-
-describe("undoPeriodShortcut", () => {
-  const delta = (
-    deleteCount: number,
-    insertText: string,
-  ): NativeTerminalInputEvent => ({ kind: "text-delta", deleteCount, insertText });
-  /** 이어서 온 입력을 셸이 받았을 때 줄에 남는 글. */
-  const typed = (events: NativeTerminalInputEvent[]) => {
-    let previous: NativeTerminalInputEvent | null = null;
-    let line = "";
-    for (const event of events) {
-      for (const char of translateTerminalInputEventToSequence(
-        undoPeriodShortcut(event, previous),
-      )) {
-        line = char === "\u007f" ? line.slice(0, -1) : line + char;
-      }
-      previous = event;
-    }
-    return line;
-  };
-
-  it.each([
-    ["아이폰", [delta(1, "."), delta(0, " ")]],
-    ["안드로이드", [delta(1, ""), delta(0, ". ")]],
-  ])("빈칸 두 번을 마침표로 바꿔 보내도 빈칸 둘로 넣는다(%s)", (_os, second) => {
-    const line = [delta(0, "a"), delta(0, " "), ...second];
-    expect(typed([...line, delta(0, "b")])).toBe("a  b");
-    expect(typed([...line, delta(0, " "), delta(0, "b")])).toBe("a   b");
-  });
-
-  it("그 밖의 마침표는 그대로 둔다", () => {
-    const end = [delta(0, " "), delta(0, "b")];
-    expect(typed([delta(0, "a"), delta(0, "."), ...end])).toBe("a. b");
-    expect(typed([delta(0, "a"), delta(0, " "), delta(1, ""), delta(0, "."), ...end])).toBe("a. b");
-    // 천지인 자판의 .,?! 를 한 바퀴 돌렸다.
-    expect(typed([delta(0, "a"), delta(0, "!"), delta(1, "."), ...end])).toBe("a. b");
   });
 });
 

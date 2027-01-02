@@ -2,7 +2,7 @@ const { test, expect } = require("@playwright/test");
 const { generateKeyPairSync } = require("node:crypto");
 const { writeFile } = require("node:fs/promises");
 const { addHost, answerFileDialogs, editHost, goTo, hostCard, loadCredential, newHost, openSettings, startApp } = require("./app");
-const { changeEveryField, readFields } = require("./fields");
+const { changeEveryField, expectFields } = require("./fields");
 const { drainCleanups, path } = require("./helpers");
 
 /**
@@ -48,7 +48,7 @@ test.describe("고치고 저장하기", () => {
         expect(saved[key], name).toBe(changed[name]);
         delete changed[name];
       }
-      expect(await readFields(reopened, Object.keys(changed))).toEqual(changed);
+      await expectFields(reopened, changed, Object.keys(changed));
       await expect(reopened.getByRole("button", { name: "운영 태그 제거" })).toBeVisible();
     });
   }
@@ -57,10 +57,11 @@ test.describe("고치고 저장하기", () => {
     const app = await startApp();
     await addHost(app.page, { label: "처음 이름", hostname: "old.example.test", port: 22 }, { password: "pw" });
     const editor = await editHost(app.page, "처음 이름");
+    await expect(editor.getByRole("textbox", { name: "Label" })).toHaveValue("처음 이름");
     const changed = await changeEveryField(editor, { values, skip: ["인증 방식", "태그"] });
     await editor.getByRole("button", { name: "저장", exact: true }).click();
     await expect(hostCard(app.page, "고친 이름")).toBeVisible();
-    expect(await readFields(await editHost(await app.reopen(), "고친 이름"), Object.keys(changed))).toEqual(changed);
+    await expectFields(await editHost(await app.reopen(), "고친 이름"), changed, Object.keys(changed));
     expect(await loadCredential(app.page, "고친 이름")).toMatchObject({ password: "pw" });
   });
 
@@ -102,14 +103,14 @@ test.describe("고치고 저장하기", () => {
     }
     let page = await app.reopen();
     for (const tab of Object.keys(tabs)) {
-      expect(await readFields(await openSettings(page, tab), Object.keys(changed[tab])), tab).toEqual(changed[tab]);
+      await expectFields(await openSettings(page, tab), changed[tab], Object.keys(changed[tab]));
     }
     const settings = await openSettings(page, "General");
     for (const name of switches) {
       await settings.getByRole("switch", { name, exact: true }).click();
     }
     page = await app.reopen();
-    expect(await readFields(await openSettings(page, "General"), switches)).toEqual({ "명령 완료 알림": "false", "자동 재연결": "false" });
+    await expectFields(await openSettings(page, "General"), { "명령 완료 알림": "false", "자동 재연결": "false" }, switches);
   });
 
   test("테마와 언어가 다시 켜도 그대로다", async () => {
@@ -139,7 +140,7 @@ test.describe("고치고 저장하기", () => {
       await expect(dialog(app.page)).toHaveCount(0);
       const main = await goTo(await app.reopen(), "Port Forwarding");
       await main.getByRole("article").filter({ hasText: "이름 바꿈" }).getByRole("button", { name: "편집" }).click();
-      expect(await readFields(dialog(app.page))).toEqual({ ...changed, 모드: mode });
+      await expectFields(dialog(app.page), { ...changed, 모드: mode });
     });
   }
 
@@ -163,10 +164,10 @@ test.describe("고치고 저장하기", () => {
 
     const page = await app.reopen();
     await (await openDns(page)).getByRole("article").filter({ hasText: "db.example.test" }).getByRole("button", { name: "편집" }).click();
-    expect(await readFields(dialog(page))).toEqual({ ...dns, "Override 종류": "Static" });
+    await expectFields(dialog(page), { ...dns, "Override 종류": "Static" });
     await page.keyboard.press("Escape");
     await (await openSettings(page, "Snippets")).getByRole("article").getByRole("button", { name: "편집" }).click();
-    expect(await readFields(dialog(page))).toEqual(snippet);
+    await expectFields(dialog(page), snippet);
   });
 
   test("그룹 이름을 바꾸면 안에 든 그룹과 호스트가 따라가고, 메모도 남는다", async () => {

@@ -333,6 +333,8 @@ describe('LogsPanel — team history', () => {
     mocks.listTeamActivity.mockResolvedValueOnce([
       activityItem(50, sessionLog('old', { status: 'closed', connectedAt: '2026-10-20T00:00:00.000Z' }), 'end'),
     ]);
+    // 새 줄이 들어오면 끝 자리를 지키는 것도 새로 만든다. 그 일이 끝난 뒤의 것에 알린다.
+    await act(async () => undefined);
     await act(async () => {
       observed?.([{ isIntersecting: true }]);
     });

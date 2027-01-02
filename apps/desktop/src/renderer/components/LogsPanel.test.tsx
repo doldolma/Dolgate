@@ -95,7 +95,11 @@ function stubScrolling() {
       disconnect() {}
     },
   );
-  return () => act(async () => seen([{ isIntersecting: true }]));
+  return async () => {
+    // 목록이 바뀌면 끝 자리를 지키는 것도 새로 만든다. 그 일이 끝난 뒤의 것에 알린다.
+    await act(async () => undefined);
+    await act(async () => seen([{ isIntersecting: true }]));
+  };
 }
 
 it('내 여러 기기의 기록이 섞여 있으면 어느 컴퓨터의 것인지 보이고, 그 이름으로 찾는다', () => {
