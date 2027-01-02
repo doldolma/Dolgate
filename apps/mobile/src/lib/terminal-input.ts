@@ -89,6 +89,33 @@ const TERMINAL_CTRL_SEQUENCES: Partial<Record<TerminalSpecialKey, string>> = {
   z: "\u001a",
 };
 
+/**
+ * 폰 키보드는 글자 뒤에 빈칸을 두 번 치면 앞 빈칸을 ". " 로 바꾼다 — 글을 쓸 때의 기능이라 입력 뷰가 끌 수 없다.
+ * 터미널에서는 친 그대로 빈칸 둘이어야 한다. 아이폰은 앞 빈칸을 "." 로 바꾼 것과 더한 빈칸을 따로 주고,
+ * 안드로이드는 빈칸을 지운 것과 넣은 ". " 를 따로 준다.
+ */
+export function undoPeriodShortcut(
+  event: NativeTerminalInputEvent,
+  previous: NativeTerminalInputEvent | null,
+): NativeTerminalInputEvent {
+  const is = (
+    input: NativeTerminalInputEvent | null,
+    deleteCount: number,
+    insertText: string,
+  ) =>
+    input?.kind === "text-delta" &&
+    input.deleteCount === deleteCount &&
+    input.insertText === insertText;
+  // 천지인 자판도 ".,?!" 를 돌려 넣을 때 한 글자를 "." 로 바꾼다. 바꾼 것이 방금 친 빈칸일 때만이다.
+  if (is(previous, 0, " ") && is(event, 1, ".")) {
+    return { kind: "text-delta", deleteCount: 0, insertText: "" };
+  }
+  if (is(previous, 1, "") && is(event, 0, ". ")) {
+    return { kind: "text-delta", deleteCount: 0, insertText: "  " };
+  }
+  return event;
+}
+
 export function translateTerminalInputEventToSequence(
   event: NativeTerminalInputEvent,
 ): string {

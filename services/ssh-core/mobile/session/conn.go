@@ -114,13 +114,16 @@ func (c *Conn) notifyDisconnected(callback func()) {
 		}
 		c.mu.Unlock()
 
+		// Before the shells: one that died with the transport holds its OnClosed
+		// back until it is closed here (see awaitEnd), so the app hears about the
+		// drop first.
+		callback()
 		// The shells are already dead; closing them settles their rings so
 		// followers exit and the app's listeners stop.
 		for _, shell := range shells {
 			_ = shell.Close()
 		}
 		c.closeCompletionPool()
-		callback()
 	})
 }
 

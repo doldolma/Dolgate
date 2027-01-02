@@ -145,6 +145,12 @@ export function createSftpServices(deps: SliceDeps) {
   const { ensureTrustedHost, recoverFromChangedHostKey } =
     createTrustAuthServices(deps);
 
+  /** 목록을 받지 못한 까닭. 서버가 답이 없어 난 시간 초과에는 코어의 요청 이름뿐이라 우리 말로 알린다. */
+  const describeListFailure = (error: unknown) =>
+    error instanceof Error && !error.message.includes("CoreResponseTimeoutError")
+      ? normalizeRemoteInvokeErrorMessage(error.message)
+      : t('sftpStore.listFailed');
+
   const loadPaneListing = async (
     set: StoreSetter,
     get: StoreGetter,
@@ -242,10 +248,7 @@ export function createSftpServices(deps: SliceDeps) {
           // 목록 조회 실패는 **연결 실패가 아니다** — 권한·경로·코어 무응답이 섞여 있다. 연결
           // 실패 어휘를 씌우면 방향이 틀린 안내가 된다("SSH 코어 응답 대기 시간 초과" 를 "호스트가
           // 응답하지 않습니다" 로 바꿔 버린다). 사용자에게 의미 없는 IPC 접두사만 떼어 낸다.
-          errorMessage:
-            error instanceof Error
-              ? normalizeRemoteInvokeErrorMessage(error.message)
-              : t('sftpStore.listFailed'),
+          errorMessage: describeListFailure(error),
           warningMessages: [],
         }),
       }));
@@ -298,7 +301,33 @@ export function createSftpServices(deps: SliceDeps) {
     };
   };
 
+  /**
+   * 받을 곳에 같은 이름이 있는지 보고 전송을 건다. 받을 곳을 읽지 못했으면(지워짐·권한·끊김) noticePaneId 의 창에 알린다 —
+   * 알리지 않으면 단추를 눌러도 아무 일이 없는 것처럼 보인다.
+   */
   const startSftpTransferForItems = async (
+    set: StoreSetter,
+    input: {
+      sourcePane: SftpPaneState;
+      targetPane: SftpPaneState;
+      targetPath: string;
+      items: FileEntry[];
+      noticePaneId: SftpPaneId;
+    },
+  ) => {
+    try {
+      await checkAndStartTransfer(set, input);
+    } catch (error) {
+      set((state) => ({
+        sftp: updatePaneState(state, input.noticePaneId, {
+          ...getPane(state, input.noticePaneId),
+          errorMessage: describeListFailure(error),
+        }),
+      }));
+    }
+  };
+
+  const checkAndStartTransfer = async (
     set: StoreSetter,
     input: {
       sourcePane: SftpPaneState;

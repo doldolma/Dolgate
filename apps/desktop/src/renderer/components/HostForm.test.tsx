@@ -224,6 +224,7 @@ describe('HostForm', () => {
       expect(onActionStateChange).toHaveBeenLastCalledWith({
         saveInFlight: false,
         saveStatusText: '저장됨',
+        saveFailed: false,
       }),
     );
   });

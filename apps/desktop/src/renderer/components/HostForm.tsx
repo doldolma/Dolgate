@@ -362,6 +362,8 @@ function appendPendingTag(tags: string[], pendingInput: string): string[] {
 export interface HostFormActionState {
   saveInFlight: boolean;
   saveStatusText: string | null;
+  /** 마지막 저장이 실패했고, 그 뒤로 고친 것이 없다. */
+  saveFailed: boolean;
 }
 
 export interface HostFormHandle {
@@ -417,7 +419,7 @@ export interface HostFormProps {
   onLabelChange?: (label: string) => void;
 }
 
-type HostFormSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
+type HostFormSaveStatus = 'idle' | 'saving' | 'saved';
 
 interface HostFormSubmission {
   draft: HostDraft;
@@ -666,6 +668,8 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
   const [blockedSaves, setBlockedSaves] = useState(0);
   const blockedReasonRef = useRef<HTMLParagraphElement | null>(null);
   const [saveStatus, setSaveStatus] = useState<HostFormSaveStatus>('idle');
+  /** 저장하지 못한 내용. 지금 내용과 같은 동안만 못 했다고 알린다 — 다시 고치면 지난 이야기다. */
+  const [failedSubmissionKey, setFailedSubmissionKey] = useState<string | null>(null);
   const [lastSavedSubmissionKey, setLastSavedSubmissionKey] = useState<string | null>(null);
   const [saveInFlight, setSaveInFlight] = useState(false);
   const [awsProfiles, setAwsProfiles] = useState<AwsProfileSummary[]>([]);
@@ -795,6 +799,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
   // 셸이 받지 못하는 이름이거나 값만 있고 이름이 없다. 저장할 내용에는 실리지 않으므로 고쳤는지도 따로 본다.
   const hasInvalidEnv = Boolean(sshDraft) && envVars.some(({ key, value }) => (key.trim() || value) && !isHostEnvName(key));
   const isEditDirty = isEditMode && (currentSubmissionKey !== lastSavedSubmissionKey || hasInvalidEnv);
+  const saveFailed = failedSubmissionKey === currentSubmissionKey;
   // 고를 수 있는 저장된 자격증명. 규칙(종류·인증 방식마다 필요한 것)은 MCP 의 호스트 저장과 같이 쓴다.
   const reusableEntries = useMemo(
     () => (sshDraft ? keychainEntries.filter((entry) => canUseSavedCredential(sshDraft, entry)) : []),
@@ -1460,14 +1465,16 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
 
       setSaveInFlight(true);
       setSaveStatus('saving');
+      setFailedSubmissionKey(null);
       try {
         await onSubmit(submission.draft, submission.secrets, openedDraftRef.current);
         setLastSavedSubmissionKey(submissionKey);
         setSaveStatus('saved');
         return true;
-      } catch (error) {
-        setSaveStatus('error');
-        throw error;
+      } catch {
+        setSaveStatus('idle');
+        setFailedSubmissionKey(submissionKey);
+        return false;
       } finally {
         setSaveInFlight(false);
       }
@@ -1482,7 +1489,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
       ? translate('hostForm.save.saving')
       : saveStatus === 'saved'
         ? translate('hostForm.save.saved')
-        : saveStatus === 'error'
+        : saveFailed
           ? translate('hostForm.save.error')
           : null;
   /**
@@ -1762,16 +1769,22 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     // 편집 화면에 들어가면 선택이 비어 있었다. 종류별 처리를 한 곳(buildHostFormSubmission)에만
     // 두면 생성과 편집이 갈릴 수 없다.
     const submission = buildHostFormSubmission({ draft, tags: nextTags, ...formInput });
-    await onSubmit(submission.draft, submission.secrets);
-    return true;
-  }, [draft, formInput, isEditMode, onSubmit, reportCurrentValidity, tagInput, tagTokens]);
+    setFailedSubmissionKey(null);
+    try {
+      await onSubmit(submission.draft, submission.secrets);
+      return true;
+    } catch {
+      setFailedSubmissionKey(currentSubmissionKey);
+      return false;
+    }
+  }, [currentSubmissionKey, draft, formInput, isEditMode, onSubmit, reportCurrentValidity, tagInput, tagTokens]);
 
   const submitAndConnect = useCallback(async () => {
     if (!isEditMode || !host || !onConnect) {
       return false;
     }
 
-    const didSave = await persistChanges({ commitPendingTag: true }).catch(() => false);
+    const didSave = await persistChanges({ commitPendingTag: true });
     if (!didSave) {
       return false;
     }
@@ -1823,7 +1836,7 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
     if (!isEditMode) {
       return false;
     }
-    const didSave = await persistChanges({ commitPendingTag: true }).catch(() => false);
+    const didSave = await persistChanges({ commitPendingTag: true });
     if (!didSave) {
       return false;
     }
@@ -1842,9 +1855,10 @@ export const HostForm = forwardRef<HostFormHandle, HostFormProps>(function HostF
   useEffect(() => {
     onActionStateChange?.({
       saveInFlight,
-      saveStatusText: isEditMode ? saveStatusText : null
+      saveStatusText,
+      saveFailed
     });
-  }, [isEditMode, onActionStateChange, saveInFlight, saveStatusText]);
+  }, [onActionStateChange, saveFailed, saveInFlight, saveStatusText]);
 
   // draft.label 을 드로어 헤더의 편집 타이틀로 올려보낸다(호스트 하이드레이션·hostname 자동
   // 파생 등 폼 내부 변경도 헤더에 반영). 헤더 입력의 편집은 setLabel 로 여기 draft 에 되돌아온다.

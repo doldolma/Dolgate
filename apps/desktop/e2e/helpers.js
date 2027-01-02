@@ -252,7 +252,7 @@ function createFakeAuthSessionJson() {
 /**
  * 시드 상태에 덮어쓸 것을 얹는다.
  *
- * data 안쪽(hosts·knownHosts)만 갈아 끼우고 나머지는 그대로 둔다 — 인증·설정까지 시나리오마다
+ * data 안쪽(hosts·knownHosts)과 준 설정만 갈아 끼우고 나머지는 그대로 둔다 — 인증·설정까지 시나리오마다
  * 다시 쓰게 하면 기존 스모크가 의존하는 값을 하나씩 빠뜨린다.
  */
 function applyStateOverrides(state, overrides) {
@@ -261,6 +261,7 @@ function applyStateOverrides(state, overrides) {
   }
   return {
     ...state,
+    settings: { ...state.settings, ...overrides.settings },
     data: {
       ...state.data,
       ...(overrides.hosts ? { hosts: overrides.hosts } : {}),
@@ -275,6 +276,8 @@ function applyStateOverrides(state, overrides) {
  *
  * 포트는 매번 OS 가 고르고, 호스트 키도 기동마다 새로 만든다 — 그래서 호출부가 그 값을 받아
  * 호스트를 시드한다. "처음 보는 호스트" 를 만들려면 그 키를 knownHosts 에 심지 않으면 된다.
+ *
+ * root 를 주면 그 폴더를 홈으로 진짜 셸·명령·SFTP 를 준다. 서버에서 정말 일어난 일을 그 폴더에서 볼 수 있다.
  */
 async function startFakeSshd(options = {}) {
   const fixtureRoot = await mkdtemp(
@@ -306,6 +309,7 @@ async function startFakeSshd(options = {}) {
   if (options.otp) args.push("-otp", options.otp);
   if (options.banner) args.push("-banner", options.banner);
   if (options.relay) args.push("-relay");
+  if (options.root) args.push("-root", options.root);
 
   const child = spawn(fixturePath, args, { stdio: ["ignore", "pipe", "pipe"] });
   const announced = await new Promise((resolve, reject) => {
@@ -416,6 +420,8 @@ async function launchDesktop(env) {
   const e2eDefaultEnv = {
     DOLSSH_E2E_ALLOW_MULTI_INSTANCE:
       process.env.DOLSSH_E2E_ALLOW_MULTI_INSTANCE ?? "1",
+    // 시험은 화면의 한국어 글자로 찾는다. 리눅스는 이 값으로 언어를 고른다(맥·윈도우는 시스템 언어를 따른다).
+    LANGUAGE: "ko",
     // 시드 상태에 잠그지 않고 넣은 비밀값을 읽게 한다.
     DOLSSH_ALLOW_INSECURE_SECRET_STORAGE_FOR_TESTS: "true",
   };

@@ -1,0 +1,529 @@
+{
+ "version": 1,
+ "owner": null,
+ "id": "personal",
+ "team": null,
+ "vault": {
+  "cursor": null,
+  "records": [
+   {
+    "kind": "groups",
+    "id": "group-1",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "group-1",
+      "name": "Production",
+      "path": "Production",
+      "parentPath": null,
+      "createdAt": "2025-01-01T00:00:00.000Z",
+      "updatedAt": "2025-01-01T00:00:00.000Z"
+     },
+     "at": "2025-01-01T00:00:00.000Z"
+    }
+   },
+   {
+    "kind": "groups",
+    "id": "8811c314-33b6-48d3-81f4-cad55847a4a1",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "8811c314-33b6-48d3-81f4-cad55847a4a1",
+      "name": "회사",
+      "path": "회사",
+      "parentPath": null,
+      "createdAt": "2027-01-02T02:32:18.5431798857138544Z",
+      "updatedAt": "2027-01-02T02:32:18.544Z"
+     },
+     "at": "2027-01-02T02:32:18.544Z"
+    }
+   },
+   {
+    "kind": "groups",
+    "id": "c17d9e0f-e54c-4849-ad31-3eab8e15460d",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "c17d9e0f-e54c-4849-ad31-3eab8e15460d",
+      "name": "서버",
+      "path": "회사/서버",
+      "parentPath": "회사",
+      "createdAt": "2027-01-02T02:32:18.5511798857138556Z",
+      "updatedAt": "2027-01-02T02:32:18.556Z",
+      "notes": {
+       "text": "그룹 메모"
+      }
+     },
+     "at": "2027-01-02T02:32:18.556Z"
+    }
+   },
+   {
+    "kind": "preferences",
+    "id": "global-terminal",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "global-terminal",
+      "globalTerminalThemeId": "hacker-green",
+      "updatedAt": "2027-01-02T02:32:18.646Z"
+     },
+     "at": "2027-01-02T02:32:18.646Z"
+    }
+   },
+   {
+    "kind": "snippets",
+    "id": "e4492e1d-5646-4d5d-905d-f8a51362a6f1",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "e4492e1d-5646-4d5d-905d-f8a51362a6f1",
+      "label": "시작",
+      "command": "cd /srv && ls -la",
+      "keyword": "s1",
+      "createdAt": "2027-01-02T02:32:18.536Z",
+      "updatedAt": "2027-01-02T02:32:18.536Z"
+     },
+     "at": "2027-01-02T02:32:18.536Z"
+    }
+   },
+   {
+    "kind": "changes",
+    "id": "31a6aca4-567d-4312-ba11-6512a69ea513:groups:c17d9e0f-e54c-4849-ad31-3eab8e15460d",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "31a6aca4-567d-4312-ba11-6512a69ea513:groups:c17d9e0f-e54c-4849-ad31-3eab8e15460d",
+      "kind": "groups",
+      "recordId": "c17d9e0f-e54c-4849-ad31-3eab8e15460d",
+      "deviceId": "31a6aca4-567d-4312-ba11-6512a69ea513",
+      "changes": [
+       {
+        "set": "a86fc6f6-ae34-4205-9b00-2b74cc20a235",
+        "by": {
+         "userId": "user-smoke",
+         "email": "smoke@example.com",
+         "device": "시험용 컴퓨터"
+        },
+        "time": "2027-01-02T02:32:18.556Z",
+        "fields": {
+         "notes": [
+          null,
+          {
+           "text": "그룹 메모"
+          }
+         ]
+        }
+       }
+      ],
+      "updatedAt": "2027-01-02T02:32:18.557Z"
+     },
+     "at": "2027-01-02T02:32:18.557Z"
+    }
+   },
+   {
+    "kind": "changes",
+    "id": "31a6aca4-567d-4312-ba11-6512a69ea513:hosts:b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "31a6aca4-567d-4312-ba11-6512a69ea513:hosts:b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+      "kind": "hosts",
+      "recordId": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+      "deviceId": "31a6aca4-567d-4312-ba11-6512a69ea513",
+      "changes": [
+       {
+        "set": "bf8e56b7-3813-49af-a963-3ff5a864e558",
+        "by": {
+         "userId": "user-smoke",
+         "email": "smoke@example.com",
+         "device": "시험용 컴퓨터"
+        },
+        "time": "2027-01-02T02:32:18.575Z",
+        "fields": {
+         "notes": [
+          null,
+          {
+           "text": "여러 줄\n메모"
+          }
+         ]
+        }
+       }
+      ],
+      "updatedAt": "2027-01-02T02:32:18.576Z"
+     },
+     "at": "2027-01-02T02:32:18.576Z"
+    }
+   },
+   {
+    "kind": "hosts",
+    "id": "ff482f46-6013-45b1-92aa-8a9bbbee3ba0",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "ff482f46-6013-45b1-92aa-8a9bbbee3ba0",
+      "kind": "ssh",
+      "label": "점프",
+      "hostname": "10.0.0.1",
+      "port": 22,
+      "username": "ubuntu",
+      "authType": "password",
+      "privateKeyPath": null,
+      "certificatePath": null,
+      "secretRef": "secret:3dd1112c-4edb-4b6a-9571-fc75433b5f31",
+      "jumpHostId": null,
+      "jumpHostIds": null,
+      "tailnetId": null,
+      "useMosh": null,
+      "agentForwarding": null,
+      "startupCommand": null,
+      "env": null,
+      "groupName": null,
+      "tags": [],
+      "terminalThemeId": null,
+      "favorite": null,
+      "detectedOs": null,
+      "createdAt": "2027-01-02T02:32:18.5631798857138563Z",
+      "updatedAt": "2027-01-02T02:32:18.563Z"
+     },
+     "at": "2027-01-02T02:32:18.563Z"
+    }
+   },
+   {
+    "kind": "hosts",
+    "id": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+      "kind": "ssh",
+      "label": "한글 서버",
+      "hostname": "srv.example.test",
+      "port": 2222,
+      "username": "운영자",
+      "authType": "password",
+      "privateKeyPath": null,
+      "certificatePath": null,
+      "secretRef": "secret:48900ea2-73b9-46c3-b4af-889a65b5d897",
+      "jumpHostId": "ff482f46-6013-45b1-92aa-8a9bbbee3ba0",
+      "jumpHostIds": [
+       "ff482f46-6013-45b1-92aa-8a9bbbee3ba0"
+      ],
+      "tailnetId": null,
+      "useMosh": null,
+      "agentForwarding": true,
+      "startupCommand": {
+       "type": "snippet",
+       "snippetId": "e4492e1d-5646-4d5d-905d-f8a51362a6f1"
+      },
+      "env": [
+       {
+        "key": "GREETING",
+        "value": "x=y;'\" 한글"
+       }
+      ],
+      "groupName": "회사/서버",
+      "tags": [
+       "prod",
+       "한글"
+      ],
+      "terminalThemeId": null,
+      "favorite": null,
+      "detectedOs": null,
+      "createdAt": "2027-01-02T02:32:18.5691798857138575Z",
+      "updatedAt": "2027-01-02T02:32:18.575Z",
+      "notes": {
+       "text": "여러 줄\n메모"
+      }
+     },
+     "at": "2027-01-02T02:32:18.575Z"
+    }
+   },
+   {
+    "kind": "hosts",
+    "id": "ba53a55f-4414-4deb-8a3d-50a3c137808e",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "ba53a55f-4414-4deb-8a3d-50a3c137808e",
+      "kind": "ssh",
+      "label": "키",
+      "hostname": "10.0.0.3",
+      "port": 22,
+      "username": "ubuntu",
+      "authType": "privateKey",
+      "privateKeyPath": null,
+      "certificatePath": null,
+      "secretRef": "secret:ffa69251-fbb7-40c2-9f5d-7314750281ed",
+      "jumpHostId": null,
+      "jumpHostIds": null,
+      "tailnetId": null,
+      "useMosh": null,
+      "agentForwarding": null,
+      "startupCommand": null,
+      "env": null,
+      "groupName": null,
+      "tags": [],
+      "terminalThemeId": null,
+      "favorite": null,
+      "detectedOs": null,
+      "createdAt": "2027-01-02T02:32:18.5811798857138581Z",
+      "updatedAt": "2027-01-02T02:32:18.581Z"
+     },
+     "at": "2027-01-02T02:32:18.581Z"
+    }
+   },
+   {
+    "kind": "hosts",
+    "id": "3cc99461-403f-4744-a206-cf7623cda03f",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "3cc99461-403f-4744-a206-cf7623cda03f",
+      "kind": "ssh",
+      "label": "같이 쓰는 인증 정보",
+      "hostname": "10.0.0.4",
+      "port": 22,
+      "username": "ubuntu",
+      "authType": "password",
+      "privateKeyPath": null,
+      "certificatePath": null,
+      "secretRef": "secret:48900ea2-73b9-46c3-b4af-889a65b5d897",
+      "jumpHostId": null,
+      "jumpHostIds": null,
+      "tailnetId": null,
+      "useMosh": null,
+      "agentForwarding": null,
+      "startupCommand": null,
+      "env": null,
+      "groupName": null,
+      "tags": [],
+      "terminalThemeId": null,
+      "favorite": null,
+      "detectedOs": null,
+      "createdAt": "2027-01-02T02:32:18.5871798857138587Z",
+      "updatedAt": "2027-01-02T02:32:18.587Z"
+     },
+     "at": "2027-01-02T02:32:18.587Z"
+    }
+   },
+   {
+    "kind": "hosts",
+    "id": "8b1f190d-4f5a-4c9d-9f52-ae513f62f0a6",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "8b1f190d-4f5a-4c9d-9f52-ae513f62f0a6",
+      "kind": "rdp",
+      "label": "원격 윈도우",
+      "hostname": "10.0.0.7",
+      "port": 3390,
+      "secretRef": "secret:222154cc-e8cb-4f5d-a58c-ed489a430228",
+      "drives": null,
+      "drivePath": null,
+      "driveReadOnly": null,
+      "adminSession": true,
+      "useAllMonitors": true,
+      "audioEnabled": null,
+      "microphoneEnabled": true,
+      "cameraEnabled": null,
+      "clipboardEnabled": null,
+      "colorDepth": 16,
+      "tailnetId": null,
+      "awsSsm": null,
+      "monitors": null,
+      "groupName": null,
+      "tags": [],
+      "terminalThemeId": null,
+      "favorite": null,
+      "detectedOs": null,
+      "createdAt": "2027-01-02T02:32:18.6021798857138602Z",
+      "updatedAt": "2027-01-02T02:32:18.602Z"
+     },
+     "at": "2027-01-02T02:32:18.602Z"
+    }
+   },
+   {
+    "kind": "hosts",
+    "id": "7084034e-e60c-4aed-9ba2-a360e118b252",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "7084034e-e60c-4aed-9ba2-a360e118b252",
+      "kind": "vnc",
+      "label": "원격 화면",
+      "hostname": "127.0.0.1",
+      "port": 5901,
+      "secretRef": "secret:2a398fbb-cd3c-4b78-8582-7f2403d219ee",
+      "shared": false,
+      "viewOnly": true,
+      "tailnetId": null,
+      "sshTunnelHostId": "ff482f46-6013-45b1-92aa-8a9bbbee3ba0",
+      "imageQuality": null,
+      "groupName": null,
+      "tags": [],
+      "terminalThemeId": null,
+      "favorite": null,
+      "detectedOs": null,
+      "createdAt": "2027-01-02T02:32:18.6081798857138608Z",
+      "updatedAt": "2027-01-02T02:32:18.608Z"
+     },
+     "at": "2027-01-02T02:32:18.608Z"
+    }
+   },
+   {
+    "kind": "hosts",
+    "id": "c67e3349-23fe-4fa8-bcc4-740484cf5879",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "c67e3349-23fe-4fa8-bcc4-740484cf5879",
+      "kind": "serial",
+      "label": "시리얼",
+      "transport": "local",
+      "devicePath": "/dev/tty.usb1",
+      "host": null,
+      "port": null,
+      "baudRate": 115200,
+      "dataBits": 7,
+      "parity": "even",
+      "stopBits": 2,
+      "flowControl": "rts-cts",
+      "transmitLineEnding": "crlf",
+      "localEcho": true,
+      "localLineEditing": true,
+      "groupName": null,
+      "tags": [],
+      "terminalThemeId": null,
+      "favorite": null,
+      "detectedOs": null,
+      "createdAt": "2027-01-02T02:32:18.6131798857138613Z",
+      "updatedAt": "2027-01-02T02:32:18.613Z"
+     },
+     "at": "2027-01-02T02:32:18.613Z"
+    }
+   },
+   {
+    "kind": "portForwards",
+    "id": "bfabd18f-d9db-4e82-bf26-6a24d668a215",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "bfabd18f-d9db-4e82-bf26-6a24d668a215",
+      "transport": "ssh",
+      "label": "db",
+      "hostId": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+      "bindAddress": "127.0.0.1",
+      "bindPort": 15432,
+      "mode": "local",
+      "targetHost": "db.internal",
+      "targetPort": 5432,
+      "createdAt": "2027-01-02T02:32:18.618Z",
+      "updatedAt": "2027-01-02T02:32:18.618Z"
+     },
+     "at": "2027-01-02T02:32:18.618Z"
+    }
+   },
+   {
+    "kind": "portForwards",
+    "id": "c7bc7123-e91c-4b1c-9656-9e5429e83af0",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "c7bc7123-e91c-4b1c-9656-9e5429e83af0",
+      "transport": "ssh",
+      "label": "socks",
+      "hostId": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+      "bindAddress": "127.0.0.1",
+      "bindPort": 1080,
+      "mode": "dynamic",
+      "targetHost": null,
+      "targetPort": null,
+      "createdAt": "2027-01-02T02:32:18.624Z",
+      "updatedAt": "2027-01-02T02:32:18.624Z"
+     },
+     "at": "2027-01-02T02:32:18.624Z"
+    }
+   },
+   {
+    "kind": "dnsOverrides",
+    "id": "64cbc7ba-072f-416d-b70d-ca6d1b726f15",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "id": "64cbc7ba-072f-416d-b70d-ca6d1b726f15",
+      "type": "linked",
+      "hostname": "db.example.test",
+      "portForwardRuleId": "bfabd18f-d9db-4e82-bf26-6a24d668a215",
+      "createdAt": "2027-01-02T02:32:18.632Z",
+      "updatedAt": "2027-01-02T02:32:18.633Z"
+     },
+     "at": "2027-01-02T02:32:18.633Z"
+    }
+   },
+   {
+    "kind": "workspaces",
+    "id": "4c14ffb0-1247-4b53-82dc-de3e4b10f28d",
+    "base": null,
+    "at": null,
+    "edit": {
+     "after": {
+      "version": 1,
+      "id": "4c14ffb0-1247-4b53-82dc-de3e4b10f28d",
+      "name": "작업대",
+      "favorite": true,
+      "groupName": "회사",
+      "root": {
+       "id": "r",
+       "kind": "split",
+       "axis": "horizontal",
+       "ratio": 0.3,
+       "first": {
+        "id": "a",
+        "kind": "leaf",
+        "target": {
+         "kind": "host",
+         "hostId": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+         "label": "한글 서버"
+        }
+       },
+       "second": {
+        "id": "b",
+        "kind": "leaf",
+        "target": {
+         "kind": "host",
+         "hostId": "ba53a55f-4414-4deb-8a3d-50a3c137808e",
+         "label": "키"
+        }
+       }
+      },
+      "createdAt": "2027-01-02T02:32:18.639Z",
+      "updatedAt": "2027-01-02T02:32:18.639Z"
+     },
+     "at": "2027-01-02T02:32:18.639Z"
+    }
+   }
+  ]
+ },
+ "mine": null,
+ "sealed": {
+  "encrypted": false,
+  "value": "eyJ2YXVsdCI6W3sia2luZCI6ImF3c1Byb2ZpbGVzIiwiaWQiOiJhd3MtcHJvZmlsZS1zbW9rZS1kZWZhdWx0IiwiYmFzZSI6bnVsbCwiYXQiOm51bGwsImVkaXQiOnsiYWZ0ZXIiOnsiaWQiOiJhd3MtcHJvZmlsZS1zbW9rZS1kZWZhdWx0IiwibmFtZSI6ImRlZmF1bHQiLCJraW5kIjoic3RhdGljIiwicmVnaW9uIjoiYXAtbm9ydGhlYXN0LTIiLCJhY2Nlc3NLZXlJZCI6InNtb2tlLWFjY2Vzcy1rZXkiLCJzZWNyZXRBY2Nlc3NLZXkiOiJzbW9rZS1zZWNyZXQta2V5IiwidXBkYXRlZEF0IjoiMjAyNS0wMS0wMVQwMDowMDowMC4wMDBaIn0sImF0IjoiMjAyNS0wMS0wMVQwMDowMDowMC4wMDBaIn19LHsia2luZCI6InNlY3JldHMiLCJpZCI6InNlY3JldDozZGQxMTEyYy00ZWRiLTRiNmEtOTU3MS1mYzc1NDMzYjVmMzEiLCJiYXNlIjpudWxsLCJhdCI6bnVsbCwiZWRpdCI6eyJhZnRlciI6eyJsYWJlbCI6IuygkO2UhCIsInBhc3N3b3JkIjoiIOyVnuuSpCDruYjsubggIiwic2VjcmV0UmVmIjoic2VjcmV0OjNkZDExMTJjLTRlZGItNGI2YS05NTcxLWZjNzU0MzNiNWYzMSIsInVwZGF0ZWRBdCI6IjIwMjctMDEtMDJUMDI6MzI6MTguNTYzWiJ9LCJhdCI6IjIwMjctMDEtMDJUMDI6MzI6MTguNTYzWiJ9fSx7ImtpbmQiOiJzZWNyZXRzIiwiaWQiOiJzZWNyZXQ6NDg5MDBlYTItNzNiOS00NmMzLWI0YWYtODg5YTY1YjVkODk3IiwiYmFzZSI6bnVsbCwiYXQiOm51bGwsImVkaXQiOnsiYWZ0ZXIiOnsibGFiZWwiOiLtlZzquIAg7ISc67KEIiwicGFzc3dvcmQiOiJwQHNzIFwid29yZFwiIDEiLCJzZWNyZXRSZWYiOiJzZWNyZXQ6NDg5MDBlYTItNzNiOS00NmMzLWI0YWYtODg5YTY1YjVkODk3IiwidXBkYXRlZEF0IjoiMjAyNy0wMS0wMlQwMjozMjoxOC41NjlaIn0sImF0IjoiMjAyNy0wMS0wMlQwMjozMjoxOC41NjlaIn19LHsia2luZCI6InNlY3JldHMiLCJpZCI6InNlY3JldDpmZmE2OTI1MS1mYmI3LTQwYzItOWY1ZC03MzE0NzUwMjgxZWQiLCJiYXNlIjpudWxsLCJhdCI6bnVsbCwiZWRpdCI6eyJhZnRlciI6eyJsYWJlbCI6Iu2CpCIsInBhc3NwaHJhc2UiOiLtgqQg7JWU7Zi4IiwicHJpdmF0ZUtleVBlbSI6InByaXZhdGUta2V5LXBsYWNlaG9sZGVyIiwic2VjcmV0UmVmIjoic2VjcmV0OmZmYTY5MjUxLWZiYjctNDBjMi05ZjVkLTczMTQ3NTAyODFlZCIsInVwZGF0ZWRBdCI6IjIwMjctMDEtMDJUMDI6MzI6MTguNTgxWiJ9LCJhdCI6IjIwMjctMDEtMDJUMDI6MzI6MTguNTgxWiJ9fSx7ImtpbmQiOiJzZWNyZXRzIiwiaWQiOiJzZWNyZXQ6MjIyMTU0Y2MtZThjYi00ZjVkLWE1OGMtZWQ0ODlhNDMwMjI4IiwiYmFzZSI6bnVsbCwiYXQiOm51bGwsImVkaXQiOnsiYWZ0ZXIiOnsibGFiZWwiOiLsm5Dqsqkg7JyI64+E7JqwIiwia2luZCI6InJkcCIsInVzZXJuYW1lIjoidXNlciIsImRvbWFpbiI6IkNPUlAiLCJwYXNzd29yZCI6InJkcC0xIiwic2VjcmV0UmVmIjoic2VjcmV0OjIyMjE1NGNjLWU4Y2ItNGY1ZC1hNThjLWVkNDg5YTQzMDIyOCIsInVwZGF0ZWRBdCI6IjIwMjctMDEtMDJUMDI6MzI6MTguNjAxWiJ9LCJhdCI6IjIwMjctMDEtMDJUMDI6MzI6MTguNjAxWiJ9fSx7ImtpbmQiOiJzZWNyZXRzIiwiaWQiOiJzZWNyZXQ6MmEzOThmYmItY2QzYy00Yjc4LTg1ODItN2YyNDAzZDIxOWVlIiwiYmFzZSI6bnVsbCwiYXQiOm51bGwsImVkaXQiOnsiYWZ0ZXIiOnsibGFiZWwiOiLsm5Dqsqkg7ZmU66m0Iiwia2luZCI6InZuYyIsInVzZXJuYW1lIjoidXNlciIsInBhc3N3b3JkIjoidm5jLTEiLCJzZWNyZXRSZWYiOiJzZWNyZXQ6MmEzOThmYmItY2QzYy00Yjc4LTg1ODItN2YyNDAzZDIxOWVlIiwidXBkYXRlZEF0IjoiMjAyNy0wMS0wMlQwMjozMjoxOC42MDhaIn0sImF0IjoiMjAyNy0wMS0wMlQwMjozMjoxOC42MDhaIn19XSwibWluZSI6W10sImxvY2FsIjp7fX0="
+ }
+}

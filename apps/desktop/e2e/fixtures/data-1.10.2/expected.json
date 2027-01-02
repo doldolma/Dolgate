@@ -1,0 +1,377 @@
+{
+ "hosts": {
+  "3cc99461-403f-4744-a206-cf7623cda03f": {
+   "id": "3cc99461-403f-4744-a206-cf7623cda03f",
+   "kind": "ssh",
+   "label": "같이 쓰는 인증 정보",
+   "hostname": "10.0.0.4",
+   "port": 22,
+   "username": "ubuntu",
+   "authType": "password",
+   "privateKeyPath": null,
+   "certificatePath": null,
+   "secretRef": "secret:48900ea2-73b9-46c3-b4af-889a65b5d897",
+   "jumpHostId": null,
+   "jumpHostIds": null,
+   "tailnetId": null,
+   "useMosh": null,
+   "agentForwarding": null,
+   "startupCommand": null,
+   "env": null,
+   "groupName": null,
+   "tags": [],
+   "terminalThemeId": null,
+   "favorite": null,
+   "detectedOs": null,
+   "notes": null
+  },
+  "c67e3349-23fe-4fa8-bcc4-740484cf5879": {
+   "id": "c67e3349-23fe-4fa8-bcc4-740484cf5879",
+   "kind": "serial",
+   "label": "시리얼",
+   "transport": "local",
+   "devicePath": "/dev/tty.usb1",
+   "host": null,
+   "port": null,
+   "baudRate": 115200,
+   "dataBits": 7,
+   "parity": "even",
+   "stopBits": 2,
+   "flowControl": "rts-cts",
+   "transmitLineEnding": "crlf",
+   "localEcho": true,
+   "localLineEditing": true,
+   "groupName": null,
+   "tags": [],
+   "terminalThemeId": null,
+   "favorite": null,
+   "detectedOs": null,
+   "notes": null
+  },
+  "8b1f190d-4f5a-4c9d-9f52-ae513f62f0a6": {
+   "id": "8b1f190d-4f5a-4c9d-9f52-ae513f62f0a6",
+   "kind": "rdp",
+   "label": "원격 윈도우",
+   "hostname": "10.0.0.7",
+   "port": 3390,
+   "secretRef": "secret:222154cc-e8cb-4f5d-a58c-ed489a430228",
+   "drives": null,
+   "drivePath": null,
+   "driveReadOnly": null,
+   "adminSession": true,
+   "useAllMonitors": true,
+   "audioEnabled": null,
+   "microphoneEnabled": true,
+   "cameraEnabled": null,
+   "clipboardEnabled": null,
+   "colorDepth": 16,
+   "tailnetId": null,
+   "awsSsm": null,
+   "monitors": null,
+   "groupName": null,
+   "tags": [],
+   "terminalThemeId": null,
+   "favorite": null,
+   "detectedOs": null,
+   "notes": null
+  },
+  "7084034e-e60c-4aed-9ba2-a360e118b252": {
+   "id": "7084034e-e60c-4aed-9ba2-a360e118b252",
+   "kind": "vnc",
+   "label": "원격 화면",
+   "hostname": "127.0.0.1",
+   "port": 5901,
+   "secretRef": "secret:2a398fbb-cd3c-4b78-8582-7f2403d219ee",
+   "shared": false,
+   "viewOnly": true,
+   "tailnetId": null,
+   "sshTunnelHostId": "ff482f46-6013-45b1-92aa-8a9bbbee3ba0",
+   "imageQuality": null,
+   "groupName": null,
+   "tags": [],
+   "terminalThemeId": null,
+   "favorite": null,
+   "detectedOs": null,
+   "notes": null
+  },
+  "ff482f46-6013-45b1-92aa-8a9bbbee3ba0": {
+   "id": "ff482f46-6013-45b1-92aa-8a9bbbee3ba0",
+   "kind": "ssh",
+   "label": "점프",
+   "hostname": "10.0.0.1",
+   "port": 22,
+   "username": "ubuntu",
+   "authType": "password",
+   "privateKeyPath": null,
+   "certificatePath": null,
+   "secretRef": "secret:3dd1112c-4edb-4b6a-9571-fc75433b5f31",
+   "jumpHostId": null,
+   "jumpHostIds": null,
+   "tailnetId": null,
+   "useMosh": null,
+   "agentForwarding": null,
+   "startupCommand": null,
+   "env": null,
+   "groupName": null,
+   "tags": [],
+   "terminalThemeId": null,
+   "favorite": null,
+   "detectedOs": null,
+   "notes": null
+  },
+  "ba53a55f-4414-4deb-8a3d-50a3c137808e": {
+   "id": "ba53a55f-4414-4deb-8a3d-50a3c137808e",
+   "kind": "ssh",
+   "label": "키",
+   "hostname": "10.0.0.3",
+   "port": 22,
+   "username": "ubuntu",
+   "authType": "privateKey",
+   "privateKeyPath": null,
+   "certificatePath": null,
+   "secretRef": "secret:ffa69251-fbb7-40c2-9f5d-7314750281ed",
+   "jumpHostId": null,
+   "jumpHostIds": null,
+   "tailnetId": null,
+   "useMosh": null,
+   "agentForwarding": null,
+   "startupCommand": null,
+   "env": null,
+   "groupName": null,
+   "tags": [],
+   "terminalThemeId": null,
+   "favorite": null,
+   "detectedOs": null,
+   "notes": null
+  },
+  "b20d66be-bbaf-4c6e-a011-b64a75c894dd": {
+   "id": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+   "kind": "ssh",
+   "label": "한글 서버",
+   "hostname": "srv.example.test",
+   "port": 2222,
+   "username": "운영자",
+   "authType": "password",
+   "privateKeyPath": null,
+   "certificatePath": null,
+   "secretRef": "secret:48900ea2-73b9-46c3-b4af-889a65b5d897",
+   "jumpHostId": "ff482f46-6013-45b1-92aa-8a9bbbee3ba0",
+   "jumpHostIds": [
+    "ff482f46-6013-45b1-92aa-8a9bbbee3ba0"
+   ],
+   "tailnetId": null,
+   "useMosh": null,
+   "agentForwarding": true,
+   "startupCommand": {
+    "type": "snippet",
+    "snippetId": "e4492e1d-5646-4d5d-905d-f8a51362a6f1"
+   },
+   "env": [
+    {
+     "key": "GREETING",
+     "value": "x=y;'\" 한글"
+    }
+   ],
+   "groupName": "회사/서버",
+   "tags": [
+    "prod",
+    "한글"
+   ],
+   "terminalThemeId": null,
+   "favorite": null,
+   "detectedOs": null,
+   "notes": {
+    "text": "여러 줄\n메모"
+   }
+  }
+ },
+ "credentials": {
+  "같이 쓰는 인증 정보": {
+   "label": "한글 서버",
+   "password": "p@ss \"word\" 1",
+   "secretRef": "secret:48900ea2-73b9-46c3-b4af-889a65b5d897"
+  },
+  "원격 윈도우": {
+   "label": "원격 윈도우",
+   "kind": "rdp",
+   "username": "user",
+   "domain": "CORP",
+   "password": "rdp-1",
+   "secretRef": "secret:222154cc-e8cb-4f5d-a58c-ed489a430228"
+  },
+  "원격 화면": {
+   "label": "원격 화면",
+   "kind": "vnc",
+   "username": "user",
+   "password": "vnc-1",
+   "secretRef": "secret:2a398fbb-cd3c-4b78-8582-7f2403d219ee"
+  },
+  "점프": {
+   "label": "점프",
+   "password": " 앞뒤 빈칸 ",
+   "secretRef": "secret:3dd1112c-4edb-4b6a-9571-fc75433b5f31"
+  },
+  "키": {
+   "label": "키",
+   "passphrase": "키 암호",
+   "privateKeyPem": "private-key-placeholder",
+   "secretRef": "secret:ffa69251-fbb7-40c2-9f5d-7314750281ed"
+  },
+  "한글 서버": {
+   "label": "한글 서버",
+   "password": "p@ss \"word\" 1",
+   "secretRef": "secret:48900ea2-73b9-46c3-b4af-889a65b5d897"
+  }
+ },
+ "groups": {
+  "group-1": {
+   "id": "group-1",
+   "name": "Production",
+   "path": "Production",
+   "parentPath": null
+  },
+  "8811c314-33b6-48d3-81f4-cad55847a4a1": {
+   "id": "8811c314-33b6-48d3-81f4-cad55847a4a1",
+   "name": "회사",
+   "path": "회사",
+   "parentPath": null
+  },
+  "c17d9e0f-e54c-4849-ad31-3eab8e15460d": {
+   "id": "c17d9e0f-e54c-4849-ad31-3eab8e15460d",
+   "name": "서버",
+   "path": "회사/서버",
+   "parentPath": "회사",
+   "notes": {
+    "text": "그룹 메모"
+   }
+  }
+ },
+ "forwards": {
+  "c7bc7123-e91c-4b1c-9656-9e5429e83af0": {
+   "id": "c7bc7123-e91c-4b1c-9656-9e5429e83af0",
+   "transport": "ssh",
+   "label": "socks",
+   "hostId": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+   "bindAddress": "127.0.0.1",
+   "bindPort": 1080,
+   "mode": "dynamic",
+   "targetHost": null,
+   "targetPort": null
+  },
+  "bfabd18f-d9db-4e82-bf26-6a24d668a215": {
+   "id": "bfabd18f-d9db-4e82-bf26-6a24d668a215",
+   "transport": "ssh",
+   "label": "db",
+   "hostId": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+   "bindAddress": "127.0.0.1",
+   "bindPort": 15432,
+   "mode": "local",
+   "targetHost": "db.internal",
+   "targetPort": 5432
+  }
+ },
+ "dns": {
+  "64cbc7ba-072f-416d-b70d-ca6d1b726f15": {
+   "id": "64cbc7ba-072f-416d-b70d-ca6d1b726f15",
+   "type": "linked",
+   "hostname": "db.example.test",
+   "portForwardRuleId": "bfabd18f-d9db-4e82-bf26-6a24d668a215",
+   "status": "inactive"
+  }
+ },
+ "snippets": {
+  "e4492e1d-5646-4d5d-905d-f8a51362a6f1": {
+   "id": "e4492e1d-5646-4d5d-905d-f8a51362a6f1",
+   "label": "시작",
+   "command": "cd /srv && ls -la",
+   "keyword": "s1"
+  }
+ },
+ "workspaces": {
+  "4c14ffb0-1247-4b53-82dc-de3e4b10f28d": {
+   "version": 1,
+   "id": "4c14ffb0-1247-4b53-82dc-de3e4b10f28d",
+   "name": "작업대",
+   "favorite": true,
+   "groupName": "회사",
+   "root": {
+    "id": "r",
+    "kind": "split",
+    "axis": "horizontal",
+    "ratio": 0.3,
+    "first": {
+     "id": "a",
+     "kind": "leaf",
+     "target": {
+      "kind": "host",
+      "hostId": "b20d66be-bbaf-4c6e-a011-b64a75c894dd",
+      "label": "한글 서버"
+     }
+    },
+    "second": {
+     "id": "b",
+     "kind": "leaf",
+     "target": {
+      "kind": "host",
+      "hostId": "ba53a55f-4414-4deb-8a3d-50a3c137808e",
+      "label": "키"
+     }
+    }
+   },
+   "lastOpenedAt": null
+  }
+ },
+ "settings": {
+  "theme": "dark",
+  "language": "ko",
+  "homeHostViewMode": "grid",
+  "globalTerminalThemeId": "hacker-green",
+  "localTerminalThemeId": null,
+  "terminalFontFamily": "fira-code",
+  "terminalFontSize": 13,
+  "terminalScrollbackLines": 5000,
+  "terminalLineHeight": 1,
+  "terminalLetterSpacing": 0,
+  "terminalMinimumContrastRatio": 1,
+  "terminalAltIsMeta": false,
+  "terminalWebglEnabled": true,
+  "terminalAutocompleteEnabled": false,
+  "sftpBrowserColumnWidths": {
+   "name": 360,
+   "dateModified": 168,
+   "size": 96,
+   "kind": 96
+  },
+  "sftpConflictPolicy": "ask",
+  "sftpPreserveMtime": true,
+  "sftpPreservePermissions": false,
+  "sessionReplayRetentionCount": 1000,
+  "commandNotificationsEnabled": true,
+  "commandNotificationThresholdSeconds": 30,
+  "commandNotificationOnlyWhenUnfocused": true,
+  "commandNotificationOnFailure": false,
+  "commandNotificationSound": false,
+  "hostMetricsEnabled": true,
+  "autoReconnectEnabled": true,
+  "autoReconnectMaxAttempts": 10,
+  "autoReconnectBaseDelayMs": 1000,
+  "autoReconnectMaxDelayMs": 8000,
+  "tmuxPrefixKey": "C-b",
+  "subshellReinjectEnabled": true,
+  "subshellReinjectPatterns": [],
+  "ai": {
+   "enabled": false,
+   "providerId": "openai-compat",
+   "model": "",
+   "contextTokens": 128000
+  },
+  "serverUrl": "http://127.0.0.1:9",
+  "serverUrlOverride": "http://127.0.0.1:9",
+  "tailnetHostname": null,
+  "rdpMonitorsByHostId": {},
+  "rdpDrivesByHostId": {},
+  "developerMode": false,
+  "dismissedUpdateVersion": null,
+  "updatedAt": "2027-01-02T02:32:18.647Z"
+ }
+}

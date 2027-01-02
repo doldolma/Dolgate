@@ -5,7 +5,8 @@
 // 여기서는 그것을 플래그로 만든다 — 사람 손도, 네트워크도 필요 없다.
 //
 // 앱이 붙을 수 있게 최소한만 한다: 호스트 키 하나, 인증 한 종류, 그리고 pty+shell. 점프로 쓸
-// 때는 direct-tcpip 를 중계한다.
+// 때는 direct-tcpip 를 중계한다. 파일이나 tmux 처럼 서버에서 정말 일어난 일을 봐야 하는 시험은 -root 를 준다 —
+// 그러면 셸·명령·SFTP 가 진짜이고, 그 폴더가 홈이다(real_session.go).
 //
 // 기동하면 stdout 에 두 줄을 쓴다. e2e 가 이것을 읽어 호스트를 시드한다.
 //
@@ -34,6 +35,7 @@ func main() {
 	otpCode := flag.String("otp", "", "설정하면 keyboard-interactive 로 비밀번호+코드를 묻는다")
 	banner := flag.String("banner", "", "설정하면 인증 단계에 이 배너를 보낸다")
 	relay := flag.Bool("relay", false, "direct-tcpip 를 중계한다(점프 호스트로 쓸 때)")
+	root := flag.String("root", "", "설정하면 이 폴더를 홈으로 진짜 셸·명령·SFTP 를 준다")
 	flag.Parse()
 
 	signer, err := generateHostKey()
@@ -96,7 +98,7 @@ func main() {
 		if acceptErr != nil {
 			return
 		}
-		go serve(raw, config, *relay)
+		go serve(raw, config, *relay, *root)
 	}
 }
 
@@ -108,7 +110,7 @@ func generateHostKey() (ssh.Signer, error) {
 	return ssh.NewSignerFromKey(key)
 }
 
-func serve(raw net.Conn, config *ssh.ServerConfig, relay bool) {
+func serve(raw net.Conn, config *ssh.ServerConfig, relay bool, root string) {
 	conn, chans, reqs, err := ssh.NewServerConn(raw, config)
 	if err != nil {
 		_ = raw.Close()
@@ -121,6 +123,8 @@ func serve(raw net.Conn, config *ssh.ServerConfig, relay bool) {
 		switch {
 		case newChannel.ChannelType() == "direct-tcpip" && relay:
 			go relayDirectTCPIP(newChannel)
+		case newChannel.ChannelType() == "session" && root != "":
+			go serveRealSession(newChannel, root)
 		case newChannel.ChannelType() == "session":
 			go serveSession(newChannel)
 		default:

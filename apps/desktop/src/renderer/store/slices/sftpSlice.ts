@@ -685,6 +685,7 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
               targetPane,
               targetPath: downloadsPath,
               items: selectedItems,
+              noticePaneId: paneId,
             });
           },
     prepareSftpTransfer: async (
@@ -702,6 +703,7 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
               targetPane,
               targetPath,
               items,
+              noticePaneId: targetPaneId,
             });
           },
     prepareSftpExternalTransfer: async (
@@ -740,6 +742,7 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
               targetPane,
               targetPath,
               items,
+              noticePaneId: targetPaneId,
             });
           },
     uploadLocalFilesToHost: async (input, onProgress) =>
@@ -762,6 +765,7 @@ export function createSftpSlice(deps: SliceDeps): SftpSlice {
               targetPane,
               targetPath: targetPane.currentPath,
               items,
+              noticePaneId: targetPaneId,
             });
           },
     resolveSftpConflict: async (resolution, remember = false) => {

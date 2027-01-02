@@ -120,6 +120,7 @@ export const HostDrawer = forwardRef<HostDrawerHandle, HostDrawerProps>(function
   const [formActionState, setFormActionState] = useState<HostFormActionState>({
     saveInFlight: false,
     saveStatusText: null,
+    saveFailed: false,
   });
   const isFooterBusy = isActionInFlight || formActionState.saveInFlight;
   const formHost = host;
@@ -332,12 +333,12 @@ export const HostDrawer = forwardRef<HostDrawerHandle, HostDrawerProps>(function
             {mode === 'create' ? 'Create Host' : translate('common.save')}
           </Button>
         </div>
-        {mode === 'edit' && formActionState.saveStatusText ? (
+        {formActionState.saveStatusText ? (
           <div
+            role={formActionState.saveFailed ? 'alert' : undefined}
             className={cn(
-              'mt-[0.55rem] text-[0.82rem] leading-[1.4] text-[var(--text-soft)]',
-              formActionState.saveStatusText === "Couldn't save changes" &&
-                'text-[color-mix(in_srgb,var(--danger)_82%,white_18%)]',
+              'mt-[0.55rem] text-[0.82rem] leading-[1.4]',
+              formActionState.saveFailed ? 'text-[var(--danger-text)]' : 'text-[var(--text-soft)]',
             )}
           >
             {formActionState.saveStatusText}

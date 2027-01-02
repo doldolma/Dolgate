@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CoreEvent } from "@shared";
+import type { CoreEvent, FileEntry } from "@shared";
 import { createAppStore } from "./createAppStore";
 import { createMockApi } from "./createAppStore.test-support";
 import {
@@ -73,5 +73,25 @@ describe("SFTP 의 실패와 끊김", () => {
     await store.getState().connectSftpHost("right", "host-1");
     expect(api.sftp.disconnect).toHaveBeenCalledWith(endpointId);
     expect(store.getState().sftp.rightPane.endpoint).toBeTruthy();
+  });
+
+  // 받을 곳의 목록을 먼저 읽는데, 여기서 난 오류를 아무도 받지 않아 단추를 눌러도 아무 일이 없는 것처럼 보였다.
+  it.each([
+    ["받을 폴더가 없다", "Error invoking remote method 'sftp:list': Error: 폴더를 찾을 수 없습니다: /gone", "폴더를 찾을 수 없습니다: /gone"],
+    ["서버가 답이 없다", "Error invoking remote method 'sftp:list': CoreResponseTimeoutError: Timed out waiting for SSH core response: sftpList", "SFTP 목록을 읽지 못했습니다."],
+  ])("%s: 전송을 걸지 못하면 받는 칸에 알린다", async (_label, raw, shown) => {
+    const { api, store } = await openPane();
+    const file: FileEntry = { name: "a.txt", path: "/Users/tester/a.txt", isDirectory: false, size: 1, mtime: "2025-01-01T00:00:00.000Z", kind: "file" };
+    store.setState(({ sftp }) => ({
+      sftp: { ...sftp, leftPane: { ...sftp.leftPane, sourceKind: "local", currentPath: "/Users/tester", entries: [file], selectedPaths: [file.path] } },
+    }));
+    vi.mocked(api.sftp.list).mockRejectedValueOnce(new Error(raw));
+    await store.getState().transferSftpSelectionToPane("left", "right");
+    expect(store.getState().sftp.rightPane.errorMessage).toBe(shown);
+    expect(store.getState().sftp.leftPane.errorMessage).toBeUndefined();
+    expect(api.sftp.startTransfer).not.toHaveBeenCalled();
+
+    await store.getState().transferSftpSelectionToPane("left", "right");
+    expect(api.sftp.startTransfer).toHaveBeenCalledTimes(1);
   });
 });

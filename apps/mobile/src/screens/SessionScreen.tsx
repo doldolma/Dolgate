@@ -68,6 +68,7 @@ import {
   TERMINAL_SECONDARY_SHORTCUTS,
   stripTerminalQueryReplies,
   translateTerminalInputEventToSequence,
+  undoPeriodShortcut,
   type NativeTerminalInputEvent,
   type TerminalShortcutItem,
 } from '../lib/terminal-input';
@@ -244,6 +245,8 @@ export function SessionScreen(): React.JSX.Element {
   const { width, height } = useWindowDimensions();
   const terminalRef = useRef<XtermWebViewHandle | null>(null);
   const nativeTerminalInputRef = useRef<TerminalInputViewHandle | null>(null);
+  /** 바로 앞에 온 입력. 키보드의 마침표 기능을 되돌릴 때 본다(undoPeriodShortcut). */
+  const lastTerminalInputRef = useRef<NativeTerminalInputEvent | null>(null);
   const directTerminalInputSuppressedRef = useRef(false);
   const terminalInputStateRef = useRef<{
     sessionId: string | null;
@@ -1408,7 +1411,10 @@ export function SessionScreen(): React.JSX.Element {
   };
 
   const sendTranslatedInput = (event: NativeTerminalInputEvent) => {
-    const payload = translateTerminalInputEventToSequence(event);
+    const payload = translateTerminalInputEventToSequence(
+      undoPeriodShortcut(event, lastTerminalInputRef.current),
+    );
+    lastTerminalInputRef.current = event;
     if (!payload) {
       return null;
     }

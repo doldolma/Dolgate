@@ -247,6 +247,40 @@ func TestDisconnectedCallbackFiresOnTransportLoss(t *testing.T) {
 	}
 }
 
+type endRecorder struct{ events chan string }
+
+func (r *endRecorder) OnDisconnected(string) { r.events <- "disconnected" }
+func (r *endRecorder) OnShellClosed(int64)   { r.events <- "shell closed" }
+
+// The shell channel closes first when the transport goes. Reported in that order
+// the app takes the shell for one the user ended and leaves the tab it was on.
+func TestTransportLossIsReportedBeforeItsShell(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		server := newTestServer(t)
+		ended := &endRecorder{events: make(chan string, 4)}
+		conn, err := NewEngine().Connect(connectJSON(t, server, 30, 100), ended)
+		if err != nil {
+			t.Fatalf("connect: %v", err)
+		}
+		if _, err := conn.StartShell(`{"term":"xterm-256color"}`, ended); err != nil {
+			t.Fatalf("start shell: %v", err)
+		}
+
+		server.DropConnections()
+		for _, want := range []string{"disconnected", "shell closed"} {
+			select {
+			case got := <-ended.events:
+				if got != want {
+					t.Fatalf("round %d: %q came where %q was due", round, got, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("round %d: %q never came", round, want)
+			}
+		}
+		_ = conn.Close()
+	}
+}
+
 func TestDisconnectedCallbackSuppressedOnExplicitClose(t *testing.T) {
 	server := newTestServer(t)
 	recorder := &disconnectRecorder{fired: make(chan string, 4)}

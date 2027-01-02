@@ -1,0 +1,111 @@
+{
+ "schemaVersion": 1,
+ "settings": {
+  "theme": "dark",
+  "updatedAt": "2027-01-02T02:32:18.647Z",
+  "language": "ko",
+  "serverUrlOverride": "http://127.0.0.1:9",
+  "homeHostViewMode": "grid",
+  "sftpBrowserColumnWidths": {
+   "name": 360,
+   "dateModified": 168,
+   "size": 96,
+   "kind": 96
+  },
+  "sftpConflictPolicy": "ask",
+  "sftpPreserveMtime": true,
+  "sftpPreservePermissions": false,
+  "sessionReplayRetentionCount": 1000,
+  "commandNotificationsEnabled": true,
+  "commandNotificationThresholdSeconds": 30,
+  "commandNotificationOnlyWhenUnfocused": true,
+  "commandNotificationOnFailure": false,
+  "commandNotificationSound": false,
+  "hostMetricsEnabled": true,
+  "autoReconnectEnabled": true,
+  "autoReconnectMaxAttempts": 10,
+  "autoReconnectBaseDelayMs": 1000,
+  "autoReconnectMaxDelayMs": 8000,
+  "tmuxPrefixKey": "C-b",
+  "subshellReinjectEnabled": true,
+  "subshellReinjectPatterns": [],
+  "ai": null,
+  "tailnetHostname": null,
+  "rdpMonitorsByHostId": {},
+  "rdpDrivesByHostId": {},
+  "developerMode": null
+ },
+ "terminal": {
+  "globalThemeId": "dolssh-dark",
+  "globalThemeUpdatedAt": "2025-01-01T00:00:00.000Z",
+  "fontFamily": "fira-code",
+  "fontSize": 13,
+  "autocompleteEnabled": false,
+  "localUpdatedAt": "2025-01-01T00:00:00.000Z",
+  "localThemeId": null,
+  "scrollbackLines": 5000,
+  "lineHeight": 1,
+  "letterSpacing": 0,
+  "minimumContrastRatio": 1,
+  "altIsMeta": false,
+  "webglEnabled": true
+ },
+ "updater": {
+  "dismissedVersion": null,
+  "updatedAt": "2025-01-01T00:00:00.000Z"
+ },
+ "auth": {
+  "status": "authenticated",
+  "updatedAt": "2027-01-02T02:32:19.483Z"
+ },
+ "sync": {
+  "lastSuccessfulSyncAt": null,
+  "pendingPush": false,
+  "errorMessage": null,
+  "updatedAt": "2025-01-01T00:00:00.000Z",
+  "ownerUserId": null,
+  "ownerServerUrl": null
+ },
+ "data": {
+  "groups": [
+   {
+    "id": "group-1",
+    "name": "Production",
+    "path": "Production",
+    "parentPath": null,
+    "createdAt": "2025-01-01T00:00:00.000Z",
+    "updatedAt": "2025-01-01T00:00:00.000Z"
+   }
+  ],
+  "hosts": [],
+  "knownHosts": [],
+  "portForwards": [],
+  "secretMetadata": [],
+  "awsProfiles": [
+   {
+    "id": "aws-profile-smoke-default",
+    "name": "default",
+    "kind": "static",
+    "updatedAt": "2025-01-01T00:00:00.000Z"
+   }
+  ],
+  "syncOutbox": []
+ },
+ "secure": {
+  "refreshToken": null,
+  "managedSecretsByRef": {},
+  "managedAwsProfilesById": {
+   "aws-profile-smoke-default": {
+    "encrypted": false,
+    "value": "eyJpZCI6ImF3cy1wcm9maWxlLXNtb2tlLWRlZmF1bHQiLCJuYW1lIjoiZGVmYXVsdCIsImtpbmQiOiJzdGF0aWMiLCJyZWdpb24iOiJhcC1ub3J0aGVhc3QtMiIsImFjY2Vzc0tleUlkIjoic21va2UtYWNjZXNzLWtleSIsInNlY3JldEFjY2Vzc0tleSI6InNtb2tlLXNlY3JldC1rZXkiLCJ1cGRhdGVkQXQiOiIyMDI1LTAxLTAxVDAwOjAwOjAwLjAwMFoifQ=="
+   }
+  },
+  "appSecretsByAccount": {
+   "auth:vault-dek:user-smoke": {
+    "encrypted": false,
+    "value": "eyJ2ZXJzaW9uIjoyLCJvd25lciI6eyJ1c2VySWQiOiJ1c2VyLXNtb2tlIiwic2VydmVyVXJsIjoiaHR0cDovLzEyNy4wLjAuMTo5LyJ9LCJkZWtCYXNlNjQiOiJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFQkFRRUJBUUVCQVFFPSIsImVwb2NoIjowLCJ3cmFwUmV2aXNpb24iOjB9"
+   }
+  }
+ },
+ "vaultsMoved": true
+}

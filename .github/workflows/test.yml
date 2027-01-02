@@ -626,6 +626,71 @@ jobs:
       - name: Run desktop tests
         run: npm run test:desktop
 
+  # 앱을 포장해 띄우고 화면을 눌러 본다(apps/desktop/e2e). 저장·편집·파일 전송·동기화·끊김·tmux 처럼 화면과 메인, 코어를
+  # 다 거쳐야 드러나는 것을 여기서 본다. 시험 서버는 모두 이 안에서 띄우고 바깥 서버에는 닿지 않는다.
+  desktop-app-test:
+    name: desktop app test
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    env:
+      # 러너의 chrome-sandbox 는 setuid root 가 아니라 Electron 이 뜨지 못한다. CI 한정 비활성화.
+      ELECTRON_DISABLE_SANDBOX: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24.15.0"
+          cache: npm
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: services/ssh-core/go.mod
+          cache-dependency-path: |
+            services/ssh-core/go.sum
+            services/sync-api/go.sum
+
+      - name: Install dependencies
+        run: npm ci
+
+      # 캐시의 경로와 키는 desktop-test 와 같다(거기 설명).
+      - name: Cache Electron binaries
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/electron
+            ~/Library/Caches/electron
+            ~/AppData/Local/electron/Cache
+          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            electron-${{ runner.os }}-
+
+      - name: Ensure Electron binary is installed
+        run: npm run ensure:electron --workspace @dolssh/desktop
+
+      # tmux.spec.js 는 이 셋이 없으면 건너뛴다.
+      - name: Install a display, tmux, vi and htop
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb tmux vim htop
+
+      - name: Run team sync tests against a real server
+        run: npm run test:desktop:team-e2e --workspace @dolssh/desktop
+
+      - name: Run app tests
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" npm run test:desktop:smoke
+
+      - name: Keep the pages of failed app tests
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-app-test
+          path: apps/desktop/test-results
+          if-no-files-found: ignore
+
   mobile-test:
     name: mobile test
     timeout-minutes: 20

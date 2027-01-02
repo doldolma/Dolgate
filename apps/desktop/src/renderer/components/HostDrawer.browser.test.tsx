@@ -253,6 +253,28 @@ describe('HostDrawer close behavior', () => {
   });
 });
 
+describe('HostDrawer 저장 실패', () => {
+  // 글이 뜨자마자 지워지거나(편집) 아예 뜨지 않아서(만들기) 저장된 줄 알았다.
+  it.each([
+    ['edit', '저장'],
+    ['create', 'Create Host'],
+  ] as const)('%s: 저장하지 못하면 알리고, 고칠 때까지 남긴다', async (mode, save) => {
+    const { onSubmit, onClose } = renderDrawer({ mode });
+    onSubmit.mockRejectedValue(new Error('EACCES'));
+    fireEvent.change(screen.getByLabelText('호스트 이름'), { target: { value: 'moved.example.com' } });
+    fireEvent.change(screen.getByLabelText('사용자 이름'), { target: { value: 'ubuntu' } });
+    fireEvent.click(screen.getByRole('button', { name: save }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('변경 사항을 저장하지 못했습니다');
+    await waitFor(() => expect(screen.getByRole('button', { name: save })).toBeEnabled());
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('호스트 이름'), { target: { value: 'again.example.com' } });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
 describe('HostDrawer 종류', () => {
   it('네 종류 모두 고를 수 있다', () => {
     renderDrawer({ mode: 'create' });

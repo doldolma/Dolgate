@@ -16,6 +16,7 @@ import {
   ApiError,
   isSessionServer,
   logoutRemoteSession,
+  sanitizeTerminalSnapshot,
   sessionIssuerServerUrl,
   type IssuedAuthSession,
 } from '../src/lib/mobile';
@@ -378,4 +379,13 @@ describe('auth request error text', () => {
       expect((error as ApiError).message).toBe(expected);
     },
   );
+});
+
+describe('sanitizeTerminalSnapshot', () => {
+  // 지우면 셸이 줄 앞으로 돌아가 다시 그린 프롬프트가 "$ echo$ echo a" 처럼 이어 붙는다.
+  it('줄 앞으로 돌아가는 기호를 남긴다', () => {
+    expect(sanitizeTerminalSnapshot('$ ec\u0000ho\r$ echo a\r\n')).toBe(
+      '$ echo\r$ echo a\r\n',
+    );
+  });
 });

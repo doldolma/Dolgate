@@ -416,9 +416,25 @@ func (s *Shell) injectShellIntegration(shell string, reinject bool) error {
 // why it ended.
 func (s *Shell) awaitEnd() {
 	s.readers.Wait()
-	_ = s.session.Wait()
+	// Only a plain exit status means the shell finished by itself. One that dies
+	// with the transport ends without it, and its channel closes before the
+	// transport is known to be gone. Reported in that order the app takes it for
+	// an `exit` and leaves the tab. Conn closes the shell once it has reported
+	// the drop.
+	err := s.session.Wait()
+	var exit *ssh.ExitError
+	if err != nil && !(errors.As(err, &exit) && exit.Signal() == "") {
+		select {
+		case <-s.closing:
+		case <-time.After(dropReportTimeout):
+		}
+	}
 	s.finish()
 }
+
+// dropReportTimeout bounds the wait above for a server that closed the channel
+// without an exit status and kept the connection.
+const dropReportTimeout = time.Second
 
 func (s *Shell) finish() {
 	s.finishOne.Do(func() {

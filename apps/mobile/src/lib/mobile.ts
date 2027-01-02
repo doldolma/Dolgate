@@ -752,8 +752,9 @@ export async function fetchServerInfo(
   );
 }
 
+/** 다시 그릴 출력. \r 은 남긴다 — 지우면 셸이 줄 앞으로 돌아가 다시 그린 프롬프트와 진행 막대가 한 줄에 이어 붙는다. */
 export function sanitizeTerminalSnapshot(input: string): string {
-  return input.replace(/\u0000/g, '').replace(/\r/g, '');
+  return input.replace(/\u0000/g, '');
 }
 
 async function fetchJson<T>(
