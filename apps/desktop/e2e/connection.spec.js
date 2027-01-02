@@ -165,7 +165,7 @@ test.describe("연결 화면", () => {
     //
     // 상단 Home 탭으로 돌아간다 — 신뢰 카드는 그 판 안에 있으므로 목록을 가린다(전역 모달이
     // 아니라는 뜻이기도 하다).
-    await page.getByRole("button", { name: "Home" }).click();
+    await page.getByRole("button", { name: "Home", exact: true }).click();
     await hostCard(page, "Fake B").dblclick();
 
     // **하나만** 보인다 — 겹쳐 쌓이지 않는다. 숨은 탭의 물음은 그 판에 남아 있다.
